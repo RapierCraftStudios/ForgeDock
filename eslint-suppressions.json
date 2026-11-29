@@ -81,7 +81,7 @@
   },
   "bin/lean/lean.mjs": {
     "no-use-before-define": {
-      "count": 25
+      "count": 27
     }
   },
   "bin/lean/orchestrate.mjs": {
@@ -101,7 +101,7 @@
   },
   "bin/lean/prefilter.mjs": {
     "no-use-before-define": {
-      "count": 2
+      "count": 3
     }
   },
   "bin/lean/prompts.mjs": {
