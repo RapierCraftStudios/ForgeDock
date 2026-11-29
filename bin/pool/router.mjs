@@ -11,7 +11,7 @@ import { bearerOk, call, readJson, route, sameSecret, send } from "./http.mjs";
 import { createCiEvents, MAX_WAIT_S } from "./ci-events.mjs";
 import { createAutoscaler } from "./ci-autoscale.mjs";
 import { jsonStore } from "./store.mjs";
-import { cmpVersion, versionOf } from "./version.mjs";
+import { cmpVersion, versionOf, upgradeGate } from "./version.mjs";
 
 /**
  * What the router ships to pool agents (self-update and bootstrap). Every module the agent can load statically from
@@ -732,13 +732,15 @@ bash "$TMP/pool/install/install-agent-$OS.sh" "$@" --token "$CODE" --bundle "$TM
     [route("POST", "/agents/:name/upgrade"), fd(async ({ name }, body) => {
       const a = own(agents(), name);
       if (!a) return { status: 404, body: { error: "unknown agent" } };
-      // The host is shared: an upgrade restarts the agent under its live sandboxes, so it needs force:true while any run.
-      if (body?.force !== true) {
+      // #6290: the same safety check on every host (shared or not): active > 0 refuses (or drains with wait:true) unless force:true,
+      // and an unreadable capacity is not "idle". The agent re-checks under its own count (a lane may start in between).
+      const force = body?.force === true, wait = body?.wait === true;
+      if (!force) {
         const cap = await agentCall(a, "GET", "/capacity", undefined, 5000).catch(() => null);
-        const active = Number(cap?.data?.active);
-        if (active > 0) return { status: 409, body: { error: `${active} active sandbox(es); retry when idle or pass force:true`, active } };
+        const g = upgradeGate({ active: cap?.data?.active, force, wait });
+        if (g.action === "refuse") return { status: 409, body: { error: g.why, active: g.active } };
       }
-      const r = await agentCall(a, "POST", "/admin/update", {});
+      const r = await agentCall(a, "POST", "/admin/update", { force, wait });
       return { status: r.status, body: { ...(r.data ?? {}), target: versionOf(cfg.repo_root) } };
     })],
     [route("DELETE", "/agents/:name"), fd(async ({ name }) => {
