@@ -130,6 +130,7 @@ describe("pre-filter (#4123)", () => {
     // a quoted OUTCOME marker inside a prose comment is not a marker (must lead the comment)
     assert.equal(prodFailureSignal([{ ...bot, body: `<!-- FORGE:PARKED -->\nsaw <!-- FORGE:OUTCOME {"prod":"fail"} -->` }]), null);
     assert.ok(outcomeMarker("fail", { sha: "abc", evidence: "a-->b" }).startsWith("<!-- FORGE:OUTCOME "));
+    for (const ev of ["a--!>b", "x<!--y", "p-->q"]) assert.doesNotMatch(outcomeMarker("fail", { evidence: ev }).slice(4, -3), /<!--|--!?>/, "evidence cannot open or close the marker comment");
     assert.deepEqual(outcomeOf(outcomeMarker("fail", { sha: "abc", evidence: "e" })), { prod: "fail", sha: "abc", evidence: "e" });
     const w = world({ issues: { 12: { title: "reddit scrape success rate", body: "Acceptance: Reddit success rate above 90% in prod", comments } },
       prs: [{ number: 90, title: "fix: reddit fetch", body: "Fixes #12", url: "https://github.com/o/r/pull/90" }],
