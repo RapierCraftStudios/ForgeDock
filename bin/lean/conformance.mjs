@@ -533,26 +533,26 @@ export const onlyTestPlanProblems = (problems) => (problems ?? []).length > 0 &&
 export function testPlanProblems(c, { required = false } = {}) {
   const plan = c?.test_plan, problems = [];
   if (plan == null) { if (!required) return problems; }
-  else if (!Array.isArray(plan)) return ["test_plan must be an array of rows"];
+  else if (!Array.isArray(plan)) return [`test_plan must be an array of rows: [{"requirement":"R1","proof":"","level":"${TEST_LEVELS.join("|")}","level_reason":"","repro":"<test id>|no-repro","reason":"<no-repro only>","command":"<exact command>"}]`];
   const rows = Array.isArray(plan) ? plan : [], dels = Array.isArray(c?.deliverables) ? c.deliverables : [];
-  if (required) for (const r of (Array.isArray(c?.requirements) ? c.requirements : []).filter((x) => x?.disposition === "deliver")) if (!rows.some((t) => t?.requirement === r.id)) problems.push(`${r.id}: test_plan needs a row for this bug requirement (proof, level, level_reason, repro or no-repro with reason, command)`);
+  if (required) for (const r of (Array.isArray(c?.requirements) ? c.requirements : []).filter((x) => x?.disposition === "deliver")) if (!rows.some((t) => t?.requirement === r.id)) problems.push(`${r.id}: test_plan needs a row for this bug requirement: add {"requirement":"${r.id}","proof":..., "level":"${TEST_LEVELS.join("|")}", "level_reason":..., "repro":"<test id>" or "no-repro" with "reason", "command":"<exact command>"}`);
   for (const t of rows) {
     const id = t?.requirement ?? "test_plan row";
-    if (!t || typeof t !== "object" || !t.requirement) { problems.push("test_plan row without a requirement id"); continue; }
-    if (blank(t.proof)) problems.push(`${id}: test_plan proof must name the root-cause observable that shows the cause is fixed`);
+    if (!t || typeof t !== "object" || !t.requirement) { problems.push(`test_plan row without a requirement id: set "requirement" on every test_plan row to the id of a deliver requirement, e.g. "R1"`); continue; }
+    if (blank(t.proof)) problems.push(`${id}: test_plan proof must be a non-empty string naming the root-cause observable that shows the cause is fixed (the wrong behaviour observed on base → the assertion that fails on base and passes on head)`);
     else {
       const echo = proofEchoDetail(t.proof, dels.filter((d) => (d?.requirements ?? []).includes(t.requirement)));
       if (echo && echo.ratio >= 0.7) problems.push(`${id}: test_plan proof restates a deliverable: ≥70% of the proof's words repeat deliverable ${echo.id} (${echo.pct}%); phrase it as the wrong behaviour observed on base (symptom observed today → assertion that fails on base and passes on head, e.g. \"www.reddit.com listing .json returns 403 today → assert the fetch returns 200 JSON\")`);
     }
     if (!TEST_LEVELS.includes(t.level)) problems.push(`${id}: test_plan level must be one of ${TEST_LEVELS.join("|")}`);
-    if (blank(t.level_reason)) problems.push(`${id}: test_plan level needs a level_reason (why the cheapest level that observes the cause)`);
+    if (blank(t.level_reason)) problems.push(`${id}: test_plan level needs a level_reason: a non-empty string saying why this is the cheapest level that observes the cause`);
     else {
       const mocked = mockedDeliverable(t.level_reason, dels.filter((d) => (d?.requirements ?? []).includes(t.requirement)));
       if (mocked) problems.push(`${id}: test_plan level_reason mocks \"${mocked.phrase}\", which is in deliverable ${mocked.id}; level_reason must not contain the words mock/stub/fake unless negated or aimed outside the deliverables; describe the real component exercised and where the I/O boundary is; allowed: a real instance of ${mocked.id}'s component, with stubs only at its I/O boundary (clock, network, browser factory) and, for DB code, a real database session`);
     }
     if (blank(t.repro)) problems.push(`${id}: test_plan repro must be a test id (red on base, green on head) or "no-repro" with a reason; a test id is a file path plus test name, e.g. \`tests/test_scrape.py::test_listing_returns_json\` or \`test/scrape.test.js#listing returns json\`, not a sentence`);
     else if (isNoRepro(t.repro) && blank(noReproReason(t))) problems.push(`${id}: test_plan no-repro needs a reason the reviewer can reject: set "reason" on this test_plan row (or write repro as "no-repro: <reason>"), naming the probe run and what it observed`);
-    if (blank(t.command)) problems.push(`${id}: test_plan needs the exact command validate runs`);
+    if (blank(t.command)) problems.push(`${id}: test_plan needs the exact command validate runs: set "command" on this row to a non-empty shell command that runs its test, e.g. \`pytest tests/test_scrape.py::test_listing_returns_json\``);
     else {
       for (const p of tmpdirInputs(t.command)) problems.push(tmpInputProblem(id, p));
       if (vitestQuietFlag(t.command)) problems.push(`${id}: test_plan command: vitest 3 rejects -q/--quiet; use --reporter=dot`);

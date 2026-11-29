@@ -4306,8 +4306,13 @@ switch (command) {
   }
   case "check": {
     // #4364: the builder's in-session run of the engine's validate and pre-PR checks; local only
-    const { checkFromCli } = await import("./engine-cli.mjs");
     try {
+      if (restArgs[0] === "contract") { // the contract validator, run in the planning session
+        const { contractCheckFromCli } = await import("./lean/contract-check.mjs");
+        exitCode = contractCheckFromCli(restArgs.slice(1)).exitCode;
+        break;
+      }
+      const { checkFromCli } = await import("./engine-cli.mjs");
       exitCode = (await checkFromCli(restArgs)).exitCode;
     } catch (err) {
       process.stderr.write(`${RED}${err.message}${RESET}\n`);
