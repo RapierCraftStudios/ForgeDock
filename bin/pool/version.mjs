@@ -36,6 +36,21 @@ export function cmpVersion(a, b) {
   return 0;
 }
 
+/**
+ * #6290: the one safety check every upgrade path shares (router route, agent `/admin/update`, CLI). An upgrade restarts the agent
+ * under its sandboxes, so it never runs while any is active unless forced. `active` unknown (the capacity read failed) is not zero:
+ * it refuses, as the shared host always did. Returns {action: "now"|"drain"|"refuse", active, why}. `drain` = stop admitting,
+ * restart once active reaches 0 (`wait`); `force` (--now) is the explicit override.
+ */
+export function upgradeGate({ active, force = false, wait = false } = {}) {
+  if (force === true) return { action: "now", active: Number.isFinite(Number(active)) ? Number(active) : null, why: "forced" };
+  const n = active === null || active === undefined || active === "" ? NaN : Number(active);
+  if (!Number.isFinite(n)) return { action: "refuse", active: null, why: "active sandbox count unknown; not upgraded (use --now to force)" };
+  if (n <= 0) return { action: "now", active: 0, why: "idle" };
+  if (wait === true) return { action: "drain", active: n, why: `${n} active sandbox(es); no new lanes admitted, restarting when idle` };
+  return { action: "refuse", active: n, why: `${n} active sandbox(es); retry when idle, use --wait to drain, or --now to force` };
+}
+
 /** Agents (from the router /status view) whose lane engine is below the target version: [{name, version}]. */
 export const agentsLeftBehind = (agents, target) => (agents ?? []).filter((a) => a?.ok !== false && cmpVersion(a?.engine_version, target) < 0).map((a) => ({ name: a.name, version: a.engine_version }));
 export const leftBehindLine = (rows, target) => `agents left behind on an older engine (target ${target}): ${rows.map((r) => `${r.name} ${r.version}`).join(", ")}`;

@@ -28,6 +28,7 @@ import { duplicateExports } from "./postmerge.mjs";
 import { execBitFindings, applyExecBits } from "./execbit.mjs";
 import { englishCopies } from "./i18n.mjs";
 import { scopedChecks } from "./checks.mjs";
+import { makeBudgetedGh, makeRateState } from "./gh-budget.mjs";
 import { makeSequenceLeaseIo } from "./seqlease.mjs";
 import { reserveForBuild } from "./seqreserve.mjs";
 import { parseVersioned } from "./seqversioned.mjs";
@@ -540,7 +541,12 @@ export function classifyAuthStatus({ error = null, status = null, out = "" } = {
 export function makeLeanIo({ repo, subagentModel = readSubagentModel() }) {
   const base = makeIo();
   const seqLeaseIo = makeSequenceLeaseIo(); // #5340: one instance: sequence leases, surface leases and declarations
-  const run = (bin) => async (args, opts = {}) => execCapped(bin, args, { cwd: opts.cwd, timeout: 120000, ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}) });
+  const rawRun = (bin) => async (args, opts = {}) => execCapped(bin, args, { cwd: opts.cwd, timeout: 120000, ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}) });
+  // GitHub API budget: conditional-REST reads, memoised reads, and a hold-and-retry on rate-limit exhaustion (FORGEDOCK_GH_BUDGET=off disables).
+  const budgetOn = !/^(off|0|false)$/i.test(process.env.FORGEDOCK_GH_BUDGET ?? "");
+  const ghRate = budgetOn ? makeRateState({ gh: rawRun("gh") }) : null;
+  const ghBudget = budgetOn ? makeBudgetedGh(rawRun("gh"), { rate: ghRate }) : rawRun("gh");
+  const run = (bin) => (bin === "gh" ? ghBudget : rawRun(bin));
   /** #5235: paths the other open PRs on `lane` carry (gh only, no fetch); [] on any failure. */
   const openPrFiles = async (cwd, lane) => {
     try {
@@ -551,7 +557,7 @@ export function makeLeanIo({ repo, subagentModel = readSubagentModel() }) {
   };
   return {
     ghCache: (root) => makeGhCache({ root }),
-    gh: run("gh"), git: run("git"), docker: run("docker"), killGroup: async (pid, marker) => killLedgerPid(pid, marker), ledger: (opts) => makeLedger(opts), runTmp: makeRunTmp(), host: makeHostProbe(), heavy: guardHeavyDisk(makeHeavyIo({ host: makeHostProbe() }), { host: makeHostProbe(), minFreeGb: async () => (await import("../gc.mjs")).readHygiene(process.cwd()).min_free_gb, gc: async () => { const g = await import("../gc.mjs"); return g.runOwnedGc({ probes: g.makeGcProbes({ cwd: process.cwd() }), hygiene: g.readHygiene(process.cwd()), budgetMs: 60000 }); } }), projector: makeProjector({ gh: base.gh }, { repo }), runner: makeLeanRunner({ subagentModel }), waitCiGreen: base.waitCiGreen,
+    gh: run("gh"), ghBudget: budgetOn ? ghBudget : null, ghRate: ghRate ? { admission: () => ghRate.admission() } : null, git: run("git"), docker: run("docker"), killGroup: async (pid, marker) => killLedgerPid(pid, marker), ledger: (opts) => makeLedger(opts), runTmp: makeRunTmp(), host: makeHostProbe(), heavy: guardHeavyDisk(makeHeavyIo({ host: makeHostProbe() }), { host: makeHostProbe(), minFreeGb: async () => (await import("../gc.mjs")).readHygiene(process.cwd()).min_free_gb, gc: async () => { const g = await import("../gc.mjs"); return g.runOwnedGc({ probes: g.makeGcProbes({ cwd: process.cwd() }), hygiene: g.readHygiene(process.cwd()), budgetMs: 60000 }); } }), projector: makeProjector({ gh: base.gh }, { repo }), runner: makeLeanRunner({ subagentModel }), waitCiGreen: base.waitCiGreen,
     /** Shared dependency cache (#4220): the repo's own package manager, argv only, bounded by the cache's timeout. */
     deps: makeDepCache({ exec: async (cmd, args, { cwd, env, timeoutMs } = {}) => String((await pexec(cmd, args, { cwd, env: { ...process.env, ...(env ?? {}) }, timeout: timeoutMs ?? 0, maxBuffer: 100 * 1024 * 1024 })).stdout) }),
     /**

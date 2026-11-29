@@ -69,4 +69,15 @@ describe("#6264 unreadable dependency from a network error", () => {
     assert.equal(b.updates.some((u) => u.outcome === "deferred"), false);
     assert.deepEqual(b.rows.map((x) => x.outcome), ["dependency-unreadable"]);
   });
+  it("#6287: dependency #503 with a non-network error is not requeued as transient", async () => {
+    const r = await run({ issues: [1], script: { 1: [DU("dependency #503 could not be read: Could not resolve to an issue with the number of 503")] } });
+    assert.equal(r.updates.some((u) => u.outcome === "deferred"), false);
+    assert.deepEqual(r.rows.map((x) => x.outcome), ["dependency-unreadable"]);
+  });
+  it("#6287: transient requeues per issue stay capped (maxDeferrals): a permanently transient-looking failure ends, it does not loop", async () => {
+    const r = await run({ issues: [1], script: { 1: [DU("dependency #3 could not be read: HTTP 503")] } });
+    assert.ok(r.calls.length <= 4, `ran ${r.calls.length} times`);
+    assert.equal(r.rows.length, 1);
+    assert.notEqual(r.rows[0].outcome, "merged");
+  });
 });

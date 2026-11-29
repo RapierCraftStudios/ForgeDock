@@ -57,6 +57,7 @@ import { makeAttemptsSeam } from "./lean/attempts.mjs";
 import { cmpVersion } from "./pool/version.mjs";
 import * as _autoChildren from "./lean/autochildren.mjs";
 import { ensureFiledIssueDetailed, updateWaiters, withWaiters } from "./lean/filed-issue.mjs";
+import { ENV_ISSUE_LABEL, DEFAULT_ENGINE_FILED_CAP } from "./lean/engine-filed.mjs";
 
 /**
  * Workflow labels that mark an issue as "in the pipeline" (not yet terminal).
@@ -366,6 +367,10 @@ export function readPreconditionCmd(cwd = process.cwd()) {
     return typeof v === "string" && v.trim() ? v.trim() : null;
   } catch { return null; }
 }
+/** #6285: forge.yaml `design:` for the admission-time design gate, or null. */
+export function readDesignConfig(cwd = process.cwd()) {
+  try { return parseDesignConfig(parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.design); } catch { return null; }
+}
 /** #4425: forge.yaml `post_deploy.min_age` ("24h", "7d"; opt-in soak window for parked post-deploy follow-ups) in ms, or null. */
 export async function readPostDeployMinAge(cwd = process.cwd()) {
   try {
@@ -450,8 +455,8 @@ export function readHeavy(cwd = process.cwd()) {
  * `pipeline:`/`engine:` then `lane_limits:` with `memory_max`/`cpu_quota` arrives as `memory_max`/`cpu_quota` (or flat
  * `lane_limits_memory_max`/`lane_limits_cpu_quota`), plus `tasks_max` (#4690, default 1024). `engine.cli_idle_minutes` (default 15) and `engine.cli_max_minutes` (default 180).
  * `engine.cli_busy_minutes` (default 45, #4405): extra silence allowed while the builder has a live heavy step or heavy-queue entry.
- * #4390: `engine.context_ceiling_tokens` (default 120000 in runCore; 0 = off).
- * #5829: unset context_ceiling_tokens = `engine.context_window_share` (default 0.5) of the routed model's window; `engine.context_restart_cost_usd` is the cost gate's restart estimate.
+ * #4390: `engine.context_ceiling_tokens` (unset: model-aware, see below; 0 = off).
+ * #5829: unset context_ceiling_tokens = `engine.context_window_share` (default 0.75) of the routed model's window; `engine.context_restart_cost_usd` is the cost gate's restart estimate.
  * #5346: `engine.context_ceiling_by_size` ("S=..,M=..,L=.."; a size without an entry uses context_ceiling_tokens).
  * #5812: `engine.route_handoff_tokens` (default 40000 in runCore; 0 = always resume): a planning session above it is not resumed by the build, which starts from a digest.
  * #6207: `engine.split_plan` (default false: one builder session, plan folded in; true = the old plan then build sessions); `engine.builder_model_tier` (auto|mid|top, default auto = size/risk routing).
@@ -476,6 +481,8 @@ export function readCoreLimits(cwd = process.cwd()) {
       ...(/^\d+$/.test(String(y.engine?.route_handoff_tokens ?? "").trim()) ? { routeHandoffTokens: Number(y.engine.route_handoff_tokens) } : {}), // #5812
       ...(String(y.engine?.split_plan ?? "").trim().toLowerCase() === "true" ? { splitPlan: true } : {}), // #6207: the old two-session plan/build path
       ...(["auto", "mid", "top"].includes(String(y.engine?.builder_model_tier ?? "").trim().toLowerCase()) ? { builderModelTier: String(y.engine.builder_model_tier).trim().toLowerCase() } : {}), // #6207
+      // `engine.builder_routing.large_ab` (the flat parser reads the nested key as `large_ab`; `builder_routing_large_ab` also works): share of large non-risk lanes routed to mid (A/B)
+      ...(() => { const raw = y.engine?.large_ab ?? y.engine?.builder_routing_large_ab; if (String(raw ?? "").trim().toLowerCase() === "auto") return { builderLargeAb: "auto", builderLargeAbMin: y.engine?.large_ab_min ?? y.engine?.builder_routing_large_ab_min, builderLargeAbMax: y.engine?.large_ab_max ?? y.engine?.builder_routing_large_ab_max, builderLargeAbStart: y.engine?.large_ab_start ?? y.engine?.builder_routing_large_ab_start }; const v = Number(raw); return v > 0 ? { builderLargeAb: Math.min(1, v) } : {}; })(), // `auto` (#6312): the share adapts per repo from the merge ledger
       turnBudgets: parseTurnBudgets(y.engine) ?? { ...TURN_BUDGET_DEFAULTS }, // #4392: lanes are budgeted by default
     };
   } catch { return { laneLimits: {}, turnBudgets: { ...TURN_BUDGET_DEFAULTS } }; }
@@ -2104,7 +2111,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   const branches = readBranches(cwd);
   // #4389: the post-deploy gate's default branch is resolved and fetched once, only when a gated issue asks
   const prefilter = argv.includes("--no-prefilter") ? null
-    : makePrefilter({ repo, cwd, io: leanIo, ...prefilterModel(argv), defaultBranch: lazyDefaultBranch({ io: leanIo, repo, cwd, configured: branches.default }), preconditionCmd: readPreconditionCmd(cwd), minAge: await readPostDeployMinAge(cwd) });
+    : makePrefilter({ repo, cwd, io: leanIo, ...prefilterModel(argv), defaultBranch: lazyDefaultBranch({ io: leanIo, repo, cwd, configured: branches.default }), preconditionCmd: readPreconditionCmd(cwd), minAge: await readPostDeployMinAge(cwd), designConfig: readDesignConfig(cwd) });
   const fetched = new Set();
   const laneCache = makeLaneCache(), milestoneOf = new Map(); // #4963: shared default-branch / ls-remote reads; the milestone readBody already fetched
   const laneOf = async (n) => {
@@ -2462,10 +2469,11 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
         if (Number.isInteger(n) && repo) { try { await leanIo.gh(["issue", "comment", String(n), "-R", repo, "--body", `<!-- FORGE:AUTH-OUTAGE batch=${batch.id} -->\n${text}`]); } catch { /* best effort */ } }
       },
       ...(typeof remote?.quarantineAgent === "function" ? { quarantineAgent: (q) => remote.quarantineAgent(q) } : {}), ...(typeof remote?.reseedCache === "function" ? { reseedCache: (q) => remote.reseedCache(q) } : {}), getGates: batch.readGates, baseWait: baseWaits.size ? baseWaitOf(baseWaits, { io, leanIo, cwd }) : null, ...lanes,
-      breaker: orch.breaker, maxDeferrals: orch.maxDeferrals, ...(Number.isInteger(orch.transientRetries) ? { transientRetries: orch.transientRetries } : {}), ...(deps.pollMs ? { pollMs: deps.pollMs } : {}), ...budget, limits, identity, rotator, batchId: batch.id, drift, lifecycle, integration,
+      breaker: orch.breaker, maxDeferrals: orch.maxDeferrals, engineFiledCap: orch.maxEngineFiled, ...(Number.isInteger(orch.transientRetries) ? { transientRetries: orch.transientRetries } : {}), ...(deps.pollMs ? { pollMs: deps.pollMs } : {}), ...budget, limits, identity, rotator, batchId: batch.id, drift, lifecycle, integration,
       ...(registry ? { sched: { registry, batch: batch.id, repo, cap: liveLaneCap(orch.globalParallel ?? null, { cfg: readAdmission(cwd), host: { cores: () => cpus().length, memAvailableMb, rampingMb: rampProbe.rampingMb } }), exclusive: true }, priorityOf: async (n) => schedMod.priorityFromLabels(await labelNames(n)) } : {}),
       // #5174: hold new local admissions while loadavg/cores is above engine.overload_load_per_core (host-wide batches only)
       ...(overload ? { overload } : {}),
+      ...(leanIo.ghRate?.admission ? { ghRate: leanIo.ghRate.admission } : {}), // GitHub API budget: hold admissions near the rate-limit ceiling
       ...(remote ? { remote, usageRows: () => poolUsage, repoSlug: repo } : {}),
       // #4267: mechanical needs-human outcomes are recovered in the batch; every runner decision is a FORGE:DECISION.
       ...(recoveryOn ? { recovery: orch.recovery } : {}),
@@ -2767,7 +2775,8 @@ export function makeEnvIssue({ gh, repo }) {
         try { await updateWaiters({ ghc: gh, repo, number: no, add: issues }); } catch { /* best effort */ }
       } else {
         const body = withWaiters(`Environment defect \`${code}\` (engine/env, not product code). Affected: ${list(issues)}. They wait on this issue and are requeued when it closes.\n\n\`\`\`\n${String(evidence).slice(0, 3000)}\n\`\`\`\n\n${m}`, issues);
-        const r = await ensureFiledIssueDetailed({ ghc: gh, repo, key: m, title: `fix(env): ${code} (${sig.split("|")[1] ?? ""})`, body, occurrence: "" });
+        try { await gh(["label", "create", ENV_ISSUE_LABEL, "-R", repo, "--force", "--color", "FBCA04", "--description", "Engine-filed environment defect. Never batch work; managed by ForgeDock."]); } catch { /* exists, or no rights: the create falls back to no label */ }
+        const r = await ensureFiledIssueDetailed({ ghc: gh, repo, key: m, title: `fix(env): ${code} (${sig.split("|")[1] ?? ""})`, body, occurrence: "", labels: [ENV_ISSUE_LABEL] }); // #6299
         no = r.number;
         if (no && !r.created) { try { await updateWaiters({ ghc: gh, repo, number: no, add: issues }); } catch { /* best effort */ } }
       }
@@ -3017,7 +3026,7 @@ export async function auditsFromCli(argv, deps = {}) {
 }
 
 /**
- * `forgedock check [--repo DIR] [--base REF] [--json]` (#4364): runs in the lane worktree what the engine runs after the
+ * `forgedock check [--repo DIR] [--base REF] [--json]` (#4364), also `forgedock conformance check` (same run, conformance-first output): runs in the lane worktree what the engine runs after the
  * builder: the frozen validate commands (.forge-lean/contract.json) and the change-scoped pre-PR checks, with the plan
  * the engine wrote (.forge-lean/check-plan.json; else this checkout's forge.yaml) and the caller's env (lane TMPDIR,
  * pinned toolchain, heavy shims). Local only: no gh, no push, no workflow. Prints a pass/fail table, records the run in
@@ -3062,6 +3071,13 @@ export async function checkFromCli(argv, deps = {}) {
   const r = await pre.selfCheck({ review, contract, plan: { mode: verify.mode, commands: picked.commands, budgetMs: picked.budgetMs, perCommandMs: picked.perCommandMs },
     parallelism: pinned ? Number(par) : 1, now: deps.now,
     run: ({ command, timeoutMs, workers }) => runCommand({ command, cwd: repo, timeoutMs, env: pinned ? { FORGE_HOST_PARALLELISM: String(workers) } : null }) });
+  // in-session conformance preflight: the engine's report-only checks (unverified requirement, in-lane deferral), judged on this run's validate results
+  const readResultFile = await readJson(".forge-lean/result.json");
+  const { preflightFindings } = await import("./lean/conformance-preflight.mjs");
+  const readFileSync2 = deps.readFileSync ?? ((f) => readFileSync(join(repo, f), "utf8"));
+  const conformance = preflightFindings({ contract, result: readResultFile, validate: r.validate, readFile: readFileSync2 });
+  const engineOk = r.ok; // the record's ok stays the engine's own definition (post-hand-off check unchanged); the command's exit code adds the preflight
+  if (conformance.length) { r.conformance = conformance; r.ok = false; }
   // #4390: each failure's full output goes to .forge-lean/logs/ (git-excluded); the table shows its tail, ids and the path
   const failing = [...r.validate.map((x) => [x, `check-${x.id}`]), ...r.commands.map((x, i) => [x, `check-cmd${i + 1}`])].filter(([x]) => !x.status && x.rc !== 0);
   if (failing.length) {
@@ -3077,11 +3093,11 @@ export async function checkFromCli(argv, deps = {}) {
   let fingerprint = null;
   try { fingerprint = await pre.worktreeFingerprint({ git, base }); } catch { /* recorded without one: the engine reads it as skipped */ }
   const strip = (x) => (x.status ? { ...(x.id ? { id: x.id } : {}), command: x.command, status: x.status } : { ...(x.id ? { id: x.id } : {}), command: x.command, rc: x.rc, ms: x.ms });
-  const record = { v: 1, at: new Date((deps.now ?? Date.now)()).toISOString(), base, fingerprint, ok: r.ok, ...(r.review?.length ? { review: r.review.map((f) => ({ code: f.code, detail: f.detail })) } : {}), validate: r.validate.map(strip), commands: [...r.commands.map(strip), ...r.deferred.map((command) => ({ command, status: "deferred-to-ci" }))] };
+  const record = { v: 1, at: new Date((deps.now ?? Date.now)()).toISOString(), base, fingerprint, ok: engineOk, ...(r.review?.length ? { review: r.review.map((f) => ({ code: f.code, detail: f.detail })) } : {}), ...(r.conformance?.length ? { conformance: r.conformance.map((f) => ({ code: f.code, detail: f.detail })) } : {}), validate: r.validate.map(strip), commands: [...r.commands.map(strip), ...r.deferred.map((command) => ({ command, status: "deferred-to-ci" }))] };
   try { await (deps.writeFile ?? ((p, t) => fsp.writeFile(p, t)))(join(repo, pre.SELF_CHECK_FILE), `${JSON.stringify(record)}\n`); } catch { /* .forge-lean missing: still print */ }
   try { // #5278: parity row for the local green -> remote red hit rate; the attested status in ci.mode local-attested
     const suites = [...record.validate, ...record.commands].filter((x) => !x.status).map((x) => ({ name: x.id ?? x.command, ok: x.rc === 0 }));
-    await recordHostCheck({ cwd: repo, head: String(await git(["rev-parse", "HEAD"])).trim(), ok: r.ok, suites });
+    await recordHostCheck({ cwd: repo, head: String(await git(["rev-parse", "HEAD"])).trim(), ok: engineOk, suites });
   } catch { /* best effort */ }
   out(o.json ? JSON.stringify({ ...r, base, fingerprint }, null, 2) : pre.formatCheckTable(r));
   return { ...r, base, fingerprint, files, exitCode: r.ok ? 0 : 1 };
@@ -3166,7 +3182,7 @@ export function readOrchestration(cwd = process.cwd()) {
   const errors = int(o.breaker_errors ?? o.errors, 3), windowMin = int(o.breaker_window_min ?? o.window_min, 30);
   const gp = int(o.global_parallel, null);
   const recoveryMax = int(o.recovery_max_attempts ?? o.max_attempts, 1);
-  return { maxAttemptsPerIssue: int(o.max_attempts_per_issue, 4) >= 1 ? int(o.max_attempts_per_issue, 4) : 4, maxIdenticalSignature: int(o.max_identical_signature, 2) >= 1 ? int(o.max_identical_signature, 2) : 2, /* #5986 */ mergeTrain: String(o.merge_train ?? "off").trim().toLowerCase() === "on" ? "on" : "off", /* #5836 */ mergeTrainBatch: int(o.merge_train_batch, 4) >= 1 ? int(o.merge_train_batch, 4) : 4, /* #5837 */ breaker: errors > 0 && windowMin > 0 ? { errors, window_min: windowMin } : null, maxDeferrals: int(o.max_deferrals, 3), transientRetries: int(o.transient_retries, 4), blockedLabel: String(o.blocked_label ?? "blocked").trim(), globalParallel: gp >= 1 ? gp : null,
+  return { maxAttemptsPerIssue: int(o.max_attempts_per_issue, 4) >= 1 ? int(o.max_attempts_per_issue, 4) : 4, maxIdenticalSignature: int(o.max_identical_signature, 2) >= 1 ? int(o.max_identical_signature, 2) : 2, /* #5986 */ mergeTrain: String(o.merge_train ?? "off").trim().toLowerCase() === "on" ? "on" : "off", /* #5836 */ mergeTrainBatch: int(o.merge_train_batch, 4) >= 1 ? int(o.merge_train_batch, 4) : 4, /* #5837 */ breaker: errors > 0 && windowMin > 0 ? { errors, window_min: windowMin } : null, maxDeferrals: int(o.max_deferrals, 3), transientRetries: int(o.transient_retries, 4), blockedLabel: String(o.blocked_label ?? "blocked").trim(), maxEngineFiled: int(o.max_engine_filed, DEFAULT_ENGINE_FILED_CAP), /* #6299 */ globalParallel: gp >= 1 ? gp : null,
     stacking: normalizeStacking(o.stacking), // #5831
     recovery: { maxAttempts: recoveryMax, mechanicalMaxAttempts: Math.max(int(o.recovery_mechanical_max_attempts ?? o.mechanical_max_attempts, 2), recoveryMax) }, // #4725: env/base/sequence codes have their own budget
     // #4525: parked-PR base sync. The parser flattens one level, so `base_sync.enabled|union_globs` arrive as `enabled|union_globs` (or flat `base_sync_*`).

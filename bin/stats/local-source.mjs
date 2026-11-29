@@ -125,11 +125,11 @@ function profileOf(usage) {
 /** #4394: {tier, class, escalated, model} of a lane, or null when it computed no builder route. */
 function routeOf(term, ev) {
   if (typeof term?.builder_tier === "string") {
-    return { tier: term.builder_tier, class: term.builder_class ?? null, escalated: term.builder_escalated === true, model: term.builder_model ?? null };
+    return { tier: term.builder_tier, class: term.builder_class ?? null, escalated: term.builder_escalated === true, model: term.builder_model ?? null, ...(term.builder_arm ? { arm: term.builder_arm } : {}) };
   }
   const r = [...ev].reverse().find((e) => e.event === "BUILDER_ROUTE");
   if (!r) return null;
-  return { tier: r.tier ?? null, class: r.class ?? null, escalated: ev.some((e) => e.event === "BUILDER_ESCALATED"), model: r.model ?? null };
+  return { tier: r.tier ?? null, class: r.class ?? null, escalated: ev.some((e) => e.event === "BUILDER_ESCALATED"), model: r.model ?? null, ...(r.arm ? { arm: r.arm } : {}) };
 }
 
 /** #4444: {turns, output_tokens} of the builder calls other than the plan call; null when there is none. */

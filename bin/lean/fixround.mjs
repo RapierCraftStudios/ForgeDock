@@ -37,6 +37,19 @@ export function citesFileLine(failures) {
   return failures.every((f) => FILE_LINE_RE.test(typeof f === "string" ? f : String(f?.detail ?? "")));
 }
 
+// #6276: a finding that asks for a person's decision (product, spend, credentials, a choice between options) is not a defect statement
+const DECISION_RE = /\b(?:product (?:decision|question|call)|decide (?:whether|which|if)|which (?:option|approach|design)|(?:need|needs|requires?) (?:a |an )?(?:owner|operator|human|product)\b|budget|spend(?:ing)? (?:approval|cap|limit)|pricing|credentials?|secrets?|api[ -]?keys?|passwords?)\b/i;
+/** #6276: a finding that asks a person to decide (product, spend, credentials, a choice) or is phrased as a question. */
+export const decisionFinding = (f) => { const t = String(typeof f === "string" ? f : f?.detail ?? "").trim(); return DECISION_RE.test(t) || /\?\s*$/.test(t); };
+/** One review finding is located when it cites `path.ext:N`, states a defect (text beyond the location) and is neither a question nor a product, spend or credential decision. */
+export function locatedFinding(f) {
+  const text = String(typeof f === "string" ? f : f?.detail ?? "").trim();
+  if (!FILE_LINE_RE.test(text) || decisionFinding(text)) return false;
+  return text.replace(/[\w.@/-]+\.[A-Za-z0-9]+:\d+(?:-\d+)?/g, " ").replace(/[^A-Za-z]+/g, " ").trim().length >= 15;
+}
+/** #6276: true only for a non-empty list in which every blocking finding is located: the builder can close it without a human. */
+export const locatedFindings = (failures) => Array.isArray(failures) && failures.length > 0 && failures.every(locatedFinding);
+
 /** A mechanical kind, or a conformance/review FAIL whose failures all cite a file:line. */
 export function freshFix(kind, failures = []) {
   if (MECHANICAL_KINDS.includes(kind)) return true;
@@ -79,6 +92,25 @@ export function firstPassOf(attempts) {
   const at = list.findIndex((a) => a.trigger === "build" || (["timeout_restart", "context_restart", "budget_wrapup"].includes(a.trigger) && a.restart_of === "build"));
   if (at < 0) return null;
   return !list.slice(at + 1).some((a) => REWORK_TRIGGERS.includes(a.trigger));
+}
+
+/**
+ * Triggers of implement attempts that are not rework: the first build (and the plan call that precedes it) and transient
+ * infrastructure retries that re-send the same turn. Everything else after the build (contract_correction, conformance,
+ * context_compact/restart, precheck, recovery, ...) is rework, and so is any trigger not listed here.
+ */
+export const NON_REWORK_TRIGGERS = Object.freeze(["build", "plan", "api_error_resume", "ci_unavailable"]);
+
+/**
+ * Zero-rework lane (the headline first-pass metric): true when every implement attempt is a build, a plan or a transient
+ * retry; false when any other attempt ran; null when it never reached the build or an attempt has no trigger. Stricter than
+ * `firstPassOf`, which ignores contract_correction and context_* attempts (79 and 82+42 of the 170 measured lanes' rework).
+ */
+export function zeroReworkOf(attempts) {
+  const list = Array.isArray(attempts) ? attempts : [];
+  if (list.some((a) => !a?.trigger)) return null;
+  if (!list.some((a) => a.trigger === "build" || (["timeout_restart", "context_restart", "budget_wrapup"].includes(a.trigger) && a.restart_of === "build"))) return null;
+  return list.every((a) => NON_REWORK_TRIGGERS.includes(a.trigger));
 }
 
 /** The batch report's first-pass line (rows carry `first_pass`), or null when no lane reached the build. */

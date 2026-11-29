@@ -27,7 +27,7 @@ if [ -n "$L_PUSH" ] && [ -n "$L_SYNC" ] && [ -n "$L_REL" ] && [ "$L_PUSH" -lt "$
   ok "sync step sits between Push version bump and Create GitHub Release"
 else bad "sync step sits between Push version bump and Create GitHub Release"; fi
 
-stepHas() { if printf '%s\n' "$STEP" | grep -qF -e "$2"; then ok "$1"; else bad "$1 (missing '$2')"; fi; }
+stepHas() { if grep -qF -e "$2" <<<"$STEP"; then ok "$1"; else bad "$1 (missing '$2')"; fi; }
 stepHas "step fetches origin/staging" "origin/staging"
 stepHas "step is non-fatal" "continue-on-error: true"
 stepHas "step is guarded by SKIP_PUBLISH" "env.SKIP_PUBLISH != 'true'"
@@ -64,7 +64,7 @@ trap 'rm -rf "$SB"' EXIT
   git add -A; git commit -qm seed; git push -q "$SB/origin.git" staging
   git clone -q -b staging "$SB/origin.git" "$SB/work"
   mkdir "$SB/bin"
-  printf '#!/bin/sh\necho "$*" >> "%s/gh.log"\ncase "$2" in create) echo https://example.test/pr/1;; list) [ -z "$GH_STUB_LIST" ] || echo "$GH_STUB_LIST";; esac\n' "$SB" > "$SB/bin/gh"
+  printf '#!/bin/sh\necho "$*" >> "%s/gh.log"\ncase "$2" in create) echo https://example.test/pr/1;; list) if [ -n "$GH_STUB_LIST" ]; then echo "$GH_STUB_LIST"; elif grep -q "^pr create" "%s/gh.log"; then echo https://example.test/pr/1; fi;; esac\n' "$SB" "$SB" > "$SB/bin/gh"
   chmod +x "$SB/bin/gh"
 ) >/dev/null 2>&1 || bad "behavioural sandbox setup"
 # The workflow's bump step sets git user.name/email; give the step that identity here
@@ -81,7 +81,7 @@ CHANGED=$(git -C "$SB/origin.git" diff --name-only staging chore/sync-version-1.
 [ "$CHANGED" = ".claude-plugin/plugin.json package.json " ] && ok "sync commit is version-only" || bad "sync commit is version-only (got '$CHANGED')"
 grep -q -- 'pr create --base staging --head chore/sync-version-1.10.0' "$SB/gh.log" 2>/dev/null && ok "gh pr create targets staging" || bad "gh pr create targets staging"
 : > "$SB/gh.log"
-if GH_STUB_LIST=https://example.test/pr/7 runStep 1.10.0 && grep -q 'Updated existing staging sync PR https://example.test/pr/7' "$SB/out" \
+if GH_STUB_LIST=https://example.test/pr/7 runStep 1.10.0 && grep -q 'Staging sync PR for 1.10.0: https://example.test/pr/7' "$SB/out" \
    && ! grep -q 'pr create' "$SB/gh.log"; then
   ok "an open sync PR is updated, not duplicated"; else bad "an open sync PR is updated, not duplicated"; fi
 : > "$SB/gh.log"

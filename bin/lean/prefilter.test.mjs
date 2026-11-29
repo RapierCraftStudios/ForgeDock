@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { prefilterIssue, flakyReason, prodFailureSignal, makePrefilter, postDeployGate, postDeployOnly, deferredFrom, formatParkedLine, lazyDefaultBranch, ownLogins, resolveOwnLogins, formatPrefilterSummary, claimsFix, ciFailureRun, namedPaths, isTrustedIssueComment, DEFAULT_PREFILTER_MODEL, parseMinAge, itemWindowsMs, landedAt, itemDueMs, hasDecisionItem, deferredFromAll, itemDueAnchors } from "./prefilter.mjs";
+import { prefilterIssue, flakyReason, prodFailureSignal, outcomeOf, outcomeMarker, makePrefilter, postDeployGate, postDeployOnly, deferredFrom, formatParkedLine, lazyDefaultBranch, ownLogins, resolveOwnLogins, formatPrefilterSummary, claimsFix, ciFailureRun, namedPaths, isTrustedIssueComment, DEFAULT_PREFILTER_MODEL, parseMinAge, itemWindowsMs, landedAt, itemDueMs, hasDecisionItem, deferredFromAll, itemDueAnchors } from "./prefilter.mjs";
 import { writeFileSync } from "node:fs";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { execFileSync } from "node:child_process";
@@ -96,34 +96,42 @@ describe("pre-filter (#4123)", () => {
     const bot = { author: { login: "rapiercraft-forgedock" }, authorAssociation: "CONTRIBUTOR" };
     const owner = { author: { login: "op" }, authorAssociation: "OWNER" };
     const decision = { ...owner, url: "https://github.com/o/r/issues/12#issuecomment-3",
-      body: "<!-- FORGE:DECISION -->\n## Requeue\nPR #90 went live, but Reddit success is still ~0% in production; verified failing in prod. Requeue for a real fix." };
+      body: `<!-- FORGE:OUTCOME {"prod":"fail","sha":"abc1234","evidence":"Reddit success ~0% in production"} -->\n## Requeue\nPR #90 went live, but Reddit success is still ~0% in production.` };
     const verified = (text) => ({ ...bot, body: `<!-- FORGE:VERIFIED abc1234 -->\n${text}` });
+    const outcome = (prod, who = owner) => ({ ...who, body: `<!-- FORGE:OUTCOME {"prod":"${prod}","sha":"abc1234","evidence":"x"} -->` });
     const probe = (result) => ({ ...bot, body: `<!-- FORGE:PROBE -->\n## Acceptance probe: ${result}\n${JSON.stringify({ fix: "abc1234", default_sha: "d", result, exit: result === "pass" ? 0 : 1, ms: 5 })}` });
-    // the AlterLab#40650 comment sequence: trajectory of the merged fix, then the requeue decision recording 0% prod success
     const comments = [{ ...bot, body: "<!-- FORGE:TRAJECTORY -->\nmerged at `abc1234`" }, decision];
     const sig = prodFailureSignal(comments);
-    assert.ok(sig); assert.match(sig.why, /FORGE:DECISION comment by op records the fix failing in production/); assert.equal(sig.url, decision.url); assert.match(sig.excerpt, /0%/);
+    assert.ok(sig); assert.match(sig.why, /FORGE:OUTCOME comment by op records the fix failing in production/); assert.equal(sig.url, decision.url); assert.match(sig.excerpt, /0%/);
     assert.equal(flakyReason({ comments }).reason, "prod-failed");
-    // cleared by a later FORGE:VERIFIED or a passing probe; an untrusted author is ignored; a non-failure decision is no signal
+    // #6297: cleared by a later OUTCOME pass, VERIFIED or passing probe; untrusted authors are ignored
+    assert.equal(prodFailureSignal([...comments, outcome("pass")]), null);
     assert.equal(prodFailureSignal([...comments, verified("Deployed probe passed in production.")]), null);
     assert.equal(prodFailureSignal([...comments, probe("pass")]), null);
-    assert.ok(prodFailureSignal([...comments, verified("ok"), verified("verified failing in production again")]));
+    assert.ok(prodFailureSignal([...comments, outcome("pass"), outcome("fail")]), "a later fail re-blocks");
     assert.ok(prodFailureSignal([probe("fail")]));
     assert.equal(prodFailureSignal([{ ...decision, author: { login: "rando" }, authorAssociation: "NONE" }]), null);
-    // #6292: the batch runner's aggregated status comment (scheduling decisions) is never a production-failure record,
-    // and production and failure wording in different lines/sections of one comment is no signal
-    const status = { ...bot, body: "<!-- FORGE:STATUS -->\n<!-- FORGE:DECISION -->\n## Decision (batch b1)\n**What**: relaunch once after engine-error\n**Why**: the run failed with a transient error\n\n---\n\n## Decision (batch b1)\n**What**: requeued behind #7 (Depends on edge added)\n**Why**: workstream E needs the deployed pricing decision" };
-    assert.equal(prodFailureSignal([status]), null);
-    assert.equal(prodFailureSignal([{ ...owner, body: "<!-- FORGE:DECISION -->\nDeploy window moved to Friday.\nThe flaky test failed once on CI." }]), null);
-    assert.ok(prodFailureSignal([status, decision]), "a real production-failure decision still blocks next to the status comment");
-    // #6297: the engine's own park notice quotes the guard's prose ("FORGE:DECISION comment ... failing in production") and must not re-trigger it
-    const parked = { ...bot, body: "<!-- FORGE:PARKED code=builder.no_evidence -->\n## Parked\nBuilder reported \"already-fixed\", but a trusted comment records the fix failing in production (FORGE:DECISION comment by rapiercraft-forgedock records the fix failing in production: https://x)" };
-    assert.equal(prodFailureSignal([parked]), null);
-    assert.equal(prodFailureSignal([{ ...owner, body: "Note: FORGE:DECISION in prose, deployed fix failing in production" }]), null, "prose without the marker is no signal");
     assert.ok(prodFailureSignal([{ ...decision, author: { login: "me" }, authorAssociation: "NONE" }], ["me"]), "an own login is trusted");
-    assert.equal(prodFailureSignal([{ ...owner, body: "<!-- FORGE:DECISION -->\nKeep the retry budget at 3." }]), null);
-    assert.equal(prodFailureSignal([{ ...owner, body: "Verified failing in prod" }]), null, "no marker, no signal");
-    assert.equal(prodFailureSignal([{ ...owner, body: "<!-- FORGE:DECISION -->\nThe fix holds in production; no longer failing." }]), null);
+    assert.equal(prodFailureSignal([{ ...owner, body: '<!-- FORGE:OUTCOME {"prod":"maybe"} -->' }]), null, "malformed outcome is no signal");
+    // #6297: the four false-park shapes plus the operator requeue are prose and never a signal
+    const prose = "fix failing in production: FORGE:DECISION comment by rapiercraft-forgedock records the fix failing in production";
+    const shapes = {
+      batchNotes: { ...bot, body: "<!-- FORGE:STATUS -->\n<!-- FORGE:DECISION -->\n## Decision (batch b1)\n**What**: relaunch once after engine-error\n**Why**: the run failed with a transient error\n\n## Decision (batch b1)\n**What**: requeued behind #7\n**Why**: needs the deployed pricing decision" },
+      parkNotice: { ...bot, body: `<!-- FORGE:PARKED code=builder.no_evidence -->\n## Parked\nBuilder reported "already-fixed", but ${prose}` },
+      operatorRequeue: { ...owner, body: `<!-- FORGE:DECISION -->\nRequeue: this is a fix failing in production? No, ${prose}; verified failing in prod ~0%.` },
+      statusDigest: { ...bot, body: `<!-- FORGE:STATUS -->\nRecall: FORGE:NEEDS_HUMAN: Builder reported ... ${prose}` },
+      verifiedProse: { ...bot, body: `<!-- FORGE:VERIFIED abc1234 -->\nverified failing in production again, 0% success` },
+      plain: { ...owner, body: "Note: deployed fix failing in production" },
+    };
+    for (const [name, c] of Object.entries(shapes)) {
+      assert.equal(prodFailureSignal([c]), null, name);
+      assert.equal(flakyReason({ comments: [c] }), null, name);
+    }
+    // a quoted OUTCOME marker inside a prose comment is not a marker (must lead the comment)
+    assert.equal(prodFailureSignal([{ ...bot, body: `<!-- FORGE:PARKED -->\nsaw <!-- FORGE:OUTCOME {"prod":"fail"} -->` }]), null);
+    assert.ok(outcomeMarker("fail", { sha: "abc", evidence: "a-->b" }).startsWith("<!-- FORGE:OUTCOME "));
+    for (const ev of ["a--!>b", "x<!--y", "p-->q"]) assert.doesNotMatch(outcomeMarker("fail", { evidence: ev }).slice(4, -3), /<!--|--!?>/, "evidence cannot open or close the marker comment");
+    assert.deepEqual(outcomeOf(outcomeMarker("fail", { sha: "abc", evidence: "e" })), { prod: "fail", sha: "abc", evidence: "e" });
     const w = world({ issues: { 12: { title: "reddit scrape success rate", body: "Acceptance: Reddit success rate above 90% in prod", comments } },
       prs: [{ number: 90, title: "fix: reddit fetch", body: "Fixes #12", url: "https://github.com/o/r/pull/90" }],
       verdict: { verdict: "ALREADY-FIXED", summary: "PR #90 is an ancestor", evidence: ["src/reddit.js:3"] } });
@@ -713,5 +721,42 @@ describe("due-date and decision follow-ups (#4689)", () => {
     assert.equal(w.comments.length, 1); assert.match(w.comments[0][1], /FORGE:OWNER_ASK/);
     assert.match(formatParkedLine([{ issue: 42, prefilter: r }]), /^owner ask: #42/);
     assert.deepEqual(w.edits, []);
+  });
+});
+
+describe("design gate at admission (#6285)", () => {
+  const cfg = (gate = "blocking") => ({ system: [], routes: ["web/app/**/page.tsx"], exclude: [], gate, specLabel: "design:approved", neededLabel: "design:needed", viewports: [390, 1440], requireVisual: true });
+  const PAGE = "web/app/tools/tls/page.tsx";
+  const body = `Add a new page at \`${PAGE}\` listing fingerprints.`;
+
+  it("blocking: a body naming a new page under design.routes with no spec parks design-spec-required, no runner call", async () => {
+    const w = world({ issues: { 7: { body } } });
+    const r = await pf(w, 7, { designConfig: cfg() });
+    assert.equal(r.parked, true); assert.equal(r.kind, "design-spec-required"); assert.deepEqual(r.pages, [PAGE]); assert.equal(r.cost_usd, 0);
+    assert.equal(w.runner.length, 0);
+  });
+  it("a FORGE:DESIGN_SPEC comment (trusted), the spec label, a page already on the base, advisory mode or no design config all go on to the lane", async () => {
+    const spec = { author: { login: "rapiercraft-forgedock" }, authorAssociation: "CONTRIBUTOR", body: "<!-- FORGE:DESIGN_SPEC -->\n## Design spec\nhero + grid" };
+    for (const [w, extra] of [
+      [world({ issues: { 7: { body, comments: [spec] } } }), { designConfig: cfg() }],
+      [world({ issues: { 7: { body, labels: [{ name: "design:approved" }] } } }), { designConfig: cfg() }],
+      [world({ issues: { 7: { body } }, paths: [PAGE] }), { designConfig: cfg() }],
+      [world({ issues: { 7: { body } } }), { designConfig: cfg("advisory") }],
+      [world({ issues: { 7: { body } } }), {}],
+      [world({ issues: { 7: { body } } }), { designConfig: { ...cfg(), routes: [] } }],
+    ]) { const r = await pf(w, 7, extra); assert.notEqual(r.kind, "design-spec-required"); assert.ok(!r.parked); }
+  });
+  it("a path outside design.routes is not flagged", async () => {
+    const w = world({ issues: { 7: { body: "Fix `api/routes/users.ts` crash." } } });
+    assert.ok(!(await pf(w, 7, { designConfig: cfg() })).parked);
+  });
+  it("orchestrate ends the issue needs-human design.spec_required without calling runOne", async () => {
+    const w = world({ issues: { 7: { body } } });
+    let ran = 0;
+    const res = await orchestrate({ issues: [7], parallel: 1, runOne: async () => { ran++; return { terminalReason: "merged", cost_usd: 1 }; }, readBody: async () => body, prefilter: (n, lane) => prefilterIssue({ issue: n, repo: "o/r", lane: lane ?? "staging", cwd: "/repo", io: w.io, designConfig: cfg() }) });
+    assert.equal(ran, 0);
+    const row = res.find((x) => x.issue === 7);
+    assert.ok(row);
+    assert.equal(row.outcome, "needs-human"); assert.equal(row.code, "design.spec_required"); assert.equal(row.cost_usd, 0);
   });
 });

@@ -5,20 +5,31 @@
 # cs-cred claude --limited [reset]: the lane hit a usage limit (#5205): drop the cache, report it (reset: epoch s or
 # unknown) so the router excludes that account until then, and fetch the next login's token as usual.
 set -euo pipefail
+# #6290: the agent endpoint (host.docker.internal:7711) is briefly gone while the agent restarts: a refused/reset connection is
+# retried with a fixed pause (default 12 x 5 s, about 60 s) instead of failing the lane on the first refusal. HTTP errors are not retried here.
+cs_curl() {
+  local n=0 rc
+  while :; do
+    curl "$@" && return 0; rc=$?
+    case $rc in 7|35|52|56) ;; *) return $rc ;; esac
+    n=$((n + 1)); [ "$n" -ge "${CS_RETRY_MAX:-12}" ] && return $rc
+    sleep "${CS_RETRY_SLEEP_S:-5}"
+  done
+}
 kind="${1:?kind}"; ttl=240; [ "$kind" = claude ] && ttl=600
-cache="/tmp/.cs-cred-$kind"
+cache="${CS_CRED_CACHE_DIR:-/tmp}/.cs-cred-$kind"
 if [ "$kind" = claude ] && [ "${2:-}" = --limited ]; then
   rm -f "$cache"
   [ -n "${CS_CRED_BASE:-}" ] || { echo "no credential relay (CS_CRED_BASE)" >&2; exit 1; }
   reset="${3:-}"; [[ "$reset" =~ ^[0-9]+$ ]] || reset=""
   acct=$(cat "$cache.account" 2>/dev/null || true); [[ "$acct" =~ ^[0-9]+$ ]] || acct=""
-  curl -sS --max-time 30 -o /dev/null -X POST -H "authorization: Bearer ${CS_CRED_TOKEN}" -H "content-type: application/json" \
+  cs_curl -sS --max-time 30 -o /dev/null -X POST -H "authorization: Bearer ${CS_CRED_TOKEN}" -H "content-type: application/json" \
     -d "{\"reset_at\":${reset:-null},\"account\":${acct:-null}}" "$CS_CRED_BASE/claude/limited" || true
 fi
 if [ -s "$cache" ] && [ $(( $(date +%s) - $(stat -c %Y "$cache") )) -lt $ttl ]; then cat "$cache"; exit 0; fi
 [ -n "${CS_CRED_BASE:-}" ] || { echo "no credential relay (CS_CRED_BASE)" >&2; exit 1; }
 body=$(mktemp); trap 'rm -f "$body"' EXIT
-code=$(curl -sS --max-time 30 -o "$body" -w '%{http_code}' -H "authorization: Bearer ${CS_CRED_TOKEN}" "$CS_CRED_BASE/$kind") || code=000
+code=$(cs_curl -sS --max-time 30 -o "$body" -w '%{http_code}' -H "authorization: Bearer ${CS_CRED_TOKEN}" "$CS_CRED_BASE/$kind") || code=000
 if [ "$code" = 429 ]; then
   # #5165: every router login is at its usage ceiling; this line is what the lane's log tail defers on.
   why=$(jq -r '.reason // empty' "$body" 2>/dev/null || true)

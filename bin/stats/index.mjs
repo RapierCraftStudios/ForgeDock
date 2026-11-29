@@ -15,6 +15,7 @@ import { readLanes, readLocalLaneRuns, readLocalRuns, runsDir } from "./local-so
 import { parseForgeYaml } from "../forge-utils.mjs";
 import { renderCompact, renderJson, renderMarkdown } from "./render.mjs";
 import { buildCard, renderCardMarkdown, renderCardPng, renderCardSvg } from "./card.mjs";
+import { readAbState } from "../lean/abscale.mjs";
 import { edgeQuery, parseEdge, verdictMix, contextPackAb, renderContextAb, builderTierReport, renderTiers, exploreAb, renderExploreAb, laneProfileReport, renderLaneProfiles } from "./query.mjs";
 import { batchEfficiency, windowEfficiency, compareEfficiency, formatEfficiencyLines, formatCompareLines, parseWindows } from "./efficiency.mjs";
 import { releaseMetrics, renderReleaseMetrics, metricsComment, postMetrics, runReleaseLedger, parseLedgerConfig, ledgerSince } from "./release.mjs";
@@ -471,7 +472,10 @@ export async function buildReport(opts, deps = {}) {
   }
   if (opts.tiers) { // forge#4394: run logs only
     const runs = (deps.localRuns ?? readLocalRuns(runsDir(env))).filter((r) => r.repo == null || r.repo === repo);
-    return { repo, sources: { local: { runs: runs.length } }, query: { tiers: builderTierReport(runs) } };
+    const tiers = builderTierReport(runs);
+    const dir = runsDir(env), st = readAbState(join(dir, "..", "ab-scale"), repo); // #6312: the live auto share and the metrics it was based on
+    if (st) tiers.auto_scale = st;
+    return { repo, sources: { local: { runs: runs.length } }, query: { tiers } };
   }
   if (opts.laneProfile) { // forge#4436: run logs only, every RUN_START slice
     const runs = (deps.localRuns ?? readLocalRuns(runsDir(env), { allSlices: true })).filter((r) => r.repo == null || r.repo === repo);

@@ -89,3 +89,50 @@ test("transport.capacity appends ?repo= to /status and /agents only when a repo 
   await t.capacity({ repo: "o/x y" });
   assert.deepEqual(urls, ["http://pool/status?repo=o%2Fx%20y", "http://pool/agents?repo=o%2Fx%20y"]);
 });
+
+// #6286: placement ranks by the scarcer resource, the seeded host goes first, and a launch timeout tries the next host.
+function memFixture(caps, { timeoutOn = [] } = {}) {
+  const posts = [];
+  const fetchFn = async (url, init) => {
+    const u = new URL(url);
+    if (u.pathname === "/capacity") return json(caps[u.hostname]);
+    posts.push(u.hostname);
+    if (timeoutOn.includes(u.hostname)) throw new DOMException("The operation timed out.", "TimeoutError");
+    return json({ id: JSON.parse(init.body).spec.id, state: "running" }, 201);
+  };
+  const router = createRouter({ state_dir: tmpDir("cs-mem-"), lane: { cpus: 2, mem_gb: 3 }, enroll_token: "e", forgedock_token: "fd" }, { fetchFn, now: () => 5_000_000, log: quiet });
+  for (const n of Object.keys(caps)) router.store.data.agents[n] = { url: `http://${n}:7711`, token: "t" };
+  return { router, posts };
+}
+test("#6286: hosts rank by the scarcer resource, so memory-poor Legion loses to a roomier host", async () => {
+  const { router } = memFixture({ legion: { cpus_free: 9.7, mem_free_gb: 2.7 }, mrdubey: { cpus_free: 7.8, mem_free_gb: 5.3 } });
+  assert.equal((await router.launch(spec("m1"))).body.agent, "mrdubey");
+});
+test("#6286: a launch timeout is a retryable 503 and the next host is tried", async () => {
+  const caps = { a: { cpus_free: 8, mem_free_gb: 16 }, b: { cpus_free: 4, mem_free_gb: 8 } };
+  const { router, posts } = memFixture(caps, { timeoutOn: ["a"] });
+  const r = await router.launch(spec("t1"));
+  assert.equal(r.status, 201);
+  assert.equal(r.body.agent, "b");
+  assert.deepEqual(posts, ["a", "b"]);
+  const only = memFixture({ a: caps.a }, { timeoutOn: ["a"] });
+  const r2 = await only.router.launch(spec("t2"));
+  assert.equal(r2.status, 503);
+  assert.equal(r2.body.code, "pool.host_busy");
+});
+test("#6286: the seeded host is tried first even when another host now ranks higher", async () => {
+  const caps = { a: { cpus_free: 8, mem_free_gb: 16 }, b: { cpus_free: 4, mem_free_gb: 8 } };
+  const { router, posts } = memFixture(caps);
+  const call = (method, path, body) => new Promise((resolve) => {
+    const r = Readable.from([Buffer.from(JSON.stringify(body))]);
+    Object.assign(r, { method, url: path, headers: { authorization: "Bearer fd", "content-type": "application/json" }, socket: { remoteAddress: "127.0.0.1" } });
+    const res = { writeHead() { return res; }, setHeader() {}, write() {}, end() { resolve(); } };
+    router.handle(r, res);
+  });
+  await call("POST", "/sandboxes/s1/seed", { slug: "o/x", data_b64: "AA" }); // seeds a (the best host at that moment)
+  Object.assign(caps, { a: { cpus_free: 2, mem_free_gb: 4 }, b: { cpus_free: 8, mem_free_gb: 16 } });
+  posts.length = 0;
+  const r = await router.launch(spec("s1"));
+  assert.equal(r.body.agent, "a");
+  assert.deepEqual(posts, ["a"]);
+});

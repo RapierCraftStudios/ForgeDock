@@ -10,12 +10,14 @@ import { DEFAULT_MIN_N, UNKNOWN, compareVersions, percentile } from "./aggregate
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { batchRoot, listBatches } from "../lean/batch.mjs";
+import { zeroReworkOf } from "../lean/fixround.mjs";
 import { defaultGh, fetchGithubRecords, isTrusted, isValidRepo, parsePages, toModel } from "./github-source.mjs";
 
 export const SCORECARD_MARKER = "<!-- FORGE:SCORECARD v1 -->";
 const isNum = (x) => typeof x === "number" && Number.isFinite(x);
 // kind: rate (absolute tolerance) | rel (relative tolerance)
 export const SCORECARD_METRICS = [
+  { key: "zero_rework_rate", label: "zero-rework lanes (headline)", lowerBetter: false, flat: 0.02, kind: "rate" },
   { key: "first_pass_rate", label: "first-pass merge rate", lowerBetter: false, flat: 0.02, kind: "rate" },
   { key: "interventions_per_batch", label: "operator interventions/batch", lowerBetter: true, flat: 0.05, kind: "rel" },
   { key: "needs_human_genuine", label: "needs-human (genuine)", lowerBetter: true, flat: 0.05, kind: "rel" },
@@ -52,6 +54,7 @@ export function scorecardValues({ records = [], batchRows = [], laneAudits = [] 
   const attempts = (r) => r.builderAttempts?.length ?? 0;
   return {
     n: runs.length,
+    zero_rework_rate: ratio(merged.filter((r) => zeroReworkOf(r.builderAttempts) === true).length, merged.filter((r) => zeroReworkOf(r.builderAttempts) != null).length, minN),
     first_pass_rate: ratio(merged.filter((r) => !r.remediated && attempts(r) <= 1).length, merged.length, minN),
     interventions_per_batch: rows.length >= minN ? sum(rows.map((b) => b.interventions)) / rows.length : null,
     needs_human_genuine: nh("genuine"),

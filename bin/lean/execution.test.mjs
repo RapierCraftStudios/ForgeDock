@@ -389,6 +389,57 @@ describe("#5204: a remote lane saved without its handle is reattached or reaped 
   });
 });
 
+describe("#6282: a dispatcher restart re-adopts every live remote sandbox by id", () => {
+  const N = 5;
+  const savedState = (ids) => ({ v: 1, engineVersion: "1.73.0", order: ids, deps: Object.fromEntries(ids.map((n) => [n, []])), lanes: {}, crossSeen: [], results: {},
+    running: Object.fromEntries(ids.map((n) => [n, { startedAt: 1, remote: true, handle: { provider: "fake", id: `fake-${n}`, issue: n, startedAt: 1 } }])), pending: [], notBefore: {}, requeues: {}, deferrals: {} });
+  it(`restart with ${N} live remote sandboxes: ${N} adopted, 0 interrupted, none torn down early, none relaunched`, async () => {
+    const ids = [1, 2, 3, 4, 5];
+    const root = tmpDir("exec-6282-");
+    for (const n of ids) makeLedger({ root, batch: "bt", lane: `sandbox-${n}`, owner: "orch_dead", issue: n, host: HOST, pid: 999999 }).register("sandbox", `fake-${n}`, { provider: "fake", handle: { provider: "fake", id: `fake-${n}`, issue: n, startedAt: 1 } });
+    const prov = fakeProvider();
+    for (const n of ids) prov.live.add(n);
+    let sleeps = 0;
+    const lanes = providerLanes({ provider: prov, laneArgs: () => [], ledgerFor: ledgerIn(root), pollMs: 1,
+      sleep: async () => { if (++sleeps >= 3) for (const n of ids) { prov.results[n] = { terminalReason: "merged", pr: 100 + n }; prov.live.delete(n); } } }); // the sandboxes finish while the new dispatcher polls
+    let state = savedState(ids);
+    const store = { load: () => state, save: (x) => { state = x; }, log: () => {} };
+    const updates = [], launched = [];
+    const rows = await orchestrate({ issues: [], parallel: 8, store, readBody: async () => "", remote: { max: 8, isRemote: () => true }, version: "1.73.1", onUpdate: (r) => updates.push(r),
+      adopt: lanes.adopt, runOne: async (n) => { launched.push(n); return { terminalReason: "merged" }; } });
+    assert.deepEqual(rows.map((r) => [r.issue, r.outcome, r.pr]).sort((a, b) => a[0] - b[0]), ids.map((n) => [n, "merged", 100 + n]));
+    assert.equal([...rows, ...updates].filter((r) => r?.code === "run.interrupted").length, 0, "0 interrupted");
+    assert.deepEqual(launched, [], "nothing relaunched: the sandboxes were adopted");
+  });
+  it("only a sandbox its agent reports gone is requeued; the live one is adopted", async () => {
+    const root = tmpDir("exec-6282-gone-");
+    for (const n of [1, 2]) makeLedger({ root, batch: "bt", lane: `sandbox-${n}`, owner: "orch_dead", issue: n, host: HOST, pid: 999999 }).register("sandbox", `fake-${n}`, { provider: "fake", handle: { provider: "fake", id: `fake-${n}`, issue: n, startedAt: 1 } });
+    const prov = fakeProvider();
+    prov.live.add(1); // #2 is gone on its agent
+    const lanes = providerLanes({ provider: prov, laneArgs: () => [], ledgerFor: ledgerIn(root), pollMs: 1, sleep: async () => { prov.results[1] = { terminalReason: "merged", pr: 11 }; prov.live.delete(1); } });
+    let state = savedState([1, 2]);
+    const updates = [], launched = [];
+    const rows = await orchestrate({ issues: [], parallel: 4, store: { load: () => state, save: (x) => { state = x; }, log: () => {} }, readBody: async () => "", remote: { max: 4, isRemote: () => true }, version: "1.73.1", onUpdate: (r) => updates.push(r),
+      adopt: lanes.adopt, runOne: async (n) => { launched.push(n); return { terminalReason: "merged", pr: 20 + n }; } });
+    assert.deepEqual(updates.filter((r) => r?.code === "run.interrupted").map((r) => r.issue), [2]);
+    assert.deepEqual(launched, [2]);
+    assert.deepEqual(rows.map((r) => [r.issue, r.pr]).sort((a, b) => a[0] - b[0]), [[1, 11], [2, 22]]);
+  });
+  it("a sandbox that reads as not running once (agent or docker hiccup) is not torn down: a later poll finds it running", async () => {
+    const root = tmpDir("exec-6282-blip-");
+    makeLedger({ root, batch: "bt", lane: "sandbox-7", owner: "orch_dead", issue: 7, host: HOST, pid: 999999 }).register("sandbox", "fake-7", { provider: "fake", handle: { provider: "fake", id: "fake-7", issue: 7, startedAt: 1 } });
+    const prov = fakeProvider();
+    let polls = 0;
+    prov.status = async (h) => { prov.calls.push(["status", h.issue]); return ++polls === 1 ? "exited" : "running"; }; // one bad reading, then the sandbox answers
+    const lanes = providerLanes({ provider: prov, laneArgs: () => [], ledgerFor: ledgerIn(root), pollMs: 1, sleep: async () => { if (polls >= 2) prov.results[7] = { terminalReason: "merged", pr: 5 }; } });
+    let live = 0;
+    const r = await lanes.adopt(7, { remote: true, handle: { provider: "fake", id: "fake-7", issue: 7, startedAt: 1 } }, { onLive: () => { live++; } });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(live, 1, "adopted as a live lane");
+    assert.ok(!prov.calls.some((c) => c[0] === "teardown" && polls < 2), "no teardown on the first bad reading");
+  });
+});
+
 describe("runner kill: a sandbox left by a dead dispatcher is reaped by gc --apply (#4253)", () => {
   it("lists the stale sandbox, removes the container, releases the ledger; a live one is only reported", async () => {
     const home = tmpDir("exec-gc-");

@@ -16,6 +16,8 @@ import { gatherCompounding } from "./compounding.mjs";
 const BIN = String.raw`#!/usr/bin/env node
 const fs = require("fs"), path = require("path");
 const dir = __dirname, args = process.argv.slice(2), line = args.join(" ");
+// flush-safe output: a plain stdout.write then process.exit can truncate a large pipe write on a loaded runner
+const out = (s) => { const b = Buffer.from(String(s)); let o = 0; while (o < b.length) { try { o += fs.writeSync(1, b, o); } catch (e) { if (e.code !== "EAGAIN") throw e; } } process.exit(0); };
 fs.appendFileSync(path.join(dir, "calls.log"), JSON.stringify(args) + "\n");
 const plan = JSON.parse(process.env.FAKE_GH_PLAN || "{}");
 const calls = fs.readFileSync(path.join(dir, "calls.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l).join(" "));
@@ -29,13 +31,12 @@ if (args[0] === "api" && args[1] === "graphql") {
     const node = plan.store[m[1]] ?? null;
     repo["i" + m[1]] = node && (full ? node : { __typename: node.__typename, updatedAt: node.updatedAt });
   }
-  process.stdout.write(JSON.stringify({ data: { repository: repo } }));
-  process.exit(0);
+  out(JSON.stringify({ data: { repository: repo } }));
 }
 const c = /repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments$/.exec(line);
-if (c) { process.stdout.write(JSON.stringify(plan.restComments?.[c[1]] ?? [])); process.exit(0); }
-for (const r of plan.replies ?? []) if (new RegExp(r.match).test(line)) { process.stdout.write(r.out); process.exit(0); }
-process.stdout.write("[]");
+if (c) out(JSON.stringify(plan.restComments?.[c[1]] ?? []));
+for (const r of plan.replies ?? []) if (new RegExp(r.match).test(line)) out(r.out);
+out("[]");
 `;
 
 const ENV = { FORGE_TRAIL_TRUSTED_ASSOCIATIONS: "OWNER,MEMBER,COLLABORATOR" };

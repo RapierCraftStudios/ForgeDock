@@ -1206,6 +1206,19 @@ describe("forgedock check (#4364)", () => {
     assert.deepEqual(saved.commands.map((c) => [c.command, c.rc]), [["make lint", 0], ["make test", 4]]);
   });
 
+  it("conformance preflight: a deliver requirement with no linked green test fails the command but not the engine's record", async () => {
+    const f = fixture({ plan: { v: 1, base: "staging", mode: "local", learned: [], maxMinutes: null, precheckTotalSeconds: 600, precheckTimeoutSeconds: 30 } });
+    writeFileSync(join(f.dir, ".forge-lean", "contract.json"), JSON.stringify({ requirements: [{ id: "R1", quote: "q", disposition: "deliver" }], deliverables: [{ id: "D1", path: "a.js", change: "edit", requirements: ["R1"] }], validate: [{ id: "V1", command: "node --test a.test.mjs" }] }));
+    const lines = [];
+    const r = await checkFromCli([], { cwd: f.dir, git: f.git, runCommand: recorder().runCommand, env: {}, out: (l) => lines.push(l) });
+    assert.equal(r.exitCode, 1);
+    assert.deepEqual(r.conformance.map((x) => x.code), ["conformance.unverified"]);
+    assert.match(lines.join("\n"), /FAIL conformance {2}conformance\.unverified: R1: no test deliverable linked/);
+    const saved = JSON.parse(readFileSync(join(f.dir, ".forge-lean", "self-check.json"), "utf8"));
+    assert.equal(saved.ok, true, "the record's ok is the engine's definition; the post-hand-off check is unchanged");
+    assert.equal(saved.conformance.length, 1);
+  });
+
   it("without an engine plan it reads this checkout's forge.yaml and needs --base; usage errors exit 2", async () => {
     const f = fixture({ forgeYaml: "learned:\n  test_commands:\n    - make lint\nverify:\n  mode: ci\n" });
     await assert.rejects(checkFromCli([], { cwd: f.dir, git: f.git, runCommand: recorder().runCommand, out: () => {} }), (e) => e.exitCode === 2 && /--base/.test(e.message));

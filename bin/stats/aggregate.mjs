@@ -16,7 +16,7 @@
  * per-phase mean divides by n (a run that skipped a phase counts 0).
  */
 
-import { REWORK_TRIGGERS, firstPassOf } from "../lean/fixround.mjs";
+import { REWORK_TRIGGERS, firstPassOf, zeroReworkOf } from "../lean/fixround.mjs";
 import { summarizePhases } from "../lean/phaseledger.mjs";
 
 export const DEFAULT_MIN_N = 10;
@@ -131,7 +131,7 @@ function flowSection(runs) {
  */
 function reworkSection(runs) {
   const attempts = {}, byTrigger = {};
-  let n = 0, usd = 0, firstPass = 0, measured = 0, unknown = 0;
+  let n = 0, usd = 0, firstPass = 0, measured = 0, unknown = 0, zero = 0, zeroMeasured = 0;
   const split = { with: { firstPass: 0, n: 0 }, without: { firstPass: 0, n: 0 } }; // #4375: by matching pitfalls in the pack
   for (const r of runs) {
     const list = Array.isArray(r.builderAttempts) ? r.builderAttempts : [];
@@ -148,10 +148,11 @@ function reworkSection(runs) {
     if (fp == null) { if (!Array.isArray(r.builderAttempts) || list.some((a) => !a?.trigger)) unknown++; continue; }
     measured++;
     if (fp) firstPass++;
+    const zr = zeroReworkOf(list); if (zr != null) { zeroMeasured++; if (zr) zero++; }
     if (Number.isInteger(r.pitfallsMatched)) { const s = split[r.pitfallsMatched > 0 ? "with" : "without"]; s.n++; if (fp) s.firstPass++; }
   }
   const firstPassByPitfalls = Object.fromEntries(Object.entries(split).map(([k, v]) => [k, { rate: ratio(v.firstPass, v.n), ...v }]));
-  return { rework: { n, usd, byTrigger, attempts }, firstPass: { rate: ratio(firstPass, measured), firstPass, n: measured, unknown }, firstPassByPitfalls };
+  return { rework: { n, usd, byTrigger, attempts }, firstPass: { rate: ratio(firstPass, measured), firstPass, n: measured, unknown }, zeroRework: { rate: ratio(zero, zeroMeasured), zeroRework: zero, n: zeroMeasured }, firstPassByPitfalls };
 }
 
 function funnelSection(events, issues) {

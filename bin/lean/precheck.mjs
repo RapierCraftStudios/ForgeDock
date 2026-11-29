@@ -264,6 +264,7 @@ export function formatCheckTable(r, cap = LOG_CAP) {
   const per = Math.max(500, Math.floor(cap / Math.max(1, failed.length))); // verify.mjs capLogs share
   for (const f of failed) out.push("", `--- ${f.label} (exit ${f.rc})`, quietFailure(f.output, { maxChars: per, logPath: f.logPath ?? null }));
   for (const f of r.review ?? []) out.push(`FAIL review  ${f.code}: ${f.detail}`);
-  out.push("", r.ok ? "check: PASS" : `check: FAIL (${failed.length + (r.review?.length ?? 0)} failing)`);
+  for (const f of r.conformance ?? []) out.push(`FAIL conformance  ${f.code}: ${f.detail}`);
+  out.push("", r.ok ? "check: PASS" : `check: FAIL (${failed.length + (r.review?.length ?? 0) + (r.conformance?.length ?? 0)} failing)`);
   return out.join("\n");
 }

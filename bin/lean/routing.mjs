@@ -7,6 +7,8 @@
  * contract's deliverable paths; a failed validate round on the mid tier escalates the lane to the top model.
  * Pure: no I/O, no model call. Repo-agnostic: paths are classified by extension and directory names only.
  */
+import { createHash } from "node:crypto";
+import { parseAutoBounds } from "./abscale.mjs";
 import { riskClassOf, riskPathHits } from "./review-trigger.mjs";
 
 export const ROUTING_MODES = Object.freeze(["on", "off"]);
@@ -20,12 +22,24 @@ export const ESCALATE_TRIGGERS = Object.freeze(["precheck", "ci_red", "merge_ci"
 
 const MODEL_RE = /^[A-Za-z0-9._:[\]-]+$/;
 
-/** {mode, midModel, tier}: an unknown mode is on, an invalid model id falls back to the default mid model, an unknown tier is auto. */
-export function parseBuilderRouting({ mode, midModel, tier } = {}) {
+/** {mode, midModel, tier, largeAb, largeAbAuto?}: an unknown mode is on, an invalid model id falls back to the default mid model, an unknown tier is auto, an out-of-range or non-numeric largeAb is 0 (off). */
+export function parseBuilderRouting({ mode, midModel, tier, largeAb, largeAbMin, largeAbMax, largeAbStart } = {}) {
   const m = String(mode ?? "").trim().toLowerCase();
   const id = String(midModel ?? "").trim();
   const t = String(tier ?? "").trim().toLowerCase();
-  return { mode: ROUTING_MODES.includes(m) ? m : "on", midModel: MODEL_RE.test(id) ? id : DEFAULT_MID_MODEL, tier: BUILDER_TIERS.includes(t) ? t : "auto" };
+  const auto = String(largeAb ?? "").trim().toLowerCase() === "auto";
+  const ab = auto || String(largeAb ?? "").trim() === "" ? 0 : Number(largeAb);
+  // `auto`: largeAbAuto holds the bounds; the engine resolves the live share per repo (abscale.mjs) and passes it as a numeric largeAb
+  return { mode: ROUTING_MODES.includes(m) ? m : "on", midModel: MODEL_RE.test(id) ? id : DEFAULT_MID_MODEL, tier: BUILDER_TIERS.includes(t) ? t : "auto", largeAb: Number.isFinite(ab) && ab > 0 ? Math.min(1, ab) : 0, ...(auto ? { largeAbAuto: parseAutoBounds({ min: largeAbMin, max: largeAbMax, start: largeAbStart }) } : {}) };
+}
+
+/**
+ * `engine.builder_routing.large_ab`: the share (0..1) of large non-risk lanes routed to the mid tier. Deterministic per
+ * seed (repo#issue): the first 4 bytes of its sha256 as a fraction of 2^32 fall below the share. Same seed, same arm.
+ */
+export function inLargeAb(seed, share) {
+  if (!(share > 0) || !seed) return false;
+  return createHash("sha256").update(String(seed)).digest().readUInt32BE(0) / 2 ** 32 < share;
 }
 
 /** #6207: the tier of a class under the configured pin; `auto` is the default routing (`dflt`). A pinned mid never takes a risk lane. */
@@ -58,24 +72,6 @@ export function classifyPath(p) {
 export function deliverablePaths(contract) {
   const ds = Array.isArray(contract?.deliverables) ? contract.deliverables : [];
   return [...new Set(ds.map((d) => String(d?.path ?? "").trim()).filter(Boolean))];
-}
-
-/**
- * The route of one lane: {class, tier, model, risk}. class: risk | docs-config-test | small | large; tier: mid | top.
- * `topModel` null means the CLI default. Mode off keeps every lane on the top model but still reports its class.
- */
-export function routeBuilder({ contract = null, riskPaths = [], cfg = {}, topModel = null } = {}) {
-  const c = parseBuilderRouting(cfg);
-  const paths = deliverablePaths(contract);
-  const declared = new Set(riskPathHits(paths, riskPaths));
-  const risk = paths.filter((p) => riskClassOf(p) || declared.has(p));
-  const kinds = paths.map(classifyPath);
-  const cls = !paths.length ? "large"
-    : risk.length ? "risk"
-      : kinds.every((k) => k !== "code") ? "docs-config-test"
-        : kinds.filter((k) => k !== "test").length <= SMALL_MAX_FILES ? "small" : "large";
-  const tier = pinnedTier(c, cls, c.mode === "on" && (cls === "docs-config-test" || cls === "small") ? "mid" : "top");
-  return { mode: c.mode, class: cls, tier, model: tier === "mid" ? c.midModel : topModel, risk };
 }
 
 /** True when a failed `trigger` round on the mid tier escalates the lane (once). */
@@ -116,6 +112,33 @@ export function provisionalRoute({ title = "", labels = [], namedFiles = [], pri
             : kinds.every((k) => k !== "code") ? ["docs-config-test", "named files are docs, config or tests"] : ["small", "few named code files"];
   const tier = pinnedTier(c, cls, c.mode === "on" && !["risk", "large"].includes(cls) ? "mid" : "top");
   return { mode: c.mode, class: cls, tier, model: tier === "mid" ? c.midModel : topModel, risk, reason: c.tier !== "auto" ? `builder_model_tier ${c.tier}${cls === "risk" ? " (risk stays top)" : ""}` : c.mode === "on" ? reason : "routing off" };
+}
+
+/**
+ * The route of one lane: {class, tier, model, risk, arm?}. class: risk | docs-config-test | small | large | unknown; tier: mid | top.
+ * `unknown` = the contract has no deliverable paths (not yet frozen, or empty): never "large". Its tier comes from the issue
+ * (`issue` = {title, labels, namedFiles, prior}, the provisionalRoute signals; a risk signal or size:L stays top, else mid), and a
+ * frozen contract with real paths replaces it. `arm` (mid | top) is set only for a large non-risk lane when `cfg.largeAb` > 0:
+ * a deterministic share (by `seed`) is routed to mid, the rest stay top, so the scorecard can compare them.
+ * `topModel` null means the CLI default. Mode off keeps every lane on the top model but still reports its class.
+ */
+export function routeBuilder({ contract = null, riskPaths = [], cfg = {}, topModel = null, issue = null, seed = null } = {}) {
+  const c = parseBuilderRouting(cfg);
+  const paths = deliverablePaths(contract);
+  const declared = new Set(riskPathHits(paths, riskPaths));
+  const risk = paths.filter((p) => riskClassOf(p) || declared.has(p));
+  const kinds = paths.map(classifyPath);
+  if (!paths.length) {
+    const pre = provisionalRoute({ ...(issue ?? {}), riskPaths, cfg, topModel });
+    const unk = pre.class === "risk" ? "risk" : "unknown";
+    return { mode: c.mode, class: unk, tier: pre.tier, model: pre.model, risk: pre.risk };
+  }
+  const cls = risk.length ? "risk"
+      : kinds.every((k) => k !== "code") ? "docs-config-test"
+        : kinds.filter((k) => k !== "test").length <= SMALL_MAX_FILES ? "small" : "large";
+  const ab = c.mode === "on" && c.tier === "auto" && cls === "large" && c.largeAb > 0 ? (inLargeAb(seed, c.largeAb) ? "mid" : "top") : null;
+  const tier = ab ?? pinnedTier(c, cls, c.mode === "on" && (cls === "docs-config-test" || cls === "small") ? "mid" : "top");
+  return { mode: c.mode, class: cls, tier, model: tier === "mid" ? c.midModel : topModel, risk, ...(ab ? { arm: ab } : {}) };
 }
 
 /**

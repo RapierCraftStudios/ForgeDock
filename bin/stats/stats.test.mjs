@@ -796,10 +796,17 @@ describe("builder model tiers over run logs (forge#4394)", () => {
     assert.deepEqual([esc.n, esc.merge_rate, esc.conformance_rate], [1, 1, 1]);
     assert.deepEqual([top.n, top.merge_rate, top.merges, top.post_merge_rework_rate], [1, 0, 1, 1]);
     const md = renderTiers(rep);
-    assert.match(md, /\| mid \| small \| 3 \| 0\.6667 \| 0\.5 \(2\) \| 0 \(2\) \| 0\.3333 \|/);
-    assert.match(md, /\| top \| large \| 1 \| 0 \| .* \| 1 \(1\) \|/);
+    assert.match(md, /\| mid \| small \| - \| 3 \| 0\.6667 \| 0\.5 \(2\) \| 0 \(2\) \| 0\.3333 \|/);
+    assert.match(md, /\| top \| large \| - \| 1 \| 0 \| .* \| 1 \(1\) \|/);
     assert.match(md, /1 finished run\(s\) without a builder route/);
     assert.match(renderTiers(builderTierReport([])), /\| none \|/);
+  });
+
+  it("large_ab arms are separate rows with merge rate, first-pass and $/merge per arm", () => {
+    const run = (arm, tier, reason, cost, firstPass) => ({ finished: true, reason, costUsd: cost, firstPass, builderRoute: { tier, class: "large", escalated: false, arm } });
+    const rep = builderTierReport([run("mid", "mid", "merged", 2, true), run("mid", "mid", "needs-human", 1, false), run("top", "top", "merged", 3, true), run(null, "top", "merged", 4, true)]);
+    assert.deepEqual(rep.rows.map((g) => [g.tier, g.arm, g.n, g.merge_rate, g.first_pass_yield, g.cost_per_merge_usd]), [["mid", "mid", 2, 0.5, 0.5, 3], ["top", null, 1, 1, 1, 4], ["top", "top", 1, 1, 1, 3]]);
+    assert.match(renderTiers(rep), /\| mid \| large \| mid \| 2 \|/);
   });
 
   it("--tiers reads run logs only (no GitHub crawl); other reports carry no tiers", async () => {

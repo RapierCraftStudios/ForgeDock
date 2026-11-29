@@ -58,15 +58,18 @@ export async function updateWaiters({ ghc, repo, number, add = [], remove = [] }
  * File or find the one issue carrying `key`: prefers open, else reopens a closed match closed within `reopenWithinMs`, else
  * creates. `occurrence` is appended as a comment only when not already on the issue. Returns {number, created, reopened}; number null on failure to create.
  */
-export async function ensureFiledIssueDetailed({ ghc, repo, key, title, body, occurrence = "", reopenWithinMs = REOPEN_WITHIN_MS, now = Date.now() }) {
+export async function ensureFiledIssueDetailed({ ghc, repo, key, title, body, occurrence = "", reopenWithinMs = REOPEN_WITHIN_MS, now = Date.now(), labels = [] }) {
   const hits = await findFiledIssues({ ghc, repo, key });
   const hit = hits.find(isOpen) ?? hits.find((h) => now - Date.parse(h.closedAt) < reopenWithinMs);
   if (!hit) {
-    const out = await ghc(["issue", "create", "-R", repo, "--title", String(title).slice(0, 120), "--body", body]);
+    const base = ["issue", "create", "-R", repo, "--title", String(title).slice(0, 120), "--body", body];
+    let out;
+    try { out = await ghc(labels.length ? [...base, ...labels.flatMap((l) => ["--label", l])] : base); } catch (e) { if (!labels.length) throw e; out = await ghc(base); } // a missing label never stops the issue
     return { number: numberOf(out), created: true, reopened: false };
   }
   const reopened = !isOpen(hit);
   if (reopened) await ghc(["issue", "reopen", String(hit.number), "-R", repo]);
+  if (labels.length) { try { await ghc(["issue", "edit", String(hit.number), "-R", repo, ...labels.flatMap((l) => ["--add-label", l])]); } catch { /* best effort */ } }
   const occ = String(occurrence ?? "").trim();
   if (occ && !String(hit.body ?? "").includes(occ)) {
     let seen = false;

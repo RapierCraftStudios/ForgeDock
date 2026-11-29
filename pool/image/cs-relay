@@ -5,6 +5,17 @@
 # output and exit code. A dispatch-time pre-fetch (CS_RELAY_PREFETCH_B64) with the same argv is served without a call.
 # The sandbox only sends argv; the host gates it (refused: rc 126). No relay, HTTP error or timeout: rc 125.
 set -uo pipefail
+# #6290: the agent endpoint (host.docker.internal:7711) is briefly gone while the agent restarts: a refused/reset connection is
+# retried with a fixed pause (default 12 x 5 s, about 60 s) instead of failing the lane on the first refusal. HTTP errors are not retried here.
+cs_curl() {
+  local n=0 rc
+  while :; do
+    curl "$@" && return 0; rc=$?
+    case $rc in 7|35|52|56) ;; *) return $rc ;; esac
+    n=$((n + 1)); [ "$n" -ge "${CS_RETRY_MAX:-12}" ] && return $rc
+    sleep "${CS_RETRY_SLEEP_S:-5}"
+  done
+}
 [ $# -gt 0 ] || { echo "usage: cs-relay <cmd> [args...]" >&2; exit 2; }
 argv=$(jq -cn '$ARGS.positional' --args -- "$@") || { echo "relay unavailable: jq failed" >&2; exit 125; }
 replay() { # $1: {rc, stdout, stderr}
@@ -18,12 +29,14 @@ if [ -n "${CS_RELAY_PREFETCH_B64:-}" ]; then
 fi
 [ -n "${CS_RELAY_BASE:-}" ] || { echo "relay unavailable: no relay (CS_RELAY_BASE)" >&2; exit 125; }
 auth="authorization: Bearer ${CS_CRED_TOKEN:-}"
-rid=$(jq -cn --argjson a "$argv" '{argv: $a}' | curl -fsS --max-time 30 -H "$auth" -H 'content-type: application/json' --data-binary @- "$CS_RELAY_BASE" | jq -r '.rid // empty') \
+reqbody=$(jq -cn --argjson a "$argv" '{argv: $a}') || { echo "relay unavailable: jq failed" >&2; exit 125; }
+resp=$(cs_curl -fsS --max-time 30 -H "$auth" -H 'content-type: application/json' --data-binary "$reqbody" "$CS_RELAY_BASE") \
   || { echo "relay unavailable: request failed" >&2; exit 125; }
+rid=$(jq -r '.rid // empty' <<<"$resp")
 [ -n "$rid" ] || { echo "relay unavailable: no request id" >&2; exit 125; }
 deadline=$(( $(date +%s) + ${CS_RELAY_TIMEOUT_S:-300} ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  out=$(curl -fsS --max-time 30 -H "$auth" "$CS_RELAY_BASE/$rid") || { echo "relay unavailable: poll failed" >&2; exit 125; }
+  out=$(cs_curl -fsS --max-time 30 -H "$auth" "$CS_RELAY_BASE/$rid") || { echo "relay unavailable: poll failed" >&2; exit 125; }
   [ "$(jq -r '.state // empty' <<<"$out")" = done ] && replay "$out"
   sleep 2
 done

@@ -354,7 +354,7 @@ branches:
 #   # cache read + cache creation) reaches this many tokens is checkpointed and
 #   # restarted fresh from the frozen contract, the diff and the last validate
 #   # result instead of carrying its whole history. 0 disables.
-#   context_ceiling_tokens: 120000
+#   context_ceiling_tokens: 150000   # unset = context_window_share (default 0.75) of the routed model's window
 #   # Per lane size (#5346); a size without an entry uses context_ceiling_tokens.
 #   # Unset until an A/B (experiment arm overrides) sets the values; 0 = no ceiling for that size.
 #   context_ceiling_by_size: "S=120000,M=120000,L=120000"
@@ -422,6 +422,7 @@ branches:
 #   # Label that holds an open issue out of dispatch (#4773). Default `blocked`, on: an issue
 #   # carrying it is admitted but not dispatched until the label is removed. Empty turns it off.
 #   blocked_label: blocked
+#   max_engine_filed: 3   # #6299: engine-filed env issues one batch admits as work
 #
 #   # In-batch recovery (#4267): recovery lanes per issue for a mechanical
 #   # needs-human (ci.red, base.conflict, ...). A recovery that does not merge

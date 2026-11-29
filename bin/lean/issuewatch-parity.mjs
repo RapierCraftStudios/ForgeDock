@@ -9,11 +9,12 @@ import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync 
 import { writeAtomic } from "./batch.mjs";
 import { delimiter, join } from "node:path";
 import { RELEASE_STEPS } from "./release.mjs";
+import { ENGINE_FILED_LABELS } from "./engine-filed.mjs";
 
 /** Optional steps that leave no trace when unconfigured: once post-merge is done they are not the pending step (#5560). */
 const OPTIONAL_NO_TRACE = ["deploy"];
 
-export const DEFAULT_SKIP_LABELS = ["epic", "needs-human", "post-deploy", "workflow:merged", "awaiting-promotion", "host-task"];
+export const DEFAULT_SKIP_LABELS = ["epic", "needs-human", "post-deploy", "workflow:merged", "awaiting-promotion", ...ENGINE_FILED_LABELS]; // #6299: the engine-filed labels (host-task, followup:*, external-prerequisite, forge:env) live in engine-filed.mjs
 /** A release job that has not written its end `status` for this long is taken as dead, not in flight. */
 export const RELEASE_STALE_MS = 6 * 3600 * 1000;
 /** A heartbeat older than this many passes is reported dead. */

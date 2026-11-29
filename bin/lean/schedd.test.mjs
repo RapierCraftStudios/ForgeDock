@@ -867,6 +867,32 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
     } finally { await d2?.close?.(); }
   });
 
+  it("#6282: an install that moves while remote lanes are live defers the re-exec, then hands over once none are live (or the defer window ends, with adoption)", async () => {
+    const dir = tmpDir("schedd-upgrade-defer-"), root = join(dir, "batches"), lines = [];
+    let version = "1.51.0", remote = 3, respawns = 0;
+    const d = await startDaemon({ dir, root, log: (m) => lines.push(m), resumeOnStart: false, lockCheckMs: 20, installedVersion: () => version, liveRemote: () => remote, upgradeDeferMs: 60_000,
+      runBatch: ({ sink, signal }) => { sink.batch({ id: "x", dir }); return new Promise((_, rej) => signal.addEventListener("abort", () => rej(Object.assign(new Error("stopped"), { code: "batch.stopped" })))); },
+      respawn: async () => { respawns++; } , probe: async () => true });
+    request(await connectDaemon({ dir, spawnDaemon: null }), { op: "submit", argv: ["x"], cwd: dir, env: {} }).catch(() => {});
+    await until(() => lines.some((l) => l.includes("listening")));
+    version = "1.52.0";
+    await until(() => lines.some((l) => l.includes("deferring the re-exec while 3 remote lane(s) are live")));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(respawns, 0, "no restart while remote lanes are live");
+    assert.equal(lines.filter((l) => l.includes("deferring")).length, 1, "the deferral is logged once per live count");
+    remote = 0;
+    await d.closed;
+    await until(() => respawns === 1);
+    assert.ok(lines.some((l) => l === "schedd: install moved v1.51.0 → v1.52.0; handing over"), lines.join("\n"));
+    // Past the defer window the handover goes ahead and says it relies on adoption.
+    const dir2 = tmpDir("schedd-upgrade-defer2-"), lines2 = []; let respawns2 = 0, reads = 0;
+    const d2 = await startDaemon({ dir: dir2, root: join(dir2, "batches"), log: (m) => lines2.push(m), resumeOnStart: false, lockCheckMs: 20, installedVersion: () => (reads++ ? "1.53.0" : "1.52.0"), liveRemote: () => 2, upgradeDeferMs: 1,
+      runBatch: async () => ({}), respawn: async () => { respawns2++; }, probe: async () => true });
+    await d2.closed;
+    await until(() => respawns2 === 1);
+    assert.ok(lines2.some((l) => /handing over with adoption of 2 live remote lane\(s\)/.test(l)), lines2.join("\n"));
+  });
+
   it("#5966: a handover under an active unit exits non-zero after close, and the hard bound fires when a batch stop hangs", async () => {
     for (const hang of [false, true]) {
       const dir = tmpDir("schedd-exit-"), root = join(dir, "batches"), lines = [], exits = [];
