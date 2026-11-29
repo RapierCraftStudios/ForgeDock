@@ -45,6 +45,7 @@ function sections(g) {
     ...(f.milestones ?? []).map((m) => [`milestone ${m.milestone}: merged / verified`, `${m.merged} / ${m.verified}`]),
     ["needs-human", pct(f.needsHumanPct)], ["remediation rate", pct(f.remediationPct)],
     ["top outcome codes (n=" + f.codesN + ")", f.codes.slice(0, 5).map((x) => `${x.code} ${x.count} (${pct(x.pct)})`).join(", ") || NA],
+    ...(g.zeroRework ? [["zero-rework lanes (headline)", `${pct(g.zeroRework.rate)} (${g.zeroRework.zeroRework}/${g.zeroRework.n} lanes that reached the build; no rework attempt of any kind)`]] : []),
     ...(g.firstPass ? [["first-pass rate", `${pct(g.firstPass.rate)} (${g.firstPass.firstPass}/${g.firstPass.n} lanes that reached the build, ${g.firstPass.unknown} unknown)`]] : []),
     // #4375: the same rate split by whether the context pack carried pitfalls matching the issue's files
     ...(g.firstPassByPitfalls && (g.firstPassByPitfalls.with.n || g.firstPassByPitfalls.without.n)

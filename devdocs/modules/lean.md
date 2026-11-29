@@ -237,7 +237,7 @@ through `io` (`lean/effects.mjs` `makeLeanIo`) so `runCore` is unit-testable.
    reviewer `review`, split grouping `plan`; a CLI idle/timeout retry is `timeout_restart` with `restart_of` (the
    replaced trigger); a context-ceiling restart (#4390, below) is `context_restart` with `restart_of`, and like
    `timeout_restart` of the build it counts as reaching the build, not rework.
-   **Context ceiling** (#4390, forge.yaml `engine.context_ceiling_tokens`, default 120000, 0 = off; `readCoreLimits`
+   **Context ceiling** (#4390, forge.yaml `engine.context_ceiling_tokens`, default: model-aware (see #5829 below), 0 = off; `readCoreLimits`
    → runCore `contextCeilingTokens`): every builder call except `plan`/`contract_correction`/`block_correction` passes
    `contextMax` through `makeLeanRunner` to `runCliBackendAsync`, which reads each stream-json assistant message's
    `usage` (context = input + cache read + cache creation) and kills the session at the ceiling with `CLI_CONTEXT`
@@ -248,8 +248,8 @@ through `io` (`lean/effects.mjs` `makeLeanIo`) so `runCore` is unit-testable.
    `RESTART_DIFF_MAX_BYTES` 40 KB) and the last `.forge-lean/self-check.json`; contract.json stays the authority on disk.
    Context restarts do not use the single idle/timeout retry; after 3 in one call the call runs uncapped (loop guard).
    #5829 model-aware ceiling (`ceiling.mjs`): with no explicit `context_ceiling_tokens`/`context_ceiling_by_size`, the lane ceiling is
-   `engine.context_window_share` (default 0.5) of the routed model's input window from the static `MODEL_WINDOWS` table (a `1m` id:
-   1M, so ~500K; opus/sonnet/haiku 200K); an unknown model keeps 120000. Explicit values always win (0 = off). Cost gate: when the
+   `engine.context_window_share` (default 0.75, was 0.5: 126 CONTEXT_CEILING stops in 170 measured lanes at 100K) of the routed model's input window from the static `MODEL_WINDOWS` table (a `1m` id:
+   1M, so ~750K; opus/sonnet/haiku 200K, so 150K); an unknown model keeps 150000. `CONTEXT_CEILING` records `ceiling`, `ceiling_source` (by_size|explicit|model_window|default), `window` and `window_share`. A compaction rewrites the prefix (the compact turn has no cache reads), so fewer ceiling hits is the cache-friendly lever. Explicit values always win (0 = off). Cost gate: when the
    ceiling is model-derived and the model known, `builder()` asks `restartDecision` (continue cost = turns left x ceiling x cache-read
    price vs `engine.context_restart_cost_usd`, default 0.5): `continue` raises that call's `contextMax` to 90% of the window
    (`CONTEXT_CONTINUE`; `CONTEXT_CONTINUED` records `tokens_before`/`tokens_after`), else the session stops at the ceiling. A stop at the
