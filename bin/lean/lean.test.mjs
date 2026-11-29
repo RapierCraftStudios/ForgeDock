@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { locatedFindings } from "./fixround.mjs";
 import { parseStatus } from "./statuscomment.mjs";
 import { foldRegression } from "./baselines.mjs";
 import { describe, it, before, after } from "node:test";
@@ -4335,6 +4336,32 @@ describe("base-sync (#4100)", () => {
     assert.equal((await run(w, ENF)).terminalReason, "merged");
     assert.equal(reviewers(w).length, 3);
     assert.equal(builders(w).length, 4);
+  });
+
+  it("#6276 a review FAIL with located findings resumes the SAME builder session once; a second FAIL parks review.failed (one round per lane)", async () => {
+    const w = world({ prView: [CONFLICTING, OKSTATE], mergeResults: ["conflict"], reviews: [ok(), bad("src/foo.js:4 reads account_class from diag but nothing sets it"), bad("src/foo.js:4 reads account_class from diag but nothing sets it")] });
+    const r = await run(w, ENF);
+    assert.equal(r.terminalReason, "needs-human"); assert.equal(r.code, "review.failed");
+    assert.equal(reviewers(w).length, 3, "review, base-sync review, the one retry review");
+    const fix = builders(w).filter((b) => /account_class/.test(b[4]));
+    assert.equal(fix.length, 1, "exactly one fix round");
+    assert.ok(fix[0][2], "the fix resumes the builder session");
+    assert.match(traj(w).join("\n") + JSON.stringify(w.comments), /located finding/);
+  });
+  it("#6276 a review FAIL that asks a product or spend question parks review.failed without a fix round", async () => {
+    const w = world({ prView: [CONFLICTING, OKSTATE], mergeResults: ["conflict"], reviews: [ok(), bad("src/foo.js:4 product decision needed: should the pricing change for existing plans?"), ok()] });
+    const r = await run(w, ENF);
+    assert.equal(r.terminalReason, "needs-human"); assert.equal(r.code, "review.failed");
+    assert.equal(reviewers(w).length, 2);
+    assert.equal(builders(w).filter((b) => /pricing/.test(b[4])).length, 0, "no builder round for a product question");
+  });
+  it("#6276 locatedFindings: file:line plus a defect statement, never a question or a product, spend or credential decision", () => {
+    assert.ok(locatedFindings([{ detail: "context.py:1957 reads account_class from diag but nothing sets it" }]));
+    assert.ok(!locatedFindings([]));
+    assert.ok(!locatedFindings([{ detail: "src/a.js:3" }]), "a bare location states no defect");
+    assert.ok(!locatedFindings([{ detail: "src/a.js:3 handler is wrong" }, { detail: "no location here but a long statement" }]), "every finding must be located");
+    assert.ok(!locatedFindings([{ detail: "src/a.js:3 should we raise the spend cap for this lane?" }]));
+    assert.ok(!locatedFindings([{ detail: "src/a.js:3 hardcoded api key committed in the source" }]), "credentials park");
   });
 
   it("still conflicting after 2 base-syncs ends needs-human with base.conflict, never engine-error", async () => {
@@ -10026,6 +10053,13 @@ describe("design gate routing in the lane (#5330 R11, R13, R15)", () => {
     assert.equal(r.code, OUTCOME_CODES.DESIGN_SPEC_REQUIRED);
     assert.ok(w.comments.some((c) => c.includes("FORGE:NEEDS_HUMAN") && /Run \/design/.test(c) && c.includes(PAGE)));
     assert.equal(builders(w).length, 1, "only the plan call ran; the implement call never started");
+  });
+
+  it("#6285: the gate fires at the plan, before the contract freezes or posts", async () => {
+    const w = mk(), r = await run(w, { designConfig: dg("blocking") });
+    assert.equal(r.code, OUTCOME_CODES.DESIGN_SPEC_REQUIRED);
+    assert.ok(w.comments.some((c) => /before the contract froze/.test(c)), "the hold names the early stop");
+    assert.ok(!w.comments.some((c) => c.includes("FORGE:CONTRACT")), "no contract was frozen or posted");
   });
 
   it("the design:approved label lifts the hold: the lane builds", async () => {

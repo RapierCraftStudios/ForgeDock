@@ -26,6 +26,7 @@ import { isTrustedComment } from "../engine/phases.mjs";
 import { APP_SLUG } from "../init-repo.mjs";
 import { probeResultOf, outcomeOf, outcomeMarker } from "./probe.mjs";
 export { outcomeOf, outcomeMarker };
+import { designGate } from "./design-gate.mjs"; // #6285
 import { AWAITING_MEASUREMENT_LABEL, MONITORING_LABEL, OWNER_ASK_MARKER, itemCheckIds, measureFollowup } from "./postdeploy-check.mjs";
 
 export const DEFAULT_PREFILTER_MODEL = "claude-haiku-5-5";
@@ -131,6 +132,25 @@ const PATH_RE = /(?:^|[\s`'"(\[])((?:\.{0,2}\/)?(?:[\w@.-]+\/)+[\w@.-]+\.[A-Za-z
 export function namedPaths(text) {
   const s = noComments(sanitizeMd(text), " ").replace(/\b[a-z]+:\/\/\S+/gi, " ");
   return [...new Set([...s.matchAll(PATH_RE)].map((m) => m[1].replace(/^\.\//, "")).filter((p) => !p.startsWith("/") && !p.startsWith("../")))];
+}
+
+/**
+ * #6285: the design gate evaluated at admission from the issue text alone (forge.yaml design.gate: blocking, design.routes):
+ * the issue names a page entry under design.routes that is not on origin/<lane> and carries no FORGE:DESIGN_SPEC or
+ * design.spec_label label. Returns { pages, reason } or null (off, advisory, a spec present, nothing named). Never throws.
+ */
+export async function designAdmission({ iss, lane, cwd, io, cfg }) {
+  try {
+    if (!cfg || cfg.gate !== "blocking") return null;
+    const named = namedPaths(iss.body);
+    if (!named.length) return null;
+    const onBase = [];
+    for (const p of named.slice(0, 40)) {
+      try { await io.git(["cat-file", "-e", `origin/${lane}:${p}`], { cwd }); onBase.push(p); } catch { /* not on the base: a new page */ }
+    }
+    const g = designGate({ files: named, cfg, comments: (iss.comments ?? []).filter(isTrustedIssueComment), labels: iss.labels, baseFiles: onBase });
+    return g.blocked ? { pages: g.pages, reason: g.reason } : null;
+  } catch { return null; }
 }
 
 /**
@@ -431,7 +451,7 @@ export function formatParkedLine(rows) {
  * Pre-filter one issue. Never throws.
  * @returns {Promise<{issue:number, closed:boolean, kind:?string, candidate:boolean, verdict:?string, cost_usd:number, detail:string}>}
  */
-export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAULT_PREFILTER_MODEL, dryRun = false, agentId = null, maxMinutes = 5, selfLogins = null, defaultBranch = null, preconditionCmd = null, minAge = null, gateOnly = false }) {
+export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAULT_PREFILTER_MODEL, dryRun = false, agentId = null, maxMinutes = 5, selfLogins = null, defaultBranch = null, preconditionCmd = null, minAge = null, gateOnly = false, designConfig = null }) {
   const out = { issue, closed: false, kind: null, candidate: false, verdict: null, cost_usd: 0, detail: "" };
   try {
     const iss = JSON.parse(String(await io.gh(["issue", "view", String(issue), "-R", repo, "--json", "number,title,body,state,labels,comments"])));
@@ -484,6 +504,9 @@ export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAU
       if (fr?.reason === "probe-failed") return { ...out, detail: "acceptance probe failed after promotion (FORGE:PROBE): no already-fixed close; lane" };
       if (fr?.reason === "prod-failed") return { ...out, detail: `production failure recorded after the fix (${fr.why}): no already-fixed close; lane` };
     }
+    // #6285: design gate at admission: an issue naming a new page under design.routes with no spec never dispatches a builder
+    const dg = await designAdmission({ iss, lane, cwd, io, cfg: designConfig });
+    if (dg) return { ...out, parked: true, kind: "design-spec-required", lane, pages: dg.pages, detail: dg.reason };
     const sig = await collectSignals({ iss, repo, lane, io, cwd, selfLogins });
     // #5152: `completed` for a delivered outcome (CI green again, ALREADY-FIXED); only an INVALID verdict is dropped scope
     const close = async (kind, body, detail, reason = "completed") => {
