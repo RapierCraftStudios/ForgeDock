@@ -124,7 +124,7 @@ export function declaredProbe(iss) {
 
 const OUTCOME_RE = /<!--\s*FORGE:OUTCOME\s+(\{[^]*?\})\s*-->/;
 /** The marker line a writer appends to a comment to record a production outcome ("pass" or "fail"). */
-export const outcomeMarker = (prod, { sha = "", evidence = "" } = {}) => `<!-- FORGE:OUTCOME ${JSON.stringify({ prod: prod === "fail" ? "fail" : "pass", sha: String(sha), evidence: String(evidence).replace(/-->|[\r\n]+/g, " ").slice(0, 300) })} -->`;
+export const outcomeMarker = (prod, { sha = "", evidence = "" } = {}) => `<!-- FORGE:OUTCOME ${JSON.stringify({ prod: prod === "fail" ? "fail" : "pass", sha: String(sha), evidence: String(evidence).replace(/<!--|--!?>|[\r\n]+/g, " ").slice(0, 300) })} -->`;
 /** {prod, sha, evidence} of a FORGE:OUTCOME marker at the start of a comment body, or null. */
 export function outcomeOf(body) {
   const s = String(body ?? "").trimStart();
