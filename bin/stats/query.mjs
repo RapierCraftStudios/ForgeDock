@@ -185,7 +185,9 @@ export function builderTierReport(runs) {
 export function renderTiers(rep) {
   const f = (v) => (v == null ? "n/a" : String(v));
   const rows = (rep?.rows ?? []).map((g) => `| ${g.tier} | ${g.class} | ${g.arm ?? "-"} | ${g.n} | ${f(g.merge_rate)} | ${f(g.conformance_rate)} (${g.reviewed}) | ${f(g.post_merge_rework_rate)} (${g.merges}) | ${f(g.first_pass_yield)} | ${f(g.cost_usd)} | ${f(g.cost_per_merge_usd)} |`);
-  return `| Tier | Class | Arm | n | Merge rate | Conformance rate (reviewed) | Post-merge rework (merges) | First-pass yield | Cost USD | $/merge |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n${rows.length ? rows.join("\n") : "| none | | | 0 | | | | | | |"}\n\n${rep?.unrouted ?? 0} finished run(s) without a builder route (before #4394) left out.`;
+  const a = rep?.auto_scale, m = (x) => `n ${x?.n ?? 0}, zero_rework ${f(x?.zero_rework_rate)}, merge ${f(x?.merge_rate)}, $/merge ${f(x?.cost_per_merge_usd)}`;
+  const auto = a ? `\n\nAuto mid share (builder_routing_large_ab: auto): ${a.share} (last ${a.action} at ${a.computed_at}, ${a.window_days}d window)\nWhy: ${a.reason}\nmid: ${m(a.mid)}\ntop: ${m(a.top)}` : "";
+  return `| Tier | Class | Arm | n | Merge rate | Conformance rate (reviewed) | Post-merge rework (merges) | First-pass yield | Cost USD | $/merge |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n${rows.length ? rows.join("\n") : "| none | | | 0 | | | | | | |"}\n\n${rep?.unrouted ?? 0} finished run(s) without a builder route (before #4394) left out.${auto}`;
 }
 
 /**
