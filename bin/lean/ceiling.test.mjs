@@ -87,11 +87,12 @@ describe("route hand-off (#5812)", () => {
 describe("model-aware ceiling and cost gate (#5829)", () => {
   it("modelCeiling 1M model gets about 500000", () => {
     assert.equal(modelCeiling("claude-opus-5-5[1m]"), 750000);
-    assert.equal(modelCeiling("claude-sonnet-5-5"), 150000);
+    assert.equal(modelCeiling("claude-sonnet-5-5"), 750000, "current Claude families have a 1M window");
+    assert.equal(modelCeiling("claude-opus-4-1"), 150000, "older 200k models keep 0.75 of 200k");
     assert.equal(modelCeiling("claude-opus-5-5[1m]", 0.6), 600000);
   });
   it("an unknown or missing model keeps 150000", () => {
-    assert.equal(modelCeiling("some-local-model"), DEFAULT_CEILING); assert.equal(modelCeiling(null), 150000);
+    assert.equal(modelCeiling("some-local-model"), DEFAULT_CEILING); assert.equal(modelCeiling(null), 750000, "the CLI default model is a current 1M-window model"); assert.equal(modelCeiling("default"), 750000);
   });
   it("explicit context_ceiling_tokens wins over model default", () => {
     const m = "claude-opus-5-5[1m]";
@@ -99,9 +100,9 @@ describe("model-aware ceiling and cost gate (#5829)", () => {
     assert.equal(ceilingFor("M", { tokens: 0, model: m }), 0, "0 = off");
     assert.equal(ceilingFor("M", { tokens: null, bySize: { M: 80000 }, model: m }), 80000);
     assert.equal(ceilingFor("L", { tokens: null, bySize: { M: 80000 }, model: m }), 750000);
-    assert.equal(ceilingFor("M", { tokens: null }), DEFAULT_CEILING, "no model, nothing set: the 150000 default, not off");
+    assert.equal(ceilingFor("M", { tokens: null }), 750000, "no model = the CLI default (1M window), nothing set: 0.75 of it, not off");
     assert.equal(ceilingFor("M", { tokens: null, model: "mystery-1" }), DEFAULT_CEILING);
-    assert.equal(ceilingFor("L", { tokens: null, bySize: { M: 80000 } }), DEFAULT_CEILING, "a size without an entry keeps the default");
+    assert.equal(ceilingFor("L", { tokens: null, bySize: { M: 80000 } }), 750000, "a size without an entry keeps the model default");
   });
   it("restartDecision continues when restart costs more", () => {
     const d = restartDecision({ context: 200000, turnsLeft: 2, cachePrice: 0.5e-6, restartCost: 0.5, window: 1000000 });
@@ -117,7 +118,10 @@ describe("model-aware ceiling and cost gate (#5829)", () => {
 
 describe("ceilingInfo: the chosen ceiling and its source (first-pass)", () => {
   it("a 200k model stops at 150000, not the 100000 that fired 126 times in 170 lanes", () => {
-    assert.deepEqual(ceilingInfo("M", { tokens: null, model: "claude-sonnet-5-5" }), { ceiling: 150000, source: "model_window", window: 200000, share: 0.75 });
+    assert.deepEqual(ceilingInfo("M", { tokens: null, model: "claude-sonnet-4-5" }), { ceiling: 150000, source: "model_window", window: 200000, share: 0.75 });
+    // current Claude families and the CLI default have a 1M window: the ceiling is 750000, not 150000
+    assert.deepEqual(ceilingInfo("M", { tokens: null, model: "claude-sonnet-5-5" }), { ceiling: 750000, source: "model_window", window: 1000000, share: 0.75 });
+    assert.deepEqual(ceilingInfo("M", { tokens: null, model: null }), { ceiling: 750000, source: "model_window", window: 1000000, share: 0.75 });
   });
   it("source names where the ceiling came from", () => {
     assert.equal(ceilingInfo("M", { tokens: null, bySize: { M: 80000 }, model: "claude-sonnet-5-5" }).source, "by_size");
