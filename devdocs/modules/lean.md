@@ -237,7 +237,7 @@ through `io` (`lean/effects.mjs` `makeLeanIo`) so `runCore` is unit-testable.
    reviewer `review`, split grouping `plan`; a CLI idle/timeout retry is `timeout_restart` with `restart_of` (the
    replaced trigger); a context-ceiling restart (#4390, below) is `context_restart` with `restart_of`, and like
    `timeout_restart` of the build it counts as reaching the build, not rework.
-   **Context ceiling** (#4390, forge.yaml `engine.context_ceiling_tokens`, default 120000, 0 = off; `readCoreLimits`
+   **Context ceiling** (#4390, forge.yaml `engine.context_ceiling_tokens`, default: model-aware (see #5829 below), 0 = off; `readCoreLimits`
    → runCore `contextCeilingTokens`): every builder call except `plan`/`contract_correction`/`block_correction` passes
    `contextMax` through `makeLeanRunner` to `runCliBackendAsync`, which reads each stream-json assistant message's
    `usage` (context = input + cache read + cache creation) and kills the session at the ceiling with `CLI_CONTEXT`
@@ -248,8 +248,8 @@ through `io` (`lean/effects.mjs` `makeLeanIo`) so `runCore` is unit-testable.
    `RESTART_DIFF_MAX_BYTES` 40 KB) and the last `.forge-lean/self-check.json`; contract.json stays the authority on disk.
    Context restarts do not use the single idle/timeout retry; after 3 in one call the call runs uncapped (loop guard).
    #5829 model-aware ceiling (`ceiling.mjs`): with no explicit `context_ceiling_tokens`/`context_ceiling_by_size`, the lane ceiling is
-   `engine.context_window_share` (default 0.5) of the routed model's input window from the static `MODEL_WINDOWS` table (a `1m` id:
-   1M, so ~500K; opus/sonnet/haiku 200K); an unknown model keeps 120000. Explicit values always win (0 = off). Cost gate: when the
+   `engine.context_window_share` (default 0.75, was 0.5: 126 CONTEXT_CEILING stops in 170 measured lanes at 100K) of the routed model's input window from the static `MODEL_WINDOWS` table (a `1m` id:
+   1M, so ~750K; opus/sonnet/haiku 200K, so 150K); an unknown model keeps 150000. `CONTEXT_CEILING` records `ceiling`, `ceiling_source` (by_size|explicit|model_window|default), `window` and `window_share`. A compaction rewrites the prefix (the compact turn has no cache reads), so fewer ceiling hits is the cache-friendly lever. Explicit values always win (0 = off). Cost gate: when the
    ceiling is model-derived and the model known, `builder()` asks `restartDecision` (continue cost = turns left x ceiling x cache-read
    price vs `engine.context_restart_cost_usd`, default 0.5): `continue` raises that call's `contextMax` to 90% of the window
    (`CONTEXT_CONTINUE`; `CONTEXT_CONTINUED` records `tokens_before`/`tokens_after`), else the session stops at the ceiling. A stop at the
@@ -807,7 +807,7 @@ summary is written. `/milestone drift <slug>` prints the script's text report.
 `postmerge.mjs` (base-sync post-merge commands and same-app duplicate exports, #4406),
 `execution.mjs` (forge.yaml `execution`, sandbox-provider seam, `local`/`container` providers, #4253; `remote` provider, #4254),
 `sandbox-remote.mjs` (remote sandbox provider + HTTP transport, #4254), `credentials.mjs` (env → OS keychain, #4254),
-`prefilter.mjs` (cheap pre-run close of already-fixed issues, `FORGE:PREFILTER`; the CI-green close is skipped for flaky/intermittent issues, reopens after a pre-filter close and same-SHA fail+pass, #4305; an issue whose latest pipeline `FORGE:PROBE` is a fail is never closed as already-fixed, reason `probe-failed`, #4399; nor is one whose latest trusted/own `FORGE:DECISION`/`FORGE:VERIFIED`/`FORGE:PROBE` comment records the merged fix failing in production (`prodFailureSignal`, reason `prod-failed`, cleared by a later `FORGE:VERIFIED` or passing probe; the lane's builder invalid/already-fixed close and the repro already-fixed close go needs-human naming that comment instead, #5734); post-deploy precondition gate parks `awaiting-promotion` follow-ups, #4389; opt-in `post_deploy.min_age` soak window parks `awaiting-min-age`, #4425),
+`prefilter.mjs` (cheap pre-run close of already-fixed issues, `FORGE:PREFILTER`; the CI-green close is skipped for flaky/intermittent issues, reopens after a pre-filter close and same-SHA fail+pass, #4305; an issue whose latest pipeline `FORGE:PROBE` is a fail is never closed as already-fixed, reason `probe-failed`, #4399; nor is one whose latest trusted/own comment is a structured `<!-- FORGE:OUTCOME {"prod":"fail"|"pass","sha":"..","evidence":".."} -->` (must lead the comment; writer `outcomeMarker`, probe.mjs) with prod=fail or a `FORGE:PROBE` fail (`prodFailureSignal`, reason `prod-failed`, cleared by a later OUTCOME prod=pass, passing probe or `FORGE:VERIFIED`); prose never blocks, the old DECISION word heuristic was dropped (#6297: park notices, status digests and operator requeue text re-parked lanes); the lane's builder invalid/already-fixed close and the repro already-fixed close go needs-human naming that comment instead, #5734); post-deploy precondition gate parks `awaiting-promotion` follow-ups, #4389; opt-in `post_deploy.min_age` soak window parks `awaiting-min-age`, #4425),
 `probe.mjs` (outcome-based acceptance, #4399; see "Acceptance probes" below),
 `postdeploy-monitor.mjs` (windowed post-deploy checks, #4627: `sweepDue` re-runs open `post-deploy-monitoring` follow-ups on cadence or a new release, files a regression issue on pass-then-fail (idempotent: an existing `FORGE:REGRESSION` issue for the follow-up and fix commit is reused, #4653); run by `forgedock probe --due` and the schedd timer; ADR `devdocs/decisions/4627-post-deploy-monitoring.md`),
 `prompts.mjs` (builder/reviewer/grouping prompts, `.forge-lean/` file names),

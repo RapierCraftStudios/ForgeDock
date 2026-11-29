@@ -81,6 +81,25 @@ export function firstPassOf(attempts) {
   return !list.slice(at + 1).some((a) => REWORK_TRIGGERS.includes(a.trigger));
 }
 
+/**
+ * Triggers of implement attempts that are not rework: the first build (and the plan call that precedes it) and transient
+ * infrastructure retries that re-send the same turn. Everything else after the build (contract_correction, conformance,
+ * context_compact/restart, precheck, recovery, ...) is rework, and so is any trigger not listed here.
+ */
+export const NON_REWORK_TRIGGERS = Object.freeze(["build", "plan", "api_error_resume", "ci_unavailable"]);
+
+/**
+ * Zero-rework lane (the headline first-pass metric): true when every implement attempt is a build, a plan or a transient
+ * retry; false when any other attempt ran; null when it never reached the build or an attempt has no trigger. Stricter than
+ * `firstPassOf`, which ignores contract_correction and context_* attempts (79 and 82+42 of the 170 measured lanes' rework).
+ */
+export function zeroReworkOf(attempts) {
+  const list = Array.isArray(attempts) ? attempts : [];
+  if (list.some((a) => !a?.trigger)) return null;
+  if (!list.some((a) => a.trigger === "build" || (["timeout_restart", "context_restart", "budget_wrapup"].includes(a.trigger) && a.restart_of === "build"))) return null;
+  return list.every((a) => NON_REWORK_TRIGGERS.includes(a.trigger));
+}
+
 /** The batch report's first-pass line (rows carry `first_pass`), or null when no lane reached the build. */
 export function formatFirstPassSummary(rows) {
   const reached = (rows ?? []).filter((r) => typeof r?.first_pass === "boolean");

@@ -24,7 +24,8 @@ import { capComment, sanitizeMd, noComments } from "./render.mjs";
 import { PREFILTER_SYSTEM, prefilterPrompt, parsePrefilterVerdict } from "./prompts.mjs";
 import { isTrustedComment } from "../engine/phases.mjs";
 import { APP_SLUG } from "../init-repo.mjs";
-import { probeResultOf } from "./probe.mjs";
+import { probeResultOf, outcomeOf, outcomeMarker } from "./probe.mjs";
+export { outcomeOf, outcomeMarker };
 import { AWAITING_MEASUREMENT_LABEL, MONITORING_LABEL, OWNER_ASK_MARKER, itemCheckIds, measureFollowup } from "./postdeploy-check.mjs";
 
 export const DEFAULT_PREFILTER_MODEL = "claude-haiku-5-5";
@@ -79,35 +80,27 @@ export async function resolveOwnLogins(gh) {
   }
   return { logins: [...out], resolved };
 }
-// #5734: the markers whose comments may record a post-deploy outcome, and the wording that says the fix failed in production
-// #6297: only a real HTML-comment marker counts (the engine's own park notice quotes "FORGE:DECISION comment ..." in prose)
-const PROD_MARKER_RE = /<!--\s*FORGE:(?:DECISION|VERIFIED|PROBE)\b/;
-const ENGINE_NOTICE_RE = /<!--\s*FORGE:(?:PARKED|ATTEMPTS|RECOVERING|LANE_AUDIT)\b/;
-const PROD_RE = /\b(?:prod(?:uction)?|live|deployed|deploy)\b/i;
-const PROD_FAIL_RE = /\b(?:fail(?:s|ed|ing|ures?)?|broken|not\s+fixed|ineffective|regress(?:ed|ion)?|did(?:\s+not|n['’]t)\s+(?:hold|work|fix)|does(?:\s+not|n['’]t)\s+work|still\s+(?:fail\w*|broken|happen\w*|reproduc\w*|occur\w*))\b|(?:^|[^\d.])(?:~\s*)?0(?:\.0+)?\s?%/i;
-const PROD_OK_RE = /\b(?:no\s+longer\s+(?:fail\w*|broken|reproduc\w*)|not\s+failing|(?:fix|issue)\s+(?:holds|held))\b/i;
+// #6297: a production outcome is a structured marker, never prose. `<!-- FORGE:OUTCOME {"prod":"fail"|"pass","sha":"..","evidence":".."} -->`
+// (or a FORGE:PROBE result) is the only thing that records it; word-matching decisions, status digests and park notices re-parked lanes.
+const PROD_MARKER_RE = /<!--\s*FORGE:(?:OUTCOME|VERIFIED|PROBE)\b/;
 /**
- * #5734: the latest trusted (or `own`) comment carrying a FORGE:DECISION, FORGE:VERIFIED or FORGE:PROBE marker that records
- * the fix failing in production (a failed probe, or production wording plus failure wording), unless a later trusted
- * FORGE:VERIFIED without failure wording or a passing probe cleared it. {why, url, excerpt} or null. Deterministic: no agent.
+ * #5734/#6297: the latest trusted (or `own`) FORGE:OUTCOME prod=fail or FORGE:PROBE result=fail, unless a later trusted
+ * FORGE:OUTCOME prod=pass, passing FORGE:PROBE or FORGE:VERIFIED cleared it. {why, url, excerpt} or null. Prose never
+ * blocks (the old word heuristic over DECISION comments is dropped, not flagged: it re-parked lanes on every comment that
+ * quoted a failure). Deterministic: no agent.
  */
 export function prodFailureSignal(comments, own = [bareLogin(APP_SLUG)]) {
   const mine = new Set((own ?? []).map(bareLogin));
   let hit = null;
   for (const c of comments ?? []) {
     const body = String(c?.body ?? "");
-    if (!PROD_MARKER_RE.test(body) || ENGINE_NOTICE_RE.test(body) || !(trusted(c) || mine.has(bareLogin(loginOf(c))))) continue;
+    if (!PROD_MARKER_RE.test(body.trimStart().slice(0, 40)) || !(trusted(c) || mine.has(bareLogin(loginOf(c))))) continue;
     const probe = probeResultOf(body);
-    // #6292: the batch runner's own scheduling sections ("## Decision (batch ...)": requeue, relaunch, dependency edges)
-    // never record a production outcome; and production + failure wording must share a line, not just the comment.
-    const text = noComments(body, " ").split(/^(?=## Decision \(batch )/m).filter((sec) => !/^## Decision \(batch /.test(sec)).join("\n");
-    const prodFailLine = (l) => PROD_RE.test(l) && PROD_FAIL_RE.test(l) && !PROD_OK_RE.test(l);
-    const failed = probe ? probe.result === "fail" : text.split("\n").some(prodFailLine);
-    if (failed) {
-      const line = text.split("\n").map((l) => l.trim()).find((l) => (probe ? PROD_FAIL_RE.test(l) : prodFailLine(l))) ?? text.trim();
-      const kind = probe ? "FORGE:PROBE" : /FORGE:VERIFIED/.test(body) ? "FORGE:VERIFIED" : "FORGE:DECISION";
-      hit = { why: `${kind} comment by ${loginOf(c) || "unknown"} records the fix failing in production`, url: c?.url ?? null, excerpt: line.replace(/\s+/g, " ").slice(0, 200) };
-    } else if (probe?.result === "pass" || (!probe && /FORGE:VERIFIED/.test(body))) hit = null;
+    const out = outcomeOf(body);
+    if (out?.prod === "fail" || probe?.result === "fail") {
+      const kind = out ? "FORGE:OUTCOME" : "FORGE:PROBE";
+      hit = { why: `${kind} comment by ${loginOf(c) || "unknown"} records the fix failing in production`, url: c?.url ?? null, excerpt: String(out?.evidence || (probe ? `probe failed for ${probe.fix}` : "")).replace(/\s+/g, " ").slice(0, 200) };
+    } else if (out?.prod === "pass" || probe?.result === "pass" || /^<!--\s*FORGE:VERIFIED\b/.test(body.trimStart())) hit = null;
   }
   return hit;
 }
