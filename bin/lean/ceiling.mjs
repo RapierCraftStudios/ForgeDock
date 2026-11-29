@@ -26,9 +26,13 @@ export function parseCeilingBySize(engine) {
 }
 
 /** The ceiling a model without a known window keeps (#4390). */
-export const DEFAULT_CEILING = 120000;
-/** #5829: the share of a model's input window used as its default ceiling. */
-export const WINDOW_SHARE = 0.5;
+export const DEFAULT_CEILING = 150000;
+/**
+ * #5829: the share of a model's input window used as its default ceiling. First-pass measurement (170 built lanes): at 0.5 a
+ * 200k-window model stopped at 100k and the ceiling fired 126 times (82 compactions, 42 restarts, no cache reads on the compaction
+ * turn). 0.75 keeps a quarter of the window for the final self-check and result; REAL_LIMIT_SHARE still restarts at 0.9.
+ */
+export const WINDOW_SHARE = 0.75;
 /** #5829: a session at this share of the window always restarts (digest), whatever continuing costs. */
 export const REAL_LIMIT_SHARE = 0.9;
 /** #5829: cache-read USD per token and an estimated restart cost, used when a model has no entry or the engine sets none. */
@@ -62,6 +66,20 @@ export function ceilingFor(size, { tokens = 0, bySize = null, model = null, shar
   if (Number.isFinite(v) && v >= 0) return v;
   if (tokens == null) return modelCeiling(model, share); // no explicit ceiling: the model default, DEFAULT_CEILING for a null or unknown model
   return tokens ?? 0;
+}
+
+/**
+ * The ceiling and where it came from, for the CONTEXT_CEILING event: `source` is "by_size", "explicit" (engine.context_ceiling_tokens),
+ * "model_window" (share of the routed model's window) or "default" (unknown model); `window` and `share` are set for "model_window".
+ */
+export function ceilingInfo(size, opts = {}) {
+  const { tokens = 0, bySize = null, model = null, share = WINDOW_SHARE } = opts;
+  const ceiling = ceilingFor(size, opts);
+  const v = bySize && SIZES.includes(size) ? bySize[size] : undefined;
+  if (Number.isFinite(v) && v >= 0) return { ceiling, source: "by_size", window: null, share: null };
+  if (tokens != null) return { ceiling, source: "explicit", window: null, share: null };
+  const e = modelInfo(model);
+  return e ? { ceiling, source: "model_window", window: e.window, share: Number.isFinite(share) && share > 0 && share <= 1 ? share : WINDOW_SHARE } : { ceiling, source: "default", window: null, share: null };
 }
 
 /**

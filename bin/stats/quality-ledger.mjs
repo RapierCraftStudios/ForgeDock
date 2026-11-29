@@ -33,13 +33,15 @@ export function humanTouches(comments = [], sinceMs = 0) {
  * (reviewer, CI, precheck, conformance...) after the first build; null when the builder triggers are not measurable.
  * cost_usd is THIS run's total (one number per run); the scorecard sums distinct runs per lane, never cumulative rows.
  */
-export function buildMergeLedger({ firstPass = null, recovered = false, attempt = 1, ciVerifies = 0, ciFixRounds = 0, files = [], comments = [], sinceMs = 0, costUsd = 0, phases = {}, wallMs = null, engineVersion = null, tier = null, builderSessions = null, splitPlan = null, model = null, pr = null } = {}) {
+export function buildMergeLedger({ firstPass = null, zeroRework = null, recovered = false, attempt = 1, ciVerifies = 0, ciFixRounds = 0, files = [], comments = [], sinceMs = 0, costUsd = 0, phases = {}, wallMs = null, engineVersion = null, tier = null, builderSessions = null, splitPlan = null, model = null, pr = null } = {}) {
   const clean = firstPass === true && !recovered && !(attempt > 1) && !ciFixRounds;
   const byPhase = {};
   for (const [id, v] of Object.entries(phases ?? {})) if (isNum(v?.ms)) byPhase[id] = Math.round(v.ms);
   return {
     event: "MERGE_LEDGER", ...(Number.isInteger(pr) ? { pr } : {}),
     first_pass: firstPass == null && !recovered && !(attempt > 1) ? null : clean,
+    // the headline: no rework attempt of any kind (contract correction, conformance, context compaction/restart, precheck, recovery...) and no recovery run or relaunch
+    zero_rework: zeroRework == null && !recovered && !(attempt > 1) ? null : zeroRework === true && !recovered && !(attempt > 1) && !ciFixRounds,
     human_touch: humanTouches(comments, sinceMs),
     test_files: testDelta(files).test_files, files_changed: testDelta(files).files_changed,
     ci_attempts: Math.max(0, Math.round(ciVerifies)), ci_fix_rounds: Math.max(0, Math.round(ciFixRounds)),

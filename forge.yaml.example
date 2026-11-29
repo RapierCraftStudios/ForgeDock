@@ -354,7 +354,7 @@ branches:
 #   # cache read + cache creation) reaches this many tokens is checkpointed and
 #   # restarted fresh from the frozen contract, the diff and the last validate
 #   # result instead of carrying its whole history. 0 disables.
-#   context_ceiling_tokens: 120000
+#   context_ceiling_tokens: 150000   # unset = context_window_share (default 0.75) of the routed model's window
 #   # Per lane size (#5346); a size without an entry uses context_ceiling_tokens.
 #   # Unset until an A/B (experiment arm overrides) sets the values; 0 = no ceiling for that size.
 #   context_ceiling_by_size: "S=120000,M=120000,L=120000"
