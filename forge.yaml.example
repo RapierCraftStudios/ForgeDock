@@ -422,6 +422,7 @@ branches:
 #   # Label that holds an open issue out of dispatch (#4773). Default `blocked`, on: an issue
 #   # carrying it is admitted but not dispatched until the label is removed. Empty turns it off.
 #   blocked_label: blocked
+#   max_engine_filed: 3   # #6299: engine-filed env issues one batch admits as work
 #
 #   # In-batch recovery (#4267): recovery lanes per issue for a mechanical
 #   # needs-human (ci.red, base.conflict, ...). A recovery that does not merge
