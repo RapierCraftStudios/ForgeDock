@@ -10622,3 +10622,26 @@ describe("gate cut (#6083): advisory by default, enforce re-promotes", () => {
     assert.equal((await run(w)).terminalReason, "merged"); assert.equal(builders(w).length, 3, "the regression is resumed");
   });
 });
+
+describe("contract auto-repair before any correction attempt", () => {
+  const messy = { ...CONTRACT, test_plan: [
+    { requirement: "R1", proof: "foo returns a value for a null argument instead of throwing a TypeError", level: "unit", level_reason: "a pure function, a direct call observes the cause", repro: "`test/foo.test.js#foo handles null`.", command: "" },
+    { requirement: "R1", proof: "foo returns a value for a null argument instead of throwing a TypeError", level: "unit", level_reason: "a pure function, a direct call observes the cause", repro: "`test/foo.test.js#foo handles null`.", command: "" },
+  ], validate: [{ id: "V1", command: "node --test test/foo.test.js" }] };
+  it("an auto-repairable contract is frozen with 0 correction attempts and a CONTRACT_AUTOREPAIR event", async () => {
+    const w = world({ contract: messy, fixedContract: CONTRACT }); const dir = tmpDir("core-autorepair-");
+    const r = await run(w, { dir });
+    assert.equal(r.terminalReason, "merged");
+    const log = readLog(dir, 7);
+    assert.ok(!log.some((e) => e.event === "PHASE_ATTEMPT_USAGE" && e.trigger === "contract_correction"));
+    const ev = log.find((e) => e.event === "CONTRACT_AUTOREPAIR");
+    assert.ok(ev && ev.rules["test_plan.dedupe"] === 1 && ev.rules["test_plan.command"] >= 1 && ev.rules["test_plan.repro_noise"] >= 1, JSON.stringify(ev));
+  });
+  it("a genuinely invalid contract still gets a correction attempt", async () => {
+    const bad = { ...CONTRACT, requirements: [{ id: "R1", quote: "make foo nicer", disposition: "deliver" }] };
+    const w = world({ contract: bad, fixedContract: CONTRACT }); const dir = tmpDir("core-autorepair-bad-");
+    const r = await run(w, { dir });
+    assert.equal(r.terminalReason, "merged");
+    assert.ok(readLog(dir, 7).some((e) => e.event === "PHASE_ATTEMPT_USAGE" && e.trigger === "contract_correction"));
+  });
+});
