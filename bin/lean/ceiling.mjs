@@ -42,9 +42,10 @@ export const CACHE_READ_USD = 0.5 / 1e6;
 export const MODEL_WINDOWS = [
   { match: /1m/i, window: 1000000, cacheRead: 0.5 / 1e6 },
   // Current Claude families (5.x and later) have a 1M input window; older ids fall through to the 200k rows below.
-  { match: /(?:opus|fable)-(?:[5-9]|\d{2,})/i, window: 1000000, cacheRead: 0.5 / 1e6 },
-  { match: /sonnet-(?:[5-9]|\d{2,})/i, window: 1000000, cacheRead: 0.3 / 1e6 },
-  { match: /haiku-(?:[5-9]|\d{2,})/i, window: 1000000, cacheRead: 0.1 / 1e6 },
+  // #6328: a single major version 5-99 that is not the start of a date suffix (claude-3-5-haiku-20241022 stays 200k)
+  { match: /(?:opus|fable)-(?:[5-9]|[1-9]\d)(?!\d)/i, window: 1000000, cacheRead: 0.5 / 1e6 },
+  { match: /sonnet-(?:[5-9]|[1-9]\d)(?!\d)/i, window: 1000000, cacheRead: 0.3 / 1e6 },
+  { match: /haiku-(?:[5-9]|[1-9]\d)(?!\d)/i, window: 1000000, cacheRead: 0.1 / 1e6 },
   { match: /opus/i, window: 200000, cacheRead: 0.5 / 1e6 },
   { match: /sonnet/i, window: 200000, cacheRead: 0.3 / 1e6 },
   { match: /haiku/i, window: 200000, cacheRead: 0.1 / 1e6 },
