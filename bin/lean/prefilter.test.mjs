@@ -715,3 +715,40 @@ describe("due-date and decision follow-ups (#4689)", () => {
     assert.deepEqual(w.edits, []);
   });
 });
+
+describe("design gate at admission (#6285)", () => {
+  const cfg = (gate = "blocking") => ({ system: [], routes: ["web/app/**/page.tsx"], exclude: [], gate, specLabel: "design:approved", neededLabel: "design:needed", viewports: [390, 1440], requireVisual: true });
+  const PAGE = "web/app/tools/tls/page.tsx";
+  const body = `Add a new page at \`${PAGE}\` listing fingerprints.`;
+
+  it("blocking: a body naming a new page under design.routes with no spec parks design-spec-required, no runner call", async () => {
+    const w = world({ issues: { 7: { body } } });
+    const r = await pf(w, 7, { designConfig: cfg() });
+    assert.equal(r.parked, true); assert.equal(r.kind, "design-spec-required"); assert.deepEqual(r.pages, [PAGE]); assert.equal(r.cost_usd, 0);
+    assert.equal(w.runner.length, 0);
+  });
+  it("a FORGE:DESIGN_SPEC comment (trusted), the spec label, a page already on the base, advisory mode or no design config all go on to the lane", async () => {
+    const spec = { author: { login: "rapiercraft-forgedock" }, authorAssociation: "CONTRIBUTOR", body: "<!-- FORGE:DESIGN_SPEC -->\n## Design spec\nhero + grid" };
+    for (const [w, extra] of [
+      [world({ issues: { 7: { body, comments: [spec] } } }), { designConfig: cfg() }],
+      [world({ issues: { 7: { body, labels: [{ name: "design:approved" }] } } }), { designConfig: cfg() }],
+      [world({ issues: { 7: { body } }, paths: [PAGE] }), { designConfig: cfg() }],
+      [world({ issues: { 7: { body } } }), { designConfig: cfg("advisory") }],
+      [world({ issues: { 7: { body } } }), {}],
+      [world({ issues: { 7: { body } } }), { designConfig: { ...cfg(), routes: [] } }],
+    ]) { const r = await pf(w, 7, extra); assert.notEqual(r.kind, "design-spec-required"); assert.ok(!r.parked); }
+  });
+  it("a path outside design.routes is not flagged", async () => {
+    const w = world({ issues: { 7: { body: "Fix `api/routes/users.ts` crash." } } });
+    assert.ok(!(await pf(w, 7, { designConfig: cfg() })).parked);
+  });
+  it("orchestrate ends the issue needs-human design.spec_required without calling runOne", async () => {
+    const w = world({ issues: { 7: { body } } });
+    let ran = 0;
+    const res = await orchestrate({ issues: [7], parallel: 1, runOne: async () => { ran++; return { terminalReason: "merged", cost_usd: 1 }; }, readBody: async () => body, prefilter: (n, lane) => prefilterIssue({ issue: n, repo: "o/r", lane: lane ?? "staging", cwd: "/repo", io: w.io, designConfig: cfg() }) });
+    assert.equal(ran, 0);
+    const row = res.find((x) => x.issue === 7);
+    assert.ok(row);
+    assert.equal(row.outcome, "needs-human"); assert.equal(row.code, "design.spec_required"); assert.equal(row.cost_usd, 0);
+  });
+});

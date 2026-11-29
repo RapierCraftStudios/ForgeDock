@@ -366,6 +366,10 @@ export function readPreconditionCmd(cwd = process.cwd()) {
     return typeof v === "string" && v.trim() ? v.trim() : null;
   } catch { return null; }
 }
+/** #6285: forge.yaml `design:` for the admission-time design gate, or null. */
+export function readDesignConfig(cwd = process.cwd()) {
+  try { return parseDesignConfig(parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.design); } catch { return null; }
+}
 /** #4425: forge.yaml `post_deploy.min_age` ("24h", "7d"; opt-in soak window for parked post-deploy follow-ups) in ms, or null. */
 export async function readPostDeployMinAge(cwd = process.cwd()) {
   try {
@@ -2104,7 +2108,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   const branches = readBranches(cwd);
   // #4389: the post-deploy gate's default branch is resolved and fetched once, only when a gated issue asks
   const prefilter = argv.includes("--no-prefilter") ? null
-    : makePrefilter({ repo, cwd, io: leanIo, ...prefilterModel(argv), defaultBranch: lazyDefaultBranch({ io: leanIo, repo, cwd, configured: branches.default }), preconditionCmd: readPreconditionCmd(cwd), minAge: await readPostDeployMinAge(cwd) });
+    : makePrefilter({ repo, cwd, io: leanIo, ...prefilterModel(argv), defaultBranch: lazyDefaultBranch({ io: leanIo, repo, cwd, configured: branches.default }), preconditionCmd: readPreconditionCmd(cwd), minAge: await readPostDeployMinAge(cwd), designConfig: readDesignConfig(cwd) });
   const fetched = new Set();
   const laneCache = makeLaneCache(), milestoneOf = new Map(); // #4963: shared default-branch / ls-remote reads; the milestone readBody already fetched
   const laneOf = async (n) => {

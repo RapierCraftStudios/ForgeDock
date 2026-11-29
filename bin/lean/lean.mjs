@@ -88,7 +88,7 @@ import { analyzeRelaxations, relaxationFailures } from "./relaxation.mjs";
 import { startSpeculative } from "./overlap.mjs";
 import { loadGuards, selectGuards, runGuards, supersededIds, supersessionComment, weakGuardNotes } from "./guardgate.mjs";
 import { buildMergeLedger } from "../stats/quality-ledger.mjs";
-import { freshFix, issueSummary, firstPassOf, sessionCostDelta, mergeNarrowTasks } from "./fixround.mjs";
+import { freshFix, locatedFindings, decisionFinding, issueSummary, firstPassOf, sessionCostDelta, mergeNarrowTasks } from "./fixround.mjs";
 import { floorRoute, parseBuilderRouting, provisionalRoute, routeBuilder, shouldEscalate } from "./routing.mjs";
 import { makeTurnBudget, TURN_BUDGET_DEFAULTS, scaledExtra, laneSize, recoverySize, wrapupGrant, budgetDigest } from "./budget.mjs";
 import { pendingPitfall, pitfallRecord, foldPitfalls, selectPitfalls, failureLog } from "./pitfalls.mjs";
@@ -2760,6 +2760,19 @@ export async function runCore(o) {
           return o.contract;
         };
         let contract = dropScope(await readContract());
+        { // #6285: the design gate runs as soon as the plan names its files: before contract correction, freeze and any builder spend
+          const early = (contract?.deliverables ?? []).map((d) => d?.path).filter(Boolean);
+          if (designConfig && early.length) {
+            const eBase = String(await git(["ls-tree", "--name-only", base, "--", ...early]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean);
+            const eRoute = designGate({ files: early, cfg: designConfig, comments: (iss?.comments ?? []).filter(isTrustedIssueComment), labels: iss?.labels, baseFiles: eBase });
+            if (eRoute.route && eRoute.blocked) {
+              ev({ event: "DESIGN_ROUTED", pages: eRoute.pages, blocked: true, early: true });
+              T.decisions.push(`Design gate: ${eRoute.reason} (design.gate: blocking, lane stopped at the plan)`);
+              await flushStages(result ?? { status: "fixed" }, ["investigation"]);
+              return await needsHuman(`Design gate (forge.yaml design.gate: blocking): ${eRoute.reason}.\n\nStopped right after the plan, before the contract froze and before any build. Run /design on #${issue}; a FORGE:DESIGN_SPEC comment or the \`${designConfig.specLabel}\` label lifts the hold.`, OUTCOME_CODES.DESIGN_SPEC_REQUIRED, { ask: `Run /design for #${issue} (${eRoute.pages.slice(0, 3).join(", ")})` });
+            }
+          }
+        }
         freezeTracked = (await depOwnerOf()).files;
         contract = freezeRewrites(contract);
         await persistGenChecks();
@@ -4117,6 +4130,24 @@ export async function runCore(o) {
       if (d.state.startsWith("review.")) return { unusable: d.state, failures: d.failures };
       return { fail: d.state !== "conforms", verdict: d.state === "conforms" ? "CONFORMS" : "NONCONFORMING", reason: d.failures.map((f) => `${f.code}: ${f.detail}`).join("; "), failures: d.failures };
     };
+    // #6276: a review FAIL whose every finding names file:line and a concrete defect (no product, spend or credential question)
+    // resumes the SAME builder session once with those findings, then re-runs the gate and the review; a lane gets one such round.
+    let reviewFixRounds = 0;
+    async function reviewFailFix(rv, where, verifyAs = "merge") {
+      if (!rv?.fail || reviewFixRounds >= 1 || !sessionId || !locatedFindings(rv.failures)) return rv;
+      reviewFixRounds++;
+      const before = await gitOut(["rev-parse", "HEAD"]);
+      T.decisions.push(`Review FAIL ${where} with ${rv.failures.length} located finding(s): builder session resumed once with them as the fix brief (#6276)`);
+      ev({ event: "REVIEW_FIX_ROUND", where, findings: rv.failures.length });
+      const task = conformanceResumePrompt(rv.failures, vcfg.mode, lane);
+      await notePitfall("review", failureLog(rv.failures)); await escalateOn("review");
+      await phaseLedger.during("fix", () => builder(++attemptN, task, sessionId, false, fixResumeRestart(task), { mode: "resume", trigger: "review" }));
+      await upsertStage("implementation");
+      if ((await gitOut(["rev-parse", "HEAD"])) === before) { T.decisions.push("The review fix round made no commit; parking with the original findings"); return rv; }
+      await gitPush(["push", "origin", branch]); // plain push of the fix commit: never force
+      if (remoteVerify) { const v = await ciVerify(verifyAs); if (v.done) return { done: v.done }; }
+      return await doReview();
+    }
     let degradedReq = null;
     if (isSplit) {
       // #4211: location-only change proved by refactor-verify; no conformance reviewer (the optional review is not spent)
@@ -4397,7 +4428,11 @@ export async function runCore(o) {
       else if (!isSplit && (!clean || sq?.renumbered || ciFixes || pm.fixed || dupFixed)) {
         let rv = await doReview();
         if (rv.env) return await envNeedsHuman(rv.env);
-        if (rv?.fail) {
+        if (rv?.fail && locatedFindings(rv.failures) && sessionId && !reviewFixRounds) { // #6276: the same session fixes located findings, once
+          rv = await reviewFailFix(rv, "after base-sync", "base-sync"); if (rv.done) return rv.done;
+          if (await unresolved()) return await needsHuman("Base-sync re-review fix left conflict markers.", OUTCOME_CODES.BASE_CONFLICT);
+          if (rv.env) return await envNeedsHuman(rv.env);
+        } else if (rv?.fail && !(rv.failures ?? []).some(decisionFinding)) { // #6276: a product, spend or credential question is not a builder fix: it parks
           T.decisions.push(`Base-sync re-review FAIL: builder resumed with the reason`);
           await fixRound("review", conformanceResumePrompt(rv.failures, vcfg.mode), rv.failures, "review", failureLog(rv.failures));
           if (await unresolved()) return await needsHuman("Base-sync re-review fix left conflict markers.", OUTCOME_CODES.BASE_CONFLICT);
@@ -4480,9 +4515,10 @@ export async function runCore(o) {
         lost = lost.filter((id) => !ran?.[id]);
       }
       if (lost.length) T.anomalies.push(`Validate result(s) ${lost.join(", ")} missing after a CI fix round on PR #${pr}: recorded, the lane continues (CI is the judge; #6083)`);
-      const rv = await doReview(); // never merge an unreviewed head
+      let rv = await doReview(); // never merge an unreviewed head
       if (!rv) return await needsHuman("Reviewer returned no parseable verdict after a CI fix round.", OUTCOME_CODES.REVIEW_NO_VERDICT);
       if (rv.env) return await envNeedsHuman(rv.env);
+      if (rv.fail) { rv = await reviewFailFix(rv, "after a CI fix round"); if (rv.done) return rv.done; if (rv.env) return await envNeedsHuman(rv.env); }
       if (rv.fail) return await needsHuman(`Review FAIL after a CI fix round: ${rv.reason}`, OUTCOME_CODES.REVIEW_FAILED);
       await gitPush(["push", "origin", branch]); // plain push of the fix commit: never force
       localHead = await gitOut(["rev-parse", "HEAD"]);
@@ -4622,8 +4658,9 @@ export async function runCore(o) {
             return await finish("deferred", `stacked dependency #${stackedState.dependency} head moved and the rebase conflicts; restarting from the frozen contract`, { code: "stack.restart", pr, cascade: "restart" });
           }
           const r1 = await baseSync("stacked dependency head moved"); if (r1) return r1;
-          const rv = await doReview(); // the review delta
+          let rv = await doReview(); // the review delta
           if (rv.env) return await envNeedsHuman(rv.env);
+          if (rv.fail) { rv = await reviewFailFix(rv, "after the stacked rebase"); if (rv.done) return rv.done; if (rv.env) return await envNeedsHuman(rv.env); }
           if (rv.unusable || rv.fail) return await needsHuman(`Review ${rv.fail ? "FAIL" : "unusable"} after rebasing onto the moved head of #${stackedState.dependency}: ${rv.reason ?? rv.unusable}`, rv.fail ? OUTCOME_CODES.REVIEW_FAILED : UNUSABLE_REVIEW_CODES[rv.unusable]);
           await gatePassed("review");
           curSha = di.head; localHead = await gitOut(["rev-parse", "HEAD"]);
