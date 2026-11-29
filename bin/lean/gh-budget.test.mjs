@@ -3,11 +3,10 @@
 // GitHub API budget: per-lane call metering, conditional-REST reads, validated issue cache, rate-limit hold, close retry.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { classifyGh, makeGhMeter, makeBudgetedGh, makeRateState, ghCallsEvent } from "./gh-budget.mjs";
 import { orchestrate } from "./orchestrate.mjs";
+import { tmpDir } from "../tests/_tmp.mjs";
 
 /** A tiny GitHub: GraphQL-backed `gh` commands and REST `gh api -i` with ETags; every call is logged. */
 function fakeGithub() {
@@ -137,7 +136,7 @@ describe("budgeted gh: call counts drop for a typical lane", () => {
 });
 
 describe("rate-limit backoff holds instead of erroring", () => {
-  const rateFile = () => join(mkdtempSync(join(tmpdir(), "gh-rate-")), "rate.json");
+  const rateFile = () => join(tmpDir("gh-rate-"), "rate.json");
   it("a rate-limit error waits for the reset and the call then succeeds", async () => {
     let t = 1_000_000_000_000; const sleeps = [];
     const file = rateFile();
