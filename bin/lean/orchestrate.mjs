@@ -94,6 +94,8 @@
  * With `remote.fallbackLocal`, a lane placed remote runs on the host path instead of waiting when `max` remote lanes run,
  * and instead of stopping when the budget refuses. The final `{where, reason}` is kept on the run record and the row as
  * `placement` and passed to `runOne` as `ctx.placement` (the lane records it in its FORGE:STATE).
+ * GitHub API budget: `ghRate() -> {held, reason, resetAt}` (gh-budget.mjs `admission`, sync) holds every new admission (remote too: all lanes read GitHub)
+ * while the installation's GraphQL/core window is near spent, one `gh-rate-held` row per episode; admissions resume at the reset instead of lanes failing.
  * #5174: `overload() -> {overloaded, ...}` (hostload.mjs `liveOverload`) holds every new non-remote admission while the
  * host is overloaded (retry after `pollMs`), with one `host-overloaded` row per episode; remote placements are never held.
  *
@@ -359,7 +361,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   classify = null, maintenance = null, limits = null, identity = () => "default", batchId = null, drift = null, integration = null, sched = null, priorityOf = null, remote = null, beforeAdmit = null, preflight = null, baseProbe = null,
   recovery = null, decide = () => {}, conflicting = null, relabelNeedsHuman = null, markRecovering = null, onExit = null, issueLabels = null, heldFacts = null, issueState = null, getCancelled = null, getHeld = null, expireHolds = null, getPause = null, expirePause = null, getHoldInfo = null, authProbe = null, onEscalate = null, quarantineAgent = null, reseedCache = null, suspendLane = null, getBlocked = null, trusted = null, getGates = null, stopLane = null, releaseLease = null, stopRetryMs = STOP_RETRY_MS, stopTimeoutMs = STOP_TIMEOUT_MS,
   estimate = null, starveMs = DEFAULT_STARVE_MS, setupConcurrency = DEFAULT_SETUP_CONCURRENCY, signal = null, dispatchCheck = null, syncParked = null, syncEveryMs = DEFAULT_SYNC_EVERY_MS, lifecycle = null,
-  getChildren = null, autoChildren = null, baseWait = null, rotator = null, stacking = "off", readPrReady = null, transientRetries = DEFAULT_TRANSIENT_RETRIES, overload = null, version = null, onInterrupted = null, envHold = null, envIssue = null, logicalDeps = null, engineFiledCap = DEFAULT_ENGINE_FILED_CAP, isEngineFiledIssue = null,
+  getChildren = null, autoChildren = null, baseWait = null, rotator = null, stacking = "off", readPrReady = null, transientRetries = DEFAULT_TRANSIENT_RETRIES, overload = null, ghRate = null, version = null, onInterrupted = null, envHold = null, envIssue = null, logicalDeps = null, engineFiledCap = DEFAULT_ENGINE_FILED_CAP, isEngineFiledIssue = null,
   train = null, trainEveryMs = DEFAULT_TRAIN_EVERY_MS, attempts = null }) {
   const saved = store?.load?.() ?? null;
   if (train && saved?.train) train.restore(saved.train); // #5836: the merge train resumes with the batch
@@ -566,9 +568,22 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   };
   const update = (row) => { store?.log?.(row); onUpdate(row); };
   // #5978 R11: a merge into a staging lane branch does not fire `Closes`: the seam closes the issue and folds its post-deploy checks into the release rollup.
+  // 2026-11-28: a rate-limited close left the issue open for good. A failed close is retried on later passes with backoff (30s doubling to 10 min, 6 tries), never blocking dispatch.
+  const closeRetries = new Map(), CLOSE_BACKOFF_MS = (k) => Math.min(30_000 * 2 ** (k - 1), 600_000), CLOSE_MAX_TRIES = 6;
+  const closeOnce = async (n, lane, row, k) => {
+    try { await reconcile.closeIssue(n, { lane, row }); closeRetries.delete(n); update({ issue: n, outcome: "closed", detail: `closed on merge into ${lane}${k > 1 ? ` (attempt ${k})` : ""}` }); return; } catch (err) {
+      const why = String(err?.message ?? err).slice(0, 160);
+      if (k >= CLOSE_MAX_TRIES) { closeRetries.delete(n); update({ issue: n, outcome: "close-failed", detail: `${why} (gave up after ${k} attempts; close it by hand)` }); return; }
+      closeRetries.set(n, { lane, row, k, due: now() + CLOSE_BACKOFF_MS(k) });
+      update({ issue: n, outcome: "close-failed", detail: `${why} (attempt ${k}; retrying in ${Math.round(CLOSE_BACKOFF_MS(k) / 1000)}s)` });
+    }
+  };
   const closeOnLane = async (n, lane, row) => {
     if (!reconcile?.closeIssue || !closesManually(lane)) return;
-    try { await reconcile.closeIssue(n, { lane, row }); update({ issue: n, outcome: "closed", detail: `closed on merge into ${lane}` }); } catch (err) { update({ issue: n, outcome: "close-failed", detail: String(err?.message ?? err).slice(0, 200) }); }
+    await closeOnce(n, lane, row, 1);
+  };
+  const drainCloseRetries = async () => {
+    for (const [n, e] of [...closeRetries]) if (e.due <= now()) { e.due = Infinity; await closeOnce(n, e.lane, e.row, e.k + 1); }
   };
   /** #5755: records `issue` on its signature and files or updates the one env issue (seam `envIssue.ensure`); the issue number, or null when none could be filed. */
   const fileEnvIssue = async ({ sig, code, issue, tools, evidence }) => {
@@ -822,6 +837,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   };
   // A host slot for `n` (a lane-refused issue runs nothing and needs none); refused: `n` stays queued in the registry.
   // true: start it; false: no capacity now; "busy" (#4481): another batch runs `n`, try the next issue.
+  let ghRateNoted = false; // one gh-rate-held row per episode
   let overloadNoted = false; // #5174: one host-overloaded row per overload episode
   const grant = (n, wanted) => {
     if (lanes.get(n)?.ok === false) return true;
@@ -885,6 +901,16 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         budgetLocal = true; // falls through to the host path
         p = { where: "local", reason: `fallback to local: execution budget: ${adm.reason}` };
       }
+    }
+    if (ghRate) {
+      let g = null;
+      try { g = ghRate(); } catch { g = null; }
+      if (g?.held) {
+        if (!ghRateNoted) { ghRateNoted = true; update({ issue: null, outcome: "gh-rate-held", detail: `GitHub API budget: ${g.reason ?? "near the rate limit"}${g.resetAt ? `; resets ${new Date(g.resetAt).toISOString()}` : ""}; admissions held, running lanes continue` }); }
+        notBefore.set(n, Math.min(now() + Math.max(pollMs, 1) * 6, Number.isFinite(g.resetAt) && g.resetAt > now() ? g.resetAt + 1000 : Infinity));
+        return false;
+      }
+      if (ghRateNoted) { ghRateNoted = false; update({ issue: null, outcome: "gh-rate-resumed", detail: "GitHub API budget recovered; admissions resumed" }); }
     }
     if (p?.where !== "remote" && overload) {
       let snap = null;
@@ -2199,12 +2225,14 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if (signal?.aborted) throw halt();
       await drainAdds();
       await drainRequeues();
+      await drainCloseRetries();
       checkCancel();
       await runTrain();
       await watchBlockers(!pending.length && !running.size);
       await watchEnvHolds(firstPass || (!pending.length && !running.size)); // #5805
       firstPass = false;
       if (!pending.length && !running.size && !train?.size()) {
+        if (closeRetries.size && !signal?.aborted) { await nap(Math.max(1000, Math.min(pollMs * 6, Math.min(...[...closeRetries.values()].map((e) => e.due)) - now()))); continue; } // a close is still being retried
         if (envWaiting() && !signal?.aborted) { await nap(ehWatchMs); continue; } // #5805: only engine/env holds remain: keep re-checking them
         if (reconcile && !signal?.aborted && !cancelled && !tripped) { await nap(reconcile.everyMs ?? RECONCILE_MS); continue; } // #5978: a standing order stays open: the next reconcile may bring issues
         break;
@@ -2449,6 +2477,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if (syncParked && running.size && parkedPrs().length) wake = Math.min(wake ?? syncEveryMs, Math.max(0, syncEveryMs - (t - (lastParkedSync ?? t)))); // #4525
       if (running.size && watchable()) wake = Math.min(wake ?? WATCH_EVERY_MS, WATCH_EVERY_MS); // #4595: re-check the blockers of skipped rows
       if (running.size && envWaiting()) wake = Math.min(wake ?? ehWatchMs, ehWatchMs); // #5805: re-check engine/env holds while lanes run
+      if (closeRetries.size && running.size) wake = Math.min(wake ?? 30_000, 30_000);
       if (train?.size()) wake = Math.min(wake ?? trainEveryMs, Math.max(0, trainEveryMs - (now() - lastTrainTick))); // #5836
       if (reconcile && running.size) wake = Math.min(wake ?? reconcile.everyMs ?? RECONCILE_MS, reconcile.everyMs ?? RECONCILE_MS); // #5978
       if (tripped) wake = getClearBreaker || tripped.environmental || tripped.transport ? Math.min(wake ?? pollMs, pollMs) : null;
