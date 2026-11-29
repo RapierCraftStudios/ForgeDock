@@ -701,6 +701,7 @@ export function usageLimitInTail(tail) {
   return { resetAt: RESETS_RE.exec(t)?.[1]?.trim() ?? null };
 }
 
+const ADOPT_CONFIRM = 2; // #6282: extra polls before an adopted sandbox that reads as not running is reaped
 const HALTED = { terminalReason: "deferred", detail: "batch halted (schedd handover); sandbox kept for adopt" }; // #5669: dropped by orchestrate's settle
 
 /**
@@ -874,9 +875,20 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
       let r;
       const g = guard({ waited: 0, tries: 0, h });
       try {
-        const ended = await g(() => provider.fetchResult(h));
-        if (!ended && (await g(() => provider.status(h))) !== "running") r = null; // relaunched
-        else { if (!ended) ctx.onLive?.(); r = await wait(h, g, ctx.signal, ctx.onStage); } // #4504: a live sandbox is awaited in the background
+        let ended = await g(() => provider.fetchResult(h));
+        let st = ended ? "ended" : await g(() => provider.status(h));
+        // #6282: one reading of "not running" must not destroy a live sandbox (an agent or docker hiccup reads as exited, and the
+        // teardown below deletes it with its uncommitted work): it is confirmed over a few polls, a result or a running reading wins.
+        for (let i = 0; i < ADOPT_CONFIRM && st !== "running" && !ended; i++) {
+          await sleep(pollMs);
+          if (ctx.signal?.aborted) break;
+          ended = await g(() => provider.fetchResult(h));
+          st = ended ? "ended" : await g(() => provider.status(h));
+        }
+        if (ctx.signal?.aborted && !ended) { keepNote(HALTED, n, h); return null; }
+        if (!ended && st !== "running") r = null; // confirmed gone or exited without a result: relaunched
+        else if (ended) r = ended;
+        else { ctx.onLive?.(); r = await wait(h, g, ctx.signal, ctx.onStage); } // #4504: a live sandbox is awaited in the background
         if (ctx.signal?.aborted) { keepNote(HALTED, n, h); return null; } // #5669: halted: left for the next adopt, no tear
       } catch (e) {
         if (e?.unreachable) return withUsage(unreachable(h, e), h); // #4672: same tolerance; no tear, left for the next adopt
