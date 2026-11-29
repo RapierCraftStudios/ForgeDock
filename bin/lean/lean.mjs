@@ -39,6 +39,7 @@ import { readRollouts, detectNewOffKeys, rolloutModes, liveDeferralBlocks } from
 import { toolMisses } from "./toolplace.mjs";
 import { loadImageManifest, manifestProvides } from "../pool/image-manifest.mjs";
 import { hasRecipe, installLaneTools, genericInstallCommands, missingPythonModules, RECIPES } from "../pool/lane-tools.mjs";
+import { probeValidateTools, toolProbeEvent } from "./toolprobe.mjs"; // #6269
 import { testRunnerProblems, hostOnlyProblems, preflightProbes, preflightProblems, hostEnvDefects, unsetEnvVars, runPreflight, knownToContract, declaredEnv, depInstallFailures, toolMissingInstalls, testRunSummary, projectBinDirs, withLocalBins, manifestDepOwner, collectOnlyCommand, collectImportMiss, contractCommands } from "./preflight.mjs";
 import { resolveLane, isDefaultLane, isShippedLane, DEFAULT_STAGING_BRANCH } from "./lane.mjs";
 import { splitGate, rationaleLine } from "./decompose.mjs";
@@ -2284,6 +2285,39 @@ export async function runCore(o) {
       if (d.converted.length) T.decisions.push(`Post-deploy with no registered check deferred to the orchestrator: ${d.converted.join(", ")}`);
       return d.contract;
     }
+    /**
+     * #6269: resolve the real executable of every validate command in the lane's own image or sandbox before any builder spend.
+     * A missing tool is provisioned (remote sandbox only: never apt on a host), rewritten to an available equivalent or its check
+     * marked out of band; a command that cannot run is not frozen. One VALIDATE_TOOL_PROBE event per freeze. Never throws.
+     */
+    let probeSeed = null; // probe command -> rc of the tool probe, consumed by the next preflightValidates only
+    async function toolProbeStep(contract) {
+      if (!io.probeCommand || !contract || typeof contract !== "object" || !Array.isArray(contract.validate)) return contract;
+      const t0 = now();
+      try {
+        const files = String(await git(["ls-files"]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean);
+        const env = laneEnv(), local = projectBinDirs(wt, files);
+        if (local.length) env.PATH = withLocalBins(env.PATH ?? process.env.PATH ?? "", local);
+        const dep = await depOwnerOf(), repoHas = repoTracks(files);
+        const sandbox = o.placement?.where === "remote" && io.runCommand, seen = new Map();
+        const r = await probeValidateTools({
+          contract, repoHas, replaceable: o.placement?.where === "remote", owned: (t) => t === "forgedock" || dep.owner(t) !== null,
+          probe: (command) => io.probeCommand({ command, cwd: wt, timeoutMs: 15000, env }).then((x) => x?.rc ?? 127, () => 127).then((rc) => { seen.set(command, rc); return rc; }),
+          install: sandbox ? async (cmds) => { for (const command of cmds) { const x = await io.runCommand({ command, cwd: wt, timeoutMs: 600000, env: laneEnv() }).catch(() => ({ rc: 1 })); if ((x?.rc ?? 0) !== 0) return { ok: false }; } return { ok: true }; } : null,
+        });
+        if (!r.provision.length) probeSeed = seen; // an install changes what a later probe sees: no reuse then
+        if (r.summary.missing === 0 && !r.provision.length) return contract; // nothing to say: an image with every tool stays event-free
+        const e = toolProbeEvent(r, { image: o.laneImage ?? process.env.FORGEDOCK_LANE_IMAGE ?? null, ms: now() - t0 });
+        ev(e); try { await emit(e); } catch { /* telemetry is best effort */ }
+        for (const x of r.results) {
+          if (x.status === "rewritten") T.decisions.push(`Validate tool probe rewrote ${x.id}: \`${x.command}\` -> \`${x.rewritten}\` (the lane image lacks the original executable)`);
+          else if (x.status === "provisioned") T.decisions.push(`Validate tool probe provisioned the tool ${x.id} needs in the lane sandbox`);
+          else if (x.status === "out_of_band") T.decisions.push(`FORGE:DECISION: validate ${x.id} (\`${x.command}\`) is out of band: ${x.reason}; it is not frozen and CI runs it`);
+          else if (x.status === "unresolved") T.anomalies.push(`Validate tool probe: ${x.id} cannot run here (${x.reason}); left for the contract correction`);
+        }
+        return r.changed ? r.contract : contract;
+      } catch { return contract; } // a probe fault must never block a lane
+    }
     const imageManifest = loadImageManifest();
     async function preflightValidates(contract) {
       for (const d of hostEnvDefects()) { T.anomalies.push(`Host environment defect (${d.code}): ${d.detail}`); ev({ event: "HOST_ENV_DEFECT", code: d.code, detail: d.detail }); } // #5917: an env defect, never a miss that blames the contract
@@ -2299,7 +2333,8 @@ export async function runCore(o) {
         for (const p of probes) {
           if (p.needs && missing.has(p.needs)) continue;
           let r;
-          try { r = await io.probeCommand({ command: p.probe, cwd: wt, timeoutMs: 15000, env }); } catch { r = { rc: 127 }; }
+          if (probeSeed?.has(p.probe)) r = { rc: probeSeed.get(p.probe) }; // #6269: the tool probe just ran this exact command in this lane
+          else try { r = await io.probeCommand({ command: p.probe, cwd: wt, timeoutMs: 15000, env }); } catch { r = { rc: 127 }; }
           if (r?.rc === 0 || r?.rc === 124) continue; // a timed-out probe is no evidence either way
           if (p.kind === "command") missing.add(p.tool);
           misses.push({ ...p, source: "probe" });
@@ -2774,7 +2809,9 @@ export async function runCore(o) {
         const wtRead = (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } }; // #5585: noindex pages are not public
         const freezeBase = pagesConfig ? String(await git(["ls-tree", "-r", "-z", "--name-only", base]).catch(() => "")).split("\0").filter(Boolean) : null; // #5648
         let vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe });
+        { const tp = await toolProbeStep(contract); if (tp !== contract) { contract = snapContract(tp); vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe }); } } // #6269: resolve every validate tool in the lane image first
         const found0 = await preflightValidates(contract); // #4328: validate commands the host cannot run share the one correction
+        probeSeed = null;
         let missed = found0;
         // #5653: an unrunnable command is rewritten from the repo catalogue (forge.yaml recipes first, then CI-derived) before any builder correction
         if (found0.length) {
