@@ -368,7 +368,7 @@ describe("core work-on", () => {
 
   it("#5734 builder already-fixed with a trusted prod-failure decision does not close and goes needs-human", async () => {
     const dec = { authorAssociation: "OWNER", author: { login: "op" }, url: "https://github.com/o/r/issues/7#issuecomment-5",
-      body: "<!-- FORGE:DECISION -->\nRequeue: verified failing in prod after #40727 went live: Reddit success rate ~0%." };
+      body: "<!-- FORGE:OUTCOME {\"prod\":\"fail\",\"sha\":\"abc1234\",\"evidence\":\"Reddit success rate ~0%\"} -->\nRequeue: PR #40727 went live." };
     const w = world({ changed: [], viewComments: [dec], result: { status: "already-fixed", summary: "PR #40727 is an ancestor", evidence: ["a.js:1"], tests: [] } });
     const r = await run(w);
     assert.equal(r.terminalReason, "needs-human");
@@ -10654,5 +10654,28 @@ describe("gate cut (#6083): advisory by default, enforce re-promotes", () => {
   it("a reviewer regression row still blocks", async () => {
     const w = world({ reviews: [conf({ regressions: [{ at: "src/bar.js:4", failure: "caller passes undefined" }] }), ok()] });
     assert.equal((await run(w)).terminalReason, "merged"); assert.equal(builders(w).length, 3, "the regression is resumed");
+  });
+});
+
+describe("contract auto-repair before any correction attempt", () => {
+  const messy = { ...CONTRACT, test_plan: [
+    { requirement: "R1", proof: "foo returns a value for a null argument instead of throwing a TypeError", level: "unit", level_reason: "a pure function, a direct call observes the cause", repro: "`test/foo.test.js#foo handles null`.", command: "" },
+    { requirement: "R1", proof: "foo returns a value for a null argument instead of throwing a TypeError", level: "unit", level_reason: "a pure function, a direct call observes the cause", repro: "`test/foo.test.js#foo handles null`.", command: "" },
+  ], validate: [{ id: "V1", command: "node --test test/foo.test.js" }] };
+  it("an auto-repairable contract is frozen with 0 correction attempts and a CONTRACT_AUTOREPAIR event", async () => {
+    const w = world({ contract: messy, fixedContract: CONTRACT }); const dir = tmpDir("core-autorepair-");
+    const r = await run(w, { dir });
+    assert.equal(r.terminalReason, "merged");
+    const log = readLog(dir, 7);
+    assert.ok(!log.some((e) => e.event === "PHASE_ATTEMPT_USAGE" && e.trigger === "contract_correction"));
+    const ev = log.find((e) => e.event === "CONTRACT_AUTOREPAIR");
+    assert.ok(ev && ev.rules["test_plan.dedupe"] === 1 && ev.rules["test_plan.command"] >= 1 && ev.rules["test_plan.repro_noise"] >= 1, JSON.stringify(ev));
+  });
+  it("a genuinely invalid contract still gets a correction attempt", async () => {
+    const bad = { ...CONTRACT, requirements: [{ id: "R1", quote: "make foo nicer", disposition: "deliver" }] };
+    const w = world({ contract: bad, fixedContract: CONTRACT }); const dir = tmpDir("core-autorepair-bad-");
+    const r = await run(w, { dir });
+    assert.equal(r.terminalReason, "merged");
+    assert.ok(readLog(dir, 7).some((e) => e.event === "PHASE_ATTEMPT_USAGE" && e.trigger === "contract_correction"));
   });
 });
