@@ -9016,6 +9016,17 @@ describe("#4394 builder model routing", () => {
     assert.deepEqual([route.pre_class, route.tier, route.change], ["large", "mid", "downgrade"]);
   });
 
+  it("large_ab: a large non-risk lane is routed to mid in the arm; BUILDER_ROUTE, RUN_TERMINAL, the result and the ledger carry it", async () => {
+    const large = { ...CONTRACT, deliverables: ["a", "b", "c"].map((x, i) => ({ id: `D${i}`, path: `src/${x}.js`, change: "change", requirements: ["R1"] })) };
+    const w = world({ contract: large }); const dir = tmpDir("core-");
+    const r = await run(w, { dir, builderModel: "opus-b", builderLargeAb: 1 });
+    const [route] = events(dir, "BUILDER_ROUTE");
+    assert.deepEqual([route.class, route.tier, route.arm, route.large_ab], ["large", "mid", "mid", 1]);
+    assert.equal(events(dir, "RUN_TERMINAL").at(-1).builder_arm, "mid");
+    assert.equal(r.builderRoute.arm, "mid");
+    assert.equal(w.telemetry.find((x) => x.event === "MERGE_LEDGER")?.builder_arm, "mid");
+  });
+
   it("a failed precheck on the mid tier escalates: BUILDER_ESCALATED, the fix round runs on the top model, RUN_TERMINAL records it", async () => {
     const w = prechecked(); const dir = tmpDir("core-");
     const r = await run(w, { dir, builderModel: "opus-b", fixModel: "haiku-fix", precheck: { commands: ["make lint"] } });
