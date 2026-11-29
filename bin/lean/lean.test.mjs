@@ -367,7 +367,7 @@ describe("core work-on", () => {
 
   it("#5734 builder already-fixed with a trusted prod-failure decision does not close and goes needs-human", async () => {
     const dec = { authorAssociation: "OWNER", author: { login: "op" }, url: "https://github.com/o/r/issues/7#issuecomment-5",
-      body: "<!-- FORGE:DECISION -->\nRequeue: verified failing in prod after #40727 went live: Reddit success rate ~0%." };
+      body: "<!-- FORGE:OUTCOME {\"prod\":\"fail\",\"sha\":\"abc1234\",\"evidence\":\"Reddit success rate ~0%\"} -->\nRequeue: PR #40727 went live." };
     const w = world({ changed: [], viewComments: [dec], result: { status: "already-fixed", summary: "PR #40727 is an ancestor", evidence: ["a.js:1"], tests: [] } });
     const r = await run(w);
     assert.equal(r.terminalReason, "needs-human");
