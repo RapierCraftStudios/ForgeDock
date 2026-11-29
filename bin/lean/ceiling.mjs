@@ -41,14 +41,21 @@ export const CACHE_READ_USD = 0.5 / 1e6;
 /** #5829: static input windows (tokens) and cache-read prices (USD per token), first match wins; no model-API lookup (this module is pure). */
 export const MODEL_WINDOWS = [
   { match: /1m/i, window: 1000000, cacheRead: 0.5 / 1e6 },
+  // Current Claude families (5.x and later) have a 1M input window; older ids fall through to the 200k rows below.
+  { match: /(?:opus|fable)-(?:[5-9]|\d{2,})/i, window: 1000000, cacheRead: 0.5 / 1e6 },
+  { match: /sonnet-(?:[5-9]|\d{2,})/i, window: 1000000, cacheRead: 0.3 / 1e6 },
+  { match: /haiku-(?:[5-9]|\d{2,})/i, window: 1000000, cacheRead: 0.1 / 1e6 },
   { match: /opus/i, window: 200000, cacheRead: 0.5 / 1e6 },
   { match: /sonnet/i, window: 200000, cacheRead: 0.3 / 1e6 },
   { match: /haiku/i, window: 200000, cacheRead: 0.1 / 1e6 },
 ];
 /** The static entry for a routed model id; null when unknown. */
+/** The CLI default model (no explicit --model, routed as null or "default") is a current Claude model with a 1M window. */
+export const CLI_DEFAULT_MODEL = { match: /^(?:default)?$/i, window: 1000000, cacheRead: 0.5 / 1e6 };
 export function modelInfo(model) {
-  const m = String(model ?? "");
-  return m ? MODEL_WINDOWS.find((e) => e.match.test(m)) ?? null : null;
+  const m = String(model ?? "").trim();
+  if (!m || /^default$/i.test(m)) return CLI_DEFAULT_MODEL;
+  return MODEL_WINDOWS.find((e) => e.match.test(m)) ?? null;
 }
 /** The default ceiling for `model`: `share` of its window; DEFAULT_CEILING for an unknown model. */
 export function modelCeiling(model, share = WINDOW_SHARE) {
