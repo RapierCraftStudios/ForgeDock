@@ -92,6 +92,7 @@ import { startSpeculative } from "./overlap.mjs";
 import { loadGuards, selectGuards, runGuards, supersededIds, supersessionComment, weakGuardNotes } from "./guardgate.mjs";
 import { buildMergeLedger } from "../stats/quality-ledger.mjs";
 import { freshFix, locatedFindings, decisionFinding, issueSummary, firstPassOf, zeroReworkOf, sessionCostDelta, mergeNarrowTasks } from "./fixround.mjs";
+import { resolveAutoShare } from "./abscale.mjs";
 import { floorRoute, parseBuilderRouting, provisionalRoute, routeBuilder, shouldEscalate } from "./routing.mjs";
 import { makeTurnBudget, TURN_BUDGET_DEFAULTS, scaledExtra, laneSize, recoverySize, wrapupGrant, budgetDigest } from "./budget.mjs";
 import { pendingPitfall, pitfallRecord, foldPitfalls, selectPitfalls, failureLog } from "./pitfalls.mjs";
@@ -395,7 +396,7 @@ export async function runCore(o) {
   const riskPaths = Array.isArray(o.reviewTrigger?.riskPaths) ? o.reviewTrigger.riskPaths : [];
   const enforceDomains = parseEnforceDomains(o.reviewTrigger?.enforceDomains ?? []); // #5099
   const verifierCfg = parseVerifierConfig(o.verifier ?? {});
-  const routingCfg = parseBuilderRouting({ ...(o.builderRouting ?? {}), tier: o.builderModelTier, largeAb: o.builderLargeAb }); // #6207: engine.builder_model_tier
+  const routingCfg = parseBuilderRouting({ ...(o.builderRouting ?? {}), tier: o.builderModelTier, largeAb: o.builderLargeAb, largeAbMin: o.builderLargeAbMin, largeAbMax: o.builderLargeAbMax, largeAbStart: o.builderLargeAbStart }); // #6207: engine.builder_model_tier
   // #4394: the build's model tier, routed from the frozen contract; a failed validate round on the mid tier escalates once
   // #5810: before the contract, the pre-contract sessions run on a provisional route from the issue's own signals
   let route = null, escalated = false, preRoute = null;
@@ -3004,9 +3005,21 @@ export async function runCore(o) {
       if (io.fs.write) { try { await io.fs.write(`${wt}/${CONTRACT_FILE}`, `${contractJson(frozen)}\n`); } catch { /* the prompt still names it */ } }
       // #4364: what `forgedock check` needs from the operator's forge.yaml (gitignored, so not in the worktree)
       if (io.fs.write) { try { await io.fs.write(`${wt}/${CHECK_PLAN_FILE}`, `${JSON.stringify({ v: 1, base, mode: vcfg.mode, learned: learnedCommands, invariants: vcfg.invariants ?? [], maxMinutes: Number(o.precheck?.maxMinutes) > 0 ? Number(o.precheck.maxMinutes) : null, precheckTotalSeconds: vcfg.precheckTotalSeconds, precheckTimeoutSeconds: vcfg.precheckTimeoutSeconds })}\n`); } catch { /* the CLI falls back to forge.yaml */ } }
-      route = floorRoute(routeBuilder({ contract: frozen, riskPaths, cfg: routingCfg, topModel: builderModel, issue: { title: iss.title, labels: iss.labels ?? [], namedFiles: namedPaths(iss.body ?? ""), prior: !!(resumed || salvagedRef || recover) }, seed: `${repo}#${issue}` }), preRoute, builderModel); // #4394; #5810: an issue risk signal floors it at top
+      let abShare = routingCfg.largeAb; // #6312: `auto` resolves the repo's live share once per recompute window (never per lane); the share used rides on BUILDER_ROUTE
+      if (routingCfg.largeAbAuto && routingCfg.mode === "on" && routingCfg.tier === "auto") {
+        try {
+          const rs = resolveAutoShare({ runsDir: dir, stateDir: o.abScaleDir ?? join(dir, "..", "ab-scale"), repo, bounds: routingCfg.largeAbAuto, now: now() });
+          abShare = rs.share;
+          if (rs.changed) {
+            const d = rs.decision, rec = { event: "AB_SCALE", old_share: d.prev, new_share: d.share, action: d.action, reason: d.reason, mid: d.mid, top: d.top, min: routingCfg.largeAbAuto.min, max: routingCfg.largeAbAuto.max };
+            ev(rec); await emit(rec);
+            T.decisions.push(`FORGE:DECISION builder A/B share ${d.prev} -> ${d.share} (${d.action}): ${d.reason}`);
+          }
+        } catch { abShare = routingCfg.largeAbAuto.start; }
+      }
+      route = floorRoute(routeBuilder({ contract: frozen, riskPaths, cfg: { ...routingCfg, largeAb: abShare }, topModel: builderModel, issue: { title: iss.title, labels: iss.labels ?? [], namedFiles: namedPaths(iss.body ?? ""), prior: !!(resumed || salvagedRef || recover) }, seed: `${repo}#${issue}` }), preRoute, builderModel); // #4394; #5810: an issue risk signal floors it at top
       {
-        const rec = { event: "BUILDER_ROUTE", mode: route.mode, class: route.class, tier: route.tier, model: route.model ?? "default", risk: route.risk, ...(route.arm ? { arm: route.arm, large_ab: routingCfg.largeAb } : {}), ...(route.pre ? { pre_tier: route.pre.tier, pre_class: route.pre.class, change: route.change } : {}), ...(route.floor ? { floor: route.floor } : {}) };
+        const rec = { event: "BUILDER_ROUTE", mode: route.mode, class: route.class, tier: route.tier, model: route.model ?? "default", risk: route.risk, ...(route.arm ? { arm: route.arm, large_ab: abShare, ...(routingCfg.largeAbAuto ? { large_ab_auto: true } : {}) } : {}), ...(route.pre ? { pre_tier: route.pre.tier, pre_class: route.pre.class, change: route.change } : {}), ...(route.floor ? { floor: route.floor } : {}) };
         ev(rec); await emit(rec);
         T.decisions.push(`Builder routed to the ${route.tier} tier (${route.class}; ${route.model ?? "CLI default"})`);
       }
