@@ -116,4 +116,8 @@ describe("escape linker", () => {
     assert.equal(await count(`${JSON.stringify([re("2026-11-02T00:00:00Z")])}\n${JSON.stringify([])}`), 1);
     assert.equal(await count(`${JSON.stringify([])}\n${JSON.stringify([])}`), 0);
   });
+  it("the builder arm of a large_ab lane rides on the ledger; absent otherwise", () => {
+    assert.equal(buildMergeLedger({ tier: "mid", arm: "mid" }).builder_arm, "mid");
+    assert.equal("builder_arm" in buildMergeLedger({ tier: "top" }), false);
+  });
 });

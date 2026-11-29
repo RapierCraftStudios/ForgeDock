@@ -11,7 +11,7 @@ import { bearerOk, call, readJson, route, sameSecret, send } from "./http.mjs";
 import { createCiEvents, MAX_WAIT_S } from "./ci-events.mjs";
 import { createAutoscaler } from "./ci-autoscale.mjs";
 import { jsonStore } from "./store.mjs";
-import { cmpVersion, versionOf } from "./version.mjs";
+import { cmpVersion, versionOf, upgradeGate } from "./version.mjs";
 
 /**
  * What the router ships to pool agents (self-update and bootstrap). Every module the agent can load statically from
@@ -364,6 +364,8 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
     const eb = elastic && c.elastic_base && Number.isFinite(c.elastic_base.cpus) && Number.isFinite(c.elastic_base.mem_gb) ? c.elastic_base : null; // #6204: elastic hosts charge a lane its measured footprint
     return cpusFree >= (eb ? Math.min(size.cpus, eb.cpus) : size.cpus) && memFree >= (eb ? Math.min(size.mem_gb, eb.mem_gb) : size.mem_gb);
   };
+  // #6286: rank by the scarcer resource in lane-sized units (lanes are memory-bound, not CPU-bound); a missing figure does not limit.
+  const roomFor = (c, size) => { const r = Math.min(Number.isFinite(c.cpus_free) ? c.cpus_free / (size.cpus || 1) : Infinity, Number.isFinite(c.mem_free_gb) ? c.mem_free_gb / (size.mem_gb || 1) : Infinity); return Number.isFinite(r) ? r : 0; };
   const headroom = (c, spec) => (spec?.priority === "borrow" && Number.isFinite(c.cpus_free_unreserved) ? c.cpus_free_unreserved : 0);
   // #5949: the dispatcher seeds a repo mirror before launch. The agent that will own the sandbox is picked here (the placing agent
   // when it is known, else the best-fitting one) and remembered, so launch() prefers it and the seeded mirror is the one the lane uses.
@@ -415,7 +417,9 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
     const diskLow = sized.filter((c) => c.host_disk_low === true).map((c) => c.name); // #5733: never POST to a host whose drive is short
     const capped = sized.filter((c) => c.disk_capped === true && c.host_disk_low !== true).map((c) => c.name); // #5884: lane disk at its hard cap
     const memLow = sized.filter((c) => c.host_mem_low === true && c.host_disk_low !== true && c.disk_capped !== true).map((c) => c.name); // #5967: host memory under the floor
-    const fits = sized.filter((c) => c.host_disk_low !== true && c.disk_capped !== true && c.host_mem_low !== true).sort((a, b) => byEngine(tv)(a, b) || headroom(b, spec) - headroom(a, spec) || b.cpus_free - a.cpus_free || b.mem_free_gb - a.mem_free_gb);
+    const fits = sized.filter((c) => c.host_disk_low !== true && c.disk_capped !== true && c.host_mem_low !== true).sort((a, b) => byEngine(tv)(a, b) || headroom(b, spec) - headroom(a, spec) || roomFor(b, size) - roomFor(a, size) || b.cpus_free - a.cpus_free || b.mem_free_gb - a.mem_free_gb);
+    const seeded = seedPick.get(spec.id)?.agent; // #5949: the agent holding this lane's seeded mirror goes first (#6286: before the build-state filter)
+    if (seeded) fits.sort((a, b) => (b.name === seeded) - (a.name === seeded));
     const laneId = isLane(spec.id), laneCapped = []; // #5735: agents skipped because their lane ceiling is reached
     // #6265: a host whose lane image for this spec is building or failed is skipped while another eligible host is ready; with none ready, all are tried (re-probes the build).
     const imgKey = (name) => `${name}|${spec.image ?? ""}|${[...(spec.lane_tools ?? [])].sort().join(",")}`;
@@ -424,13 +428,19 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
     const tryHosts = readyHosts.length ? readyHosts : fits;
     let buildFailed = null;
     let busy = null; // the last agent 503 (e.g. lane_tools image building): its body and Retry-After are passed back
-    const seeded = seedPick.get(spec.id)?.agent; // #5949: the agent holding this lane's seeded mirror goes first
-    if (seeded) fits.sort((a, b) => (b.name === seeded) - (a.name === seeded));
     for (const c of tryHosts) {
       if (laneId && atCeiling(c.name)) { laneCapped.push({ name: c.name, ...laneView(c.name) }); continue; }
       if (laneId) reserve(c.name, spec.id);
       try {
-        const r = await agentCall(own(agents(), c.name), "POST", "/sandboxes", { spec: withForgeYaml(spec), ...size, ...(ceilingOf(c.name) !== null ? { max_lanes: ceilingOf(c.name) } : {}) }, 120000);
+        let r;
+        try { r = await agentCall(own(agents(), c.name), "POST", "/sandboxes", { spec: withForgeYaml(spec), ...size, ...(ceilingOf(c.name) !== null ? { max_lanes: ceilingOf(c.name) } : {}) }, 120000); }
+        catch (e) {
+          // #6286: an overloaded host that does not answer in time is busy, not broken: a retryable 503, and the next host is tried.
+          if (e?.name !== "TimeoutError") throw e;
+          log.warn?.(`launch ${spec.id}: agent ${c.name} did not answer in time; trying the next host`);
+          busy = { r: { status: 503, ok: false, data: { error: `agent ${c.name} busy: launch timed out`, code: "pool.host_busy" }, retryAfter: null }, name: c.name };
+          continue;
+        }
         const code = r.data?.code;
         if (spec.lane_tools?.length && (code === "lane_tools.building" || code === "lane_tools.build_failed")) {
           imageMarks.set(imgKey(c.name), { until: now() + (code === "lane_tools.building" ? (cfg.lane_build_mark_s ?? 60) : (cfg.lane_build_failed_mark_s ?? 300)) * 1000, code });
@@ -722,13 +732,15 @@ bash "$TMP/pool/install/install-agent-$OS.sh" "$@" --token "$CODE" --bundle "$TM
     [route("POST", "/agents/:name/upgrade"), fd(async ({ name }, body) => {
       const a = own(agents(), name);
       if (!a) return { status: 404, body: { error: "unknown agent" } };
-      // The host is shared: an upgrade restarts the agent under its live sandboxes, so it needs force:true while any run.
-      if (body?.force !== true) {
+      // #6290: the same safety check on every host (shared or not): active > 0 refuses (or drains with wait:true) unless force:true,
+      // and an unreadable capacity is not "idle". The agent re-checks under its own count (a lane may start in between).
+      const force = body?.force === true, wait = body?.wait === true;
+      if (!force) {
         const cap = await agentCall(a, "GET", "/capacity", undefined, 5000).catch(() => null);
-        const active = Number(cap?.data?.active);
-        if (active > 0) return { status: 409, body: { error: `${active} active sandbox(es); retry when idle or pass force:true`, active } };
+        const g = upgradeGate({ active: cap?.data?.active, force, wait });
+        if (g.action === "refuse") return { status: 409, body: { error: g.why, active: g.active } };
       }
-      const r = await agentCall(a, "POST", "/admin/update", {});
+      const r = await agentCall(a, "POST", "/admin/update", { force, wait });
       return { status: r.status, body: { ...(r.data ?? {}), target: versionOf(cfg.repo_root) } };
     })],
     [route("DELETE", "/agents/:name"), fd(async ({ name }) => {

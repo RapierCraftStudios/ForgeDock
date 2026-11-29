@@ -391,6 +391,7 @@ describe("#6238 env issue lifecycle", () => {
     const issues = [], comments = [];
     const gh = async (a) => {
       const n = Number(a[2]);
+      if (a[0] === "label") return "";
       if (a[1] === "list") return JSON.stringify(issues);
       if (a[1] === "create") { issues.push({ number: 900 + issues.length, state: "OPEN", closedAt: null, body: a[a.indexOf("--body") + 1] }); return `https://x/issues/${899 + issues.length}`; }
       if (a[1] === "view") { const i = issues.find((x) => x.number === n); return JSON.stringify({ state: i.state, body: i.body, comments: [] }); }

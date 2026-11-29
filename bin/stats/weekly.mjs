@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /**
- * `forgedock stats scorecard --weekly [--repo R] [--json]` (#6203): merges, all-in $/merge, issue->merge median/p90, first-pass %,
+ * `forgedock stats scorecard --weekly [--repo R] [--json]` (#6203): merges, zero-rework lanes % (the headline: no rework attempt of any kind), all-in $/merge, issue->merge median/p90, first-pass %,
  * escape %, human touches/merge, queue_wait by cause and non-merged spend %, by ISO week (UTC) and engine version.
  * Reads ~/.forge/batches/<id>/log.jsonl (+ plan.json, state.json), the MERGE_LEDGER records in ~/.forge/runs and the escape cache.
  * Deterministic, no network. A field a source lacks degrades to n/a; it is never invented.
@@ -101,7 +101,7 @@ const overlap = (a0, a1, spans) => spans.reduce((s, [b0, b1]) => s + Math.max(0,
 const gapCause = (prev) => {
   if (!prev) return "other";
   const o = prev.outcome, c = prev.code ?? "";
-  if (c === "sandbox.capacity" || c === "host.busy" || c === "sandbox.disk_pressure" || c === "sandbox.mem_pressure" || o === "host-overloaded") return "capacity";
+  if (c === "sandbox.capacity" || c === "host.busy" || c === "sandbox.disk_pressure" || c === "sandbox.mem_pressure" || o === "host-overloaded" || o === "gh-rate-held") return "capacity";
   if (c === "sandbox.unreachable" || c === "sandbox.transient") return "host_offline";
   if (o === "held" || /^dependency-/.test(o) || c === "dependency.open") return "dependency";
   if (o === "needs-human" || o === "requeued" || o === "hold" || o === "hold-expired" || o === "readmitted") return "hold";
@@ -161,7 +161,8 @@ export function mergeRecords(batches, ledgers = new Map()) {
       const rec = { key, batch: b.id, issue, repo: b.repo, version: led?.engine_version ?? merged?.engineVersion ?? versionAt(b.rows, b.engineVersion, (merged ?? rows[rows.length - 1]).t) ?? "unknown", spend, spendUsd: spend.reduce((s, x) => s + x.usd, 0), humanTouches: touches + (isNum(led?.human_touch) ? led.human_touch : 0), merged: Boolean(merged) };
       if (merged) {
         const firstPass = typeof led?.first_pass === "boolean" ? led.first_pass : typeof merged.first_pass === "boolean" ? merged.first_pass : null;
-        Object.assign(rec, { mergedAt: merged.t, firstPass, ready, issueToMergeMs: Number.isFinite(ready) ? merged.t - ready : null, queue: mq ? { total: Object.values(mq).reduce((a, b2) => a + (isNum(b2) ? b2 : 0), 0), causes: { ...Object.fromEntries(QUEUE_CAUSES.map((c) => [c, 0])), ...mq }, measured: true } : { ...q, measured: false }, pr: merged.pr ?? null });
+        const zeroRework = typeof led?.zero_rework === "boolean" ? led.zero_rework : null;
+        Object.assign(rec, { mergedAt: merged.t, firstPass, zeroRework, ready, issueToMergeMs: Number.isFinite(ready) ? merged.t - ready : null, queue: mq ? { total: Object.values(mq).reduce((a, b2) => a + (isNum(b2) ? b2 : 0), 0), causes: { ...Object.fromEntries(QUEUE_CAUSES.map((c) => [c, 0])), ...mq }, measured: true } : { ...q, measured: false }, pr: merged.pr ?? null });
       }
       if (!byIssue.has(issue) && !merged) { /* kept: spend on a never-merged issue still counts */ }
       recs.push(rec); byIssue.set(key, rec);
@@ -177,13 +178,14 @@ const pct = (a, b) => (b > 0 ? a / b : null);
 /** Aggregate merge records by (week, version). `escapes`: Map "issue-or-pr" -> boolean escaped (from `stats escapes`). */
 export function weeklyScorecard(recs, { escapes = null } = {}) {
   const groups = new Map();
-  const g = (week, version) => { const k = `${week}\u0000${version}`; if (!groups.has(k)) groups.set(k, { week, version, merges: 0, spend: 0, nonMergedSpend: 0, firstPass: [0, 0], touches: 0, i2m: [], queue: Object.fromEntries(QUEUE_CAUSES.map((c) => [c, 0])), queueN: 0, queueMeasured: 0, esc: [0, 0] }); return groups.get(k); };
+  const g = (week, version) => { const k = `${week}\u0000${version}`; if (!groups.has(k)) groups.set(k, { week, version, merges: 0, spend: 0, nonMergedSpend: 0, firstPass: [0, 0], zeroRework: [0, 0], touches: 0, i2m: [], queue: Object.fromEntries(QUEUE_CAUSES.map((c) => [c, 0])), queueN: 0, queueMeasured: 0, esc: [0, 0] }); return groups.get(k); };
   for (const r of recs) {
     for (const s of r.spend) { const x = g(weekOf(s.t), r.version); x.spend += s.usd; if (!r.merged && !r.mergedElsewhere) x.nonMergedSpend += s.usd; }
     if (!r.merged) continue;
     const x = g(weekOf(r.mergedAt), r.version);
     x.merges++; x.touches += r.humanTouches;
     if (r.firstPass != null) { x.firstPass[1]++; if (r.firstPass) x.firstPass[0]++; }
+    if (r.zeroRework != null) { x.zeroRework[1]++; if (r.zeroRework) x.zeroRework[0]++; }
     if (isNum(r.issueToMergeMs)) x.i2m.push(r.issueToMergeMs);
     if (r.queue) { x.queueN++; if (r.queue.measured) x.queueMeasured++; for (const c of QUEUE_CAUSES) x.queue[c] += r.queue.causes[c] ?? 0; }
     const esc = escapes?.get?.(r.pr) ?? escapes?.get?.(`pr:${r.pr}`);
@@ -193,6 +195,7 @@ export function weeklyScorecard(recs, { escapes = null } = {}) {
     week: x.week, version: x.version, merges: x.merges, spend_usd: x.spend,
     usd_per_merge: x.merges ? x.spend / x.merges : null,
     issue_to_merge_median_min: x.i2m.length ? percentile(x.i2m, 50) / MIN : null, issue_to_merge_p90_min: x.i2m.length ? percentile(x.i2m, 90) / MIN : null,
+    zero_rework_pct: pct(x.zeroRework[0], x.zeroRework[1]), zero_rework_n: x.zeroRework[1],
     first_pass_pct: pct(x.firstPass[0], x.firstPass[1]), first_pass_n: x.firstPass[1],
     escape_pct: pct(x.esc[0], x.esc[1]), escape_n: x.esc[1],
     human_touches_per_merge: x.merges ? x.touches / x.merges : null,
@@ -205,8 +208,8 @@ const f = (v, d = 1, suf = "") => (v == null ? "n/a" : `${v.toFixed(d)}${suf}`);
 export function renderWeekly(rows, { repo = null } = {}) {
   if (!rows.length) return "No batch data found.\n";
   const lines = [`Weekly scorecard${repo ? ` (${repo})` : ""}: by ISO week (Monday, UTC) and engine version. n/a = the source has no such field.`, ""];
-  const head = ["week", "engine", "merges", "$/merge", "i2m med", "i2m p90", "1st-pass", "escape", "touch/m", "nonmerged$"];
-  const body = rows.map((r) => [r.week, r.version, String(r.merges), f(r.usd_per_merge, 2, ""), f(r.issue_to_merge_median_min, 0, "m"), f(r.issue_to_merge_p90_min, 0, "m"),
+  const head = ["week", "engine", "merges", "zero-rework", "$/merge", "i2m med", "i2m p90", "1st-pass", "escape", "touch/m", "nonmerged$"];
+  const body = rows.map((r) => [r.week, r.version, String(r.merges), r.zero_rework_pct == null ? "n/a" : `${Math.round(r.zero_rework_pct * 100)}% (${r.zero_rework_n})`, f(r.usd_per_merge, 2, ""), f(r.issue_to_merge_median_min, 0, "m"), f(r.issue_to_merge_p90_min, 0, "m"),
     r.first_pass_pct == null ? "n/a" : `${Math.round(r.first_pass_pct * 100)}% (${r.first_pass_n})`, r.escape_pct == null ? "n/a" : `${(r.escape_pct * 100).toFixed(1)}% (${r.escape_n})`, f(r.human_touches_per_merge, 2), f(r.non_merged_spend_pct == null ? null : r.non_merged_spend_pct * 100, 0, "%")]);
   const w = head.map((h, i) => Math.max(h.length, ...body.map((b) => b[i].length)));
   const line = (c) => c.map((x, i) => x.padEnd(w[i])).join("  ").trimEnd();
