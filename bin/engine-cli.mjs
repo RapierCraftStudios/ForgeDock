@@ -476,6 +476,8 @@ export function readCoreLimits(cwd = process.cwd()) {
       ...(/^\d+$/.test(String(y.engine?.route_handoff_tokens ?? "").trim()) ? { routeHandoffTokens: Number(y.engine.route_handoff_tokens) } : {}), // #5812
       ...(String(y.engine?.split_plan ?? "").trim().toLowerCase() === "true" ? { splitPlan: true } : {}), // #6207: the old two-session plan/build path
       ...(["auto", "mid", "top"].includes(String(y.engine?.builder_model_tier ?? "").trim().toLowerCase()) ? { builderModelTier: String(y.engine.builder_model_tier).trim().toLowerCase() } : {}), // #6207
+      // `engine.builder_routing.large_ab` (the flat parser reads the nested key as `large_ab`; `builder_routing_large_ab` also works): share of large non-risk lanes routed to mid (A/B)
+      ...(() => { const v = Number(y.engine?.large_ab ?? y.engine?.builder_routing_large_ab); return v > 0 ? { builderLargeAb: Math.min(1, v) } : {}; })(),
       turnBudgets: parseTurnBudgets(y.engine) ?? { ...TURN_BUDGET_DEFAULTS }, // #4392: lanes are budgeted by default
     };
   } catch { return { laneLimits: {}, turnBudgets: { ...TURN_BUDGET_DEFAULTS } }; }
