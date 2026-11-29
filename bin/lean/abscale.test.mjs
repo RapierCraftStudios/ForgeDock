@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync, readFileSync } from "node:fs";
+import { tmpDir } from "../tests/_tmp.mjs";
 import { join } from "node:path";
 import { armMetrics, decideShare, parseAutoBounds, resolveAutoShare, readAbState } from "./abscale.mjs";
 import { parseBuilderRouting, routeBuilder } from "./routing.mjs";
@@ -64,7 +64,7 @@ describe("auto large_ab (#6312)", () => {
 describe("auto large_ab on disk (#6312)", async () => {
   const { mkdirSync } = await import("node:fs");
   const setup = () => {
-    const home = mkdtempSync(join(tmpdir(), "abscale-")), runs = join(home, "runs"); mkdirSync(runs);
+    const home = tmpDir("abscale-"), runs = join(home, "runs"); mkdirSync(runs);
     let i = 0; const put = (repo, arm, o) => writeFileSync(join(runs, `${repo.replace("/", "__")}__${++i}.jsonl`), ev(arm, i, o).map((e) => JSON.stringify(e)).join("\n") + "\n");
     return { runs, stateDir: join(home, "ab-scale"), put };
   };
