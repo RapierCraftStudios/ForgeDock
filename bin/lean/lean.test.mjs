@@ -2328,6 +2328,17 @@ describe("conformance shadow mode (the default)", () => {
     assert.deepEqual(ran3.map((a) => a.command), ["command -v -- 'ripgrep' >/dev/null 2>&1"]);
     assert.equal(readLog(dir3, 7).filter((e) => e.event === "VALIDATE_PREFLIGHT").length, 0);
   });
+  it("#6269 a validate whose `python` the image lacks is rewritten to python3 before the builder, one VALIDATE_TOOL_PROBE event", async () => {
+    const pyC = { ...CONTRACT, validate: [{ id: "V1", command: "python -m pytest -q" }] };
+    const dir = tmpDir("toolprobe-");
+    const w = world({ contract: pyC, validation: [{ id: "V1", command: "python3 -m pytest -q", exit: 0 }] });
+    w.io.probeCommand = async (a) => ({ rc: /'python'/.test(a.command) && !/'python3'/.test(a.command) ? 1 : 0, output: "" });
+    assert.equal((await run(w, { dir })).terminalReason, "merged");
+    const evs = readLog(dir, 7).filter((e) => e.event === "VALIDATE_TOOL_PROBE");
+    assert.equal(evs.length, 1); assert.equal(evs[0].rewritten, 1);
+    assert.deepEqual(evs[0].results.map((r) => [r.id, r.status, r.to]), [["V1", "rewritten", "python3 -m pytest -q"]]);
+    assert.ok(traj(w).some((t) => /Validate tool probe rewrote V1/.test(t)));
+  });
   it("#4328 an invalid contract and a preflight miss share one correction; still invalid is contract.invalid as before", async () => {
     const bad = { ...CONTRACT, requirements: [{ id: "R1", quote: "make foo nicer", disposition: "deliver" }], validate: [{ id: "V1", command: "ripgrep . a.json" }] };
     const w = world({ contract: bad, fixedContract: bad });
