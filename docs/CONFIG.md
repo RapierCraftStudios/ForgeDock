@@ -1331,6 +1331,21 @@ Deferred follow-ups (`scripts/file-deferred-followups.sh`) are routed by kind (#
 | `verify-now` | The release rollup, like `post-deploy` (#5207). |
 | Engineering (bucket `new-issue`, class `engineering`, or no class) | Never filed (#5207): the conformance review rejects the deferral and the builder delivers it in the same lane; the script exits 2. No per-parent follow-up issue is filed for any class. |
 
+Repo-level destinations (#6339): a repo that declares them never gets a per-batch tracker.
+
+```yaml
+orchestrate:
+  owner_tracker: 41812        # external, ops and host items append here (`#41812` also accepted)
+  postdeploy_rollup: 39554    # post-deploy and verify-now items append here
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `orchestrate.owner_tracker` | unset | Open issue that receives every external, ops and host item under a `### #<parent>` heading, deduplicated on normalized text. Replaces the per-batch `FORGE:EXTERNAL_BATCH` / `FORGE:HOST_BATCH` issues. |
+| `orchestrate.postdeploy_rollup` | unset | Open issue that receives every post-deploy item. Replaces the marker / `followups.rollup_issue_label` lookup. |
+
+A declared issue that is closed, a PR, not by a trusted author or unreadable fails the filing (`DEFERRED_LOOKUP=FAILED`, exit 3); a new issue is never opened in its place. Unset keys keep the per-batch behaviour above. The script reads them as `FORGE_OWNER_TRACKER` and `FORGE_POSTDEPLOY_ROLLUP`. Detecting items that are already done or API-doable is not part of this routing.
+
 Each issue carries the label `followup:<class>` and inherits the parent's milestone. A requirement may set an optional `class` in the contract. Otherwise `post-deploy` items are `post-deploy` and the rest `engineering` (rejected). A parent milestone that has shipped (closed) is replaced by the next open milestone by due date, else `followups.default_milestone`. The batch report lists `follow-ups appended: #N (<class>: k item(s) from #a,#b)` per issue, not "issues filed".
 
 ```yaml
