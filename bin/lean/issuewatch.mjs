@@ -323,12 +323,12 @@ async function verifyClosed({ n, repo, io, state, now, lane }) {
     await io.gh(["issue", "comment", String(n), "-R", repo, "--body", verifyComment(r, now)]);
     settled(); state.merged.push(n); state.verified.push(n); return;
   }
-  let waiting = false; // #6336: an issue already labelled awaiting-promotion is waiting on a release, not a failed merge
-  try { waiting = (JSON.parse(String(await io.gh(["issue", "view", String(n), "-R", repo, "--json", "labels"]))).labels ?? []).some((l) => (l?.name ?? l) === "awaiting-promotion"); } catch { waiting = false; }
+  let waiting = r.route === "promotion"; // #6336: merged upstream of the lane and not promoted yet, or already labelled awaiting-promotion: a wait, not a failed merge
+  if (!waiting) try { waiting = (JSON.parse(String(await io.gh(["issue", "view", String(n), "-R", repo, "--json", "labels"]))).labels ?? []).some((l) => (l?.name ?? l) === "awaiting-promotion"); } catch { waiting = false; }
   if (routeEscalation({ promotionWait: waiting }).route === ROUTES.AWAITING_PROMOTION) { // #6336: merged on a branch that still has to be promoted: wait, no needs-human, no reopen
     state.escalation = { ...(state.escalation ?? {}) };
     const w = (state.escalation[n] ??= {});
-    if (!w.comment) { await io.gh(["issue", "comment", String(n), "-R", repo, "--body", `## Issue watch: awaiting promotion\nThe issue is labelled awaiting-promotion: its fix waits on a release, so this is not treated as a failed merge. It is re-verified after promotion.\n${r.evidence.map((l) => `- ${l}`).join("\n")}`]); w.comment = true; }
+    if (!w.comment) { await io.gh(["issue", "comment", String(n), "-R", repo, "--body", `## Issue watch: awaiting promotion\nThe fix is merged upstream of ${lane} and waits on a promotion, so this is not treated as a failed merge. It is re-verified after promotion.\n${r.evidence.map((l) => `- ${l}`).join("\n")}`]); w.comment = true; }
     await io.gh(["issue", "edit", String(n), "-R", repo, "--add-label", "awaiting-promotion"]);
     delete state.escalation[n];
     settled(); state.merged.push(n); return;

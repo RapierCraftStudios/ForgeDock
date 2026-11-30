@@ -901,3 +901,11 @@ test("verify: a required check red on the head and on the first parent is the ba
   assert.deepEqual(state.verified, [1]);
   assert.equal(io.calls.some((a) => a[1] === "reopen"), false);
 });
+
+test("verify: merged on an upstream branch not yet on the lane (compare ahead) is a promotion wait: awaiting-promotion, no needs-human, no reopen (#6336)", async () => {
+  const r = await settleOne({ prs: { 1: [{ number: 1001, baseRefName: "release", headRefOid: "aa1", mergeCommit: { oid: "bb1" }, labels: [] }] }, compare: "ahead" });
+  assert.equal(r.reopened || r.escalated, false);
+  assert.ok(r.io.calls.some((a) => a[1] === "edit" && a.includes("awaiting-promotion")));
+  assert.match(r.posted[0], /awaiting promotion/);
+  assert.deepEqual(r.state.unverified ?? [], []);
+});
