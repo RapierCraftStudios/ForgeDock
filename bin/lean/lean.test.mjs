@@ -5322,7 +5322,7 @@ describe("batch robustness (#4112-#4115)", () => {
     assert.deepEqual(envs, ["1", "1", "1"], "N=2 shared by 2 concurrent commands, not multiplied");
     const [pre] = readLog(dir, 7).filter((e) => e.event === "PRECHECK_COMMANDS");
     assert.equal(pre.parallelism, 2); assert.equal(pre.workers, 1); assert.ok(pre.ms > 0); assert.ok(pre.results.every((x) => Number.isFinite(x.ms)));
-    assert.ok(r.precheckMs > 0); assert.equal(r.precheckDeferred, 0);
+    assert.ok(r.precheckMs > 0); assert.equal(r.precheckDeferred, 0); assert.ok(Number.isFinite(r.precheckPlanMs) && r.precheckPlanMs >= 0, "CI-plan lead recorded");
   });
 
   it("#4169 without io.heavy (or heavy.enabled false) nothing is gated and the runner env is unchanged", async () => {
@@ -9886,8 +9886,8 @@ describe("#5426 investigation decides pipeline depth (lean.light.source: investi
     const r = await run(w, { dir, ...FF });
     assert.equal(r.terminalReason, "merged");
     const b = builders(w);
-    assert.equal(b.length, 2, "investigation plus one implement session, no contract step");
-    assert.match(b[0][4], /PLANNING ONLY/); assert.match(b[0][4], /triage\.json/); assert.ok(!b[0][4].includes('{"requirements":['));
+    assert.equal(b.length, 2, "one plan call (investigation, triage, contract) plus one implement session");
+    assert.match(b[0][4], /PLANNING ONLY/); assert.match(b[0][4], /triage\.json/); assert.ok(b[0][4].includes('{"requirements":['));
     assert.equal(b[1][2], "sess-1", "the implement session resumes the investigation session");
     assert.match(b[1][4], /fast-forwards this issue/); assert.match(b[1][4], /failing regression test first/);
     assert.equal(ev(dir, "LIGHT_ELIGIBILITY")[0].verdict, "ambiguous", "the text heuristic is only a shadow signal");
@@ -9909,16 +9909,30 @@ describe("#5426 investigation decides pipeline depth (lean.light.source: investi
     assert.match(w.comments.find((c) => c.includes("FORGE:INVESTIGATION")), /Verdict\*\*: INVALID/);
   });
 
-  it("a risk path in the predicted files goes to the full lane: the contract step resumes the investigation session", async () => {
+  it("a risk path in the predicted files goes to the full lane with ONE plan attempt: the contract is written by the same call", async () => {
     const w = fworld({ triage: { ...TRIAGE, files: ["src/auth/session.js"] } }), dir = tmpDir("ff-risk-");
     const r = await run(w, { dir, ...FF });
     assert.equal(r.terminalReason, "merged");
     assert.equal(ev(dir, "LIGHT_DONE").length, 0);
     assert.ok(ev(dir, "FASTFORWARD_ELIGIBILITY")[0].reasons.some((x) => x.code === "risk_path"));
     const b = builders(w);
-    assert.ok(b.length >= 3, "investigation, contract step, implement");
-    assert.equal(b[1][2], "sess-1"); assert.match(b[1][4], /\{"requirements":\[/); assert.match(b[1][4], /PLANNING ONLY/);
+    assert.match(b[0][4], /triage\.json/); assert.match(b[0][4], /\{"requirements":\[/); assert.match(b[0][4], /PLANNING ONLY/);
+    assert.ok(b.every((x, i) => i === 0 || !/PLANNING ONLY/.test(x[4])), "no second planning call");
+    const plans = ev(dir, "PHASE_ATTEMPT_USAGE").filter((e) => e.trigger === "plan");
+    assert.equal(plans.length, 1, "one plan attempt");
+    assert.equal(readLog(dir, 7).find((e) => e.event === "RUN_TERMINAL").plan_sessions, 1);
     assert.equal(w.comments.filter((c) => c.includes("<!-- FORGE:CONTRACT -->")).length, 1);
+  });
+
+  it("engine.split_plan: true keeps the investigation call and the resumed contract step (two plan attempts)", async () => {
+    const w = fworld({ triage: { ...TRIAGE, files: ["src/auth/session.js"] } }), dir = tmpDir("ff-split-");
+    const r = await run(w, { dir, splitPlan: true, ...FF });
+    assert.equal(r.terminalReason, "merged");
+    const b = builders(w);
+    assert.ok(b.length >= 3, "investigation, contract step, implement");
+    assert.ok(!b[0][4].includes('{"requirements":['));
+    assert.equal(b[1][2], "sess-1"); assert.match(b[1][4], /\{"requirements":\[/); assert.match(b[1][4], /PLANNING ONLY/);
+    assert.equal(readLog(dir, 7).find((e) => e.event === "RUN_TERMINAL").plan_sessions, 2);
   });
 
   it("a gate failing after the fast-forward upgrades to the full lane (existing #4450 safety net)", async () => {
