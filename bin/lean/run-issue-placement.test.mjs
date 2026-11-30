@@ -151,4 +151,8 @@ describe("#6333 host-capability classification at placement", () => {
     assert.equal(p.where, "local");
     assert.match(p.reason, /^host capability: prod_monitor/);
   });
+  it("a provider that relays prod_monitor (read-only monitor tools in the sandbox, #4778) keeps the lane remote", () => {
+    const p = placeLane({ exec: parseExecution({ mode: "remote" }), needs: ["prod_monitor"], relays: ["prod_monitor"] });
+    assert.equal(p.where, "remote");
+  });
 });
