@@ -3272,6 +3272,69 @@ describe("comment templates", () => {
     assert.equal((await run(w2, { ...ENF, reviewMaxResumes: 1 })).terminalReason, "needs-human"); assert.equal(builders(w2).length, 3);
   });
 
+  describe("futile conformance rounds and preflight observability", () => {
+    const PFILE = `${WT}/.forge-lean/preflight-events.jsonl`;
+    // what a round changed, as the engine asks git: since the round's start commit, and the working tree
+    const roundDiff = (w, changed) => { const g = w.io.git; w.io.git = async (a, ...r) => {
+      if (a[0] === "ls-files" && a.includes("-o")) return "";
+      if (a[0] === "diff" && a[1] === "--name-only" && ((a.length === 3 && a[2] === "HEAD") || (a.length === 4 && a[3] === "HEAD" && /^[0-9a-f]{8,}$/.test(a[2])))) return changed.join("\n");
+      return g(a, ...r);
+    }; };
+    const seedPreflight = (w, lines) => { const r = w.io.runner; w.io.runner = async (c) => { if (c.role === "builder" && !w.files[PFILE]) w.files[PFILE] = `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`; return r(c); }; };
+    const terminal = (dir) => readLog(dir, 7).find((e) => e.event === "RUN_TERMINAL");
+
+    it("a round that leaves the same failing requirement and kind with none of its files touched parks at once, with the evidence", async () => {
+      const w = world({ reviews: [bad("a"), bad("b"), conf()] }); const dir = tmpDir("core-");
+      roundDiff(w, ["docs/unrelated.md"]);
+      const r = await run(w, { ...ENF, dir });
+      assert.equal(r.terminalReason, "needs-human"); assert.equal(builders(w).length, 3, "plan, build and the one round; no second round");
+      const np = readLog(dir, 7).filter((e) => e.event === "CONFORMANCE_NO_PROGRESS");
+      assert.deepEqual(np.map((e) => [e.round, e.ids]), [[1, ["R1"]]]);
+      assert.match(traj(w)[0], /made no progress/);
+    });
+    it("a round that touches the failing requirement's file is progress and continues as today", async () => {
+      const w = world({ reviews: [bad("a"), bad("b"), conf()] }); const dir = tmpDir("core-");
+      roundDiff(w, ["src/foo.js"]);
+      const r = await run(w, { ...ENF, dir });
+      assert.equal(r.terminalReason, "merged"); assert.equal(builders(w).length, 4);
+      assert.equal(readLog(dir, 7).filter((e) => e.event === "CONFORMANCE_NO_PROGRESS").length, 0);
+    });
+    it("a round that changes the failing set is progress even when no file of the old set changed", async () => {
+      const other = bad("a"); const w = world({ reviews: [other, conf({ verdict: "NONCONFORMING", requirements: [{ id: "R1", status: "implemented", evidence: "x", validated_by: "V1" }], regressions: [{ detail: "src/bar.js:2 broke" }] }), conf()] });
+      roundDiff(w, ["docs/unrelated.md"]);
+      const r = await run(w, ENF);
+      assert.notEqual(builders(w).length, 2, "the changed finding is not judged futile");
+      assert.ok(["merged", "needs-human"].includes(r.terminalReason));
+    });
+
+    it("a builder that ran conformance check: its events reach the run log and preflight_ran / preflight_clean the terminal record; the engine does not rerun it", async () => {
+      const w = world(); const dir = tmpDir("core-"); let engineRuns = 0;
+      w.io.conformancePreflight = async () => { engineRuns++; return { ok: true, text: "", failures: [] }; };
+      seedPreflight(w, [{ event: "CONFORMANCE_PREFLIGHT", ok: false, failing: ["V1"], codes: ["validate_failed"] }, { event: "CONFORMANCE_PREFLIGHT", ok: true, failing: [], codes: [] }, { event: "CONTRACT_SELFCHECK", ok: true, failing: [], codes: [] }]);
+      assert.equal((await run(w, { dir })).terminalReason, "merged");
+      const log = readLog(dir, 7);
+      assert.deepEqual(log.filter((e) => e.event === "CONFORMANCE_PREFLIGHT").map((e) => [e.ok, e.failing]), [[false, ["V1"]], [true, []]]);
+      assert.equal(log.filter((e) => e.event === "CONTRACT_SELFCHECK").length, 1);
+      assert.deepEqual([terminal(dir).preflight_ran, terminal(dir).preflight_clean], [true, true]);
+      assert.equal(engineRuns, 0); assert.equal(builders(w).length, 2);
+    });
+    it("done without a preflight event: the engine runs it and resumes the builder once with its exact output", async () => {
+      const w = world(); const dir = tmpDir("core-"); let engineRuns = 0;
+      w.io.conformancePreflight = async () => { engineRuns++; return { ok: false, text: "V1  FAIL  node --test test/foo.test.js\nEXACT-TABLE-LINE", failures: [{ code: "conformance.unimplemented", detail: "validate V1 failed (exit 1)" }] }; };
+      assert.equal((await run(w, { dir })).terminalReason, "merged");
+      assert.equal(engineRuns, 1); assert.equal(builders(w).length, 3, "plan, build and exactly one preflight resume");
+      assert.match(builders(w)[2][4], /EXACT-TABLE-LINE/);
+      const pf = readLog(dir, 7).filter((e) => e.event === "CONFORMANCE_PREFLIGHT");
+      assert.deepEqual(pf.map((e) => [e.by, e.ok, e.failing]), [["engine", false, ["V1"]]]);
+      assert.deepEqual([terminal(dir).preflight_ran, terminal(dir).preflight_clean], [false, false], "the engine's run is not the builder's");
+    });
+    it("done without a preflight event and a clean engine preflight: no extra builder round", async () => {
+      const w = world(); const dir = tmpDir("core-");
+      w.io.conformancePreflight = async () => ({ ok: true, text: "ok", failures: [] });
+      assert.equal((await run(w, { dir })).terminalReason, "merged"); assert.equal(builders(w).length, 2);
+    });
+  });
+
   it("#5644 builderFixable: regression, deferral, scope are fixable; environment and empty sets are not", () => {
     assert.equal(builderFixable([{ code: "conformance.regression" }, { code: "conformance.unjustified_deferral" }, { code: "conformance.scope_creep" }]), true);
     assert.equal(builderFixable([{ code: "conformance.regression" }, { code: "env.tool_missing" }]), false);
