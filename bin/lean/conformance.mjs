@@ -712,6 +712,11 @@ export function unrelatedClaimProblem(a, baseFailing) {
   const passing = ids.filter((t) => !baseFailing.has(t));
   return passing.length ? `unrelated-ci-failure names test(s) that pass on the base, so the branch breaks them: ${passing.join(", ")}` : null;
 }
+/** #6334: the claimed test ids (`ids`) that fail on the base: the command's base run exited non-zero and its output names the id. Null when the base run gave no verdict. */
+export function baseFailingIds(ids, baseRun) {
+  if (!baseRun || !Number.isInteger(baseRun.rc)) return null;
+  return new Set(baseRun.rc === 0 ? [] : (ids ?? []).map(String).filter((t) => String(baseRun.output ?? "").includes(t)));
+}
 export function applyAmendments(frozen, amendments, issueText = null, { generatedPaths = [], baseFiles = null, addedPaths = [], defaultWhy = null, baseFailing = null } = {}) {
   const c = structuredClone(frozen);
   c.deliverables = c.deliverables ?? [];
