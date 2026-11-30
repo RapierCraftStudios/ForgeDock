@@ -78,9 +78,23 @@ const AC_ITEM_RE = /^\s*[-*+]\s+\[[ xX]\]\s+(.+?)\s*$/;
 const AC_MAX = 12;
 /** Removes HTML comments until none remain, then any stray delimiter, so nested or unbalanced markers cannot survive (CodeQL js/incomplete-multi-character-sanitization). */
 function stripComments(text) {
-  let out = text, prev;
-  // one fixpoint over both steps: removing a delimiter can splice a new one from its neighbours
-  do { prev = out; out = out.replace(/<!--[\s\S]*?-->/g, "").replace(/<!--|--!?>/g, ""); } while (out !== prev);
+  // index scan, not a multi-character regex replace: drop every <!-- ... --> span (an unterminated one runs to the end),
+  // then every stray delimiter, repeating until nothing changes so a removal cannot splice a new delimiter together
+  const drop = (t, tok) => t.split(tok).join("");
+  let out = String(text), prev;
+  do {
+    prev = out;
+    let res = "", at = 0;
+    for (;;) {
+      const s = out.indexOf("<!--", at);
+      if (s < 0) { res += out.slice(at); break; }
+      res += out.slice(at, s);
+      const e = out.indexOf("-->", s + 4);
+      if (e < 0) break;
+      at = e + 3;
+    }
+    out = drop(drop(drop(res, "<!--"), "--!>"), "-->");
+  } while (out !== prev);
   return out;
 }
 /** #6332: the issue's checklist items (acceptance criteria) other than `quote`, verbatim, in order (pure). */
