@@ -76,10 +76,16 @@ export function apiShapeReasons(r) {
 
 const AC_ITEM_RE = /^\s*[-*+]\s+\[[ xX]\]\s+(.+?)\s*$/;
 const AC_MAX = 12;
+/** Removes HTML comments until none remain, then any stray delimiter, so nested or unbalanced markers cannot survive (CodeQL js/incomplete-multi-character-sanitization). */
+function stripComments(text) {
+  let out = text, prev;
+  do { prev = out; out = out.replace(/<!--[\s\S]*?-->/g, ""); } while (out !== prev);
+  return out.replace(/<!--|--!?>/g, "");
+}
 /** #6332: the issue's checklist items (acceptance criteria) other than `quote`, verbatim, in order (pure). */
 export function acceptanceItems(issueText, quote = "") {
   const out = [];
-  for (const line of String(issueText ?? "").replace(/<!--[\s\S]*?-->/g, "").split("\n")) {
+  for (const line of stripComments(String(issueText ?? "")).split("\n")) {
     const item = AC_ITEM_RE.exec(line)?.[1];
     if (item && item !== quote && !out.includes(item)) out.push(item);
   }

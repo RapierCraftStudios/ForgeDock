@@ -289,3 +289,12 @@ describe("light lane freezes a test plan (#5445)", () => {
     assert.deepEqual(strict(c), { ok: true, problems: [] });
   });
 });
+
+import { acceptanceItems as _acItems } from "./lightlane.mjs";
+import { test as _t } from "node:test";
+import _assert from "node:assert/strict";
+_t("acceptanceItems strips nested and unbalanced HTML comments (CodeQL)", () => {
+  const items = _acItems("- [ ] keep <!--<!-- x --> y\n- [ ] a --!> b\n- [ ] ok");
+  for (const i of items) _assert.doesNotMatch(i, /<!--|--!?>/);
+  _assert.ok(items.includes("ok"));
+});
