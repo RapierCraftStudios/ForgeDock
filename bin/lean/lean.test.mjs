@@ -4284,6 +4284,21 @@ describe("base-sync (#4100)", () => {
     noRebaseNoForce(w);
   });
 
+  it("#6338 the FORGE:IMPLEMENTATION note is re-rendered after a base sync, and a lane digest is written at finish", async () => {
+    const dir = nodeFs.mkdtempSync(join(os.tmpdir(), "digest-")), prev = process.env.FORGE_RUNS_DIR;
+    process.env.FORGE_RUNS_DIR = dir;
+    try {
+      const w = world({ prView: [CONFLICTING, OKSTATE], mergeResults: ["clean"] });
+      const r = await run(w);
+      assert.equal(r.terminalReason, "merged");
+      assert.ok(w.patches.some((p) => /FORGE:IMPLEMENTATION/.test(p.join(" "))), "implementation note patched after the sync");
+      const f = readdirSync(dir).filter((x) => x.endsWith(".digest.json"));
+      assert.equal(f.length, 1, "one digest beside the run log");
+      assert.match(f[0], /__\d+\.digest\.json$/);
+      assert.equal(JSON.parse(readFileSync(join(dir, f[0]), "utf8")).reason, "merged");
+    } finally { if (prev === undefined) delete process.env.FORGE_RUNS_DIR; else process.env.FORGE_RUNS_DIR = prev; nodeFs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it("no conflict: no Base Sync row detail and no sync comment", async () => {
     const w = world();
     await run(w);
