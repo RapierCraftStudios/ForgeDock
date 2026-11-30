@@ -120,4 +120,8 @@ describe("escape linker", () => {
     assert.equal(buildMergeLedger({ tier: "mid", arm: "mid" }).builder_arm, "mid");
     assert.equal("builder_arm" in buildMergeLedger({ tier: "top" }), false);
   });
+  it("plan_sessions (planning attempts of the run) rides on the ledger; absent when unknown", () => {
+    assert.equal(buildMergeLedger({ planSessions: 1 }).plan_sessions, 1);
+    assert.equal("plan_sessions" in buildMergeLedger({}), false);
+  });
 });
