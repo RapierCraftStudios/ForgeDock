@@ -233,7 +233,10 @@ describe("conformance gate end-to-end (real git, disposable repo)", { skip: !HAV
   });
   it("shadow (default): an omission merges as today, and the posted review says the gate would block it", async () => {
     const o = await runCase({ contract: OMIT, impl: (t) => fix(t, ["scrape", "search"]) }, "shadow");
-    merged(o); assert.equal(o.staging.export, false, "the omitted route still leaks, exactly as today");
+    // #6332: the verdict is still advisory (it merges), but a change the enforced gate would block no longer closes the issue: Refs, not Closes, issue left open as partial
+    assert.equal(o.ret.terminalReason, "merged"); assert.equal(o.pr.state, "MERGED"); assert.equal(o.pr.base, "staging");
+    assert.equal(o.issue.state, "OPEN"); assert.match(o.pr.body, /Refs #101/); assert.doesNotMatch(o.pr.body, /Closes #101/);
+    assert.equal(o.staging.export, false, "the omitted route still leaks, exactly as today");
     assert.match(o.issue.comments.find((c) => c.includes("FORGE:REVIEW")), /would BLOCK \(nonconforming\)[\s\S]*conformance\.omission/);
     assert.deepEqual([o.counts.builder, o.counts.reviewer], [2, 1]);
   });

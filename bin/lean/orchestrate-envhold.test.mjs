@@ -451,14 +451,14 @@ describe("#6196 env.capability_docker", () => {
 });
 
 describe("#6302 capability signature dedups env issues", () => {
-  it("capability_remote failures with different prose share one signature (code + capability)", async () => {
+  // #6333 superseded the filing half: env.capability_remote is a host-only capability, so it never files an env issue (the lane is re-placed on the host);
+  // the prose-independent capability key (#6302) stays for the engine-filed recursion guard and any env issue filed before the change.
+  it("capability_remote failures with different prose file no env issue (#6333): the host has the capability, so the lane is re-placed there", async () => {
     const calls = [];
     const e = { ensure: async (a) => { calls.push(a); return 900; }, isClosed: async () => false };
     const cap = (d) => ({ terminalReason: "needs-human", code: "env.capability_remote", detail: d });
-    await harness({ script: { 1: [cap("needs sops -d .secrets/a.enc.yaml, blocked (credentials): run 11")], 2: [cap("Builder stuck: sops --decrypt .secrets/b.enc.yaml unavailable here")] }, envHold: null, extra: { envIssue: e } });
-    assert.equal(calls.length, 2);
-    assert.equal(calls[0].sig, calls[1].sig);
-    assert.equal(calls[0].sig, "env.capability_remote|sops");
-    assert.deepEqual(calls[1].issues.sort(), [1, 2]);
+    const r = await harness({ script: { 1: [cap("needs sops -d .secrets/a.enc.yaml, blocked (credentials): run 11")], 2: [cap("Builder stuck: sops --decrypt .secrets/b.enc.yaml unavailable here")] }, envHold: null, extra: { envIssue: e } });
+    assert.equal(calls.length, 0, "no env issue for a host-only capability");
+    assert.ok(r.calls.filter((c) => c.n === 1).length >= 2 && r.calls.filter((c) => c.n === 2).length >= 2, "each lane is relaunched (on the host) instead of held");
   });
 });
