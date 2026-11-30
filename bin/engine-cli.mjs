@@ -3112,6 +3112,12 @@ export async function checkFromCli(argv, deps = {}) {
   const strip = (x) => (x.status ? { ...(x.id ? { id: x.id } : {}), command: x.command, status: x.status } : { ...(x.id ? { id: x.id } : {}), command: x.command, rc: x.rc, ms: x.ms });
   const record = { v: 1, at: new Date((deps.now ?? Date.now)()).toISOString(), base, fingerprint, ok: engineOk, ...(r.review?.length ? { review: r.review.map((f) => ({ code: f.code, detail: f.detail })) } : {}), ...(r.conformance?.length ? { conformance: r.conformance.map((f) => ({ code: f.code, detail: f.detail })) } : {}), validate: r.validate.map(strip), commands: [...r.commands.map(strip), ...r.deferred.map((command) => ({ command, status: "deferred-to-ci" }))] };
   try { await (deps.writeFile ?? ((p, t) => fsp.writeFile(p, t)))(join(repo, pre.SELF_CHECK_FILE), `${JSON.stringify(record)}\n`); } catch { /* .forge-lean missing: still print */ }
+  try { // the run is observable in the lane: the engine reads this at hand-off (CONFORMANCE_PREFLIGHT in the run log, preflight_ran/preflight_clean in the ledger)
+    const pl = await import("./lean/preflight-log.mjs");
+    const failures = [...(r.review ?? []), ...(r.conformance ?? []), ...r.validate.filter((x) => !x.status && x.rc !== 0).map((x) => ({ code: "validate_failed", id: x.id })), ...r.commands.filter((x) => !x.status && x.rc !== 0).map((x) => ({ code: "check_failed", id: x.id }))];
+    const rec = pl.preflightRecord(pl.PREFLIGHT_EVENT, { ok: r.ok, failures, at: record.at, fingerprint });
+    await (deps.appendFile ?? ((p, t) => fsp.appendFile(p, t)))(join(repo, pl.PREFLIGHT_LOG_FILE), `${JSON.stringify(rec)}\n`);
+  } catch { /* observability only */ }
   try { // #5278: parity row for the local green -> remote red hit rate; the attested status in ci.mode local-attested
     const suites = [...record.validate, ...record.commands].filter((x) => !x.status).map((x) => ({ name: x.id ?? x.command, ok: x.rc === 0 }));
     await recordHostCheck({ cwd: repo, head: String(await git(["rev-parse", "HEAD"])).trim(), ok: engineOk, suites });

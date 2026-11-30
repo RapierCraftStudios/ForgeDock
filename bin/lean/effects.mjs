@@ -590,6 +590,17 @@ export function makeLeanIo({ repo, subagentModel = readSubagentModel() }) {
         throw new Error(why);
       }
     },
+    /**
+     * The engine's own run of `forgedock conformance check` on a lane whose builder never ran it: same code path as the CLI, not recorded
+     * as a builder run. Resolves {ok, text, failures}; text is the exact table the builder would have seen.
+     */
+    async conformancePreflight({ wt, base }) {
+      const { checkFromCli } = await import("../engine-cli.mjs");
+      const lines = [];
+      const r = await checkFromCli(["--repo", wt, "--base", base], { out: (l) => lines.push(String(l)), appendFile: async () => {} });
+      const failures = [...(r.review ?? []), ...(r.conformance ?? []), ...(r.validate ?? []).filter((x) => !x.status && x.rc !== 0).map((x) => ({ code: "conformance.unimplemented", detail: `validate ${x.id} failed (exit ${x.rc})` }))];
+      return { ok: r.ok === true, text: lines.join("\n"), failures };
+    },
     /** [{name, state: success|failure|pending, url, head}] for the PR's checks; `head` is the PR head the rollup belongs to (#4240). */
     async checkStates(pr) {
       const j = JSON.parse(await run("gh")(["pr", "view", String(pr), "-R", repo, "--json", "statusCheckRollup,headRefOid"]));

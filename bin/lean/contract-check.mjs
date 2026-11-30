@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // `forgedock check contract <file>`: the engine's contract validator, run in the planning session.
-import { readFileSync } from "node:fs";
+import { readFileSync, appendFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { PREFLIGHT_LOG_FILE, CONTRACT_SELFCHECK_EVENT, preflightRecord } from "./preflight-log.mjs";
 import { validateContract } from "./conformance.mjs";
 import { autoRepairContract } from "./contract-repair.mjs";
 
@@ -38,6 +40,10 @@ export function contractCheckFromCli(argv, deps = {}) {
   let issueText = null;
   if (o.issueFile) { try { issueText = read(o.issueFile); } catch { throw Object.assign(new Error(`check contract: cannot read ${o.issueFile}`), { exitCode: 2 }); } }
   const r = checkContractText(text, { issueText, testPlan: o.testPlan });
+  try { // observable in the lane: only when the contract lives in a lane's .forge-lean directory
+    const dir = dirname(resolve(o.file));
+    if (basename(dir) === ".forge-lean") (deps.appendFile ?? appendFileSync)(join(dir, basename(PREFLIGHT_LOG_FILE)), `${JSON.stringify(preflightRecord(CONTRACT_SELFCHECK_EVENT, { ok: r.ok, problems: r.problems }))}\n`);
+  } catch { /* observability only */ }
   if (o.json) out(JSON.stringify({ ok: r.ok, problems: r.problems, repaired: r.repaired }, null, 2));
   else {
     const fixed = Object.entries(r.repaired).map(([k, n]) => `${k} x${n}`).join(", ");
