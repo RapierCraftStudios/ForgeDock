@@ -1657,6 +1657,7 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     assert.equal(r.quoteMismatch, true, "#4789: quote-only problems are recoverable");
     assert.equal(builders(w).length, 2, "plan + one correction, no implement call");
     assert.match(nhBody(w), /still invalid after \d+ correction\(s\)/);
+    assert.ok(!w.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), "#6336: a first contract.invalid is a re-plan, not a human ask");
     const w2 = world({ contract: bad1, fixedContract: CONTRACT });
     assert.equal((await run(w2)).terminalReason, "merged");
   });

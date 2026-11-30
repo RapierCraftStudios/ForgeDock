@@ -9,6 +9,7 @@
  * batch (batch.mjs `addIssues`, so K, the `Depends on` DAG and the report apply) and starts a new one after it reports.
  * No LLM calls, except `mode: triage` (#5558, issuewatch-triage.mjs), which only classifies and labels and never claims.
  */
+import { routeEscalation, ROUTES } from "./escalation-route.mjs";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync } from "node:fs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { homedir, hostname } from "node:os";
@@ -321,6 +322,16 @@ async function verifyClosed({ n, repo, io, state, now, lane }) {
   if (r.status === "verified") {
     await io.gh(["issue", "comment", String(n), "-R", repo, "--body", verifyComment(r, now)]);
     settled(); state.merged.push(n); state.verified.push(n); return;
+  }
+  let waiting = false; // #6336: an issue already labelled awaiting-promotion is waiting on a release, not a failed merge
+  try { waiting = (JSON.parse(String(await io.gh(["issue", "view", String(n), "-R", repo, "--json", "labels"]))).labels ?? []).some((l) => (l?.name ?? l) === "awaiting-promotion"); } catch { waiting = false; }
+  if (routeEscalation({ promotionWait: waiting }).route === ROUTES.AWAITING_PROMOTION) { // #6336: merged on a branch that still has to be promoted: wait, no needs-human, no reopen
+    state.escalation = { ...(state.escalation ?? {}) };
+    const w = (state.escalation[n] ??= {});
+    if (!w.comment) { await io.gh(["issue", "comment", String(n), "-R", repo, "--body", `## Issue watch: awaiting promotion\nThe issue is labelled awaiting-promotion: its fix waits on a release, so this is not treated as a failed merge. It is re-verified after promotion.\n${r.evidence.map((l) => `- ${l}`).join("\n")}`]); w.comment = true; }
+    await io.gh(["issue", "edit", String(n), "-R", repo, "--add-label", "awaiting-promotion"]);
+    delete state.escalation[n];
+    settled(); state.merged.push(n); return;
   }
   state.escalation = { ...(state.escalation ?? {}) };
   const done = (state.escalation[n] ??= {});
