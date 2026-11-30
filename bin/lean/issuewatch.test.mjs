@@ -45,7 +45,7 @@ function fakeIo(env, issues, { closed = new Set(), exit = () => 0, bodies = {}, 
       if (a[1] === "list") return JSON.stringify(issues.filter((i) => !closed.has(i.number)).map(({ authorAssociation: _a, ...i }) => i));
       if (a[1] === "view" && a.includes("state")) return JSON.stringify({ state: closed.has(+a[2]) ? "CLOSED" : "OPEN" });
       if (a[1] === "view" && a.includes("comments")) return JSON.stringify({ comments: comments[a[2]] ?? [REVIEW_PASS] });
-      if (a[1] === "view") return JSON.stringify({ body: bodies[a[2]] ?? "" });
+      if (a[1] === "view") return JSON.stringify({ body: bodies[a[2]] ?? "", labels: (io.labels?.[a[2]] ?? []).map((name) => ({ name })) });
       if (a[1] === "reopen") { closed.delete(+a[2]); return ""; }
       if (a[1] === "edit") { bodies[a[2]] = a[a.indexOf("--body") + 1]; return ""; }
       return "";
@@ -893,4 +893,35 @@ test("#6302 engine-filed env issues are never claimed, with trust_app and withou
   assert.match(parityMiss({ ...base, title: "fix(env): env.capability_remote (sops)", body: "x" }, w), /engine-filed/);
   assert.match(parityMiss({ ...base, title: "something", body: "<!-- FORGE:ENVSIG abc -->" }, w), /engine-filed/);
   assert.equal(parityMiss({ ...base, title: "fix(env): not an env code", body: "plain" }, w), null);
+});
+
+test("verify: a failed verification of an awaiting-promotion issue waits: no needs-human, no reopen (#6336)", async () => {
+  const dir = tmp();
+  const io = fakeIo(dir, [iss(1)], { exit: (n) => (io.closed.add(n), 0), prs: { 1: [{ number: 1001, baseRefName: "release", headRefOid: "aa1", mergeCommit: { oid: "bb1" }, labels: [] }] } });
+  io.labels = { 1: ["awaiting-promotion"] };
+  const state = { claimed: [], inflight: [], merged: [], verified: [], failed: [], folded: [], retries: {}, lanes: {}, phase: "running" };
+  const handles = new Map(), watch = W({ max_issues: "1" });
+  await tick({ watch, repo: "o/r", io, state, handles }); await tick({ watch, repo: "o/r", io, state, handles });
+  assert.equal(io.calls.some((a) => a[1] === "reopen"), false);
+  assert.equal(io.calls.some((a) => a[1] === "edit" && a.includes("needs-human")), false);
+  assert.ok(io.calls.some((a) => a[1] === "comment" && /awaiting promotion/.test(a[a.indexOf("--body") + 1])));
+});
+
+test("verify: a required check red on the head and on the first parent is the base's: verified, not needs-human (#6336)", async () => {
+  const dir = tmp();
+  const io = fakeIo(dir, [iss(1)], { exit: (n) => (io.closed.add(n), 0), parents: { bb1: "ee1" }, checks: { aa1: [["build", "completed", "failure"]], bb1: [["build", "completed", "success"]], ee1: [["build", "completed", "failure"]] } });
+  io.requiredChecks = async () => ["build"];
+  const state = { claimed: [], inflight: [], merged: [], verified: [], failed: [], folded: [], retries: {}, lanes: {}, phase: "running" };
+  const handles = new Map(), watch = W({ max_issues: "1" });
+  await tick({ watch, repo: "o/r", io, state, handles }); await tick({ watch, repo: "o/r", io, state, handles });
+  assert.deepEqual(state.verified, [1]);
+  assert.equal(io.calls.some((a) => a[1] === "reopen"), false);
+});
+
+test("verify: merged on an upstream branch not yet on the lane (compare ahead) is a promotion wait: awaiting-promotion, no needs-human, no reopen (#6336)", async () => {
+  const r = await settleOne({ prs: { 1: [{ number: 1001, baseRefName: "release", headRefOid: "aa1", mergeCommit: { oid: "bb1" }, labels: [] }] }, compare: "ahead" });
+  assert.equal(r.reopened || r.escalated, false);
+  assert.ok(r.io.calls.some((a) => a[1] === "edit" && a.includes("awaiting-promotion")));
+  assert.match(r.posted[0], /awaiting promotion/);
+  assert.deepEqual(r.state.unverified ?? [], []);
 });

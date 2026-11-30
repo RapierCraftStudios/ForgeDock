@@ -557,6 +557,10 @@ describe("core work-on", () => {
     assert.equal(local.terminalReason, "host-task"); assert.equal(local.code, "env.capability_remote");
     assert.ok(lw.edits.some((e) => e.includes("--add-label") && e.includes("host-task")), JSON.stringify(lw.edits));
     assert.ok(!lw.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), JSON.stringify(lw.edits));
+    const fw = world(prod); // #6336: a final recovery lane on a host-capability code labels host-task, never needs-human
+    await run(fw, { placement: { where: "remote", reason: "mode remote" }, recover: { code: "env.capability_remote", attempt: 2, final: true } });
+    assert.ok(fw.edits.some((e) => e.includes("--add-label") && e.includes("host-task")), JSON.stringify(fw.edits));
+    assert.ok(!fw.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), JSON.stringify(fw.edits));
     const remote = await run(world(prod), { placement: { where: "remote", reason: "mode remote" } });
     assert.equal(remote.code, "env.capability_remote"); assert.notEqual(remote.terminalReason, "host-task");
     const real = await run(world({ result: { status: "blocked", summary: "needs the production API key to read prod data", block: { kind: "human", why: "credentials" } } }));
@@ -1657,6 +1661,7 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     assert.equal(r.quoteMismatch, true, "#4789: quote-only problems are recoverable");
     assert.equal(builders(w).length, 2, "plan + one correction, no implement call");
     assert.match(nhBody(w), /still invalid after \d+ correction\(s\)/);
+    assert.ok(!w.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), "#6336: a first contract.invalid is a re-plan, not a human ask");
     const w2 = world({ contract: bad1, fixedContract: CONTRACT });
     assert.equal((await run(w2)).terminalReason, "merged");
   });
