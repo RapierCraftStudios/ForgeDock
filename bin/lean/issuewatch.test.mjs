@@ -603,6 +603,22 @@ test("#5088 trust_app / trust_app_labels are validated watch keys, default off",
   assert.deepEqual(parseWatches("issue_watch:\n  watches:\n    a:\n      trust_app: true\n      trust_app_labels: [operator, intake]\n").a, { trust_app: "true", trust_app_labels: ["operator", "intake"] });
 });
 
+test("#6338 trust_authors opts a listed bot in (github-actions); default and other bots stay out", () => {
+  const gha = (n, o = {}) => appIss(n, "github-actions[bot]", o);
+  assert.deepEqual(W().trust_authors, []);
+  assert.equal(classifyIssue(gha(1), W()), null, "default: skipped");
+  const on = W({ trust_authors: ["github-actions[bot]"] });
+  assert.deepEqual(on.trust_authors, ["github-actions"]);
+  assert.equal(classifyIssue(gha(2), on), "claim");
+  assert.equal(classifyIssue(appIss(3, "app/github-actions"), on), "claim");
+  for (const l of ["dependabot[bot]", "github-actions-evil", "forge[bot]"]) assert.equal(classifyIssue(appIss(4, l), on), null, l);
+  assert.equal(classifyIssue(iss(5, { authorAssociation: "NONE", author: { login: "github-actions" } }), on), null, "a human with the same login is not a bot");
+  const narrow = W({ trust_authors: "github-actions", trust_app_labels: ["p1"], trust_app: true });
+  assert.equal(classifyIssue(gha(6), narrow), null);
+  assert.equal(classifyIssue(gha(6, { labels: lbl("p1") }), narrow), "claim");
+  assert.equal(classifyIssue(gha(7, { title: "follow-up: x", body: "" }), on), null, "follow-up rules still govern");
+});
+
 test("#5088 trust_app claims the repo's own App issues only; other bots and NONE humans stay out", () => {
   const on = W({ trust_app: true });
   // Release review #5123 (AUTH-1): the bare slug counts only with a bot signal; a human who registers the slug is never the App.

@@ -33,7 +33,7 @@ import { verifyMerge, verifyComment } from "./issuewatch-verify.mjs";
 import { percentile } from "./efficiency.mjs";
 import { DEFAULT_SKIP_LABELS, isPullRequest, searchesPullRequests, skipLabelHit, closingPrIssues, releaseInFlight, watchLiveness, alertDeadWatches, resolveOnPath } from "./issuewatch-parity.mjs";
 
-const WATCH_KEYS = ["milestone", "labels", "exclude_labels", "search", "title_regex", "since", "version", "lane", "max_issues", "max_inflight", "until", "mode", "parallel", "include_followups", "postdeploy_rollup", "threshold", "immediate", "max_release_issues", "theme_map", "tracker", "sweep_needs_human", "max_launches", "trust_app", "trust_app_labels", "skip_labels", "release_pause", "max_remediations", "triage.max_per_hour", "triage"];
+const WATCH_KEYS = ["milestone", "labels", "exclude_labels", "search", "title_regex", "since", "version", "lane", "max_issues", "max_inflight", "until", "mode", "parallel", "include_followups", "postdeploy_rollup", "threshold", "immediate", "max_release_issues", "theme_map", "tracker", "sweep_needs_human", "max_launches", "trust_app", "trust_app_labels", "trust_authors", "skip_labels", "release_pause", "max_remediations", "triage.max_per_hour", "triage"];
 export const TRUSTED = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const RETRIES = 3;
@@ -100,7 +100,7 @@ export function validateWatch(name, cfg = {}) {
     until: cfg.until || null, mode: cfg.mode || "per-issue", parallel, include_followups: cfg.include_followups || "none", postdeploy_rollup: cfg.postdeploy_rollup ? Number(String(cfg.postdeploy_rollup).replace("#", "")) : null,
     max_launches: int("max_launches", null), max_remediations: int("max_remediations", 10), // #5467: remediation lanes per watch
  sweep_needs_human: cfg.sweep_needs_human === true || String(cfg.sweep_needs_human).toLowerCase() === "true",
-    trust_app: cfg.trust_app === true || String(cfg.trust_app).toLowerCase() === "true", trust_app_labels: list(cfg.trust_app_labels),
+    trust_app: cfg.trust_app === true || String(cfg.trust_app).toLowerCase() === "true", trust_app_labels: list(cfg.trust_app_labels), trust_authors: list(cfg.trust_authors).map((l) => l.toLowerCase().replace(/^app\//, "").replace(/\[bot\]$/, "")), // #6338
     skip_labels: cfg.skip_labels === undefined ? (cfg.mode === "batch" ? DEFAULT_SKIP_LABELS : []) : list(cfg.skip_labels), // #5313: the bash watcher's skip list; batch watches take it by default
     release_pause: cfg.release_pause === undefined ? ["batch", "triage"].includes(cfg.mode) : /^true$/i.test(String(cfg.release_pause)) };
   if (cfg.sweep_needs_human !== undefined && !/^(true|false)$/i.test(String(cfg.sweep_needs_human))) throw new Error(`watch ${name}: sweep_needs_human must be true or false`);
@@ -224,6 +224,11 @@ function classifyWhy(issue, watch) {
       if (watch.include_followups !== "defer-only") return { kind: null, reason: `bot follow-up by ${login} (include_followups: none)` };
       if (postDeployOnly(issue.body)) return watch.postdeploy_rollup ? { kind: "fold", reason: "post-deploy-only follow-up" } : { kind: null, reason: "post-deploy-only follow-up (no postdeploy_rollup)" };
       return hasUnresolvedDefer(issue.body) ? { kind: "claim", reason: "defer follow-up" } : { kind: null, reason: "bot follow-up without an unchecked defer item" };
+    }
+    if ((watch.trust_authors ?? []).includes(bareLogin(issue))) { // #6338: an explicitly listed bot (e.g. github-actions); default empty
+      const wl = watch.trust_app_labels ?? [];
+      if (wl.length && !labelNames(issue).some((l) => wl.includes(l))) return { kind: null, reason: `bot author ${login} (trust_app_labels not matched)` };
+      return { kind: "claim", reason: `trusted bot author ${login} (trust_authors)` };
     }
     if (!watch.trust_app || !isOwnApp(issue)) return { kind: null, reason: `bot author ${login}` };
     const want = watch.trust_app_labels ?? [];

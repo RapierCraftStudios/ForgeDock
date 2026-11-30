@@ -136,3 +136,25 @@ describe("#5808 dispatch on lane exit", () => {
     assert.deepEqual(rows.map((x) => x.outcome), ["merged", "merged"]);
   });
 });
+
+// #6333: a host-capability placement survives the host-fallback-off remote forcing; other local placements do not.
+describe("#6333 placeOf with host fallback off", () => {
+  const run = async (reason) => {
+    const where = [];
+    await orchestrate({ issues: [5], parallel: 2, readBody: async () => "",
+      remote: { max: 2, isRemote: () => true, hostFallback: false, mode: "remote", place: () => ({ where: "local", reason }), admit: () => ({ ok: true }), onBudget: "stop", costPerMinute: 0 },
+      runOne: async (_n, _l, ctx = {}) => { where.push(ctx.placement?.where); return { terminalReason: "merged", pr: 1 }; } });
+    return where;
+  };
+  it("host capability: prod_monitor runs local", async () => assert.deepEqual(await run("host capability: prod_monitor"), ["local"]));
+  it("any other local placement is still forced remote (#5746)", async () => assert.deepEqual(await run("light lane, host has headroom"), ["remote"]));
+  it("env.capability_remote files no env issue and is re-placed on the host", async () => {
+    const filed = [], calls = [];
+    await orchestrate({ issues: [5], parallel: 2, recovery: { maxAttempts: 1 }, readBody: async () => "",
+      envIssue: { ensure: async (x) => { filed.push(x); return 99; } },
+      remote: { max: 2, isRemote: () => true, hostFallback: true, place: () => ({ where: "remote", reason: "mode remote" }), admit: () => ({ ok: true }), onBudget: "stop", costPerMinute: 0 },
+      runOne: async (_n, _l, ctx = {}) => { calls.push(ctx.placement?.where); return ctx.recover ? { terminalReason: "merged", pr: 9 } : { terminalReason: "needs-human", code: "env.capability_remote", detail: "prod monitor", placement: { where: "remote" } }; } });
+    assert.equal(filed.length, 0);
+    assert.equal(calls[1], "local");
+  });
+});
