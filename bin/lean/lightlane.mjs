@@ -79,8 +79,9 @@ const AC_MAX = 12;
 /** Removes HTML comments until none remain, then any stray delimiter, so nested or unbalanced markers cannot survive (CodeQL js/incomplete-multi-character-sanitization). */
 function stripComments(text) {
   let out = text, prev;
-  do { prev = out; out = out.replace(/<!--[\s\S]*?-->/g, ""); } while (out !== prev);
-  return out.replace(/<!--|--!?>/g, "");
+  // one fixpoint over both steps: removing a delimiter can splice a new one from its neighbours
+  do { prev = out; out = out.replace(/<!--[\s\S]*?-->/g, "").replace(/<!--|--!?>/g, ""); } while (out !== prev);
+  return out;
 }
 /** #6332: the issue's checklist items (acceptance criteria) other than `quote`, verbatim, in order (pure). */
 export function acceptanceItems(issueText, quote = "") {
