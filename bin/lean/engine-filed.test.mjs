@@ -77,7 +77,7 @@ const harness = ({ script, issues, extra = {} }) => {
     runOne: async (n) => { calls.push(n); t += 1000; const l = script[n] ?? [{ terminalReason: "merged", pr: 1 }]; return l[Math.min(calls.filter((c) => c === n).length - 1, l.length - 1)]; },
     decide: (d) => decisions.push(d), ...extra }).then((rows) => ({ rows, calls, decisions, byIssue: Object.fromEntries(rows.map((r) => [r.issue, r])) }));
 };
-const envEnd = (tool) => ({ terminalReason: "needs-human", code: "env.capability_remote", detail: `capability ${tool} is host-only` });
+const envEnd = (tool) => ({ terminalReason: "needs-human", code: "env.capability_docker", detail: `capability ${tool} is missing` }); // #6333: env.capability_remote is never filed as an env issue
 
 describe("a lane on an engine-filed issue never files another env issue (#6299)", () => {
   const seam = () => { const calls = []; return { calls, ensure: async (a) => { calls.push(a); return 900; }, isClosed: async () => false }; };
@@ -131,5 +131,14 @@ describe("per-batch cap on engine-filed issues admitted (#6299)", () => {
     const held = r.decisions.filter((d) => /held engine-filed issue/.test(d.what));
     assert.equal(held.length, 3);
     assert.match(held[0].what, /cap 2/);
+  });
+});
+
+// #6333: a host-only capability is re-placed on the host, never filed as an env issue.
+import { isHostCapabilityCode } from "./engine-filed.mjs";
+describe("host capability codes", () => {
+  it("env.capability_remote is a host capability code; other env codes are not", () => {
+    assert.ok(isHostCapabilityCode("env.capability_remote"));
+    for (const c of ["env.tool_missing", "env.setup_failed", "", null]) assert.ok(!isHostCapabilityCode(c), String(c));
   });
 });

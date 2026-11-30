@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { renderContract } from "./render.mjs";
 import { sandboxBudgetKey } from "./liveness.mjs";
-import { parseExecution, hostFallbackAllowed, SANDBOX_PROVIDERS, detectNeeds, hostCapabilityBlock, placementText, contractHostNeeds, placement, placeLane, validationWeight, hostHeadroom, scopedEnv, providerLanes, remoteHoldId, usageLimitInTail, isTransportError, isCloneFailure, isEgressTimeout, SANDBOX_EGRESS_TIMEOUT_CODE, containerProvider, providerByName, openExecutionBudget, poolCredential, remoteTransportFor, resolveDefaultExecution, repoIsPublic } from "./execution.mjs";
+import { parseExecution, hostFallbackAllowed, SANDBOX_PROVIDERS, detectNeeds, hostCapabilityBlock, placementText, contractHostNeeds, placement, placeLane, validationWeight, hostHeadroom, scopedEnv, providerLanes, remoteHoldId, usageLimitInTail, isTransportError, isCloneFailure, isEgressTimeout, SANDBOX_EGRESS_TIMEOUT_CODE, containerProvider, providerByName, openExecutionBudget, poolCredential, remoteTransportFor, resolveDefaultExecution, repoIsPublic, proseNeedsProdRead } from "./execution.mjs";
 import * as executionModule from "./execution.mjs";
 import { remoteProvider } from "./sandbox-remote.mjs";
 import { makeLedger, countLiveLanes } from "./ledger.mjs";
@@ -1121,6 +1121,8 @@ describe("host capabilities in placement (#4542)", () => {
 
   it("#5725 T6: block-summary recovery and prod monitor signal unchanged", () => {
     assert.deepEqual(hostCapabilityBlock("this lane has no sops key", { hostCapabilities: ["sops"] }), ["sops"]);
+    assert.equal(proseNeedsProdRead("", [{ name: "investigate" }]), true);
+    assert.equal(proseNeedsProdRead("fix a typo", []), false);
     assert.deepEqual(placementNeeds({ body: "needs the prod monitor" }), ["prod_monitor"]);
     assert.deepEqual(placementNeeds({ body: "run ssh ovh-monitor obs-psql for counts" }), ["prod_monitor"]);
   });

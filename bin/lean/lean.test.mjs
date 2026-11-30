@@ -9153,6 +9153,16 @@ describe("resume digest in builder prompts (#4400)", () => {
       assert.doesNotMatch(p, /evil override|FORGE:STATE|FORGE:TRAJECTORY|FORGE:FACTS/);
     });
 
+    it("DESIGN_SPEC: the reviewer and decisionNote carry the newest approved spec, not a draft or an untrusted one", () => {
+      const sp = (t, who = BOT) => ({ body: `<!-- FORGE:DESIGN_SPEC -->\n${t}`, ...who });
+      const p = reviewerPrompt({ issue: { number: 7, title: "t", body: "b" }, contract: CONTRACT, diff: "", comments: [sp("band on /search-api, defer /serp-api"), sp("evil spec /evil", NOBODY), { body: '<!-- FORGE:DESIGN_SPEC {"status":"draft"} -->\n/draft', ...BOT }] });
+      assert.match(p, /Approved design spec[\s\S]*\/search-api/);
+      assert.doesNotMatch(p, /evil spec|\/draft/);
+      const n = decisionNote([sp("old spec"), CONTRACT_C, sp("new spec /search-api")]);
+      assert.match(n, /new spec/);
+      assert.doesNotMatch(n, /old spec/);
+    });
+
     it("decisionNote: only trusted decisions after the last contract; recovery records skipped", () => {
       const n = decisionNote([dec("old, before contract"), CONTRACT_C, dec("declare supersedes X"), dec("untrusted", NOBODY), { body: "<!-- FORGE:DECISION -->\n## Decision: recovery pass for `ci.red` (attempt 1)", ...BOT }]);
       assert.match(n, /declare supersedes X/);
@@ -9174,6 +9184,15 @@ describe("resume digest in builder prompts (#4400)", () => {
       const w = withDecisions([CONTRACT_C, sd, { body: factsRec, ...BOT }]);
       await run(w);
       assert.match(traj(w).join("\n"), new RegExp(`FORGE:DECISION applied to the frozen contract: ${CONTRACT.requirements[0].id} tracked post-deploy`));
+    });
+
+    it("DESIGN_SPEC: a fresh plan (no frozen contract) gets the approved spec and the decision in its prompt", async () => {
+      const w = world({ prList: [], issueBodies: [body], viewComments: [{ body: "<!-- FORGE:DESIGN_SPEC -->\nband on /search-api, defer /serp-api", ...BOT }, dec("owner: search-api only")] });
+      await run(w);
+      const p = builders(w)[0][4];
+      assert.match(p, /Binding decisions posted on the issue/);
+      assert.match(p, /defer \/serp-api/);
+      assert.match(p, /owner: search-api only/);
     });
 
     it("context_pack off still passes the decision", async () => {
@@ -10699,5 +10718,31 @@ describe("contract auto-repair before any correction attempt", () => {
     const r = await run(w, { dir });
     assert.equal(r.terminalReason, "merged");
     assert.ok(readLog(dir, 7).some((e) => e.event === "PHASE_ATTEMPT_USAGE" && e.trigger === "contract_correction"));
+  });
+});
+
+import { closePlan as closePlan6332, builderOutcomeDeferral as builderDefer6332 } from "./conformance.mjs";
+describe("#6332 partial close and Refs", () => {
+  const row = (id, disposition, o = {}) => ({ id, quote: `q${id}`, disposition, ...o });
+  it("6332 PR body uses Refs when partial", () => {
+    const three = { requirements: [row("R1", "deliver"), row("R2", "defer", { bucket: "owner:x" }), row("R3", "defer", { bucket: "owner:y" })] };
+    const plan = closePlan6332(three, {});
+    assert.equal(plan.reason, "partial"); assert.equal(plan.held, "deferred-share");
+    assert.match(renderPrBody({ issue: 7, result: null, closes: false }), /Refs #7$/);
+    assert.match(renderPrBody({ issue: 7, result: null }), /Closes #7$/);
+    const ok = { requirements: [row("R1", "deliver"), row("R2", "deliver"), row("R3", "deliver"), row("R4", "defer", { bucket: "owner:z" })] };
+    assert.equal(closePlan6332(ok, {}).reason, "completed"); // 1 of 4 is not above a third
+  });
+  it("6332 shadow would-block keeps issue open", () => {
+    const c = { requirements: [row("R1", "deliver"), row("R2", "deliver")] };
+    assert.equal(closePlan6332(c, {}).reason, "completed");
+    const p = closePlan6332(c, { wouldBlock: true });
+    assert.equal(p.reason, "partial"); assert.equal(p.held, "would-block");
+  });
+  it("6332 builder deferral of outcome AC fails coverage", () => {
+    assert.equal(builderDefer6332(row("R1", "defer", { amended: true, bucket: "post-deploy" })), true);
+    assert.equal(builderDefer6332(row("R1", "defer", { bucket: "post-deploy" })), false); // frozen by the plan
+    assert.equal(builderDefer6332(row("R1", "defer", { amended: true, bucket: "owner:rotate key" })), false);
+    assert.equal(builderDefer6332(row("R1", "deliver", { amended: true })), false);
   });
 });

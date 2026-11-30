@@ -2413,7 +2413,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   // used once by the runner's first read (no second gh call), later reads (requeue, --add) see the live body.
   const planViews = new Map();
   const viewOf = async (n) => {
-    const v = await viewIssue(leanIo.gh, repo, n, maint || registry || hybrid ? "title,body,labels,comments,author,milestone" : "title,body,comments,author,milestone");
+    const v = await viewIssue(leanIo.gh, repo, n, "title,body,labels,comments,author,milestone"); // #6333: labels always (host-capability placement reads the lane kind)
     if ("milestone" in v) milestoneOf.set(n, v.milestone?.title ?? null);
     trustedOf.set(n, bodyTrusted(v));
     if (maint || registry || hybrid) labelsOf.set(n, (v.labels ?? []).map((x) => x.name));
