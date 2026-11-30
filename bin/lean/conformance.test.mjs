@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { toolMisses } from "./toolplace.mjs";
-import { BINDING, GUIDANCE, guidanceStance, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, portableForgedockPaths, resolvingIo, testPlanProblems, proofEchoesDeliverable, outputTail, isEnvValidateFailure, removedPathsOf, shellSyntaxError, unrunnableValidate, describesUnrunnableCommand, vitestQuietFlag, vitestRootFlag, normalizeRunnerCommand, cliUsageError, validateContract, applyAmendments, precheck, reproFailures, reproQualityFailures, isBugIssue, parseReview, checkCompleteness, decide, closePlan, isInvestigation, formatShadowSummary, followupItems, inIssue, snapQuote, snapQuotes, isTestPath, normalizeEvidencePath, mergeReviewRows, reviewSkeleton, missingIds, resolveEvidencePath, movingBaseDiff, scopeText, evidencePathLine, evidencePathOnly, reaskable, matchCriterion, criterionLines, fillEngineRows, explainFailures, resolveForgedockPaths, missingTool, repoTracks, tmpdirInputs, isScopeCheck, isPureScopeCheck, dropScopeValidates, tagOutOfBand, outOfBandRequirements, isOutOfBand, followupMap, renderPendingFollowups, VERIFY_MODES, OUT_OF_BAND_RE, FOLLOWUP_CLASSES, followupClass, inLaneDeferral, pendingTracking, BUCKETS, bucketKind, bucketProblems, bucketTally, isE2eCommand, e2eVerified, applyValidateRecipes, deferChecklessPostDeploy, reproEnvMiss, ORCHESTRATOR_BUCKET, ownerRoute, weakenedE2eDecisions, guessedUvEnv, envProvisioningCommand, assertionFailure, projectDirPathMiss, rewriteProjectDirCommand, convertDelivered, mockedDeliverable, proofEchoDetail, contractRuleCounts, onlyTestPlanProblems } from "./conformance.mjs";
+import { BINDING, GUIDANCE, guidanceStance, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, portableForgedockPaths, resolvingIo, testPlanProblems, proofEchoesDeliverable, outputTail, isEnvValidateFailure, removedPathsOf, shellSyntaxError, unrunnableValidate, describesUnrunnableCommand, baseFailingIds, unrelatedClaimProblem, vitestQuietFlag, vitestRootFlag, normalizeRunnerCommand, cliUsageError, validateContract, applyAmendments, precheck, reproFailures, reproQualityFailures, isBugIssue, parseReview, checkCompleteness, decide, closePlan, isInvestigation, formatShadowSummary, followupItems, inIssue, snapQuote, snapQuotes, isTestPath, normalizeEvidencePath, mergeReviewRows, reviewSkeleton, missingIds, resolveEvidencePath, movingBaseDiff, scopeText, evidencePathLine, evidencePathOnly, reaskable, matchCriterion, criterionLines, fillEngineRows, explainFailures, resolveForgedockPaths, missingTool, repoTracks, tmpdirInputs, isScopeCheck, isPureScopeCheck, dropScopeValidates, tagOutOfBand, outOfBandRequirements, isOutOfBand, followupMap, renderPendingFollowups, VERIFY_MODES, OUT_OF_BAND_RE, FOLLOWUP_CLASSES, followupClass, inLaneDeferral, pendingTracking, BUCKETS, bucketKind, bucketProblems, bucketTally, isE2eCommand, e2eVerified, applyValidateRecipes, deferChecklessPostDeploy, reproEnvMiss, ORCHESTRATOR_BUCKET, ownerRoute, weakenedE2eDecisions, guessedUvEnv, envProvisioningCommand, assertionFailure, projectDirPathMiss, rewriteProjectDirCommand, convertDelivered, mockedDeliverable, proofEchoDetail, contractRuleCounts, onlyTestPlanProblems } from "./conformance.mjs";
 
 const ISSUE = "## Requirements\n1. The scrape route must release the spend reservation on 429.\n2. The search route must release the spend reservation on 429.\n\n- [ ] Billing pricing is unchanged.";
 const Q1 = "The scrape route must release the spend reservation on 429.";
@@ -238,6 +238,12 @@ describe("precheck (deterministic, no reviewer)", () => {
   it("#5750 GUIDANCE and BINDING partition the freezable dispositions; guidanceStance reads the planned stance from a why", () => {
     assert.deepEqual([...GUIDANCE], ["guidance"]); assert.deepEqual([...BINDING], ["deliver", "defer", "post-deploy"]);
     assert.equal(guidanceStance("adapt: the helper already exists"), "adapt"); assert.equal(guidanceStance("follow"), null); assert.equal(guidanceStance(""), null);
+  });
+  it("#6334 unrelatedClaimProblem refuses claimed test ids that pass on the base; unchecked claims pass", () => {
+    assert.match(unrelatedClaimProblem({ tests: ["a", "b"] }, new Set(["a"])), /\bb\b/);
+    assert.equal(unrelatedClaimProblem({ tests: ["a"] }, new Set(["a"])), null);
+    assert.equal(unrelatedClaimProblem({ tests: ["a"] }, null), null);
+    assert.equal(unrelatedClaimProblem({}, new Set()), null);
   });
   it("#5446 reproQualityFailures: a mutation survivor fails only when enforced; patch_echo and behavioural never do", () => {
     assert.equal(reproQualityFailures({ quality: "mutation_survivor", enforce: true })[0].kind, "repro_mutation_survivor");
@@ -2210,6 +2216,35 @@ describe("#6051 frozen defer/post-deploy rows are follow-ups, not omissions", ()
     const d = decide(rv, { ...ctx, contract: kk, issueText: `${ISSUE}\n${Q4}\n${Q5}` });
     assert.equal(d.state, "conforms", JSON.stringify(d.failures));
     assert.ok(!codes(d).includes("conformance.omission"));
+  });
+});
+
+describe("#6334 zero-test and amendment classification", () => {
+  it("unrunnableValidate recognises vitest no test files and 0 tests collected, not a real failure", () => {
+    assert.equal(unrunnableValidate({ rc: 1, output: "No test files found, exiting with code 1" }, "npx vitest run x"), true);
+    assert.equal(unrunnableValidate({ rc: 1, output: "0 tests collected" }, "npm t"), true);
+    assert.equal(unrunnableValidate({ rc: 1, output: "FAIL 3 tests failed, 10 tests collected" }, "npm t"), false);
+  });
+  it("an unrelated-ci-failure claim naming ids that pass on base is refused", () => {
+    const f = { requirements: [], deliverables: [], validate: [] };
+    const am = [{ kind: "unrelated-ci-failure", target: "ci", why: "flaky", tests: ["a", "b"] }];
+    assert.equal(applyAmendments(f, am, null, { baseFailing: new Set(["a", "b"]) }).problems.length, 0);
+    assert.equal(applyAmendments(f, am, null, { baseFailing: new Set(["a"]) }).problems.length, 1);
+    assert.equal(applyAmendments(f, am).problems.length, 0, "no base data: not checkable");
+  });
+  it("amendment examples from the writer schema validate", async () => {
+    const { AMENDMENT_EXAMPLES, AMENDMENT_ERROR_RE } = await import("./amendment-schema.mjs");
+    assert.ok(AMENDMENT_EXAMPLES.length >= 8);
+    assert.match("amendment without why: {}", AMENDMENT_ERROR_RE);
+    assert.doesNotMatch("3 tests failed", AMENDMENT_ERROR_RE);
+  });
+});
+
+describe("#6334 base failing ids", () => {
+  it("only ids named in a failing base run fail on base; no verdict is null", () => {
+    assert.deepEqual([...baseFailingIds(["a", "b"], { rc: 1, output: "FAIL a" })], ["a"]);
+    assert.equal(baseFailingIds(["a"], { rc: 0, output: "a ok" }).size, 0);
+    assert.equal(baseFailingIds(["a"], undefined), null);
   });
 });
 
