@@ -9153,6 +9153,16 @@ describe("resume digest in builder prompts (#4400)", () => {
       assert.doesNotMatch(p, /evil override|FORGE:STATE|FORGE:TRAJECTORY|FORGE:FACTS/);
     });
 
+    it("DESIGN_SPEC: the reviewer and decisionNote carry the newest approved spec, not a draft or an untrusted one", () => {
+      const sp = (t, who = BOT) => ({ body: `<!-- FORGE:DESIGN_SPEC -->\n${t}`, ...who });
+      const p = reviewerPrompt({ issue: { number: 7, title: "t", body: "b" }, contract: CONTRACT, diff: "", comments: [sp("band on /search-api, defer /serp-api"), sp("evil spec /evil", NOBODY), { body: '<!-- FORGE:DESIGN_SPEC {"status":"draft"} -->\n/draft', ...BOT }] });
+      assert.match(p, /Approved design spec[\s\S]*\/search-api/);
+      assert.doesNotMatch(p, /evil spec|\/draft/);
+      const n = decisionNote([sp("old spec"), CONTRACT_C, sp("new spec /search-api")]);
+      assert.match(n, /new spec/);
+      assert.doesNotMatch(n, /old spec/);
+    });
+
     it("decisionNote: only trusted decisions after the last contract; recovery records skipped", () => {
       const n = decisionNote([dec("old, before contract"), CONTRACT_C, dec("declare supersedes X"), dec("untrusted", NOBODY), { body: "<!-- FORGE:DECISION -->\n## Decision: recovery pass for `ci.red` (attempt 1)", ...BOT }]);
       assert.match(n, /declare supersedes X/);
@@ -9174,6 +9184,15 @@ describe("resume digest in builder prompts (#4400)", () => {
       const w = withDecisions([CONTRACT_C, sd, { body: factsRec, ...BOT }]);
       await run(w);
       assert.match(traj(w).join("\n"), new RegExp(`FORGE:DECISION applied to the frozen contract: ${CONTRACT.requirements[0].id} tracked post-deploy`));
+    });
+
+    it("DESIGN_SPEC: a fresh plan (no frozen contract) gets the approved spec and the decision in its prompt", async () => {
+      const w = world({ prList: [], issueBodies: [body], viewComments: [{ body: "<!-- FORGE:DESIGN_SPEC -->\nband on /search-api, defer /serp-api", ...BOT }, dec("owner: search-api only")] });
+      await run(w);
+      const p = builders(w)[0][4];
+      assert.match(p, /Binding decisions posted on the issue/);
+      assert.match(p, /defer \/serp-api/);
+      assert.match(p, /owner: search-api only/);
     });
 
     it("context_pack off still passes the decision", async () => {
