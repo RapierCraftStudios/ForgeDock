@@ -31,6 +31,11 @@ export const guidanceStance = (why) => {
 const isGuidance = (r) => GUIDANCE.includes(r?.disposition);
 /** Dispositions the engine files as a tracked follow-up issue before anything merges. */
 export const TRACKED = Object.freeze(["defer", "post-deploy"]);
+/** #6332: a deferred share above 1/DEFER_SHARE_DEN of the binding rows holds the issue open (partial). */
+const DEFER_SHARE_DEN = 3;
+const DEFER_SHARE_MIN = 2; // a single deferral never holds an issue open
+/** #6332: a deferral the builder authored (amendment) on a row an owner or the ops class did not route out of the lane: it cannot stand as a tracked follow-up for coverage. */
+export const builderOutcomeDeferral = (r) => r?.amended === true && TRACKED.includes(r.disposition) && r.class !== "ops" && !String(r.bucket ?? "").startsWith("owner:");
 /** forge#4165: where a plan decision's justification comes from; audits filter on lint|precedent. */
 export const DECISION_SOURCES = Object.freeze(["doc", "lint", "precedent", "spec"]);
 const REQ_STATUS = ["implemented", "partial", "missing", "deferred", "post-deploy", "not-applicable"];
@@ -1570,7 +1575,7 @@ export function decide(raw, ctx) {
   for (const c of rv.issue_coverage) if (c.misclassified === true) f.push({ code: C.CONFORMANCE_OMISSION, detail: `guidance row misclassified: "${c.quote}" is a symptom or success criterion, judge it as binding${c.note ? ` (${c.note})` : ""}` });
   else if (c.status !== "covered" && !guidanceCoverage(c, ctx.contract)) {
     const rows = named(c);
-    if (rows.length && rows.every((r) => r.disposition === "defer" || r.disposition === "post-deploy")) followUps.push({ quote: c.quote, ids: rows.map((r) => r.id) }); // #6051: a frozen defer/post-deploy row is a tracked follow-up, not an omission
+    if (rows.length && rows.every((r) => TRACKED.includes(r.disposition) && !builderOutcomeDeferral(r))) followUps.push({ quote: c.quote, ids: rows.map((r) => r.id) }); // #6051: a frozen defer/post-deploy row is a tracked follow-up, not an omission
     else if (c.status === "narrowed" && rows.some((r) => r.amendment?.text && citedDecision(r))) decisionBacked.push({ quote: c.quote, ids: rows.map((r) => r.id), decision: citedDecision(rows.find((r) => r.amendment?.text && citedDecision(r))).id }); // #6051: a narrowing the amendment backs with a frozen decision is weighed against it, not an omission; a missing row still is one
     else f.push({ code: C.CONFORMANCE_OMISSION, detail: `${notAccepted(amendedOf(c.contract_ids))}issue requirement ${c.status}: "${c.quote}"${c.note ? ` (${c.note})` : ""}` });
   }
@@ -1673,7 +1678,7 @@ export const isInvestigation = (title) => /^\s*investigate[(:]/i.test(String(tit
  * post-deploy requirement, or a deliver requirement whose review row is not implemented, closes "partial" instead; `open`
  * holds those requirements (the open question, carried forward). A null review (reviewer skipped) judges dispositions only.
  */
-export function closePlan(contract, { title = null, review = null, issueText = null, liveBlocks = [] } = {}) {
+export function closePlan(contract, { title = null, review = null, issueText = null, liveBlocks = [], wouldBlock = false } = {}) {
   const reqs = contract.requirements ?? [];
   const tracked = [...new Set(reqs.filter((r) => TRACKED.includes(r.disposition)).map((r) => r.tracked).filter(Boolean))];
   // #5339: an e2e/manual requirement that was not run in the lane is transferred to the epic, not met: the issue stays partial
@@ -1684,6 +1689,10 @@ export function closePlan(contract, { title = null, review = null, issueText = n
     return { reason: "partial", tracked, liveBlocked: true, blocks: liveBlocks, open: live, ...(transferred.length ? { transferred: true, transfer: transferred } : {}) };
   }
   if (transferred.length) return { reason: "partial", tracked, transferred: true, open: transferred };
+  // #6332: a change that defers more than a third of its binding requirements, or that the enforced gate would block, does not auto-close the issue
+  const binding = reqs.filter((r) => BINDING.includes(r.disposition)), deferred = binding.filter((r) => TRACKED.includes(r.disposition));
+  if (deferred.length >= DEFER_SHARE_MIN && deferred.length * DEFER_SHARE_DEN > binding.length) return { reason: "partial", tracked, held: "deferred-share", open: deferred };
+  if (wouldBlock) return { reason: "partial", tracked, held: "would-block", open: reqs.filter((r) => r.disposition === "deliver") };
   const rows = Array.isArray(review?.requirements) ? review.requirements : null;
   if (!isInvestigation(title)) {
     const unticked = unmetChecklist(reqs, rows, issueText);
