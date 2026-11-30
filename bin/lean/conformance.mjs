@@ -556,6 +556,7 @@ export function testPlanProblems(c, { required = false } = {}) {
     else {
       for (const p of tmpdirInputs(t.command)) problems.push(tmpInputProblem(id, p));
       if (vitestQuietFlag(t.command)) problems.push(`${id}: test_plan command: vitest 3 rejects -q/--quiet; use --reporter=dot`);
+      if (vitestRootFlag(t.command)) problems.push(`${id}: test_plan command: vitest 4 reads -r as --root (no tests found); use --reporter=<name>`);
       const syn = shellSyntaxError(t.command);
       if (syn) problems.push(`${id}: test_plan command is not valid shell (bash -n: ${syn})`);
     }
@@ -621,6 +622,7 @@ export function validateContract(c, issueText, { repro = false, pages = null, te
     const pdm = projectDirPathMiss(v.command);
     if (pdm) problems.push(projectDirProblem(v.id, pdm));
     if (vitestQuietFlag(v.command)) problems.push(`${v.id}: vitest 3 rejects -q/--quiet (usage error before any test runs); use --reporter=dot`);
+    if (vitestRootFlag(v.command)) problems.push(`${v.id}: vitest 4 reads -r as --root (resolves a missing dir, "No test files found", exit 1); use --reporter=<name>`);
     const syn = shellSyntaxError(v.command);
     if (syn) problems.push(`${v.id}: the command is not valid shell (bash -n: ${syn}); keep notes out of the command`);
   }
@@ -636,6 +638,7 @@ export function validateContract(c, issueText, { repro = false, pages = null, te
       const pdr = projectDirPathMiss(t.command);
       if (pdr) problems.push(projectDirProblem("repro_test", pdr));
       if (vitestQuietFlag(t.command)) problems.push("repro_test: vitest 3 rejects -q/--quiet; use --reporter=dot");
+      if (vitestRootFlag(t.command)) problems.push("repro_test: vitest 4 reads -r as --root (no tests found); use --reporter=<name>");
       const syn = shellSyntaxError(t.command);
       if (syn) problems.push(`repro_test: the command is not valid shell (bash -n: ${syn})`);
     }
@@ -975,9 +978,14 @@ const VITEST_QUIET_RE = /\bvitest\b[^&|;]*\s(?:-q|--quiet)(?=\s|$)/;
 export function vitestQuietFlag(command) {
   return VITEST_QUIET_RE.test(String(command ?? "")) ? "-q" : null;
 }
+const VITEST_ROOT_RE = /\bvitest\b[^&|;]*\s-r(?:=|\s+)(?:default|basic|dot|verbose|tap|tap-flat|json|junit|html|hanging-process|github-actions|agent)(?=\s|$)/;
+/** #6331: a vitest command passing `-r <reporter>`; in vitest 4 `-r` is `--root`, so the root resolves to a missing dir and no test runs. Returns "-r" or null (`-r web`, `--reporter=dot` are fine). */
+export function vitestRootFlag(command) {
+  return VITEST_ROOT_RE.test(String(command ?? "")) ? "-r" : null;
+}
 /** #4761: `-q`/`--quiet` on a vitest segment becomes `--reporter=dot`; other commands come back unchanged. */
 export function normalizeRunnerCommand(command) {
-  return String(command ?? "").split(/(&&|\|\||;|\|)/).map((seg) => (/\bvitest\b/.test(seg) ? seg.replace(/(\s)(?:-q|--quiet)(?=\s|$)/g, "$1--reporter=dot") : seg)).join("");
+  return String(command ?? "").split(/(&&|\|\||;|\|)/).map((seg) => (/\bvitest\b/.test(seg) ? seg.replace(/(\s)(?:-q|--quiet)(?=\s|$)/g, "$1--reporter=dot").replace(/(\s)-r(?:=|\s+)(default|basic|dot|verbose|tap|tap-flat|json|junit|html|hanging-process|github-actions|agent)(?=\s|$)/g, "$1--reporter=$2") : seg)).join("");
 }
 /** #4761: true when a failed command's {rc, output} is a runner CLI usage error (vitest `Unknown option`, jest `Unrecognized CLI Parameter`, pytest `unrecognized arguments`), not a test failure. */
 export function cliUsageError({ rc, output } = {}) {

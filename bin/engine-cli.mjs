@@ -41,7 +41,7 @@ import { normalizeKindModes } from "./lean/conformance.mjs";
 import { parseEnforceDomains } from "./lean/review-trigger.mjs";
 import { viewIssue } from "./lean/gh-assoc.mjs";
 import { otherLaneOwner, clearLease } from "./lean/lanelock.mjs";
-import { parseExecution, placementNeeds, hostFallbackAllowed } from "./lean/execution.mjs";
+import { parseExecution, placementNeeds, hostFallbackAllowed, detectNeeds } from "./lean/execution.mjs";
 import { openRotator, rotatorKind } from "./lean/rotator.mjs";
 import { relayPrefetchCommands } from "./lean/relay.mjs";
 import { parseCeilingBySize } from "./lean/ceiling.mjs";
@@ -2769,6 +2769,9 @@ export function makeEnvIssue({ gh, repo }) {
   const list = (issues) => issues.map((i) => `#${i}`).join(", ");
   return {
     ensure: async ({ sig, code, issues = [], evidence = "", number = null }) => {
+      // #6302: a host-capability defect is keyed on code + capability names, never on the builder's prose
+      const caps = code === OUTCOME_CODES.ENV_CAPABILITY_REMOTE ? detectNeeds(evidence).join(",") : "";
+      if (caps) sig = `${code}|${caps}`;
       const m = mark(sig);
       let no = Number.isInteger(number) ? number : null;
       if (no) {

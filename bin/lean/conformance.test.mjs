@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { toolMisses } from "./toolplace.mjs";
-import { BINDING, GUIDANCE, guidanceStance, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, portableForgedockPaths, resolvingIo, testPlanProblems, proofEchoesDeliverable, outputTail, isEnvValidateFailure, removedPathsOf, shellSyntaxError, unrunnableValidate, baseFailingIds, describesUnrunnableCommand, vitestQuietFlag, normalizeRunnerCommand, cliUsageError, validateContract, applyAmendments, precheck, reproFailures, reproQualityFailures, unrelatedClaimProblem, isBugIssue, parseReview, checkCompleteness, decide, closePlan, isInvestigation, formatShadowSummary, followupItems, inIssue, snapQuote, snapQuotes, isTestPath, normalizeEvidencePath, mergeReviewRows, reviewSkeleton, missingIds, resolveEvidencePath, movingBaseDiff, scopeText, evidencePathLine, evidencePathOnly, reaskable, matchCriterion, criterionLines, fillEngineRows, explainFailures, resolveForgedockPaths, missingTool, repoTracks, tmpdirInputs, isScopeCheck, isPureScopeCheck, dropScopeValidates, tagOutOfBand, outOfBandRequirements, isOutOfBand, followupMap, renderPendingFollowups, VERIFY_MODES, OUT_OF_BAND_RE, FOLLOWUP_CLASSES, followupClass, inLaneDeferral, pendingTracking, BUCKETS, bucketKind, bucketProblems, bucketTally, isE2eCommand, e2eVerified, applyValidateRecipes, deferChecklessPostDeploy, reproEnvMiss, ORCHESTRATOR_BUCKET, ownerRoute, weakenedE2eDecisions, guessedUvEnv, envProvisioningCommand, assertionFailure, projectDirPathMiss, rewriteProjectDirCommand, convertDelivered, mockedDeliverable, proofEchoDetail, contractRuleCounts, onlyTestPlanProblems } from "./conformance.mjs";
+import { BINDING, GUIDANCE, guidanceStance, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, portableForgedockPaths, resolvingIo, testPlanProblems, proofEchoesDeliverable, outputTail, isEnvValidateFailure, removedPathsOf, shellSyntaxError, unrunnableValidate, describesUnrunnableCommand, baseFailingIds, unrelatedClaimProblem, vitestQuietFlag, vitestRootFlag, normalizeRunnerCommand, cliUsageError, validateContract, applyAmendments, precheck, reproFailures, reproQualityFailures, isBugIssue, parseReview, checkCompleteness, decide, closePlan, isInvestigation, formatShadowSummary, followupItems, inIssue, snapQuote, snapQuotes, isTestPath, normalizeEvidencePath, mergeReviewRows, reviewSkeleton, missingIds, resolveEvidencePath, movingBaseDiff, scopeText, evidencePathLine, evidencePathOnly, reaskable, matchCriterion, criterionLines, fillEngineRows, explainFailures, resolveForgedockPaths, missingTool, repoTracks, tmpdirInputs, isScopeCheck, isPureScopeCheck, dropScopeValidates, tagOutOfBand, outOfBandRequirements, isOutOfBand, followupMap, renderPendingFollowups, VERIFY_MODES, OUT_OF_BAND_RE, FOLLOWUP_CLASSES, followupClass, inLaneDeferral, pendingTracking, BUCKETS, bucketKind, bucketProblems, bucketTally, isE2eCommand, e2eVerified, applyValidateRecipes, deferChecklessPostDeploy, reproEnvMiss, ORCHESTRATOR_BUCKET, ownerRoute, weakenedE2eDecisions, guessedUvEnv, envProvisioningCommand, assertionFailure, projectDirPathMiss, rewriteProjectDirCommand, convertDelivered, mockedDeliverable, proofEchoDetail, contractRuleCounts, onlyTestPlanProblems } from "./conformance.mjs";
 
 const ISSUE = "## Requirements\n1. The scrape route must release the spend reservation on 429.\n2. The search route must release the spend reservation on 429.\n\n- [ ] Billing pricing is unchanged.";
 const Q1 = "The scrape route must release the spend reservation on 429.";
@@ -2245,5 +2245,37 @@ describe("#6334 base failing ids", () => {
     assert.deepEqual([...baseFailingIds(["a", "b"], { rc: 1, output: "FAIL a" })], ["a"]);
     assert.equal(baseFailingIds(["a"], { rc: 0, output: "a ok" }).size, 0);
     assert.equal(baseFailingIds(["a"], undefined), null);
+  });
+});
+
+describe("#6331 vitest no test files found is a contract defect", () => {
+  const out = "No test files found, exiting with code 1";
+  const cmd = "cd web && npx vitest run a.test.ts --maxWorkers=2 -r dot";
+  it("6331 vitest no test files found is a contract defect: unrunnable, not a code failure", () => {
+    assert.equal(unrunnableValidate({ rc: 1, output: out }, cmd), true);
+    assert.equal(unrunnableValidate({ rc: 1, output: "FAIL a.test.ts > x\nAssertionError" }, cmd), false);
+    assert.equal(unrunnableValidate({ rc: 0, output: out }, cmd), false);
+  });
+  it("6331 lint flags -r <reporter> and leaves legitimate forms", () => {
+    assert.equal(vitestRootFlag(cmd), "-r");
+    assert.equal(vitestRootFlag("vitest run a -r=dot"), "-r");
+    assert.equal(vitestRootFlag("vitest run a -r web"), null);
+    assert.equal(vitestRootFlag("vitest run a --reporter=dot"), null);
+    assert.equal(vitestRootFlag("pytest -r dot"), null);
+    assert.equal(vitestRootFlag("vitest run a --root dot"), null);
+  });
+  it("6331 normalizeRunnerCommand rewrites -r dot", () => {
+    assert.equal(normalizeRunnerCommand("vitest run a -r dot && pytest -r dot"), "vitest run a --reporter=dot && pytest -r dot");
+  });
+  it("6331 validateContract rejects -r dot in a validate command", () => {
+    const c = { ...C, validate: [{ id: "V1", command: cmd }] };
+    const r = validateContract(c, ISSUE);
+    assert.ok((r.problems ?? []).some((p) => /-r as --root/.test(p)));
+  });
+  it("6331 precheck types the rerun as contract.invalid_command", () => {
+    const c = { ...C, validate: [{ id: "V1", command: cmd }] };
+    const pc = precheck({ contract: c, result: { ...good, validation: [{ id: "V1", exit: 1 }] }, changedFiles: files, validateRuns: { V1: { rc: 1, output: out } } });
+    assert.ok(codes(pc).includes("contract.invalid_command"));
+    assert.ok(!pc.failures.some((x) => x.kind === "validate_failed"));
   });
 });
