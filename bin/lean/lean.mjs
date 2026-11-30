@@ -329,6 +329,8 @@ const defaultCredExec = (args) => {
  * @param {object} [o.builderRouting] forge.yaml lean.builder_routing/builder_mid_model (#4394): {mode: on (default)|off, midModel}
  * @param {object|string} [o.ci] forge.yaml ci block or bare `fail_fast` policy (#5692): `deterministic` cancels the run on a downstream-class CI event; default off
  * @param {string} [o.followupsDefaultMilestone] forge.yaml followups.default_milestone (#4664): milestone of deferred follow-ups whose parent's milestone has shipped and has no next one
+ * @param {number} [o.ownerTracker] forge.yaml orchestrate.owner_tracker (#6339): external, ops and host follow-ups append to this issue, never a per-batch one
+ * @param {number} [o.postdeployRollup] forge.yaml orchestrate.postdeploy_rollup (#6339): post-deploy follow-ups append to this issue
  * @param {string} [o.followupsRollupLabel] forge.yaml followups.rollup_issue_label (#5078): a repo's own open issue with this label is the post-deploy rollup when no marked one is open
  * @param {string} [o.sequenceRegenerate] forge.yaml lean.sequence.regenerate (#4386): snapshot generator for a schema-changing renumbered migration
  * @param {object} [o.baseMerge] forge.yaml lean.base_merge_* (#4588): {unionGlobs, jsonGlobs, generatedGlobs, generatedCommand} for deterministic base-merge conflict resolution
@@ -2213,7 +2215,7 @@ export async function runCore(o) {
       const items = followupItems(reqs, { now: now() });
       const attempt = async () => {
         let filed;
-        try { filed = await io.fileFollowups({ parent: issue, repo, items, milestone, defaultMilestone: o.followupsDefaultMilestone ?? null, lane, batchId: o.batchId ?? null, rollupLabel: o.followupsRollupLabel ?? null }); } catch (e) {
+        try { filed = await io.fileFollowups({ parent: issue, repo, items, milestone, defaultMilestone: o.followupsDefaultMilestone ?? null, lane, batchId: o.batchId ?? null, rollupLabel: o.followupsRollupLabel ?? null, ownerTracker: o.ownerTracker ?? null, postdeployRollup: o.postdeployRollup ?? null }); } catch (e) {
           throw fail(`filing the follow-up issue failed: ${String(e?.message ?? e).slice(0, 200)}`, /DEFERRED_TSV=INVALID/.test(`${e?.stdout ?? ""}${e?.message ?? ""}`));
         }
         for (const [i, r] of reqs.entries()) {

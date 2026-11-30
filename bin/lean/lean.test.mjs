@@ -237,7 +237,7 @@ function world(o = {}) {
     transitionLabel: async (n, s) => { w.labels.push(s); w.seq.push(`label:${s}`); },
     ...(o.procs ? { proc: { inDir: async () => o.procs, alive: (pid) => w.alive.has(pid), kill: (pid, sig) => { w.kills.push([pid, sig]); w.seq.push(`kill-${sig}`); if (sig === "SIGKILL" || !o.stubborn) w.alive.delete(pid); } } } : {}),
     fs: { ...(o.wtExists ? { exists: async (p) => posix(p).startsWith("/wt/lean-7") || posix(p) === "/repo" } : {}), stat: async (p) => (posix(p) in w.files ? { mtimeMs: w.mtimes[posix(p)] ?? 1 } : null), read: async (p) => { if (!(posix(p) in w.files)) throw new Error("ENOENT"); return w.files[posix(p)]; }, append: async (p, t) => { w.files[posix(p)] = (w.files[posix(p)] ?? "") + t; }, write: async (p, t) => { w.files[posix(p)] = t; }},
-    fileFollowups: async ({ parent, items }) => { w.followups.push({ parent, items }); if (o.followupError) throw Object.assign(new Error(o.followupError), { stdout: o.followupStdout ?? "" });
+    fileFollowups: async ({ parent, items, ownerTracker = null, postdeployRollup = null }) => { w.followups.push({ parent, items, ownerTracker, postdeployRollup }); if (o.followupError) throw Object.assign(new Error(o.followupError), { stdout: o.followupStdout ?? "" });
       if (o.followupRet) return o.followupRet(w.followups.length, items);
       if (w.followups.length <= (o.followupFailTimes ?? 0)) throw new Error("DEFERRED_LOOKUP=FAILED"); if (w.followups.length <= (o.followupMissingTimes ?? 0)) return {}; return Object.fromEntries(items.filter((i) => !(o.followupSkip ?? []).some((q) => JSON.stringify(i).includes(q))).map((i) => [i.key, o.followupIssue ?? 900])); },
   };
@@ -1480,6 +1480,15 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     assert.equal(r.code, "conformance.untracked_deferral"); assert.equal(reviewers(w).length, 0); assert.equal(w.followups.length, 0);
     assert.match(nhBody(w), /R2 was contracted as deliver but reported "deferred" without a typed amendment/);
     blockedNothingMerged(w);
+  });
+
+  it("forwards forge.yaml orchestrate.owner_tracker / postdeploy_rollup to the follow-up filing (#6339)", async () => {
+    const w = world({ contract: two(), changed: files2, claims: [{ id: "R1", status: "implemented" }, { id: "R2", status: "deferred" }],
+      resumeAmendments: [{ kind: "defer", requirement: "R2", why: "callers live in another module's release train" }],
+      reviews: [conf({}, two("defer", { tracked: "#900" }), files2)] });
+    const r = await run(w, { ...ENF, ownerTracker: 41812, postdeployRollup: 39554 });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(w.followups[0].ownerTracker, 41812); assert.equal(w.followups[0].postdeployRollup, 39554);
   });
 
   it("the same deferral made typed on the resume is filed in the batched follow-up, linked in the PR and the issue, and closes completed", async () => {
