@@ -2212,3 +2212,24 @@ describe("#6051 frozen defer/post-deploy rows are follow-ups, not omissions", ()
     assert.ok(!codes(d).includes("conformance.omission"));
   });
 });
+
+describe("#6334 zero-test and amendment classification", () => {
+  it("unrunnableValidate recognises vitest no test files and 0 tests collected, not a real failure", () => {
+    assert.equal(unrunnableValidate({ rc: 1, output: "No test files found, exiting with code 1" }, "npx vitest run x"), true);
+    assert.equal(unrunnableValidate({ rc: 1, output: "0 tests collected" }, "npm t"), true);
+    assert.equal(unrunnableValidate({ rc: 1, output: "FAIL 3 tests failed, 10 tests collected" }, "npm t"), false);
+  });
+  it("an unrelated-ci-failure claim naming ids that pass on base is refused", () => {
+    const f = { requirements: [], deliverables: [], validate: [] };
+    const am = [{ kind: "unrelated-ci-failure", target: "ci", why: "flaky", tests: ["a", "b"] }];
+    assert.equal(applyAmendments(f, am, null, { baseFailing: new Set(["a", "b"]) }).problems.length, 0);
+    assert.equal(applyAmendments(f, am, null, { baseFailing: new Set(["a"]) }).problems.length, 1);
+    assert.equal(applyAmendments(f, am).problems.length, 0, "no base data: not checkable");
+  });
+  it("amendment examples from the writer schema validate", async () => {
+    const { AMENDMENT_EXAMPLES, AMENDMENT_ERROR_RE } = await import("./amendment-schema.mjs");
+    assert.ok(AMENDMENT_EXAMPLES.length >= 8);
+    assert.match("amendment without why: {}", AMENDMENT_ERROR_RE);
+    assert.doesNotMatch("3 tests failed", AMENDMENT_ERROR_RE);
+  });
+});

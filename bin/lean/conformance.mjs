@@ -705,7 +705,14 @@ const isValidateRowGuard = (a, ids) => !blank(a.guard) && !GUARD_ID_RE.test(Stri
  * base tree; null skips the check); `supersedes` names the decision whose engine-authored preserve row it replaces and
  * drops that row; returns the records in `decisions`.
  */
-export function applyAmendments(frozen, amendments, issueText = null, { generatedPaths = [], baseFiles = null, addedPaths = [], defaultWhy = null } = {}) {
+/** #6334: an unrelated-ci-failure claim naming test ids (`tests`) is refused when any of them does not fail on the base (`baseFailing`, a Set); null when fine or not checkable. */
+export function unrelatedClaimProblem(a, baseFailing) {
+  const ids = Array.isArray(a?.tests) ? a.tests.map(String) : [];
+  if (!ids.length || !(baseFailing instanceof Set)) return null;
+  const passing = ids.filter((t) => !baseFailing.has(t));
+  return passing.length ? `unrelated-ci-failure names test(s) that pass on the base, so the branch breaks them: ${passing.join(", ")}` : null;
+}
+export function applyAmendments(frozen, amendments, issueText = null, { generatedPaths = [], baseFiles = null, addedPaths = [], defaultWhy = null, baseFailing = null } = {}) {
   const c = structuredClone(frozen);
   c.deliverables = c.deliverables ?? [];
   for (const v of c.validate ?? []) if (v && typeof v === "object") delete v.substituted; // a frozen contract never carries a substitute (#6083: substitute-validate is gone)
@@ -729,7 +736,7 @@ export function applyAmendments(frozen, amendments, issueText = null, { generate
   }
   for (let { a, raw } of rows) {
     // an unrelated out-of-diff CI failure is not a contract change: informational, never a problem
-    if (a?.kind === UNRELATED_CI_KIND) { applied.push({ kind: a.kind, target: String(a.target ?? "unrelated check"), why: String(a.why ?? "").trim() || "unrelated to the diff" }); continue; }
+    if (a?.kind === UNRELATED_CI_KIND) { const bad = unrelatedClaimProblem(a, baseFailing); if (bad) { problems.push(bad); continue; } applied.push({ kind: a.kind, target: String(a.target ?? "unrelated check"), why: String(a.why ?? "").trim() || "unrelated to the diff" }); continue; }
     if (INFO_KINDS.includes(a?.kind)) { applied.push({ kind: a.kind, target: String(a.target ?? a.requirement ?? a.id ?? "note").slice(0, 60), why: String(a.why ?? a.text ?? a.note ?? "").trim() || "informational" }); continue; }
     const tag = JSON.stringify(raw ?? null).slice(0, 400);
     if (a && blank(a.why) && !blank(defaultWhy)) a = { ...a, why: String(defaultWhy) }; // the engine demanded the change: its reason is the why
@@ -942,7 +949,7 @@ export async function removedPathsOf(git, base) {
   }
   return gone;
 }
-const UNRUNNABLE_RE = /ERROR: file or directory not found|ERROR: not found:|no tests ran|collected 0 items|no tests found|could not find (?:the )?pyproject|poetry could not find|syntax error near|unexpected EOF while looking/i;
+const UNRUNNABLE_RE = /ERROR: file or directory not found|ERROR: not found:|no tests ran|collected 0 items|no tests found|no test files found|\b0 tests? collected|could not find (?:the )?pyproject|poetry could not find|syntax error near|unexpected EOF while looking/i;
 /** #4857: a failed rerun that died before any test ran (no tests selected, no project at the cwd, invalid shell): a defect of the frozen command. */
 export function unrunnableValidate({ rc, output } = {}, command = "") {
   // #5234: pytest's own exit 4 (usage error, path not found) and 5 (no tests collected) are never a test failure
