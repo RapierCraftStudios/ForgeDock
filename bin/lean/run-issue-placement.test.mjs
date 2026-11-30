@@ -133,3 +133,22 @@ describe("public-repo actions default is opt-in (#5900)", () => {
     assert.equal(r.provider, "actions");
   });
 });
+
+// #6333: prod-read lanes are classified at placement and routed to the host, even in remote mode.
+import { placementNeeds, placeLane } from "./execution.mjs";
+describe("#6333 host-capability classification at placement", () => {
+  it("investigate, incident and host-task labels need prod_monitor", () => {
+    for (const l of ["investigate", "incident", "host-task"]) assert.deepEqual(placementNeeds({ body: "x", labels: [{ name: l }] }), ["prod_monitor"], l);
+  });
+  it("prose asking for prod evidence or an eMemo source needs prod_monitor", () => {
+    for (const body of ["Query the production database for the customer mix.", "This needs prod telemetry.", "eMemo source: run 12"]) assert.deepEqual(placementNeeds({ body }), ["prod_monitor"], body);
+  });
+  it("negative examples: ordinary issues stay unclassified", () => {
+    for (const body of ["Make the production build faster.", "Add a prod-ready flag to the CLI.", "Fix a typo in the docs."]) assert.deepEqual(placementNeeds({ body, labels: [{ name: "bug" }] }), [], body);
+  });
+  it("remote mode places a prod_monitor lane local", () => {
+    const p = placeLane({ exec: parseExecution({ mode: "remote" }), needs: ["prod_monitor"], relays: [] });
+    assert.equal(p.where, "local");
+    assert.match(p.reason, /^host capability: prod_monitor/);
+  });
+});

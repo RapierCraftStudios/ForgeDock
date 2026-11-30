@@ -128,7 +128,7 @@
  */
 import { decideClear, decideAutoReset } from "./clear-breaker.mjs";
 import { createQueueClock } from "./queuecause.mjs";
-import { engineFiledReason, DEFAULT_ENGINE_FILED_CAP } from "./engine-filed.mjs";
+import { engineFiledReason, isHostCapabilityCode, DEFAULT_ENGINE_FILED_CAP } from "./engine-filed.mjs";
 import { RECONCILE_MS, BREAKER_COOLDOWN_MS, diffSelection, readmitDue, needsDecisionDigest, environmentalDetail, closesManually } from "./reconcile.mjs";
 import { parseDependsOn } from "../engine/phases.mjs";
 import { classifyNeedsHuman, recoveryCodeOf, recoveryClassOf, OUTCOME_CODES, ENV_VALIDATE_PLACEMENT, ENV_VALIDATE_TIMEOUT, MECHANICAL_CODES } from "../engine/outcome-codes.mjs";
@@ -501,10 +501,10 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     } catch { return hostFallbackOn() ? { where: "local", reason: "placement failed" } : { where: "remote", reason: "placement failed, host fallback off: retry remotely" }; } // #5746
   };
   // #5746: in remote mode the host is orchestrator-only unless host_fallback is true: whatever branch below picks the host (a `needs`
-  // capability, a host pin, a failed placement), the lane is placed remotely instead. An operator's live `--set-placement local` is not a fallback.
+  // capability, a host pin, a failed placement), the lane is placed remotely instead. #6333: a host-capability placement (`host capability: ...`) is the exception: the host runs the read-only prod work. An operator's live `--set-placement local` is not a fallback.
   const placeOf = (n) => {
     const p = placeRaw(n);
-    if (p?.where === "local" && remote?.mode === "remote" && !hostFallbackOn() && p.reason !== "live placement: local") return { where: "remote", reason: `host fallback off, not on the host: ${p.reason}` };
+    if (p?.where === "local" && remote?.mode === "remote" && !hostFallbackOn() && p.reason !== "live placement: local" && !String(p.reason ?? "").startsWith("host capability:")) return { where: "remote", reason: `host fallback off, not on the host: ${p.reason}` };
     return p;
   };
   const isRemote = (n) => placeOf(n)?.where === "remote";
@@ -1394,7 +1394,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     }
     // #5526: the hold is re-read here (it is only read once per pass): a held issue's terminal outcome starts no recovery lane.
     // #5755: an env.* needs-human end is the engine's defect: one env issue per signature, the product issue held on it (waiting-dependency), no needs-human.
-    if (envIssue && row.outcome === "needs-human" && ENV_ALL_CODES.includes(row.code)) {
+    if (envIssue && row.outcome === "needs-human" && ENV_ALL_CODES.includes(row.code) && !isHostCapabilityCode(row.code)) { // #6333: a host-only capability is never an env defect: no env issue, the lane is re-placed on the host below
       const tools = row.code === OUTCOME_CODES.ENV_TOOL_MISSING ? toolsOf(row.detail) : null;
       const sig = envKey(row.code, row.detail);
       // #6299: a lane whose own issue is engine-filed (an env issue, a host-task tracker) never files another env issue: that is the recursion. It is held, with the reason, until the engine or env changes.
