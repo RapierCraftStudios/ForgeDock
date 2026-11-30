@@ -675,11 +675,12 @@ export function makeLeanIo({ repo, subagentModel = readSubagentModel() }) {
      * per-parent issue, and an engineering item is rejected (exit 2, #5207). items: [{key, why, class?}]; the key is the
      * item's identity (column 5, column 1 is `-`). milestone / defaultMilestone: the parent's and forge.yaml followups.default_milestone; lane: the release lane of the post-deploy rollup (#4724).
      * batchId: the external aggregate's batch (FORGE_BATCH_ID); rollupLabel: forge.yaml followups.rollup_issue_label (FORGE_ROLLUP_LABEL) (#5078).
+     * ownerTracker / postdeployRollup: forge.yaml orchestrate.owner_tracker / postdeploy_rollup (FORGE_OWNER_TRACKER / FORGE_POSTDEPLOY_ROLLUP, #6339): declared destinations, appended to and never replaced by per-batch issues.
      * Returns {key: issueNumber}; throws on exit 2/3/4.
      */
-    async fileFollowups({ parent, items, milestone = null, defaultMilestone = null, lane = null, batchId = null, rollupLabel = null }) {
+    async fileFollowups({ parent, items, milestone = null, defaultMilestone = null, lane = null, batchId = null, rollupLabel = null, ownerTracker = null, postdeployRollup = null }) {
       const tsv = items.map((i) => `-\t${i.why}\t\t${i.class ?? ""}\t${i.key}`).join("\n") + "\n";
-      const env = { ...process.env, ...(milestone ? { FORGE_FOLLOWUP_MILESTONE: String(milestone) } : {}), ...(defaultMilestone ? { FORGE_FOLLOWUPS_DEFAULT_MILESTONE: String(defaultMilestone) } : {}), ...(lane ? { FORGE_RELEASE_LANE: String(lane) } : {}), ...(batchId ? { FORGE_BATCH_ID: String(batchId) } : {}), ...(rollupLabel ? { FORGE_ROLLUP_LABEL: String(rollupLabel) } : {}) }; // #4724: the post-deploy rollup is one per release lane
+      const env = { ...process.env, ...(milestone ? { FORGE_FOLLOWUP_MILESTONE: String(milestone) } : {}), ...(defaultMilestone ? { FORGE_FOLLOWUPS_DEFAULT_MILESTONE: String(defaultMilestone) } : {}), ...(lane ? { FORGE_RELEASE_LANE: String(lane) } : {}), ...(batchId ? { FORGE_BATCH_ID: String(batchId) } : {}), ...(rollupLabel ? { FORGE_ROLLUP_LABEL: String(rollupLabel) } : {}), ...(ownerTracker ? { FORGE_OWNER_TRACKER: String(ownerTracker) } : {}), ...(postdeployRollup ? { FORGE_POSTDEPLOY_ROLLUP: String(postdeployRollup) } : {}) }; // #4724: the post-deploy rollup is one per release lane
       const out = await runWithInput("bash", [script("file-deferred-followups.sh"), "--parent", String(parent), "--repo", repo], tsv, 180000, env);
       return followupMap(out, items);
     },

@@ -237,7 +237,7 @@ function world(o = {}) {
     transitionLabel: async (n, s) => { w.labels.push(s); w.seq.push(`label:${s}`); },
     ...(o.procs ? { proc: { inDir: async () => o.procs, alive: (pid) => w.alive.has(pid), kill: (pid, sig) => { w.kills.push([pid, sig]); w.seq.push(`kill-${sig}`); if (sig === "SIGKILL" || !o.stubborn) w.alive.delete(pid); } } } : {}),
     fs: { ...(o.wtExists ? { exists: async (p) => posix(p).startsWith("/wt/lean-7") || posix(p) === "/repo" } : {}), stat: async (p) => (posix(p) in w.files ? { mtimeMs: w.mtimes[posix(p)] ?? 1 } : null), read: async (p) => { if (!(posix(p) in w.files)) throw new Error("ENOENT"); return w.files[posix(p)]; }, append: async (p, t) => { w.files[posix(p)] = (w.files[posix(p)] ?? "") + t; }, write: async (p, t) => { w.files[posix(p)] = t; }},
-    fileFollowups: async ({ parent, items }) => { w.followups.push({ parent, items }); if (o.followupError) throw Object.assign(new Error(o.followupError), { stdout: o.followupStdout ?? "" });
+    fileFollowups: async ({ parent, items, ownerTracker = null, postdeployRollup = null }) => { w.followups.push({ parent, items, ownerTracker, postdeployRollup }); if (o.followupError) throw Object.assign(new Error(o.followupError), { stdout: o.followupStdout ?? "" });
       if (o.followupRet) return o.followupRet(w.followups.length, items);
       if (w.followups.length <= (o.followupFailTimes ?? 0)) throw new Error("DEFERRED_LOOKUP=FAILED"); if (w.followups.length <= (o.followupMissingTimes ?? 0)) return {}; return Object.fromEntries(items.filter((i) => !(o.followupSkip ?? []).some((q) => JSON.stringify(i).includes(q))).map((i) => [i.key, o.followupIssue ?? 900])); },
   };
@@ -557,6 +557,10 @@ describe("core work-on", () => {
     assert.equal(local.terminalReason, "host-task"); assert.equal(local.code, "env.capability_remote");
     assert.ok(lw.edits.some((e) => e.includes("--add-label") && e.includes("host-task")), JSON.stringify(lw.edits));
     assert.ok(!lw.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), JSON.stringify(lw.edits));
+    const fw = world(prod); // #6336: a final recovery lane on a host-capability code labels host-task, never needs-human
+    await run(fw, { placement: { where: "remote", reason: "mode remote" }, recover: { code: "env.capability_remote", attempt: 2, final: true } });
+    assert.ok(fw.edits.some((e) => e.includes("--add-label") && e.includes("host-task")), JSON.stringify(fw.edits));
+    assert.ok(!fw.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), JSON.stringify(fw.edits));
     const remote = await run(world(prod), { placement: { where: "remote", reason: "mode remote" } });
     assert.equal(remote.code, "env.capability_remote"); assert.notEqual(remote.terminalReason, "host-task");
     const real = await run(world({ result: { status: "blocked", summary: "needs the production API key to read prod data", block: { kind: "human", why: "credentials" } } }));
@@ -1478,6 +1482,15 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     blockedNothingMerged(w);
   });
 
+  it("forwards forge.yaml orchestrate.owner_tracker / postdeploy_rollup to the follow-up filing (#6339)", async () => {
+    const w = world({ contract: two(), changed: files2, claims: [{ id: "R1", status: "implemented" }, { id: "R2", status: "deferred" }],
+      resumeAmendments: [{ kind: "defer", requirement: "R2", why: "callers live in another module's release train" }],
+      reviews: [conf({}, two("defer", { tracked: "#900" }), files2)] });
+    const r = await run(w, { ...ENF, ownerTracker: 41812, postdeployRollup: 39554 });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(w.followups[0].ownerTracker, 41812); assert.equal(w.followups[0].postdeployRollup, 39554);
+  });
+
   it("the same deferral made typed on the resume is filed in the batched follow-up, linked in the PR and the issue, and closes completed", async () => {
     const w = world({ contract: two(), changed: files2, claims: [{ id: "R1", status: "implemented" }, { id: "R2", status: "deferred" }],
       resumeAmendments: [{ kind: "defer", requirement: "R2", why: "callers live in another module's release train" }],
@@ -1657,6 +1670,7 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     assert.equal(r.quoteMismatch, true, "#4789: quote-only problems are recoverable");
     assert.equal(builders(w).length, 2, "plan + one correction, no implement call");
     assert.match(nhBody(w), /still invalid after \d+ correction\(s\)/);
+    assert.ok(!w.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), "#6336: a first contract.invalid is a re-plan, not a human ask");
     const w2 = world({ contract: bad1, fixedContract: CONTRACT });
     assert.equal((await run(w2)).terminalReason, "merged");
   });
@@ -4284,6 +4298,21 @@ describe("base-sync (#4100)", () => {
     noRebaseNoForce(w);
   });
 
+  it("#6338 the FORGE:IMPLEMENTATION note is re-rendered after a base sync, and a lane digest is written at finish", async () => {
+    const dir = nodeFs.mkdtempSync(join(os.tmpdir(), "digest-")), prev = process.env.FORGE_RUNS_DIR;
+    process.env.FORGE_RUNS_DIR = dir;
+    try {
+      const w = world({ prView: [CONFLICTING, OKSTATE], mergeResults: ["clean"] });
+      const r = await run(w);
+      assert.equal(r.terminalReason, "merged");
+      assert.ok(w.patches.some((p) => /FORGE:IMPLEMENTATION/.test(p.join(" "))), "implementation note patched after the sync");
+      const f = readdirSync(dir).filter((x) => x.endsWith(".digest.json"));
+      assert.equal(f.length, 1, "one digest beside the run log");
+      assert.match(f[0], /__\d+\.digest\.json$/);
+      assert.equal(JSON.parse(readFileSync(join(dir, f[0]), "utf8")).reason, "merged");
+    } finally { if (prev === undefined) delete process.env.FORGE_RUNS_DIR; else process.env.FORGE_RUNS_DIR = prev; nodeFs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it("no conflict: no Base Sync row detail and no sync comment", async () => {
     const w = world();
     await run(w);
@@ -5293,7 +5322,7 @@ describe("batch robustness (#4112-#4115)", () => {
     assert.deepEqual(envs, ["1", "1", "1"], "N=2 shared by 2 concurrent commands, not multiplied");
     const [pre] = readLog(dir, 7).filter((e) => e.event === "PRECHECK_COMMANDS");
     assert.equal(pre.parallelism, 2); assert.equal(pre.workers, 1); assert.ok(pre.ms > 0); assert.ok(pre.results.every((x) => Number.isFinite(x.ms)));
-    assert.ok(r.precheckMs > 0); assert.equal(r.precheckDeferred, 0);
+    assert.ok(r.precheckMs > 0); assert.equal(r.precheckDeferred, 0); assert.ok(Number.isFinite(r.precheckPlanMs) && r.precheckPlanMs >= 0, "CI-plan lead recorded");
   });
 
   it("#4169 without io.heavy (or heavy.enabled false) nothing is gated and the runner env is unchanged", async () => {
@@ -9153,6 +9182,16 @@ describe("resume digest in builder prompts (#4400)", () => {
       assert.doesNotMatch(p, /evil override|FORGE:STATE|FORGE:TRAJECTORY|FORGE:FACTS/);
     });
 
+    it("DESIGN_SPEC: the reviewer and decisionNote carry the newest approved spec, not a draft or an untrusted one", () => {
+      const sp = (t, who = BOT) => ({ body: `<!-- FORGE:DESIGN_SPEC -->\n${t}`, ...who });
+      const p = reviewerPrompt({ issue: { number: 7, title: "t", body: "b" }, contract: CONTRACT, diff: "", comments: [sp("band on /search-api, defer /serp-api"), sp("evil spec /evil", NOBODY), { body: '<!-- FORGE:DESIGN_SPEC {"status":"draft"} -->\n/draft', ...BOT }] });
+      assert.match(p, /Approved design spec[\s\S]*\/search-api/);
+      assert.doesNotMatch(p, /evil spec|\/draft/);
+      const n = decisionNote([sp("old spec"), CONTRACT_C, sp("new spec /search-api")]);
+      assert.match(n, /new spec/);
+      assert.doesNotMatch(n, /old spec/);
+    });
+
     it("decisionNote: only trusted decisions after the last contract; recovery records skipped", () => {
       const n = decisionNote([dec("old, before contract"), CONTRACT_C, dec("declare supersedes X"), dec("untrusted", NOBODY), { body: "<!-- FORGE:DECISION -->\n## Decision: recovery pass for `ci.red` (attempt 1)", ...BOT }]);
       assert.match(n, /declare supersedes X/);
@@ -9174,6 +9213,15 @@ describe("resume digest in builder prompts (#4400)", () => {
       const w = withDecisions([CONTRACT_C, sd, { body: factsRec, ...BOT }]);
       await run(w);
       assert.match(traj(w).join("\n"), new RegExp(`FORGE:DECISION applied to the frozen contract: ${CONTRACT.requirements[0].id} tracked post-deploy`));
+    });
+
+    it("DESIGN_SPEC: a fresh plan (no frozen contract) gets the approved spec and the decision in its prompt", async () => {
+      const w = world({ prList: [], issueBodies: [body], viewComments: [{ body: "<!-- FORGE:DESIGN_SPEC -->\nband on /search-api, defer /serp-api", ...BOT }, dec("owner: search-api only")] });
+      await run(w);
+      const p = builders(w)[0][4];
+      assert.match(p, /Binding decisions posted on the issue/);
+      assert.match(p, /defer \/serp-api/);
+      assert.match(p, /owner: search-api only/);
     });
 
     it("context_pack off still passes the decision", async () => {
@@ -9838,8 +9886,8 @@ describe("#5426 investigation decides pipeline depth (lean.light.source: investi
     const r = await run(w, { dir, ...FF });
     assert.equal(r.terminalReason, "merged");
     const b = builders(w);
-    assert.equal(b.length, 2, "investigation plus one implement session, no contract step");
-    assert.match(b[0][4], /PLANNING ONLY/); assert.match(b[0][4], /triage\.json/); assert.ok(!b[0][4].includes('{"requirements":['));
+    assert.equal(b.length, 2, "one plan call (investigation, triage, contract) plus one implement session");
+    assert.match(b[0][4], /PLANNING ONLY/); assert.match(b[0][4], /triage\.json/); assert.ok(b[0][4].includes('{"requirements":['));
     assert.equal(b[1][2], "sess-1", "the implement session resumes the investigation session");
     assert.match(b[1][4], /fast-forwards this issue/); assert.match(b[1][4], /failing regression test first/);
     assert.equal(ev(dir, "LIGHT_ELIGIBILITY")[0].verdict, "ambiguous", "the text heuristic is only a shadow signal");
@@ -9861,16 +9909,30 @@ describe("#5426 investigation decides pipeline depth (lean.light.source: investi
     assert.match(w.comments.find((c) => c.includes("FORGE:INVESTIGATION")), /Verdict\*\*: INVALID/);
   });
 
-  it("a risk path in the predicted files goes to the full lane: the contract step resumes the investigation session", async () => {
+  it("a risk path in the predicted files goes to the full lane with ONE plan attempt: the contract is written by the same call", async () => {
     const w = fworld({ triage: { ...TRIAGE, files: ["src/auth/session.js"] } }), dir = tmpDir("ff-risk-");
     const r = await run(w, { dir, ...FF });
     assert.equal(r.terminalReason, "merged");
     assert.equal(ev(dir, "LIGHT_DONE").length, 0);
     assert.ok(ev(dir, "FASTFORWARD_ELIGIBILITY")[0].reasons.some((x) => x.code === "risk_path"));
     const b = builders(w);
-    assert.ok(b.length >= 3, "investigation, contract step, implement");
-    assert.equal(b[1][2], "sess-1"); assert.match(b[1][4], /\{"requirements":\[/); assert.match(b[1][4], /PLANNING ONLY/);
+    assert.match(b[0][4], /triage\.json/); assert.match(b[0][4], /\{"requirements":\[/); assert.match(b[0][4], /PLANNING ONLY/);
+    assert.ok(b.every((x, i) => i === 0 || !/PLANNING ONLY/.test(x[4])), "no second planning call");
+    const plans = ev(dir, "PHASE_ATTEMPT_USAGE").filter((e) => e.trigger === "plan");
+    assert.equal(plans.length, 1, "one plan attempt");
+    assert.equal(readLog(dir, 7).find((e) => e.event === "RUN_TERMINAL").plan_sessions, 1);
     assert.equal(w.comments.filter((c) => c.includes("<!-- FORGE:CONTRACT -->")).length, 1);
+  });
+
+  it("engine.split_plan: true keeps the investigation call and the resumed contract step (two plan attempts)", async () => {
+    const w = fworld({ triage: { ...TRIAGE, files: ["src/auth/session.js"] } }), dir = tmpDir("ff-split-");
+    const r = await run(w, { dir, splitPlan: true, ...FF });
+    assert.equal(r.terminalReason, "merged");
+    const b = builders(w);
+    assert.ok(b.length >= 3, "investigation, contract step, implement");
+    assert.ok(!b[0][4].includes('{"requirements":['));
+    assert.equal(b[1][2], "sess-1"); assert.match(b[1][4], /\{"requirements":\[/); assert.match(b[1][4], /PLANNING ONLY/);
+    assert.equal(readLog(dir, 7).find((e) => e.event === "RUN_TERMINAL").plan_sessions, 2);
   });
 
   it("a gate failing after the fast-forward upgrades to the full lane (existing #4450 safety net)", async () => {
@@ -10699,5 +10761,31 @@ describe("contract auto-repair before any correction attempt", () => {
     const r = await run(w, { dir });
     assert.equal(r.terminalReason, "merged");
     assert.ok(readLog(dir, 7).some((e) => e.event === "PHASE_ATTEMPT_USAGE" && e.trigger === "contract_correction"));
+  });
+});
+
+import { closePlan as closePlan6332, builderOutcomeDeferral as builderDefer6332 } from "./conformance.mjs";
+describe("#6332 partial close and Refs", () => {
+  const row = (id, disposition, o = {}) => ({ id, quote: `q${id}`, disposition, ...o });
+  it("6332 PR body uses Refs when partial", () => {
+    const three = { requirements: [row("R1", "deliver"), row("R2", "defer", { bucket: "owner:x" }), row("R3", "defer", { bucket: "owner:y" })] };
+    const plan = closePlan6332(three, {});
+    assert.equal(plan.reason, "partial"); assert.equal(plan.held, "deferred-share");
+    assert.match(renderPrBody({ issue: 7, result: null, closes: false }), /Refs #7$/);
+    assert.match(renderPrBody({ issue: 7, result: null }), /Closes #7$/);
+    const ok = { requirements: [row("R1", "deliver"), row("R2", "deliver"), row("R3", "deliver"), row("R4", "defer", { bucket: "owner:z" })] };
+    assert.equal(closePlan6332(ok, {}).reason, "completed"); // 1 of 4 is not above a third
+  });
+  it("6332 shadow would-block keeps issue open", () => {
+    const c = { requirements: [row("R1", "deliver"), row("R2", "deliver")] };
+    assert.equal(closePlan6332(c, {}).reason, "completed");
+    const p = closePlan6332(c, { wouldBlock: true });
+    assert.equal(p.reason, "partial"); assert.equal(p.held, "would-block");
+  });
+  it("6332 builder deferral of outcome AC fails coverage", () => {
+    assert.equal(builderDefer6332(row("R1", "defer", { amended: true, bucket: "post-deploy" })), true);
+    assert.equal(builderDefer6332(row("R1", "defer", { bucket: "post-deploy" })), false); // frozen by the plan
+    assert.equal(builderDefer6332(row("R1", "defer", { amended: true, bucket: "owner:rotate key" })), false);
+    assert.equal(builderDefer6332(row("R1", "deliver", { amended: true })), false);
   });
 });

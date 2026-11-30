@@ -89,6 +89,9 @@ describe("model-aware ceiling and cost gate (#5829)", () => {
     assert.equal(modelCeiling("claude-opus-5-5[1m]"), 750000);
     assert.equal(modelCeiling("claude-sonnet-5-5"), 750000, "current Claude families have a 1M window");
     assert.equal(modelCeiling("claude-opus-4-1"), 150000, "older 200k models keep 0.75 of 200k");
+    // #6328: dated legacy ids are 200k, not 1M
+    for (const id of ["claude-3-5-haiku-20241022", "claude-3-5-sonnet-20241022", "claude-3-opus-20240229", "claude-sonnet-4-20250514"]) assert.equal(modelCeiling(id), 150000, id);
+    for (const id of ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-opus-10-1"]) assert.equal(modelCeiling(id), 750000, id);
     assert.equal(modelCeiling("claude-opus-5-5[1m]", 0.6), 600000);
   });
   it("an unknown or missing model keeps 150000", () => {

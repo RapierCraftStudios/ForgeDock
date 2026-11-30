@@ -74,6 +74,39 @@ export function apiShapeReasons(r) {
   return out;
 }
 
+const AC_ITEM_RE = /^\s*[-*+]\s+\[[ xX]\]\s+(.+?)\s*$/;
+const AC_MAX = 12;
+/** Removes HTML comments until none remain, then any stray delimiter, so nested or unbalanced markers cannot survive (CodeQL js/incomplete-multi-character-sanitization). */
+function stripComments(text) {
+  // index scan, not a multi-character regex replace: drop every <!-- ... --> span (an unterminated one runs to the end),
+  // then every stray delimiter, repeating until nothing changes so a removal cannot splice a new delimiter together
+  const drop = (t, tok) => t.split(tok).join("");
+  let out = String(text), prev;
+  do {
+    prev = out;
+    let res = "", at = 0;
+    for (;;) {
+      const s = out.indexOf("<!--", at);
+      if (s < 0) { res += out.slice(at); break; }
+      res += out.slice(at, s);
+      const e = out.indexOf("-->", s + 4);
+      if (e < 0) break;
+      at = e + 3;
+    }
+    out = drop(drop(drop(res, "<!--"), "--!>"), "-->");
+  } while (out !== prev);
+  return out;
+}
+/** #6332: the issue's checklist items (acceptance criteria) other than `quote`, verbatim, in order (pure). */
+export function acceptanceItems(issueText, quote = "") {
+  const out = [];
+  for (const line of stripComments(String(issueText ?? "")).split("\n")) {
+    const item = AC_ITEM_RE.exec(line)?.[1];
+    if (item && item !== quote && !out.includes(item)) out.push(item);
+  }
+  return out.slice(0, AC_MAX);
+}
+
 /**
  * The contract record of a light lane, from the diff and the builder's test (pure). requirement: the builder's verbatim
  * issue sentence, else the issue title; deliverables: the changed non-test files; validate: the repro command plus each
@@ -93,9 +126,11 @@ export function deriveLightContract({ title = "", issueText = "", result = null,
     ? { path: String(t.path).trim(), id: String(t.id ?? "").trim(), command: String(t.command).trim() } : null;
   const commands = [...new Set([repro?.command, ...(Array.isArray(r.tests) ? r.tests : []).map((x) => (x && typeof x === "object" ? String(x.command ?? "").trim() : ""))].filter(Boolean))];
   const plan = Array.isArray(r.test_plan) ? r.test_plan.filter((x) => x && typeof x === "object").map((x) => ({ ...x, requirement: "R1" })).slice(0, 1) : []; // #5445: the single light requirement carries one plan row
+  // #6332: every acceptance criterion of the issue is a deliver row, so the review judges each one instead of the single sentence
+  const requirements = [{ id: "R1", quote, disposition: "deliver" }, ...acceptanceItems(issueText, quote).map((q, i) => ({ id: `R${i + 2}`, quote: q, disposition: "deliver" }))];
   return {
-    requirements: [{ id: "R1", quote, disposition: "deliver" }],
-    deliverables: code.map((path, i) => ({ id: `D${i + 1}`, path, change: "light-lane fix (issue-named file)", requirements: ["R1"] })),
+    requirements,
+    deliverables: code.map((path, i) => ({ id: `D${i + 1}`, path, change: "light-lane fix (issue-named file)", requirements: requirements.map((x) => x.id) })),
     validate: commands.map((command, i) => ({ id: `V${i + 1}`, command })),
     ...(plan.length ? { test_plan: plan } : {}),
     ...(repro ? { repro_test: repro } : { repro_test: "none", repro_test_reason: "the light-lane builder named no repro test" }),
