@@ -7,6 +7,7 @@
  */
 import { releaseMergeHold, ledgerIoFromGh } from "./release-merge-hold.mjs";
 import { issuePrMarker, supersedeOlderPrs, openPrBlockingClose } from "./orphan-pr.mjs";
+import { siblingDedupeMode, siblingDuplicates, mergedDuplicate, supersededComment } from "./sibling-dup.mjs"; // #6337
 import { resolveFindingLabel } from "./findinglabel.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -2699,6 +2700,16 @@ export async function runCore(o) {
       enumList = io.enumeratingTests ? ((await within(io.enumeratingTests({ cwd: wt, paths: namedPaths(iss.body ?? "") }), waitMs)) ?? []) : [];
       if (enumList === TIMED_OUT) enumList = [];
       facts = await factsPath([wt, cwd], io.fs?.exists);
+      if (!frozen && !resumed && !salvagedRef && siblingDedupeMode(o.siblingDedupe) !== "off") { // #6337: a merged sibling under the same epic with the same scope is not built twice
+        const dups = await siblingDuplicates({ repo, io: { gh: ghc }, issue, title: iss.title, body: iss.body ?? "" }).catch(() => []);
+        const merged = mergedDuplicate(dups), enforce = siblingDedupeMode(o.siblingDedupe) === "enforce";
+        if (dups.length) { ev({ event: "SIBLING_DUP", mode: enforce ? "enforce" : "shadow", duplicates: dups }); T.decisions.push(`Sibling duplicate (${enforce ? "enforce" : "shadow"}): ${dups.map((d) => `#${d.sibling} (${d.state} PR #${d.pr})`).join(", ")}`); }
+        if (enforce && merged) {
+          try { await ghw(["issue", "close", String(issue), "-R", repo, "--reason", "not planned", "--comment", supersededComment(merged)]); } catch { return await needsHuman(`Superseded by merged sibling #${merged.sibling}: could not close the issue`, OUTCOME_CODES.BUILDER_NO_EVIDENCE); }
+          T.plan = "skipped"; T.implement = "skipped"; T.review = "skipped"; T.pr = "none"; T.merge = "n/a";
+          return await finish("invalid", `superseded by merged sibling #${merged.sibling}`, {});
+        }
+      }
       let ctxPack = null, packP = null;
       if (!(frozen || lightTry)) { // #5434: the plan waits for the pack at most waitMs; a late pack still posts and is read before implement
         const tPack = now(); packP = contextPackStep(); ctxPack = await within(packP, waitMs); setupStep("context_pack", tPack);
