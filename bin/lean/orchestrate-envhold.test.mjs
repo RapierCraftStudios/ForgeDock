@@ -195,9 +195,9 @@ describe("#5755 one env issue per signature", () => {
     assert.equal(calls.some((c) => c.n === 3), false);
   });
 
-  it("env.validate_timeout and env.capability_remote are held on an env issue, not needs-human", async () => {
+  it("env.validate_timeout and env.capability_docker are held on an env issue, not needs-human", async () => {
     const e = seam();
-    const { byIssue } = await harness({ script: { 1: [timeout()], 2: [{ terminalReason: "needs-human", code: "env.capability_remote", detail: "capability sops is host-only" }] }, envHold: null, extra: { envIssue: e } });
+    const { byIssue } = await harness({ script: { 1: [timeout()], 2: [{ terminalReason: "needs-human", code: "env.capability_docker", detail: "capability sops is host-only" }] }, envHold: null, extra: { envIssue: e } });
     assert.equal(byIssue[1].outcome, "held");
     assert.equal(byIssue[2].outcome, "held");
   });
@@ -447,5 +447,18 @@ describe("#6196 env.capability_docker", () => {
   it("records the CI-defer decision and does not re-place on the host when host fallback is off", async () => {
     const r = await harness({ script: { 3: [dock()] }, extra: { remote: rem(false) }, envHold: null });
     assert.ok(r.decisions.some((d) => d.issue === 3 && /no host re-placement for env\.capability_docker.*deferred to CI/.test(d.what)));
+  });
+});
+
+describe("#6302 capability signature dedups env issues", () => {
+  // #6333 superseded the filing half: env.capability_remote is a host-only capability, so it never files an env issue (the lane is re-placed on the host);
+  // the prose-independent capability key (#6302) stays for the engine-filed recursion guard and any env issue filed before the change.
+  it("capability_remote failures with different prose file no env issue (#6333): the host has the capability, so the lane is re-placed there", async () => {
+    const calls = [];
+    const e = { ensure: async (a) => { calls.push(a); return 900; }, isClosed: async () => false };
+    const cap = (d) => ({ terminalReason: "needs-human", code: "env.capability_remote", detail: d });
+    const r = await harness({ script: { 1: [cap("needs sops -d .secrets/a.enc.yaml, blocked (credentials): run 11")], 2: [cap("Builder stuck: sops --decrypt .secrets/b.enc.yaml unavailable here")] }, envHold: null, extra: { envIssue: e } });
+    assert.equal(calls.length, 0, "no env issue for a host-only capability");
+    assert.ok(r.calls.filter((c) => c.n === 1).length >= 2 && r.calls.filter((c) => c.n === 2).length >= 2, "each lane is relaunched (on the host) instead of held");
   });
 });

@@ -131,6 +131,18 @@ describe("#5820 derive + outcome", () => {
     assert.equal(again.commands.length, 0); assert.match(again.skipped.at(-1).reason, /earlier round/);
   });
 
+
+  it("starts the plan build and the required-check lookups together; promises are accepted; a rejected lookup is null", async () => {
+    const order = []; let release;
+    const gate = new Promise((r) => { release = r; });
+    const required = (async () => { order.push("required:start"); await gate; order.push("required:done"); return ["Lint"]; })();
+    const releaseRequired = Promise.reject(new Error("gh down"));
+    releaseRequired.catch(() => {});
+    const d = deriveCiPrecheck({ buildPlan: async () => { order.push("plan:start"); release(); return PLAN; }, required, releaseRequired, releaseBranch: "main", cfg: parseCiPrecheckConfig(null), wt: "/wt", base: "b", lane: "l", writeFile: async () => {} });
+    const r = await d;
+    assert.deepEqual(order, ["required:start", "plan:start", "required:done"], "both lookups were in flight before either finished");
+    assert.ok(r.commands.length >= 1 && r.commands.every((c) => /Lint|lint/i.test(c.name)), "the resolved required list still selects the jobs");
+  });
   it("a planner failure (no yq) is one unrunnable entry, never a throw", async () => {
     const d = await deriveCiPrecheck({ buildPlan: async () => { throw new Error("yq not found (mikefarah yq v4 is required to read CI definitions)"); }, cfg: parseCiPrecheckConfig(null), wt: "/wt", base: "b", lane: "l", writeFile: async () => {} });
     assert.deepEqual(d.commands, []); assert.equal(d.source, "none");

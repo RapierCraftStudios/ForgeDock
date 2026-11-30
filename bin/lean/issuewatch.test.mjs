@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync, existsSync, readFileSync, chmodSync } from "node:fs";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { join } from "node:path";
-import { unclaimedOrOwn, parseWatches, validateWatch, loadWatches, matchesSelectors, issueVersion, hasUnresolvedDefer, classifyIssue, laneFor, dagOrder, claimIssue, acquireLock, tick, runWatch, formatStatus, repoDir, watchDir, issueWatchFromCli, isOwnApp, selectorMiss, planClaims, ghFailureEffect, ghRunner, isTransientGhError } from "./issuewatch.mjs";
+import { unclaimedOrOwn, parseWatches, validateWatch, loadWatches, matchesSelectors, issueVersion, hasUnresolvedDefer, classifyIssue, laneFor, dagOrder, claimIssue, acquireLock, tick, runWatch, formatStatus, repoDir, watchDir, issueWatchFromCli, isOwnApp, selectorMiss, parityMiss, planClaims, ghFailureEffect, ghRunner, isTransientGhError } from "./issuewatch.mjs";
 import { openBatch } from "./batch.mjs";
 import { stuckClaims, formatStuck } from "./issuewatch-reconcile.mjs";
 const require_stuck = (s, now) => formatStuck(stuckClaims(s, now));
@@ -45,7 +45,7 @@ function fakeIo(env, issues, { closed = new Set(), exit = () => 0, bodies = {}, 
       if (a[1] === "list") return JSON.stringify(issues.filter((i) => !closed.has(i.number)).map(({ authorAssociation: _a, ...i }) => i));
       if (a[1] === "view" && a.includes("state")) return JSON.stringify({ state: closed.has(+a[2]) ? "CLOSED" : "OPEN" });
       if (a[1] === "view" && a.includes("comments")) return JSON.stringify({ comments: comments[a[2]] ?? [REVIEW_PASS] });
-      if (a[1] === "view") return JSON.stringify({ body: bodies[a[2]] ?? "" });
+      if (a[1] === "view") return JSON.stringify({ body: bodies[a[2]] ?? "", labels: (io.labels?.[a[2]] ?? []).map((name) => ({ name })) });
       if (a[1] === "reopen") { closed.delete(+a[2]); return ""; }
       if (a[1] === "edit") { bodies[a[2]] = a[a.indexOf("--body") + 1]; return ""; }
       return "";
@@ -603,6 +603,22 @@ test("#5088 trust_app / trust_app_labels are validated watch keys, default off",
   assert.deepEqual(parseWatches("issue_watch:\n  watches:\n    a:\n      trust_app: true\n      trust_app_labels: [operator, intake]\n").a, { trust_app: "true", trust_app_labels: ["operator", "intake"] });
 });
 
+test("#6338 trust_authors opts a listed bot in (github-actions); default and other bots stay out", () => {
+  const gha = (n, o = {}) => appIss(n, "github-actions[bot]", o);
+  assert.deepEqual(W().trust_authors, []);
+  assert.equal(classifyIssue(gha(1), W()), null, "default: skipped");
+  const on = W({ trust_authors: ["github-actions[bot]"] });
+  assert.deepEqual(on.trust_authors, ["github-actions"]);
+  assert.equal(classifyIssue(gha(2), on), "claim");
+  assert.equal(classifyIssue(appIss(3, "app/github-actions"), on), "claim");
+  for (const l of ["dependabot[bot]", "github-actions-evil", "forge[bot]"]) assert.equal(classifyIssue(appIss(4, l), on), null, l);
+  assert.equal(classifyIssue(iss(5, { authorAssociation: "NONE", author: { login: "github-actions" } }), on), null, "a human with the same login is not a bot");
+  const narrow = W({ trust_authors: "github-actions", trust_app_labels: ["p1"], trust_app: true });
+  assert.equal(classifyIssue(gha(6), narrow), null);
+  assert.equal(classifyIssue(gha(6, { labels: lbl("p1") }), narrow), "claim");
+  assert.equal(classifyIssue(gha(7, { title: "follow-up: x", body: "" }), on), null, "follow-up rules still govern");
+});
+
 test("#5088 trust_app claims the repo's own App issues only; other bots and NONE humans stay out", () => {
   const on = W({ trust_app: true });
   // Release review #5123 (AUTH-1): the bare slug counts only with a bot signal; a human who registers the slug is never the App.
@@ -868,4 +884,44 @@ test("mode: triage parses, with triage.max_per_hour (flat or nested); other mode
   assert.throws(() => validateWatch("t", { "triage.max_per_hour": 2 }), /needs mode: triage/);
   assert.throws(() => validateWatch("t", { mode: "nope" }), /per-issue, batch, release or triage/);
   assert.equal(validateWatch("t", {}).mode, "per-issue"); assert.equal(validateWatch("t", {}).release_pause, false);
+});
+
+test("#6302 engine-filed env issues are never claimed, with trust_app and without skip labels", () => {
+  const base = { number: 7, state: "OPEN", labels: [], author: { login: "app/forgedock", is_bot: true }, authorAssociation: "NONE" };
+  const w = W({ trust_app: true });
+  assert.equal(w.skip_labels.length, 0);
+  assert.match(parityMiss({ ...base, title: "fix(env): env.capability_remote (sops)", body: "x" }, w), /engine-filed/);
+  assert.match(parityMiss({ ...base, title: "something", body: "<!-- FORGE:ENVSIG abc -->" }, w), /engine-filed/);
+  assert.equal(parityMiss({ ...base, title: "fix(env): not an env code", body: "plain" }, w), null);
+});
+
+test("verify: a failed verification of an awaiting-promotion issue waits: no needs-human, no reopen (#6336)", async () => {
+  const dir = tmp();
+  const io = fakeIo(dir, [iss(1)], { exit: (n) => (io.closed.add(n), 0), prs: { 1: [{ number: 1001, baseRefName: "release", headRefOid: "aa1", mergeCommit: { oid: "bb1" }, labels: [] }] } });
+  io.labels = { 1: ["awaiting-promotion"] };
+  const state = { claimed: [], inflight: [], merged: [], verified: [], failed: [], folded: [], retries: {}, lanes: {}, phase: "running" };
+  const handles = new Map(), watch = W({ max_issues: "1" });
+  await tick({ watch, repo: "o/r", io, state, handles }); await tick({ watch, repo: "o/r", io, state, handles });
+  assert.equal(io.calls.some((a) => a[1] === "reopen"), false);
+  assert.equal(io.calls.some((a) => a[1] === "edit" && a.includes("needs-human")), false);
+  assert.ok(io.calls.some((a) => a[1] === "comment" && /awaiting promotion/.test(a[a.indexOf("--body") + 1])));
+});
+
+test("verify: a required check red on the head and on the first parent is the base's: verified, not needs-human (#6336)", async () => {
+  const dir = tmp();
+  const io = fakeIo(dir, [iss(1)], { exit: (n) => (io.closed.add(n), 0), parents: { bb1: "ee1" }, checks: { aa1: [["build", "completed", "failure"]], bb1: [["build", "completed", "success"]], ee1: [["build", "completed", "failure"]] } });
+  io.requiredChecks = async () => ["build"];
+  const state = { claimed: [], inflight: [], merged: [], verified: [], failed: [], folded: [], retries: {}, lanes: {}, phase: "running" };
+  const handles = new Map(), watch = W({ max_issues: "1" });
+  await tick({ watch, repo: "o/r", io, state, handles }); await tick({ watch, repo: "o/r", io, state, handles });
+  assert.deepEqual(state.verified, [1]);
+  assert.equal(io.calls.some((a) => a[1] === "reopen"), false);
+});
+
+test("verify: merged on an upstream branch not yet on the lane (compare ahead) is a promotion wait: awaiting-promotion, no needs-human, no reopen (#6336)", async () => {
+  const r = await settleOne({ prs: { 1: [{ number: 1001, baseRefName: "release", headRefOid: "aa1", mergeCommit: { oid: "bb1" }, labels: [] }] }, compare: "ahead" });
+  assert.equal(r.reopened || r.escalated, false);
+  assert.ok(r.io.calls.some((a) => a[1] === "edit" && a.includes("awaiting-promotion")));
+  assert.match(r.posted[0], /awaiting promotion/);
+  assert.deepEqual(r.state.unverified ?? [], []);
 });

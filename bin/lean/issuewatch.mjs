@@ -9,6 +9,7 @@
  * batch (batch.mjs `addIssues`, so K, the `Depends on` DAG and the report apply) and starts a new one after it reports.
  * No LLM calls, except `mode: triage` (#5558, issuewatch-triage.mjs), which only classifies and labels and never claims.
  */
+import { routeEscalation, ROUTES } from "./escalation-route.mjs";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync } from "node:fs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { homedir, hostname } from "node:os";
@@ -27,12 +28,13 @@ import { repairMergedParked } from "./merged-park.mjs";
 import { reconcileClaims, remediateStep, reclaimStep, redriveStep, claimCounts, stuckClaims, formatStuck } from "./issuewatch-reconcile.mjs";
 import { APP_SLUG } from "../init-repo.mjs";
 import { noComments } from "./render.mjs";
+import { engineFiledReason } from "./engine-filed.mjs";
 import { listAssociations } from "./gh-assoc.mjs";
 import { verifyMerge, verifyComment } from "./issuewatch-verify.mjs";
 import { percentile } from "./efficiency.mjs";
 import { DEFAULT_SKIP_LABELS, isPullRequest, searchesPullRequests, skipLabelHit, closingPrIssues, releaseInFlight, watchLiveness, alertDeadWatches, resolveOnPath } from "./issuewatch-parity.mjs";
 
-const WATCH_KEYS = ["milestone", "labels", "exclude_labels", "search", "title_regex", "since", "version", "lane", "max_issues", "max_inflight", "until", "mode", "parallel", "include_followups", "postdeploy_rollup", "threshold", "immediate", "max_release_issues", "theme_map", "tracker", "sweep_needs_human", "max_launches", "trust_app", "trust_app_labels", "skip_labels", "release_pause", "max_remediations", "triage.max_per_hour", "triage"];
+const WATCH_KEYS = ["milestone", "labels", "exclude_labels", "search", "title_regex", "since", "version", "lane", "max_issues", "max_inflight", "until", "mode", "parallel", "include_followups", "postdeploy_rollup", "threshold", "immediate", "max_release_issues", "theme_map", "tracker", "sweep_needs_human", "max_launches", "trust_app", "trust_app_labels", "trust_authors", "skip_labels", "release_pause", "max_remediations", "triage.max_per_hour", "triage"];
 export const TRUSTED = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const RETRIES = 3;
@@ -99,7 +101,7 @@ export function validateWatch(name, cfg = {}) {
     until: cfg.until || null, mode: cfg.mode || "per-issue", parallel, include_followups: cfg.include_followups || "none", postdeploy_rollup: cfg.postdeploy_rollup ? Number(String(cfg.postdeploy_rollup).replace("#", "")) : null,
     max_launches: int("max_launches", null), max_remediations: int("max_remediations", 10), // #5467: remediation lanes per watch
  sweep_needs_human: cfg.sweep_needs_human === true || String(cfg.sweep_needs_human).toLowerCase() === "true",
-    trust_app: cfg.trust_app === true || String(cfg.trust_app).toLowerCase() === "true", trust_app_labels: list(cfg.trust_app_labels),
+    trust_app: cfg.trust_app === true || String(cfg.trust_app).toLowerCase() === "true", trust_app_labels: list(cfg.trust_app_labels), trust_authors: list(cfg.trust_authors).map((l) => l.toLowerCase().replace(/^app\//, "").replace(/\[bot\]$/, "")), // #6338
     skip_labels: cfg.skip_labels === undefined ? (cfg.mode === "batch" ? DEFAULT_SKIP_LABELS : []) : list(cfg.skip_labels), // #5313: the bash watcher's skip list; batch watches take it by default
     release_pause: cfg.release_pause === undefined ? ["batch", "triage"].includes(cfg.mode) : /^true$/i.test(String(cfg.release_pause)) };
   if (cfg.sweep_needs_human !== undefined && !/^(true|false)$/i.test(String(cfg.sweep_needs_human))) throw new Error(`watch ${name}: sweep_needs_human must be true or false`);
@@ -187,6 +189,8 @@ export function parityMiss(issue, watch, closing = new Map()) {
   if (isPullRequest(issue)) return "pull request (a watch claims issues only)";
   const dh = designHold(issue.labels); // #5442: page work waits for an approved design, whatever skip_labels says
   if (dh) return `design_pending: ${dh} (run /design; design:approved lifts the hold)`;
+  const ef = engineFiledReason(issue, []); // #6302: marker / env title, in every mode and whatever trust_app or skip_labels say
+  if (ef) return `engine-filed (${ef})`;
   const l = skipLabelHit(issue, watch.skip_labels);
   if (l) return `skip label ${l}`;
   return closing.has(issue.number) ? `open closing PR #${closing.get(issue.number)}` : null;
@@ -221,6 +225,11 @@ function classifyWhy(issue, watch) {
       if (watch.include_followups !== "defer-only") return { kind: null, reason: `bot follow-up by ${login} (include_followups: none)` };
       if (postDeployOnly(issue.body)) return watch.postdeploy_rollup ? { kind: "fold", reason: "post-deploy-only follow-up" } : { kind: null, reason: "post-deploy-only follow-up (no postdeploy_rollup)" };
       return hasUnresolvedDefer(issue.body) ? { kind: "claim", reason: "defer follow-up" } : { kind: null, reason: "bot follow-up without an unchecked defer item" };
+    }
+    if ((watch.trust_authors ?? []).includes(bareLogin(issue))) { // #6338: an explicitly listed bot (e.g. github-actions); default empty
+      const wl = watch.trust_app_labels ?? [];
+      if (wl.length && !labelNames(issue).some((l) => wl.includes(l))) return { kind: null, reason: `bot author ${login} (trust_app_labels not matched)` };
+      return { kind: "claim", reason: `trusted bot author ${login} (trust_authors)` };
     }
     if (!watch.trust_app || !isOwnApp(issue)) return { kind: null, reason: `bot author ${login}` };
     const want = watch.trust_app_labels ?? [];
@@ -318,6 +327,16 @@ async function verifyClosed({ n, repo, io, state, now, lane }) {
   if (r.status === "verified") {
     await io.gh(["issue", "comment", String(n), "-R", repo, "--body", verifyComment(r, now)]);
     settled(); state.merged.push(n); state.verified.push(n); return;
+  }
+  let waiting = r.route === "promotion"; // #6336: merged upstream of the lane and not promoted yet, or already labelled awaiting-promotion: a wait, not a failed merge
+  if (!waiting) try { waiting = (JSON.parse(String(await io.gh(["issue", "view", String(n), "-R", repo, "--json", "labels"]))).labels ?? []).some((l) => (l?.name ?? l) === "awaiting-promotion"); } catch { waiting = false; }
+  if (routeEscalation({ promotionWait: waiting }).route === ROUTES.AWAITING_PROMOTION) { // #6336: merged on a branch that still has to be promoted: wait, no needs-human, no reopen
+    state.escalation = { ...(state.escalation ?? {}) };
+    const w = (state.escalation[n] ??= {});
+    if (!w.comment) { await io.gh(["issue", "comment", String(n), "-R", repo, "--body", `## Issue watch: awaiting promotion\nThe fix is merged upstream of ${lane} and waits on a promotion, so this is not treated as a failed merge. It is re-verified after promotion.\n${r.evidence.map((l) => `- ${l}`).join("\n")}`]); w.comment = true; }
+    await io.gh(["issue", "edit", String(n), "-R", repo, "--add-label", "awaiting-promotion"]);
+    delete state.escalation[n];
+    settled(); state.merged.push(n); return;
   }
   state.escalation = { ...(state.escalation ?? {}) };
   const done = (state.escalation[n] ??= {});

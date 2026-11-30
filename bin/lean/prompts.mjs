@@ -13,6 +13,7 @@ import { visualReviewCheck } from "./ui-quality.mjs";
 import { amendmentPromptLines, AMEND_KINDS } from "./amendment-schema.mjs"; // #5979
 import { stampRule } from "./stagestamp.mjs";
 import { FINDING_PITFALLS, PLANNER_TIGHTENING } from "./selfreview.mjs";
+import { bindingNote, isDesignSpecComment } from "./design-gate.mjs";
 import { isTrustedIssueComment } from "./prefilter.mjs"; // call-time use only: prefilter.mjs imports this module
 
 export const approxTokens = (s) => Math.ceil(String(s).length / 4);
@@ -558,7 +559,6 @@ export function boundDiff(diff, { stat = "", base = "", maxBytes = REVIEW_DIFF_M
 }
 
 const isDecision = (b) => /^<!-- FORGE:DECISION\b/.test(String(b ?? "").trim());
-const DECISION_NOTE_MAX = 4000;
 /**
  * #4901: the trusted `FORGE:DECISION` comments posted after the last `FORGE:CONTRACT` comment (issue order), as a binding note for a
  * lane that resumes a frozen contract without a plan session. The lane's own recovery records are skipped; the newest decisions survive the cap.
@@ -566,11 +566,7 @@ const DECISION_NOTE_MAX = 4000;
  */
 export function decisionNote(comments = []) {
   const list = Array.isArray(comments) ? comments : [];
-  const at = list.map((c) => String(c?.body ?? "").trimStart().startsWith("<!-- FORGE:CONTRACT")).lastIndexOf(true);
-  const ds = list.slice(at + 1).filter((c) => isTrustedIssueComment(c) && isDecision(c?.body) && !/^##\s*Decision: recovery pass/m.test(String(c.body))).map((c) => String(c.body).trim());
-  let kept = [], n = 0;
-  for (const d of ds.reverse()) { if (n + d.length > DECISION_NOTE_MAX && kept.length) break; kept.unshift(d.length > DECISION_NOTE_MAX ? d.slice(0, DECISION_NOTE_MAX) : d); n += d.length; }
-  return kept.length ? `\n\nBinding decisions posted after the contract froze (trusted; they override the issue text where they conflict, and the frozen contract still applies):\n${kept.join("\n---\n")}` : "";
+  return bindingNote(list.filter((c) => isTrustedIssueComment(c) || String(c?.body ?? "").trimStart().startsWith("<!-- FORGE:CONTRACT")), { afterContract: true }); // #6335: the approved FORGE:DESIGN_SPEC binds with the decisions
 }
 
 /** #5099: one check line per review domain (domains from review-trigger.mjs pathDomains); mirrors the /review-pr personas. */
@@ -599,7 +595,8 @@ export function reproFlagNote(flag) {
 export function reviewerPrompt({ issue, comments = [], contract, result, files = [], diff, stat = "", base = "", structure = "", ignore = [`${LEAN_DIR}/`], skeleton = null, investigationVerdict = null, domains = [], relaxations = [], reproFlag = null }) {
   const notes = comments.map((c) => String(c?.body ?? "")).filter((b) => !/^<!-- FORGE:/.test(b.trim()));
   const decisions = comments.filter((c) => isDecision(c?.body) && isTrustedIssueComment(c)).map((c) => `Binding operator decision (trusted; judge the rows against it, as the builder was told):\n${String(c.body)}`); // #4901/#6051: operator decisions bind the review and the builder alike; other FORGE: records stay out
-  notes.push(...decisions);
+  const specs = comments.filter((c) => isDesignSpecComment(c) && isTrustedIssueComment(c)).slice(-1).map((c) => `Approved design spec (trusted; the diff must build the spec's routes and no route it defers):\n${String(c.body)}`); // #6335
+  notes.push(...decisions, ...specs);
   const sk = JSON.stringify(skeleton ?? reviewSkeleton(contract ?? {}, files, ignore), null, 1);
   return `Issue #${issue.number}: ${issue.title}\n\n<issue_body>\n${cap(issue.body ?? "", 20000)}\n</issue_body>\n\n<issue_comments>\n${cap(notes.join("\n---\n"), 8000)}\n</issue_comments>\n\n<contract>\n${cap(JSON.stringify(contract ?? {}, null, 1), 12000)}\n</contract>\n\n<builder_result>\n${cap(JSON.stringify(result ?? {}, null, 1), 6000)}\n</builder_result>\n\n${investigationVerdict ? `<investigation_verdict>${investigationVerdict}</investigation_verdict>\n${VERDICT_RULE}\n\n` : ""}<changed_files>\n${files.join("\n")}\n</changed_files>\n\n<rubric>\n${REVIEW_RUBRIC}\n</rubric>\n\n<row_skeleton>\n${cap(sk, 30000)}\n</row_skeleton>\n\n<diff>\n${boundDiff(diff, { stat, base })}\n</diff>${structure ? `\n<structure>${String(structure).replace(/[\r\n]+/g, " ")}</structure>` : ""}${domainChecksBlock(domains)}${relaxationBlock(relaxations)}${reproFlagNote(reproFlag)}`;
 }

@@ -30,3 +30,7 @@ export function engineFiledReason({ labels = [], body = "", title = "" } = {}, s
 }
 
 export const isEngineFiled = (issue, skipLabels) => engineFiledReason(issue, skipLabels) !== null;
+
+/** #6333: result codes that mean a lane lacked a host-only capability (prod read, monitor SSH): the host has it, so it is re-placed there, never filed as an env issue. */
+export const HOST_CAPABILITY_CODES = ["env.capability_remote"];
+export const isHostCapabilityCode = (code) => HOST_CAPABILITY_CODES.includes(String(code ?? ""));

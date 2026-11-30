@@ -367,12 +367,28 @@ function commentSources(comments) {
   return [...bodies.filter((b) => b.startsWith("<!-- FORGE:DECISION")), ...validate];
 }
 
+/** #6333: lane kinds whose work reads production: labels that mark an investigation, an incident or a host task. */
+const PROD_READ_LABELS = new Set(["investigate", "investigation", "incident", "host-task"]);
+/** #6333: prose that asks for production evidence (a prod read verb on prod data, a "needs prod telemetry" ask, an eMemo source). */
+const PROD_READ_PROSE = [
+  /\b(?:query|read|measure|inspect|pull|compare)\b[^.\n]{0,40}\b(?:prod(?:uction)?|live)\s+(?:data(?:base)?|telemetry|metrics|logs|db|traffic)\b/i,
+  /\bneeds?\s+(?:read[- ]only\s+)?prod(?:uction)?\s+(?:telemetry|data|evidence|access)\b/i,
+  /\bememo\s+source\b|\bsource:\s*ememo\b/i,
+];
+
+/** Whether an issue's labels or body prose mean its lane reads production data (#6333), pure, zero LLM. */
+export function proseNeedsProdRead(prose = "", labels = []) {
+  const names = (Array.isArray(labels) ? labels : []).map((l) => String(typeof l === "string" ? l : l?.name ?? "").trim().toLowerCase());
+  return names.some((l) => PROD_READ_LABELS.has(l)) || PROD_READ_PROSE.some((re) => re.test(String(prose ?? "")));
+}
+
 /**
  * Host-only capabilities an issue needs for placement (#5725), pure, sorted: body prose (`proseOf`) counts only command
  * signals (`detectNeeds` `prose: true`), while FORGE:DECISION comments and the frozen contract's commands also count mentions.
  */
-export function placementNeeds({ body = "", comments = [] } = {}, exec = null) {
+export function placementNeeds({ body = "", comments = [], labels = [] } = {}, exec = null) {
   const found = new Set(detectNeeds(proseOf(body), exec, { prose: true }));
+  if (proseNeedsProdRead(proseOf(body), labels)) found.add("prod_monitor"); // #6333
   for (const n of detectNeeds(commentSources(comments).join("\n"), exec)) found.add(n);
   return [...found].sort();
 }

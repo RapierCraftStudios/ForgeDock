@@ -20,7 +20,8 @@ const dir = __dirname, args = process.argv.slice(2), line = args.join(" ");
 const out = (s) => { const b = Buffer.from(String(s)); let o = 0; while (o < b.length) { try { o += fs.writeSync(1, b, o); } catch (e) { if (e.code !== "EAGAIN") throw e; } } process.exit(0); };
 fs.appendFileSync(path.join(dir, "calls.log"), JSON.stringify(args) + "\n");
 const plan = JSON.parse(process.env.FAKE_GH_PLAN || "{}");
-const calls = fs.readFileSync(path.join(dir, "calls.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l).join(" "));
+// GraphQL batches run concurrently, so another gh process may be mid-append: a partial last line is not a finished call (JSON.parse of it threw)
+const calls = fs.readFileSync(path.join(dir, "calls.log"), "utf8").split("\n").flatMap((l) => { try { return l ? [JSON.parse(l).join(" ")] : []; } catch { return []; } });
 for (const f of plan.failures ?? []) {
   if (!new RegExp(f.match).test(line)) continue;
   if (calls.filter((c) => new RegExp(f.match).test(c)).length <= f.times) { process.stderr.write(f.stderr + "\n"); process.exit(1); }

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseDesignConfig, designOn, designFiles, designPages, routeOf, specApproved, designGate, designGateNote, critiqueMarkup, visualGate, designFailures, visualGateComment } from "./design-gate.mjs";
+import { parseDesignConfig, designOn, designFiles, designPages, routeOf, specApproved, designGate, designGateNote, critiqueMarkup, visualGate, designFailures, visualGateComment, bindingNote, specRoutes, specRouteRows } from "./design-gate.mjs";
 import { precheck } from "./conformance.mjs";
 import { parseForgeYaml } from "../forge-utils.mjs";
 
@@ -200,5 +200,52 @@ describe("designFailures dedupe against the page gate (#5729)", () => {
     const rw = { ...base, diff: `+++ b/${page}\n+<div className="x">hi</div>\n` };
     assert.equal(designFailures(rw).filter((r) => r.kind === "design_spec_missing").length, 1);
     assert.equal(designFailures({ ...rw, covered: [page] }).filter((r) => r.kind === "design_spec_missing").length, 0);
+  });
+});
+
+describe("#6335 the approved FORGE:DESIGN_SPEC and later decisions bind the lane", () => {
+  const spec = (t, head = "<!-- FORGE:DESIGN_SPEC -->") => ({ body: `${head}\n${t}` });
+  const SPEC = spec("Add a `#raw-results` band on /search-api.\nDeferred: /serp-api is not built now.");
+  const dec = (t) => ({ body: `<!-- FORGE:DECISION {"v":1} -->\n## Decision\n${t}` });
+  const page = (r) => `web/src/app/(site)/${r}/page.tsx`;
+
+  it("specRoutes reads the chosen and the deferred routes", () => {
+    const r = specRoutes([SPEC]);
+    assert.deepEqual([...r.routes], ["/search-api"]);
+    assert.deepEqual([...r.deferred], ["/serp-api"]);
+  });
+
+  it("specRouteRows flags a page route the DESIGN_SPEC does not list", () => {
+    const rows = specRouteRows({ files: [page("serp-api")], cfg, comments: [SPEC] });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].kind, "design_route_contradicts_spec");
+    assert.match(rows[0].detail, /serp-api.*defers/);
+    assert.equal(specRouteRows({ files: [page("pricing")], cfg, comments: [SPEC] })[0].kind, "design_route_contradicts_spec");
+  });
+
+  it("specRouteRows lets the chosen route through and ignores drafts, no spec, modified pages and gate-off repos", () => {
+    assert.deepEqual(specRouteRows({ files: [page("search-api")], cfg, comments: [SPEC] }), []);
+    assert.deepEqual(specRouteRows({ files: [page("serp-api")], cfg, comments: [spec("/search-api", '<!-- FORGE:DESIGN_SPEC {"status":"draft"} -->')] }), []);
+    assert.deepEqual(specRouteRows({ files: [page("serp-api")], cfg, comments: [] }), []);
+    assert.deepEqual(specRouteRows({ files: [page("serp-api")], cfg, comments: [SPEC], added: [] }), []);
+    assert.deepEqual(specRouteRows({ files: [page("serp-api")], cfg: null, comments: [SPEC] }), []);
+  });
+
+  it("the newest approved spec wins", () => {
+    const newer = spec("Build /serp-api instead.");
+    assert.deepEqual(specRouteRows({ files: [page("serp-api")], cfg, comments: [SPEC, newer] }), []);
+    assert.equal(specRouteRows({ files: [page("search-api")], cfg, comments: [SPEC, newer] }).length, 1);
+  });
+
+  it("bindingNote: a fresh plan takes the spec and decisions; afterContract drops those before the contract", () => {
+    const CONTRACT = { body: "<!-- FORGE:CONTRACT {} -->\nfrozen" };
+    const all = bindingNote([dec("old owner call"), SPEC, CONTRACT, dec("newer owner call")]);
+    assert.match(all, /raw-results/);
+    assert.match(all, /old owner call/);
+    assert.match(all, /newer owner call/);
+    const after = bindingNote([dec("old owner call"), SPEC, CONTRACT, dec("newer owner call")], { afterContract: true });
+    assert.match(after, /newer owner call/);
+    assert.doesNotMatch(after, /old owner call|raw-results/);
+    assert.equal(bindingNote([{ body: "plain comment" }]), "");
   });
 });

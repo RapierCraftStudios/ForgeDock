@@ -25,6 +25,35 @@ function harness({ cost = {}, rc = {} } = {}) {
   return h;
 }
 
+describe("runChecks concurrency, gate and failure reporting (precheck speed-up)", () => {
+  it("independent commands overlap up to the bound, never above it", async () => {
+    const h = harness();
+    const cmds = ["a", "b", "c", "d", "e"];
+    const r = await runChecks({ commands: cmds, parallelism: 3, budgetMs: 600000, perCommandMs: 600000, now: h.now, run: h.run });
+    assert.equal(h.peak, 3, "three at once, bound respected");
+    assert.deepEqual(r.results.map((x) => x.command), cmds, "input order kept");
+  });
+
+  it("every running command holds a heavy-step slot and releases it, including on failure; the slot count never exceeds the gate", async () => {
+    const h = harness({ rc: { b: 1 } });
+    let held = 0, maxHeld = 0, released = 0;
+    const acquire = async () => { held++; maxHeld = Math.max(maxHeld, held); return { release: () => { held--; released++; } }; };
+    const r = await runChecks({ commands: ["a", "b", "c", "d"], parallelism: 2, budgetMs: 600000, perCommandMs: 600000, now: h.now, acquire, run: h.run });
+    assert.equal(released, 4); assert.equal(held, 0);
+    assert.ok(maxHeld <= 2, `held ${maxHeld} slots with parallelism 2`);
+    assert.equal(r.results.length, 4);
+  });
+
+  it("a failing command is reported with its exact rc and output while the others still run", async () => {
+    const h = harness({ rc: { lint: 2 } });
+    const r = await runChecks({ commands: ["fmt", "lint", "types"], parallelism: 3, budgetMs: 600000, perCommandMs: 600000, now: h.now, run: h.run });
+    const { failed, timedOut } = splitPrecheckResults(r.results);
+    assert.deepEqual(failed.map((f) => [f.command, f.rc, f.output]), [["lint", 2, "lint out"]]);
+    assert.equal(timedOut.length, 0);
+    assert.deepEqual(r.results.filter((x) => x.rc === 0).map((x) => x.command), ["fmt", "types"]);
+  });
+});
+
 describe("runChecks (#4331)", () => {
   it("runs up to `parallelism` commands at once and returns results in input order with ms", async () => {
     const h = harness();

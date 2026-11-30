@@ -75,6 +75,7 @@ export const TYPES = {
   "execution.ci_reserve": "number",
   "execution.job_limit": "number",
   "execution.public_default": { enum: ["actions"] }, // #5900: opt-in actions lanes for a public repo with no execution.mode
+  "engine.sibling_dedupe": { enum: ["off", "shadow", "enforce"] }, // #6337: bin/lean/sibling-dup.mjs, default shadow
   "engine.path": { enum: ["core", "full", "lean", "auto"] },
   "deploy.engine.enabled": "bool",
   "deploy.engine.stage_timeout_s": "number",

@@ -20,11 +20,15 @@ const runRemote = async (place, extra = {}) => {
 };
 
 describe("#5746 remote mode keeps lanes off the host", () => {
-  it("a host-capability placement (placeLane `needs`) is placed remotely and recorded", async () => {
+  it("#6333: a host-capability placement (placeLane `needs`) stays on the host and is recorded", async () => {
     const { seen, saves } = await runRemote(() => ({ where: "local", reason: "host capability: prod-monitor" }));
-    assert.deepEqual(seen, [{ where: "remote", remote: true }]);
+    assert.deepEqual(seen, [{ where: "local", remote: false }]);
     const running = saves.flatMap((s) => Object.values(s.running ?? {}));
-    assert.ok(running.length > 0 && running.every((r) => r.placement?.where === "remote" && r.remote === true), JSON.stringify(running));
+    assert.ok(running.length > 0 && running.every((r) => r.placement?.where === "local"), JSON.stringify(running));
+  });
+  it("any other local placement is placed remotely and recorded", async () => {
+    const { seen } = await runRemote(() => ({ where: "local", reason: "light lane, host has headroom" }));
+    assert.deepEqual(seen.map((s) => s.where), ["remote"]);
   });
   it("a throwing placement never falls to the host", async () => {
     const { seen } = await runRemote(() => { throw new Error("probe"); });

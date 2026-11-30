@@ -19,6 +19,8 @@ export const DEFAULT_SKIP_LABELS = ["epic", "needs-human", "post-deploy", "workf
 export const RELEASE_STALE_MS = 6 * 3600 * 1000;
 /** A heartbeat older than this many passes is reported dead. */
 export const HEARTBEAT_PASSES = 3;
+/** #6338: a dead watch is alerted within 30 min of its last heartbeat (the watchdog timer runs every 60 s), whatever the pass interval. */
+export const HEARTBEAT_DEAD_MAX_MS = 29 * 60000;
 
 /** True when a listed item is a pull request (GitHub shares the number space; the bash watcher claimed PRs). */
 export const isPullRequest = (item) => !!(item?.pullRequest || item?.isPullRequest || item?.__typename === "PullRequest" || /\/pull\/\d+/.test(String(item?.url ?? "")));
@@ -64,7 +66,7 @@ export function watchLiveness(status, now = Date.now()) {
   if (status.phase === "done") return { state: "done", reason: "watch finished", ageMs: Number.isFinite(beat) ? now - beat : null };
   if (status.phase === "exited") return { state: "exited", reason: status.exitReason ?? "exited", ageMs: Number.isFinite(beat) ? now - beat : null };
   if (!Number.isFinite(beat)) return { state: "unknown", reason: "no heartbeat recorded", ageMs: null };
-  const ageMs = Math.max(0, now - beat), limit = HEARTBEAT_PASSES * (status.heartbeatEveryMs || 300000) + 60000;
+  const ageMs = Math.max(0, now - beat), limit = Math.min(HEARTBEAT_PASSES * (status.heartbeatEveryMs || 300000) + 60000, HEARTBEAT_DEAD_MAX_MS);
   if (ageMs > limit) return { state: "dead", reason: `last heartbeat ${Math.round(ageMs / 60000)}m ago, over ${Math.round(limit / 60000)}m: the watch is not running`, ageMs };
   return status.paused ? { state: "paused", reason: status.paused.reason, ageMs } : { state: "running", reason: "heartbeat fresh", ageMs };
 }

@@ -162,8 +162,13 @@ export function ciPrecheckCommand(sel, { perCommandMs = 300000, script = CI_LOCA
  * @returns {Promise<{source, note, commands:{job,name,workflow,kind,why,steps,command}[], skipped, unrunnable}>}
  */
 export async function deriveCiPrecheck({ buildPlan, required = null, releaseRequired = null, releaseBranch = "", cfg, wt, base, lane, files = [], perCommandMs, writeFile, skipJobs = new Set() }) {
+  // The plan build (ci-local, a subprocess) and the two required-check lookups (gh) are independent: they overlap, so the
+  // lead of a precheck round costs the slower of them, not their sum. `required`/`releaseRequired` may be promises.
   let plan;
-  try { plan = await buildPlan({ repo: wt, base, baseBranch: lane, ...(releaseBranch ? { releaseBranch } : {}), files }); } catch (e) {
+  const planP = Promise.resolve().then(() => buildPlan({ repo: wt, base, baseBranch: lane, ...(releaseBranch ? { releaseBranch } : {}), files }));
+  const [planR, requiredV, releaseV] = await Promise.all([planP.then((v) => ({ v }), (e) => ({ e })), Promise.resolve(required).catch(() => null), Promise.resolve(releaseRequired).catch(() => null)]);
+  required = requiredV; releaseRequired = releaseV;
+  try { if (planR.e) throw planR.e; plan = planR.v; } catch (e) {
     return { source: "none", note: "", commands: [], skipped: [], unrunnable: [{ job: "*", name: "ci-local plan", reason: `CI check plan unavailable: ${str(e?.message ?? e).split("\n")[0].slice(0, 200)}` }], parity: [] };
   }
   const sel = selectCiPrecheck({ plan, required, releaseRequired, cfg });
