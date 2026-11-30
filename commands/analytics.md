@@ -163,11 +163,13 @@ fi
 
 Launch ALL 7 data collection agents simultaneously using `run_in_background=true`. Every audit pulls from every platform — no scoping, no arguments.
 
+**Source availability (probe, then fall back, never omit)**: for every source reached through an MCP (GSC, Clarity, Stripe), first probe the MCP tool with one cheap call. If the tool is absent or errors, use the source's REST fallback with credentials read from the project's documented credential source (`{CREDENTIALS_FILE}`, the project's devdocs, or forge.yaml — never hardcoded). If neither path works, return `UNAVAILABLE (reason)` for that source. The report must list it as `{Source}: UNAVAILABLE (reason)` and count it in the **Data completeness** line; a source is never silently dropped.
+
 ### Agent 1: GSC Data Collector
 
 Launch as a background Agent (subagent_type: general-purpose, model: {SUBAGENT_MODEL}):
 
-**Mission**: Collect Google Search Console data for `{DOMAIN}`. Use the MCP GSC tools directly.
+**Mission**: Collect Google Search Console data for `{DOMAIN}`. Use the MCP GSC tools directly. If the GSC MCP is absent and no REST credentials are documented, return `UNAVAILABLE (reason)`.
 
 **Queries to run:**
 
@@ -187,7 +189,14 @@ All queries use `siteUrl: "{SITE_URL}"`.
 
 Launch as a background Agent (subagent_type: general-purpose, model: {SUBAGENT_MODEL}):
 
-**Mission**: Collect Microsoft Clarity behavior analytics. Use `mcp__clarity__query-analytics-dashboard` and `mcp__clarity__list-session-recordings` tools.
+**Mission**: Collect Microsoft Clarity behavior analytics. Probe `mcp__clarity__query-analytics-dashboard` first (see Source availability). If the Clarity MCP is absent, use the REST fallback below instead of the dashboard/recording queries.
+
+**REST fallback** (credentials: `{CREDENTIALS_FILE}` → `clarity.api_token`, `clarity.project_id`, `clarity.working_endpoint`; if the project documents them elsewhere, use that source):
+```bash
+curl -s -H "Authorization: Bearer $CLARITY_TOKEN" "https://www.clarity.ms/export-data/api/v1/project-live-insights?projectId=$CLARITY_PROJECT_ID&numOfDays=3"            # totals
+curl -s -H "Authorization: Bearer $CLARITY_TOKEN" "https://www.clarity.ms/export-data/api/v1/project-live-insights?projectId=$CLARITY_PROJECT_ID&numOfDays=3&dimension1=URL"  # per-URL
+```
+Clarity allows 10 requests/project/day: make at most 3 Clarity REST calls per run (totals, URL dimension, one spare) and never retry in a loop. Extract dead clicks, rage clicks, quick-backs and scroll depth per URL. If credentials are undocumented or the call fails, return `UNAVAILABLE (reason)`.
 
 **Dashboard queries** (each is a separate `query-analytics-dashboard` call):
 - "Total sessions last 7 days"
@@ -305,7 +314,7 @@ Launch as a background Agent (subagent_type: general-purpose, model: {SUBAGENT_M
 7. **Churned subscriptions (last 28 days)** — subscriptions canceled in the period
 8. **Balance** — current Stripe balance and pending payouts
 
-**If Stripe MCP is unavailable**: Report "Stripe data unavailable" and return what you have. Do NOT block the audit.
+**If Stripe MCP is unavailable**: Report "Stripe: UNAVAILABLE (reason)" and return what you have. Do NOT block the audit.
 
 **Return**: MRR, total revenue (period), active subscriber count, new customers, churn count, failed payment count + top failure reasons, refund/dispute count, net revenue trend. Flag any customers with repeated failed payments (involuntary churn risk).
 
@@ -584,6 +593,7 @@ Show the user a structured report BEFORE creating issues. This is the checkpoint
 
 **Period**: Last 28 days (GSC/Umami) | Last 7 days (Clarity/CF)
 **Sources**: GSC ✓/✗ | GA4 ✓/✗ | Bing ✓/✗ | Clarity ✓/✗ | Umami ✓/✗ | Cloudflare ✓/✗ | Stripe ✓/✗
+**Data completeness**: {N}/7 sources available. List each failed source as `{Source}: UNAVAILABLE (reason)` (e.g. `Clarity: UNAVAILABLE (no MCP, no documented REST token)`).
 
 ### Tracking Integrity
 | Platform | Status | Notes |
