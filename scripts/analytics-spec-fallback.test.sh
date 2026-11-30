@@ -12,5 +12,7 @@ need "Clarity quota cap of 3 calls per run" 'at most 3 Clarity (REST )?calls'
 need "report prints Clarity: UNAVAILABLE (reason)" 'Clarity: UNAVAILABLE \('
 need "data completeness counts unavailable sources" 'Data completeness'
 need "probe-then-fallback rule for MCP sources" 'Source availability'
+need "Sources line carries UNAVAILABLE (reason)" 'Clarity ✓/✗/UNAVAILABLE \(reason\)'
+need "Tracking table carries UNAVAILABLE (reason)" 'Clarity \| ✓/⚠/✗ \| UNAVAILABLE \(reason\)'
 grep -qE 'Bearer [A-Za-z0-9._-]{30,}' "$SPEC" && { FAILN=$((FAILN+1)); echo "FAIL: hardcoded token"; }
 [ "$FAILN" -eq 0 ] && echo "ok" || exit 1

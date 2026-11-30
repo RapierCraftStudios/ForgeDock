@@ -163,13 +163,13 @@ fi
 
 Launch ALL 7 data collection agents simultaneously using `run_in_background=true`. Every audit pulls from every platform — no scoping, no arguments.
 
-**Source availability (probe, then fall back, never omit)**: for every source reached through an MCP (GSC, Clarity, Stripe), first probe the MCP tool with one cheap call. If the tool is absent or errors, use the source's REST fallback with credentials read from the project's documented credential source (`{CREDENTIALS_FILE}`, the project's devdocs, or forge.yaml — never hardcoded). If neither path works, return `UNAVAILABLE (reason)` for that source. The report must list it as `{Source}: UNAVAILABLE (reason)` and count it in the **Data completeness** line; a source is never silently dropped.
+**Source availability**: for each MCP source (GSC, Clarity, Stripe), probe the MCP once; if absent or erroring, use its REST fallback with credentials from the project's documented source (`{CREDENTIALS_FILE}`, devdocs, forge.yaml; never hardcoded); else return `UNAVAILABLE (reason)`. The report lists `{Source}: UNAVAILABLE (reason)` and counts it in **Data completeness**.
 
 ### Agent 1: GSC Data Collector
 
 Launch as a background Agent (subagent_type: general-purpose, model: {SUBAGENT_MODEL}):
 
-**Mission**: Collect Google Search Console data for `{DOMAIN}`. Use the MCP GSC tools directly. If the GSC MCP is absent and no REST credentials are documented, return `UNAVAILABLE (reason)`.
+**Mission**: Collect Google Search Console data for `{DOMAIN}`. Use the MCP GSC tools directly.
 
 **Queries to run:**
 
@@ -189,34 +189,18 @@ All queries use `siteUrl: "{SITE_URL}"`.
 
 Launch as a background Agent (subagent_type: general-purpose, model: {SUBAGENT_MODEL}):
 
-**Mission**: Collect Microsoft Clarity behavior analytics. Probe `mcp__clarity__query-analytics-dashboard` first (see Source availability). If the Clarity MCP is absent, use the REST fallback below instead of the dashboard/recording queries.
+**Mission**: Collect Microsoft Clarity behavior analytics. Probe `mcp__clarity__query-analytics-dashboard` first (see Source availability); if absent, use the REST fallback below instead of the queries.
 
-**REST fallback** (credentials: `{CREDENTIALS_FILE}` → `clarity.api_token`, `clarity.project_id`, `clarity.working_endpoint`; if the project documents them elsewhere, use that source):
+**REST fallback** (credentials: `{CREDENTIALS_FILE}` → `clarity.api_token`, `clarity.project_id`, `clarity.working_endpoint`, or the project's documented source):
 ```bash
-curl -s -H "Authorization: Bearer $CLARITY_TOKEN" "https://www.clarity.ms/export-data/api/v1/project-live-insights?projectId=$CLARITY_PROJECT_ID&numOfDays=3"            # totals
-curl -s -H "Authorization: Bearer $CLARITY_TOKEN" "https://www.clarity.ms/export-data/api/v1/project-live-insights?projectId=$CLARITY_PROJECT_ID&numOfDays=3&dimension1=URL"  # per-URL
+U="https://www.clarity.ms/export-data/api/v1/project-live-insights?projectId=$CLARITY_PROJECT_ID&numOfDays=3"
+curl -s -H "Authorization: Bearer $CLARITY_TOKEN" "$U"; curl -s -H "Authorization: Bearer $CLARITY_TOKEN" "$U&dimension1=URL"  # totals, per-URL
 ```
-Clarity allows 10 requests/project/day: make at most 3 Clarity REST calls per run (totals, URL dimension, one spare) and never retry in a loop. Extract dead clicks, rage clicks, quick-backs and scroll depth per URL. If credentials are undocumented or the call fails, return `UNAVAILABLE (reason)`.
+Quota 10/project/day: make at most 3 Clarity REST calls per run. Extract dead clicks, rage clicks, quick-backs, scroll depth per URL.
 
-**Dashboard queries** (each is a separate `query-analytics-dashboard` call):
-- "Total sessions last 7 days"
-- "Distinct users last 7 days"
-- "Average session duration last 7 days"
-- "Bounce rate last 7 days"
-- "Dead clicks count last 7 days"
-- "Rage clicks count last 7 days"
-- "Quick backs count last 7 days"
-- "Top pages by page views last 7 days"
-- "Top channels last 7 days"
-- "Top referrers last 7 days"
-- "Average largest contentful paint last 7 days"
-- "Average cumulative layout shift last 7 days"
-- "Top javascript errors last 7 days"
-- "Smart events last 7 days"
+**Dashboard queries** (each a separate `query-analytics-dashboard` call, all "last 7 days"): total sessions; distinct users; average session duration; bounce rate; dead clicks count; rage clicks count; quick backs count; top pages by page views; top channels; top referrers; average largest contentful paint; average cumulative layout shift; top javascript errors; smart events.
 
-**Session recordings** (use `list-session-recordings`):
-- Rage click sessions: `rageClickPresent: true`, last 7 days, count: 10
-- Dead click sessions: `deadClickPresent: true`, last 7 days, count: 10
+**Session recordings** (`list-session-recordings`, last 7 days, count: 10): `rageClickPresent: true`; `deadClickPresent: true`.
 
 **Return**: Session summary, UX health (rage/dead/quick-back rates), CWV ratings, JS errors, traffic sources, recording links for problem sessions.
 
@@ -437,7 +421,7 @@ For key funnel events (`begin_checkout`, `purchase`, `sign_up`, `generate_lead`)
 Tracking Integrity:
 - GA4: ✓ Trusted / ⚠ Partially trusted / ✗ Unverified
 - Umami: ✓ / ⚠ / ✗
-- Clarity: ✓ / ⚠ / ✗
+- Clarity: ✓ / ⚠ / ✗ / UNAVAILABLE (reason)
 - Stripe: ✓ / ✗ unavailable
 - Conversion events: ✓ verified against Stripe / ✗ broken (specify which)
 ```
@@ -592,15 +576,15 @@ Show the user a structured report BEFORE creating issues. This is the checkpoint
 ## Analytics Audit — {DATE}
 
 **Period**: Last 28 days (GSC/Umami) | Last 7 days (Clarity/CF)
-**Sources**: GSC ✓/✗ | GA4 ✓/✗ | Bing ✓/✗ | Clarity ✓/✗ | Umami ✓/✗ | Cloudflare ✓/✗ | Stripe ✓/✗
-**Data completeness**: {N}/7 sources available. List each failed source as `{Source}: UNAVAILABLE (reason)` (e.g. `Clarity: UNAVAILABLE (no MCP, no documented REST token)`).
+**Sources**: GSC ✓/✗ | GA4 ✓/✗ | Bing ✓/✗ | Clarity ✓/✗/UNAVAILABLE (reason) | Umami ✓/✗ | Cloudflare ✓/✗ | Stripe ✓/✗
+**Data completeness**: {N}/7 sources; failures as `Clarity: UNAVAILABLE (reason)`.
 
 ### Tracking Integrity
 | Platform | Status | Notes |
 |----------|--------|-------|
 | GA4 | ✓/⚠/✗ | {reason if not trusted} |
 | Umami | ✓/⚠/✗ | |
-| Clarity | ✓/⚠/✗ | |
+| Clarity | ✓/⚠/✗ | UNAVAILABLE (reason) |
 | Stripe | ✓/✗ | |
 | Conversion events | ✓/✗ | {Stripe charges vs analytics purchase events — ratio} |
 
