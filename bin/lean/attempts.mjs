@@ -20,6 +20,25 @@ const sha = (s) => createHash("sha256").update(String(s)).digest("hex").slice(0,
 const majorMinor = (v) => (/^v?(\d+)\.(\d+)/.exec(String(v ?? "")) ?? []).slice(1, 3).join(".");
 const labelName = (l) => (typeof l === "string" ? l : l?.name);
 
+/** Normalise failure code and detail into a canonical failure class and signature. */
+export function failureClass(code, detail) {
+  const d = String(detail ?? "").toLowerCase();
+  const c = String(code ?? "").toLowerCase();
+  if (c.includes("conformance.invalid") || d.includes("malformed decision amendment") || d.includes("amendment schema") || d.includes("amendment validation") || d.includes("invalid amendment")) {
+    return "contract.invalid";
+  }
+  if (c.includes("conformance.zero_tests") || d.includes("collected 0 tests") || d.includes("0 tests collected") || d.includes("no tests collected")) {
+    return "conformance.zero_tests";
+  }
+  if (c.includes("ci.red") || c.includes("test")) return "ci.red";
+  if (c) return c;
+  return "unknown";
+}
+
+export function outputHash(detail) {
+  return sha(String(detail ?? ""));
+}
+
 /** Hash of what a person can change: title+body, labels (not needs-human), operator FORGE:DECISION comments, engine and sandbox engine major.minor, contract hash. */
 export function computeInputHash({ title = "", body = "", labels = [], decisions = [], engineVersion = null, sandboxVersion = null, contractHash = null } = {}) {
   const ls = (labels ?? []).map(labelName).filter((n) => n && n !== "needs-human" && !String(n).startsWith("needs-human:")).sort();
