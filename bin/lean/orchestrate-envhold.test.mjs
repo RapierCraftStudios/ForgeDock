@@ -449,3 +449,16 @@ describe("#6196 env.capability_docker", () => {
     assert.ok(r.decisions.some((d) => d.issue === 3 && /no host re-placement for env\.capability_docker.*deferred to CI/.test(d.what)));
   });
 });
+
+describe("#6302 capability signature dedups env issues", () => {
+  it("capability_remote failures with different prose share one signature (code + capability)", async () => {
+    const calls = [];
+    const e = { ensure: async (a) => { calls.push(a); return 900; }, isClosed: async () => false };
+    const cap = (d) => ({ terminalReason: "needs-human", code: "env.capability_remote", detail: d });
+    await harness({ script: { 1: [cap("needs sops -d .secrets/a.enc.yaml, blocked (credentials): run 11")], 2: [cap("Builder stuck: sops --decrypt .secrets/b.enc.yaml unavailable here")] }, envHold: null, extra: { envIssue: e } });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].sig, calls[1].sig);
+    assert.equal(calls[0].sig, "env.capability_remote|sops");
+    assert.deepEqual(calls[1].issues.sort(), [1, 2]);
+  });
+});
