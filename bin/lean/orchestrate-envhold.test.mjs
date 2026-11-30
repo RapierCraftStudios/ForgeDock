@@ -195,9 +195,9 @@ describe("#5755 one env issue per signature", () => {
     assert.equal(calls.some((c) => c.n === 3), false);
   });
 
-  it("env.validate_timeout and env.capability_remote are held on an env issue, not needs-human", async () => {
+  it("env.validate_timeout and env.capability_docker are held on an env issue, not needs-human", async () => {
     const e = seam();
-    const { byIssue } = await harness({ script: { 1: [timeout()], 2: [{ terminalReason: "needs-human", code: "env.capability_remote", detail: "capability sops is host-only" }] }, envHold: null, extra: { envIssue: e } });
+    const { byIssue } = await harness({ script: { 1: [timeout()], 2: [{ terminalReason: "needs-human", code: "env.capability_docker", detail: "capability sops is host-only" }] }, envHold: null, extra: { envIssue: e } });
     assert.equal(byIssue[1].outcome, "held");
     assert.equal(byIssue[2].outcome, "held");
   });
