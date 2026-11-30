@@ -5322,7 +5322,7 @@ describe("batch robustness (#4112-#4115)", () => {
     assert.deepEqual(envs, ["1", "1", "1"], "N=2 shared by 2 concurrent commands, not multiplied");
     const [pre] = readLog(dir, 7).filter((e) => e.event === "PRECHECK_COMMANDS");
     assert.equal(pre.parallelism, 2); assert.equal(pre.workers, 1); assert.ok(pre.ms > 0); assert.ok(pre.results.every((x) => Number.isFinite(x.ms)));
-    assert.ok(r.precheckMs > 0); assert.equal(r.precheckDeferred, 0);
+    assert.ok(r.precheckMs > 0); assert.equal(r.precheckDeferred, 0); assert.ok(Number.isFinite(r.precheckPlanMs) && r.precheckPlanMs >= 0, "CI-plan lead recorded");
   });
 
   it("#4169 without io.heavy (or heavy.enabled false) nothing is gated and the runner env is unchanged", async () => {
