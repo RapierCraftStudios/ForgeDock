@@ -27,6 +27,7 @@ import { repairMergedParked } from "./merged-park.mjs";
 import { reconcileClaims, remediateStep, reclaimStep, redriveStep, claimCounts, stuckClaims, formatStuck } from "./issuewatch-reconcile.mjs";
 import { APP_SLUG } from "../init-repo.mjs";
 import { noComments } from "./render.mjs";
+import { engineFiledReason } from "./engine-filed.mjs";
 import { listAssociations } from "./gh-assoc.mjs";
 import { verifyMerge, verifyComment } from "./issuewatch-verify.mjs";
 import { percentile } from "./efficiency.mjs";
@@ -187,6 +188,8 @@ export function parityMiss(issue, watch, closing = new Map()) {
   if (isPullRequest(issue)) return "pull request (a watch claims issues only)";
   const dh = designHold(issue.labels); // #5442: page work waits for an approved design, whatever skip_labels says
   if (dh) return `design_pending: ${dh} (run /design; design:approved lifts the hold)`;
+  const ef = engineFiledReason(issue, []); // #6302: marker / env title, in every mode and whatever trust_app or skip_labels say
+  if (ef) return `engine-filed (${ef})`;
   const l = skipLabelHit(issue, watch.skip_labels);
   if (l) return `skip label ${l}`;
   return closing.has(issue.number) ? `open closing PR #${closing.get(issue.number)}` : null;

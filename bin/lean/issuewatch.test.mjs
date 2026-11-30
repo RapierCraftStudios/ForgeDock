@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync, existsSync, readFileSync, chmodSync } from "node:fs";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { join } from "node:path";
-import { unclaimedOrOwn, parseWatches, validateWatch, loadWatches, matchesSelectors, issueVersion, hasUnresolvedDefer, classifyIssue, laneFor, dagOrder, claimIssue, acquireLock, tick, runWatch, formatStatus, repoDir, watchDir, issueWatchFromCli, isOwnApp, selectorMiss, planClaims, ghFailureEffect, ghRunner, isTransientGhError } from "./issuewatch.mjs";
+import { unclaimedOrOwn, parseWatches, validateWatch, loadWatches, matchesSelectors, issueVersion, hasUnresolvedDefer, classifyIssue, laneFor, dagOrder, claimIssue, acquireLock, tick, runWatch, formatStatus, repoDir, watchDir, issueWatchFromCli, isOwnApp, selectorMiss, parityMiss, planClaims, ghFailureEffect, ghRunner, isTransientGhError } from "./issuewatch.mjs";
 import { openBatch } from "./batch.mjs";
 import { stuckClaims, formatStuck } from "./issuewatch-reconcile.mjs";
 const require_stuck = (s, now) => formatStuck(stuckClaims(s, now));
@@ -868,4 +868,13 @@ test("mode: triage parses, with triage.max_per_hour (flat or nested); other mode
   assert.throws(() => validateWatch("t", { "triage.max_per_hour": 2 }), /needs mode: triage/);
   assert.throws(() => validateWatch("t", { mode: "nope" }), /per-issue, batch, release or triage/);
   assert.equal(validateWatch("t", {}).mode, "per-issue"); assert.equal(validateWatch("t", {}).release_pause, false);
+});
+
+test("#6302 engine-filed env issues are never claimed, with trust_app and without skip labels", () => {
+  const base = { number: 7, state: "OPEN", labels: [], author: { login: "app/forgedock", is_bot: true }, authorAssociation: "NONE" };
+  const w = W({ trust_app: true });
+  assert.equal(w.skip_labels.length, 0);
+  assert.match(parityMiss({ ...base, title: "fix(env): env.capability_remote (sops)", body: "x" }, w), /engine-filed/);
+  assert.match(parityMiss({ ...base, title: "something", body: "<!-- FORGE:ENVSIG abc -->" }, w), /engine-filed/);
+  assert.equal(parityMiss({ ...base, title: "fix(env): not an env code", body: "plain" }, w), null);
 });
