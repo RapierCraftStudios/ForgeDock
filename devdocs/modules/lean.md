@@ -3217,6 +3217,13 @@ path is authorized (#5380).
 - **Review.** `docs` is a review domain (`pathDomains(files, {docs})`, `DOMAIN_CHECKS.docs`); never enforced by default.
 - **Milestone.** `forgedock docs gate --milestone T --repo o/r` (`milestoneDocsGate`): user-facing children (labelled a configured kind or `user-facing`) need a closed child labelled `docs`; `/milestone` plans that child and gates close. `/review-pr-staging` Phase 1G lists undocumented user-facing changes as blockers.
 
+## Entry 2026-12-01 — launch_surfaces: repo checkers for non-docs surfaces, advisory (#6280)
+
+- **Config.** forge.yaml `launch_surfaces: {mode, surfaces: {name: {paths, check}}}`; unset or no valid surface = off (`parseLaunchSurfaces`, `readEnvConfig` -> `launchSurfaces`).
+- **Lane.** After prod_parity, `launchSurfaceNotes` (`launchsurfaces.mjs`) runs each touched surface's `check` once with the touched files as arguments. A failure or rc 127 is an advisory decision line plus a `launch_surfaces` gate-ledger `block` row; never a failure. `mode: enforce` is read as advisory.
+- **Exit criterion.** Enforce only after at least 20 ledger evaluations with a fire rate neither near 0% nor above about 50% (NORTHSTAR non-negotiable 4).
+- **Dropped by the triage amendment.** Marketing-page decision artifact, auto-filed follow-up issues, contract rows per surface, state-change trigger, promotion evidence, periodic audit.
+
 ## Entry 2026-11-11 — page gate for public pages (#5428)
 
 - **Config.** forge.yaml `pages: {enabled, routes, icp_doc, require, sitemap, metadata_patterns, canonical_patterns, structured_data_patterns, forbid_patterns, lint}`; default on only for repos tracking `app/**/page.*` (`parsePagesConfig`, `readEnvConfig` -> `pagesConfig`).
@@ -3844,3 +3851,11 @@ Two siblings of one epic (same scope, same `**Parent**`) were built and merged 1
 ## Entry 2026-12-01 — flaky quarantine: file and never block (#6375)
 
 `release-flakes.mjs` gains `quarantineFlakes` (one idempotent `flake` issue per repeated-flip target through `fileFlakeIssue`, skipped for unskippable classes, capped at `quarantineMax`, most flips first) and the pure `quarantineVerdict`. `quarantineReport` takes an optional `issues` list: when given, a target is non-blocking only while its flake issue is open (`no open flake issue: still blocking` otherwise). `testengine-recall.mjs` `flakesFromLedger` now also reads a recorded rerun (`tests recall record --rerun`, ledger field `rerun: true`) as a flip source, not only full runs. CLI `forgedock tests quarantine [--failed <test>]... [--repo o/r]` files the issues (repo from `--repo` or `GITHUB_REPOSITORY`; `gh` is injected) and prints blocking or non-blocking per failed test; exit 1 when any still blocks. `ci.tests.quarantine` now defaults to `non-blocking`, which is safe because of the open-issue gate; `report` and `off` keep their meaning. `tests select` and `tests recall status` report every quarantined target as blocking until `tests quarantine` has confirmed an issue. Unskippable classes (check name or path segment) never become non-blocking. `scripts/flaky-quarantine.sh` is unchanged.
+
+## Entry 2026-12-01 — one `parked` state; freezes gate merge, not admission (#6205)
+
+- `bin/lean/parked.mjs` derives `parked{reason, auto_clear, since?}` from the legacy hold-like rows (`hold`, `held`, `pause`, `paused`, `hold-expired`, `hold-alert`). Reasons: operator-hold, operator-pause, dependency, env, base-wait, quota, kept-for-adopt. Outcome strings stay on the row; readers (reconcile, batch, batch-health, stats) are unchanged.
+- `orchestrate` attaches `parked` in `update()`; `suspendMarker` writes it into FORGE:STATE beside `suspend`, so the park is on GitHub, not only in `~/.forge`.
+- `githubPause` marks a release freeze (ledger lease or open release PR) `admission: false`; issue-watch then keeps claiming. Only an explicit `_active.intake.paused` stops admission. The merge step stays gated by `releaseMergeHold`.
+- `bin/stats/weekly.mjs` buckets queue gaps by `parked.reason` before the legacy outcome mapping.
+- Not done: priority-class owner scope for holds (#5856), deferred (R4).

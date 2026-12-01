@@ -652,6 +652,21 @@ ci:
 | `local-attested` | As `local-first`, and the host result is posted as a `forgedock/ci-local` commit status; paid CI only for release/nightly. Trust trade-off: the status is attested by ForgeDock, not run by Actions, the same trust as a self-hosted runner. |
 | `auto` | `remote` while the projected month stays under `monthly_minutes` less `reserve_pct`; otherwise `local-first`, announced in the next batch/release report. A public repo (free hosted minutes) is never switched; an unreadable billing API stays `remote`. |
 
+#### CI by attestation (`ci.attest_required`, #6109)
+
+```yaml
+ci:
+  mode: local-attested
+  attest_required: true   # default false: the repo's explicit opt-in
+```
+
+With `mode: local-attested` **and** `attest_required: true`, a lane that ran the repo's own required-check commands green on its base-synced tree posts one commit status per required check (same context name, so branch protection is satisfied) and merges without waiting for Actions. Without the opt-in, an attestation never satisfies a required check and the lane waits on real CI as before.
+
+- **Parity gate (#6049):** a required context is attested only when every job mapped to it ran green locally and has no parity gap (no local job covers it, an unrunnable job touches it, or it is a release-branch parity gap). Any other context falls back to remote CI automatically, per context.
+- **Merged tree:** attestation requires the prechecked head to be the PR head and to contain the current base tip. A base sync or fix round after the attestation revokes it, and a base that moves before the merge re-syncs the lane and waits on remote CI.
+- **Verifiable:** each status description names the commands digest, node version, lane and tree; the full record (commands, versions, result, lane, issue, tree) is in the `CI_ATTESTED` trace event. Fallbacks are `CI_ATTEST_FALLBACK` / `CI_ATTEST_SKIPPED`.
+- **Release CI:** staging to main always runs the full suite; attestation applies to lane PRs only.
+
 `forgedock ci budget [--repo owner/repo] [--json] [--digest] [--propose [--base REF]]` prints the plan, included minutes, month-to-date usage across the account (billing usage API: needs a token that can read the org or user billing), the projection, the active mode, alerts (projected overage, a new burn source such as a repo flipped private) and the parity hit rate (local green -> remote red, per suite). `--digest` adds the per-repo and per-workflow month digest; `--propose` lists the runnable local jobs derived from the repo's workflow files (same tool pins). `--set-mode`, `--budget`, `--reserve`, `--plan` write the `ci` block (see `/forgedock-ci-setup`). Runner minutes are weighted by OS (Linux 1, Windows 2, macOS 10). Caches live in `~/.forge/ci-budget/` (`FORGEDOCK_CI_BUDGET_DIR`).
 
 ### `ci.tests` test engine (forge#5710)
@@ -689,6 +704,25 @@ ci:
 | `recall_ledger` | string | per-repo file under `~/.forge/tests/` | Where the recall ledger lives. |
 
 Scheduled runs and `full_branches` always run the full suite, whatever the mode. **Commands that use this section**: `forgedock tests select`, `forgedock tests shard`, `forgedock tests recall`.
+
+### `ci.tiers` CI tier contract (forge#6373)
+
+Declares which workflow files belong to which CI tier, so selection, budget and quarantine work (#6169) read one contract. Block style; each child is a list of workflow file names under `.github/workflows/`. Nothing reads it yet beyond the schema check. Separate from `.forge/release.yaml` `ci.tiers` (a job list per named tier).
+
+```yaml
+ci:
+  tiers:
+    pre_merge: [ci.yml]       # pull requests: selected tests only
+    post_merge: [ci.yml]      # pushes to staging/default: full suite once per merge batch
+    release: [publish.yml]    # release or tag triggers
+    nightly: [e2e.yml]        # schedules: full plus slow end-to-end
+```
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `pre_merge`, `post_merge`, `release`, `nightly` | list | none | Workflow file names in the tier. Any other child of `ci.tiers` is an `unknown-key` error and a non-list value is a `wrong-type` error (`forgedock doctor`). The parser flattens `ci`, so these names stay unique within `ci`. |
+
+`forgedock init` proposes the block, commented, from workflow triggers: `pull_request` is `pre_merge`, `push` to branches is `post_merge`, a `release` trigger or tag push is `release`, `schedule` is `nightly`. It writes nothing when no workflow is found.
 
 ## `execution` (OPTIONAL)
 
@@ -2039,13 +2073,36 @@ services:
 | `analytics.umami.url` | string | No | Base URL for Umami self-hosted analytics instance |
 | `analytics.umami.website_id` | string | No | Umami website UUID for metric queries |
 | `analytics.clarity.project_id` | string | No | Microsoft Clarity project identifier |
-| `analytics.history_file` | string (absolute path) | No | Path to the persistent audit history YAML file. Written after each `/analytics` run; provides trend baselines. Do not commit. |
+| `analytics.history_file` | string (absolute path) | Yes, for `/analytics` | Path to the persistent audit ledger YAML file, written after each `/analytics` run. `/analytics` stops and asks for the path when it is unset, or missing while sibling/backup history files exist. Do not commit. See the ledger schema below. |
 | `analytics.ga4.property_id` | string | No | Numeric Google Analytics 4 property ID (from GA4 Admin → Property Details) |
 | `analytics.ga4.service_account_key` | string (absolute path) | No | Path to a GA4 service account JSON key file. Grant the account Viewer access in GA4. Do not commit. |
 | `app_url` | string | No | Frontend app URL used by `qa-sweep` for page accessibility testing. Default: `http://localhost:3000` |
 | `api_url` | string | No | Base URL for the project's API. Used in health checks |
 | `server_ssh` | string | No | SSH target for production server health checks. Format: `user@host` (e.g., `ubuntu@203.0.113.42`). Used by `/autopilot` Phase 1 to run server-level checks over SSH. |
 | `ememo_path` | string | No | Absolute path on the production server to open eMemo files. Used by `/autopilot` to surface in-progress work notes. Only relevant if your team uses eMemo. |
+
+**`analytics.history_file` ledger schema** (read and written only by `scripts/analytics-history.py`; a bare list of audits is also accepted):
+
+```yaml
+audits:
+  - date: "2026-01-01"
+    metrics: { cf_5xx_7d: 120 }
+    issues_created:
+      - number: 123
+        title: "Reduce 5xx"
+        target_metric: cf_5xx_7d      # required
+        value_at_filing: 120          # required
+        check_after: "2026-02-01"     # required (date); graded after this date
+        better: down                  # optional: down (default) or up
+falsified_levers:                     # candidates matching `lever` or any `match` keyword are dropped
+  - lever: title-meta-rewrite
+    match: ["title/meta", "ctr rewrite"]
+    evidence: "https://github.com/org/repo/issues/1"
+metric_definitions:                   # pinned; a changed definition is flagged, never trended
+  visitors: "excludes bot traffic"
+```
+
+An issue counts as delivered only when its target metric is graded after `check_after`; otherwise it is reported "unverified" or "pending".
 
 **Commands that use this section**: `analytics`, `geo-audit`, `autopilot` (analytics snapshot, SSH health check)
 
@@ -2246,6 +2303,7 @@ topology:
 | `docs.paths` / `docs.registries` | list | No | Globs of the docs pages and of their registration files (nav, sitemap, `llms.txt`). A diff touching a surface with no changed file under either, and no `docs: [{surface, justification}]` in the result file, fails `docs_missing` (`conformance.unimplemented`). `paths` defaults to `docs/**`. The planner is told to add an R-docs requirement naming them. |
 | `docs.surfaces` | map (kind → globs) | No | Repo globs for each kind's surface files. |
 | `docs.link_prefixes` / `docs.link_check` | list / command | No | Default prefix `/docs`. Each internal `href="/docs/..."` or `docsHref` link the diff adds must resolve: `link_check` gets the links as arguments and a non-zero exit fails `docs_link_broken`; without it a docs file under `paths` must serve the link. With `docs.required_for` set, `docs` is also a review domain (reviewer check for undocumented or contradicting docs), `forgedock docs gate --milestone T --repo o/r` blocks closing a milestone with user-facing children and no merged `docs` child, and `/review-pr-staging` Phase 1G blocks undocumented user-facing changes. |
+| `launch_surfaces` | block | No | Default unset (#6280): off. `launch_surfaces: {mode: advisory, surfaces: {<name>: {paths: [globs], check: "<command>"}}}` declares customer-facing surfaces beyond docs (sdk, pricing, ui, mcp, ...) and the repo's own checker for each; a surface without `paths` or `check` is dropped. A lane whose diff touches a surface's `paths` runs its `check` once with the touched files as arguments (0 LLM calls). A non-zero or unstartable check is an advisory decision line and a `launch_surfaces` gate-ledger `block` row; it never fails the lane. `mode: enforce` is read as `advisory`. **Exit criterion before enforcing:** at least 20 `launch_surfaces` ledger evaluations (`forgedock gate-stats`) with an advisory-fire rate neither near 0% nor above about 50%; enforcement is a later change. Read by `readEnvConfig`, run by `bin/lean/launchsurfaces.mjs`. |
 | `outcome_evidence.paths` | map (area → globs) | No | Default unset (#5752): no check. Declares areas whose changes must show a before/after measurement on recorded real inputs (a replay corpus, production samples), not only mocks. A lane whose non-test changed files match an area fails precheck (`conformance.unimplemented`, kind `outcome_evidence_missing`) unless its result.json carries `"outcome_evidence": [{"area": "<area>", "metric": "<name>", "corpus": "<path>", "before": <number>, "after": <number>, "better": "higher\|lower"}]`. A row with no metric, a missing or undeclared corpus or non-numeric values is `outcome_evidence_invalid`; an `after` worse than `before` is `outcome_evidence_regressed`. Each failure names the area, the files and the required row shape. |
 | `outcome_evidence.corpus` | map (area → globs) | No | Where each area's recorded real inputs live; a row's `corpus` must match them and exist in the tree. Corpus files themselves do not trigger the area. A `post-deploy` requirement of a lane touching an area needs a metric baseline on its `.forge/post-deploy-checks.json` entry, `"baseline": {"metric": "<name>", "value": <number>, "better": "higher\|lower"}`, not a string match (`outcome_evidence_baseline_missing`). |
 | `topology.prod_parity` | block map | No | Default unset (no check, no behaviour change; #5284). Production-only facts the lane tests cannot exercise (runtime build mode, migration role vs app role, env-file scope, ingress). Key: path glob; value: a check command, run once with the matching changed paths as arguments (non-zero or cannot-start blocks, `conformance.unimplemented` kind `prod_parity_failed`), or `note: <how to verify>`, which blocks (kind `prod_parity_unjustified`) until `.forge-lean/result.json` carries `parity: [{surface: <glob>, justification}]`. Read by `readEnvConfig`, run by `bin/lean/prodparity.mjs`. |

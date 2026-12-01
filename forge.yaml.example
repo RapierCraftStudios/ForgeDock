@@ -778,10 +778,10 @@ branches:
 #     clarity:
 #       project_id: "xxxxxxxxxx"
 #
-#     # Persistent audit history file (YAML list of past audit snapshots)
-#     # Written by /analytics after each run; read by Phase 0 for trend baselines
+#     # Persistent audit ledger (past audits, falsified levers, metric definitions) — REQUIRED by /analytics:
+#     # it stops and asks for the path when unset. Written after each run; schema in docs/CONFIG.md
 #     # Should be outside the repo — do not commit
-#     # history_file: "/home/youruser/analytics-history.yaml"
+#     history_file: "/home/youruser/analytics-history.yaml"
 #
 #     # Google Analytics 4
 #     ga4:
@@ -987,6 +987,13 @@ branches:
 #   #   paths: ["web/docs/**"]
 #   #   registries: ["web/public/llms.txt"]
 #   #   link_check: "bash scripts/check-docs-links.sh"
+#   # #6280 launch surfaces beyond docs (optional, default unset = off). Advisory only: when a diff touches a surface's
+#   # paths, its check (the repo's own checker) runs once with the touched files as arguments; a failure is a decision line, never a block.
+#   # launch_surfaces:
+#   #   mode: advisory
+#   #   surfaces:
+#   #     sdk:     {paths: ["api/routes/**"], check: "bash scripts/check-sdk-parity.sh"}
+#   #     ui:      {paths: ["web/app/dashboard/**"], check: "bash scripts/check-ui-parity.sh"}
 #   # #5079: "if file A changes, file B must change" (digest pins, manifests, runtime
 #   # closures, CI wiring). Block map {when glob: required glob[, glob]}; a key
 #   # prefixed `added:` fires only for files the lane adds. A miss is
@@ -1521,6 +1528,12 @@ branches:
 #   mode: auto                 # remote | local-first | local-attested | auto
 #   monthly_minutes: 40000     # default: the plan's included minutes
 #   reserve_pct: 10
+#   # Tier contract (#6373): workflow files per tier; `forgedock init` proposes it from .github/workflows triggers
+#   tiers:
+#     pre_merge: [ci.yml]      # pull requests
+#     post_merge: [ci.yml]     # pushes to the staging/default branch
+#     release: [publish.yml]   # release or tag triggers
+#     nightly: [e2e.yml]       # schedules
 
 # Test sandboxes (#5450): services a lane's validate commands need, created only when a frozen
 # validate entry declares `env: ["postgres"]`. One line per entry; see docs/CONFIG.md `verify.sandboxes`.
