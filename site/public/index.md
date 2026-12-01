@@ -2,7 +2,7 @@
 
 ForgeDock is the open-source delivery engine for Claude Code. Every GitHub issue becomes a lane that validates, plans, builds, reviews, passes CI and merges, and every step is written back to GitHub.
 
-- Version 1.75.0, AGPL-3.0, by RapierCraft Studios
+- Version __FD_VERSION__, AGPL-3.0, by RapierCraft Studios
 - Try it: `npx forgedock demo`
 - Docs: https://docs.forgedock.io/ · Source: https://github.com/RapierCraftStudios/ForgeDock
 - Agents: see https://forgedock.io/AGENTS.md and https://forgedock.io/forgedock.json
@@ -45,7 +45,7 @@ Defects caught before release, each fixed by a lane and re-verified:
 
 ## Merged, with receipts
 
-2,925 pull requests merged in ForgeDock's own repository as of 1 December 2026; 2,197 of them were opened by ForgeDock's own bots. 735 PRs merged in November 2026, 151 releases shipped, median issue → merged 2 h 19 min (October 2026).
+__FD_MERGED_TOTAL__ pull requests merged in ForgeDock's own repository as of __FD_ASOF__; __FD_MERGED_BOTS__ of them were opened by ForgeDock's own bots. __FD_MONTH_COUNT_RAW__ PRs merged in __FD_MONTH_LONG__, __FD_RELEASES_RAW__ releases shipped, median issue → merged 2 h 19 min (October 2026).
 
 Recount: `gh api search/issues -f q="repo:RapierCraftStudios/ForgeDock is:pr is:merged" --jq .total_count`
 

@@ -1,7 +1,7 @@
 {
   "name": "ForgeDock",
   "description": "Open-source delivery engine for Claude Code: turns GitHub issues into reviewed, tested, merged pull requests, one lane per issue.",
-  "version": "1.75.0",
+  "version": "__FD_VERSION__",
   "license": "AGPL-3.0",
   "commercialLicense": "https://github.com/RapierCraftStudios/ForgeDock/blob/main/COMMERCIAL-LICENSE.md",
   "homepage": "https://forgedock.io/",
@@ -35,5 +35,13 @@
     "markdown": "https://forgedock.io/index.md",
     "docs_full_text": "https://docs.forgedock.io/llms-full.txt"
   },
-  "updated": "2026-12-01"
+  "stats": {
+    "merged_prs_total": __FD_MERGED_TOTAL_RAW__,
+    "merged_prs_opened_by_forgedock_bots": __FD_MERGED_BOTS_RAW__,
+    "merged_prs_last_month": __FD_MONTH_COUNT_RAW__,
+    "last_month": "__FD_MONTH_LONG__",
+    "releases": __FD_RELEASES_RAW__,
+    "recount": "gh api search/issues -f q=\"repo:RapierCraftStudios/ForgeDock is:pr is:merged\" --jq .total_count"
+  },
+  "updated": "__FD_ASOF_ISO__"
 }

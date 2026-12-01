@@ -8,6 +8,9 @@ on:
       - 'site/**'
       - '.github/workflows/deploy-site.yml'
   workflow_dispatch:
+  # Daily refresh: the version and PR counts are fetched at build time (site/scripts/facts.mjs).
+  schedule:
+    - cron: '17 4 * * *'
 
 concurrency:
   group: site-marketing-deploy
@@ -40,7 +43,9 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
-      - name: Build
+      - name: Build (fetches live version and PR counts)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: npm run build
 
       # Static-assets Worker `forgedock-site` on forgedock.io + www (site/wrangler.jsonc).
