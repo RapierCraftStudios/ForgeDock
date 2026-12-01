@@ -108,10 +108,11 @@ export function runsFromRecords(records) {
     const key = `${r.repo}#${r.issue}#${r.run ?? ""}`;
     const run = byRun.get(key) ?? { source: "github", repo: r.repo ?? null, version: r.forge_version ?? null, issue: r.issue, run: r.run ?? null,
       finished: false, hydrated: false, usageEvents: 0, reason: null, code: null, remediated: false, startTs: null, endTs: null, wallMs: null,
-      phases: {}, builderAttempts: [], experiment: null, arm: null, armOverrides: null, _first: null };
+      phases: {}, builderAttempts: [], experiment: null, arm: null, armOverrides: null, p: null, _first: null };
     byRun.set(key, run);
     if (!run._first || r.ts < run._first) run._first = r.ts;
     if (r.experiment != null && r.arm != null) { run.experiment = String(r.experiment); run.arm = String(r.arm); if (r.arm_overrides != null) run.armOverrides = String(r.arm_overrides); } // #4629, #5206
+    if (Array.isArray(r.decisions)) { const d = r.decisions.find((x) => String(x?.decision).startsWith("experiment:") && Number.isFinite(x.p)); if (d) run.p = d.p; } // #6421: the logged propensity of the experiment arm
     if (r.event === "run_terminal") {
       run.finished = true; run.reason = r.reason ?? null; run.code = r.code ?? null; run.endTs = r.ts ?? null; run.milestone = typeof r.milestone === "string" && r.milestone ? r.milestone : null; run.verified = r.verified == null ? null : Number(r.verified) === 1; run.wallMs = num(r.wall_ms); run.ledger = unflattenPhases(r); // #4908, #5339 (milestone, verified)
       continue;
