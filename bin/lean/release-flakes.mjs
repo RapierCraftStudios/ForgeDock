@@ -151,14 +151,45 @@ export function repeatedFlakes(flakes, cfg, now = Date.now()) {
  * (as a check name, or as a path segment of the test file); `off` reports nothing.
  * @returns {{target, check, test, count, evidence, blocking: boolean, why: string}[]}
  */
-export function quarantineReport(flakes, { mode = "report", quarantineAfter = 3, windowDays = 14, unskippable = UNSKIPPABLE_CLASSES } = {}, now = Date.now()) {
+export function quarantineReport(flakes, { mode = "report", quarantineAfter = 3, windowDays = 14, unskippable = UNSKIPPABLE_CLASSES, issues } = {}, now = Date.now()) {
   if (mode === "off") return [];
+  const open = issues === undefined ? null : new Set(issues);
   return repeatedFlakes(flakes, { quarantineAfter, windowDays }, now).map((g) => {
     const locked = isUnskippable(g.target, unskippable) || unskippable.some((c) => String(g.test ?? "").split("/").includes(c));
-    const blocking = mode !== "non-blocking" || locked;
-    const why = locked ? "unskippable class: stays blocking" : blocking ? "report only: still blocking" : "non-blocking by the repo's opt-in: still run";
+    const unfiled = open !== null && !open.has(g.target);
+    const blocking = mode !== "non-blocking" || locked || unfiled;
+    const why = locked ? "unskippable class: stays blocking" : mode !== "non-blocking" ? "report only: still blocking" : unfiled ? "no open flake issue: still blocking" : "non-blocking: flake issue is open, still run";
     return { ...g, blocking, why };
   });
+}
+
+/**
+ * #6375: which of the `failed` tests (check `tests`) may not block: the report's non-blocking targets, i.e. repeated flips with an
+ * open flake issue (`openIssues` = targets) and no unskippable class. Every other failure stays blocking. Pure.
+ * @returns {{test: string, blocking: boolean, why: string}[]}
+ */
+export function quarantineVerdict({ failed = [], flakes = [], cfg = {}, openIssues = [] }, now = Date.now()) {
+  const rep = new Map(quarantineReport(flakes, { ...cfg, issues: openIssues }, now).map((q) => [q.target, q]));
+  return [...new Set(failed)].map((test) => {
+    const q = rep.get(`tests:${test}`);
+    return q ? { test, blocking: q.blocking, why: q.why } : { test, blocking: true, why: "not a repeated flake: blocking" };
+  });
+}
+
+/**
+ * #6375: file one `flake` issue per repeated-flip target (idempotent through the marker; unskippable targets are skipped) and
+ * return the targets that now have an open issue, capped at `cfg.quarantineMax` (most flips first).
+ * @returns {Promise<{filed: {target, issue, created}[], issues: string[]}>}
+ */
+export async function quarantineFlakes({ gh, repo, flakes, cfg, now = Date.now() }) {
+  const rep = repeatedFlakes(flakes, cfg, now).sort((a, b) => b.count - a.count).slice(0, num(cfg.quarantineMax, 15));
+  const filed = [];
+  for (const g of rep) {
+    if (!canQuarantine({ target: g.target, exemptions: {}, issueLabels: [FLAKE_LABEL], cfg, now }).ok) continue;
+    const r = await fileFlakeIssue({ gh, repo, target: g.target, evidence: g.evidence, count: g.count, cfg });
+    if (r?.issue) filed.push({ target: g.target, issue: r.issue, created: r.created });
+  }
+  return { filed, issues: filed.map((f) => f.target) };
 }
 
 const markerFor = (target) => `<!-- ${FLAKE_MARKER} target=${target} -->`;

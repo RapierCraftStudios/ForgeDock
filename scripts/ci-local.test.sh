@@ -193,6 +193,26 @@ P=$(plan "$r")
 has "an unreferenced shared fixture widens" "$(step_field "$P" gha:ci:test 0 '.scope.widen_reason')" "unreferenced-fixture"
 rm -rf "$r/packages/pkg4/fixtures"
 
+# select: the standalone entry for repo CI (#6372); same engine, one command in, the selection out
+SEL() { bash "$S" select --repo "$r" --base main --json "$@" 2>/dev/null; }
+F7=packages/pkg7/src/mod7.mjs
+TC='node --test "packages/*/tests/*.test.mjs"'
+J=$(SEL --cmd "$TC" --files "$F7")
+eq "select: node --test is scoped by the reference graph" "scoped" "$(printf '%s' "$J" | jq -r '.mode')"
+eq "select: selected count (only pkg7 has a changed source with a test)" "1" "$(printf '%s' "$J" | jq -r '.selected')"
+eq "select: total tests" "30" "$(printf '%s' "$J" | jq -r '.total')"
+has "select: command names the reached test" "$(printf '%s' "$J" | jq -r '.command')" "packages/pkg7/tests/mod7.test.mjs"
+J=$(SEL --cmd "$TC" --files "$F7" --max-ratio 0.01)
+eq "select: wide fan-out above --max-ratio falls back to full" "full" "$(printf '%s' "$J" | jq -r '.mode')"
+has "select: fan-out fallback names its reason" "$(printf '%s' "$J" | jq -r '.widen_reason')" "fan-out-ratio"
+eq "select: full fallback keeps the original command" "$TC" "$(printf '%s' "$J" | jq -r '.command')"
+echo '{}' > "$r/package-lock.json"
+J=$(SEL --cmd "$TC" --files "$F7 package-lock.json")
+eq "select: lockfile change falls back to full" "full" "$(printf '%s' "$J" | jq -r '.mode')"
+rm -f "$r/package-lock.json"
+OUT=$(bash "$S" select --repo "$r" --base main 2>&1); RC=$?
+eq "select without --cmd is a usage error (exit 2)" 2 "$RC"
+
 # ------------------------------------------------------------------------------------------------ other CI systems
 r=$(mkrepo gitlab); echo more >> "$r/src/a.txt"
 P=$(plan "$r")
@@ -1145,6 +1165,33 @@ P=$(plan "$r" --base-branch dev --files "a.txt" --release-branch main | jq -c .)
 eq "release-only push workflow is a gate with --release-branch" runnable "$(state "$P" gha:release:fmt)"
 P=$(plan "$r" --base-branch dev --files "a.txt" --release-branch other | jq -c .)
 eq "a different release branch does not select it" not-applicable "$(state "$P" gha:release)"
+
+# ------------------------------------------------------------------------------------------------ merge_group base_ref env (#6366)
+r=$(blank); mkdir -p "$r/.github/workflows"
+cat > "$r/.github/workflows/ci.yml" <<'YML'
+on:
+  pull_request:
+  merge_group:
+env:
+  CI_BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref }}
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "$CI_BASE_REF" = main
+  odd:
+    runs-on: ubuntu-latest
+    env:
+      T: ${{ github.event.pull_request.bogus }}
+    steps:
+      - run: "true"
+YML
+echo s > "$r/s.txt"; commit_base "$r"; echo x >> "$r/s.txt"
+P=$(plan "$r")
+eq "merge_group base_ref env maps jobs" runnable "$(state "$P" gha:ci:lint)"
+eq "unknown pull_request subpath still defers" deferred "$(state "$P" gha:ci:odd)"
+run_ "$r"
+eq "CI_BASE_REF takes the lane base" 0 "$RC"
 
 echo "ci-local.test.sh: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

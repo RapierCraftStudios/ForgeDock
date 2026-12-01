@@ -28,13 +28,14 @@
     "type": "git",
     "url": "git+https://github.com/RapierCraftStudios/ForgeDock.git"
   },
-  "homepage": "https://rapiercraftstudios.github.io/ForgeDock/",
+  "homepage": "https://docs.forgedock.io/",
   "bugs": {
     "url": "https://github.com/RapierCraftStudios/ForgeDock/issues"
   },
   "files": [
     "bin/",
     "!bin/tests/",
+    "!bin/**/*.test.mjs",
     "!bin/stats/fixtures/",
     "pool/",
     "commands/",

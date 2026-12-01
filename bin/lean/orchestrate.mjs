@@ -137,6 +137,7 @@ import { detectGateDeadlock, formatGateDeadlock } from "./gatewatch.mjs";
 import { recoveryEvidence } from "./render.mjs";
 import { renderAlerts } from "../stats/render.mjs";
 import { formatParkedLine, postDeployOnly } from "./prefilter.mjs";
+import { formatNorthstarLine } from "./northstar.mjs"; // #6368
 import { laneSize, SIZES } from "./budget.mjs";
 import { requeueKey, REQUEUABLE } from "./batch.mjs";
 import { makeCapWait } from "./capwait.mjs";
@@ -150,6 +151,7 @@ import { lackedTools } from "./toolplace.mjs";
 import { openPrerequisites } from "./prereq.mjs";
 import { makeController, classifyRepo, formatConcurrency } from "./concurrency.mjs";
 import { GH_TRANSIENT_RE } from "./retry.mjs";
+import { withParked } from "./parked.mjs";
 import { admitInput, breach, recordFailure, outputHash, blockerSignature, markEscalated, NO_NEW_INPUT } from "./attempts.mjs";
 
 // A dependency that finished like this no longer blocks its dependents.
@@ -569,7 +571,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       ...(estimate ? { estimates: toObj(estimates), enqueued: toObj(enqueued) } : {}), queueClock: queueClock.toJSON(), ...(heads.size ? { heads: [...heads] } : {}),
       ...(engineSigs.size ? { engineSigs: toObj(engineSigs) } : {}), ...(heldSigs.size ? { heldSigs: toObj(heldSigs) } : {}), ...(deterministic.size ? { deterministicSigs: [...deterministic] } : {}), ...(toolReadmits.size ? { toolReadmits: [...toolReadmits] } : {}), ...(select ? { select } : {}), ...(readmit.size ? { readmit: toObj(readmit) } : {}), ...(envSigs.size ? { envSigs: toObj(envSigs) } : {}), ...(ledgers.size ? { attempts: toObj(ledgers) } : {}), ...(selMatched.size ? { selMatched: [...selMatched] } : {}), ...(engineAdmitted.size ? { engineAdmitted: [...engineAdmitted] } : {}) });
   };
-  const update = (row) => { store?.log?.(row); onUpdate(row); };
+  const update = (row) => { row = withParked(row); /* #6205: typed parked{reason, auto_clear} */ store?.log?.(row); onUpdate(row); };
   // #5978 R11: a merge into a staging lane branch does not fire `Closes`: the seam closes the issue and folds its post-deploy checks into the release rollup.
   // 2026-11-28: a rate-limited close left the issue open for good. A failed close is retried on later passes with backoff (30s doubling to 10 min, 6 tries), never blocking dispatch.
   const closeRetries = new Map(), CLOSE_BACKOFF_MS = (k) => Math.min(30_000 * 2 ** (k - 1), 600_000), CLOSE_MAX_TRIES = 6;
@@ -1236,7 +1238,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       let capGated = false; // #4909: the pool reports free slots, so the slot (not the retry-in timer) gates the relaunch
       if (r?.code === "sandbox.unreachable") notePool(true, r.detail ?? "sandbox unreachable");
       if (r?.code === "base.red" && baseProbe && !baseRedHold) { // #5992: a lane's base.red result raises the one batch hold at once (its guardRed verdict is cached, so this runs no second probe)
-        try { const v = await baseProbe(); if (v?.red) { const issue = Number.isInteger(v.att?.issue) ? v.att.issue : null, detail = `base.red: base ${String(v.sha).slice(0, 12)} is red on ${(v.commands ?? []).join(", ") || "a guard command"}${v.att ? `; last change ${String(v.att.sha).slice(0, 12)}${issue ? ` (#${issue})` : ""}` : ""}; admissions paused until the base moves`; update({ issue: null, outcome: "preflight", code: "base.red", detail }); baseRedHold = { sha: v.sha, issue, detail }; } } catch { /* the next pass probes */ }
+        try { const v = await baseProbe(); if (v?.red) { const issue = Number.isInteger(v.att?.issue) ? v.att.issue : null, detail = `base.red: base ${String(v.sha).slice(0, 12)} is red on ${(v.commands ?? []).join(", ") || "a guard command"}${v.att ? `; last change ${String(v.att.sha).slice(0, 12)}${issue ? ` (#${issue})` : ""}` : ""}; admissions paused until the base moves`; update({ issue: null, outcome: "preflight", code: "base.red", detail, outputs: v.outputs ?? {} }); baseRedHold = { sha: v.sha, issue, detail }; } } catch { /* the next pass probes */ }
       }
       if (r?.code === "sandbox.capacity") {
         capWait.refused(n, r.reason ?? null);
@@ -1570,6 +1572,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       else if (gone) r = { terminalReason: gone.outcome, ...(gone.outcome === "deferred" && gone.code ? { code: gone.code } : {}), pr: Number.isInteger(gone.pr) ? gone.pr : null, cost_usd: 0, detail: `skipped at dispatch: ${gone.detail ?? gone.outcome}` };
       // #4389: a parked post-deploy follow-up starts no lane; it ends awaiting-promotion|awaiting-precondition, re-checked next batch.
       else if (pf?.parked && pf.kind === "design-spec-required") r = { terminalReason: "needs-human", code: OUTCOME_CODES.DESIGN_SPEC_REQUIRED, cost_usd: 0, detail: `pre-filter (#6285): ${pf.detail}; run /design on #${n}, a FORGE:DESIGN_SPEC comment or the spec label lifts the hold` }; // no builder spent
+      else if (pf?.parked && pf.kind === "northstar-review") r = { terminalReason: "needs-human", code: OUTCOME_CODES.NORTHSTAR_REVIEW, cost_usd: 0, detail: `${pf.detail}; label northstar:approved (or rescope the issue) releases it`, ...(pf.northstar ? { northstar: pf.northstar } : {}) }; // #6368: no builder spent; asked once in the escalation list
       else if (pf?.parked) r = { terminalReason: pf.kind, cost_usd: 0, detail: `pre-filter: ${pf.detail}` };
       else {
         try {
@@ -2300,7 +2303,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         if (v?.red) {
           const issue = Number.isInteger(v.att?.issue) ? v.att.issue : null;
           const detail = `base.red: base ${String(v.sha).slice(0, 12)} is red on ${(v.commands ?? []).join(", ") || "a guard command"}${v.att ? `; last change ${String(v.att.sha).slice(0, 12)}${issue ? ` (#${issue})` : ""}` : ""}; admissions paused until the base moves`;
-          if (baseRedHold?.sha !== v.sha) update({ issue: null, outcome: "preflight", code: "base.red", detail });
+          if (baseRedHold?.sha !== v.sha) update({ issue: null, outcome: "preflight", code: "base.red", detail, outputs: v.outputs ?? {} }); // #6327: the failing tails go to the batch log
           baseRedHold = { sha: v.sha, issue, detail };
         } else if (baseRedHold) { update({ issue: null, outcome: "preflight", detail: "base.red cleared; admissions resumed" }); baseRedHold = null; }
       }
@@ -2608,9 +2611,13 @@ export function formatOutcomeLists(rows) {
   if (parked) out.push(parked);
   const fu = formatFollowupsLine(rows); // #5078: follow-ups appended, not "issues filed"
   if (fu) out.push(fu);
+  const nsLine = formatNorthstarLine(rows); // #6368: verdict counts of the North Star gate
+  if (nsLine) out.push(nsLine);
   const decided = (rows ?? []).filter((r) => r?.decided); // #4766: settled by the decision engine, listed not hidden
   if (decided.length) out.push(["decided (north-star engine, veto with the forge:decision-veto label):", ...decided.map((r) => `- #${r.issue}: ${one(r.decided.choice)}${r.decided.shadow ? " (shadow)" : ""}`)].join("\n"));
-  if (esc.length) out.push(["escalations (human decisions, asked once):", ...esc.map((r) => `- #${r.issue} (${r.code}): ${one(r.detail)}`)].join("\n"));
+  // #6368: a North Star escalation carries the proposed NORTHSTAR wording (the owner answers once; no PR is drafted)
+  const escText = (r) => (r.code === "northstar.review" && r.prefilter?.northstar?.proposal ? `${one(r.detail).replace(/; proposed wording:.*$/, "")}; proposed North Star wording: ${String(r.prefilter.northstar.proposal).replace(/\s+/g, " ").slice(0, 600)}` : one(r.detail));
+  if (esc.length) out.push(["escalations (human decisions, asked once):", ...esc.map((r) => `- #${r.issue} (${r.code}): ${escText(r)}`)].join("\n"));
   return out;
 }
 

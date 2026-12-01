@@ -27,6 +27,7 @@ import { APP_SLUG } from "../init-repo.mjs";
 import { probeResultOf, outcomeOf, outcomeMarker } from "./probe.mjs";
 export { outcomeOf, outcomeMarker };
 import { designGate } from "./design-gate.mjs"; // #6285
+import { northstarAdmission } from "./northstar.mjs"; // #6368
 import { AWAITING_MEASUREMENT_LABEL, MONITORING_LABEL, OWNER_ASK_MARKER, itemCheckIds, measureFollowup } from "./postdeploy-check.mjs";
 
 export const DEFAULT_PREFILTER_MODEL = "claude-haiku-5-5";
@@ -451,7 +452,7 @@ export function formatParkedLine(rows) {
  * Pre-filter one issue. Never throws.
  * @returns {Promise<{issue:number, closed:boolean, kind:?string, candidate:boolean, verdict:?string, cost_usd:number, detail:string}>}
  */
-export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAULT_PREFILTER_MODEL, dryRun = false, agentId = null, maxMinutes = 5, selfLogins = null, defaultBranch = null, preconditionCmd = null, minAge = null, gateOnly = false, designConfig = null }) {
+export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAULT_PREFILTER_MODEL, dryRun = false, agentId = null, maxMinutes = 5, selfLogins = null, defaultBranch = null, preconditionCmd = null, minAge = null, gateOnly = false, designConfig = null, northstar = null, emit = null }) {
   const out = { issue, closed: false, kind: null, candidate: false, verdict: null, cost_usd: 0, detail: "" };
   try {
     const iss = JSON.parse(String(await io.gh(["issue", "view", String(issue), "-R", repo, "--json", "number,title,body,state,labels,comments"])));
@@ -530,6 +531,14 @@ export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAU
     };
 
     // #4305: a skipped CI-green shortcut is named in every non-closing detail line that follows (#4316: with its reason).
+    // #6368: North Star alignment runs after the deterministic already-fixed checks, only on an issue that stays open: a held verdict parks it
+    const withNs = async (res) => {
+      if (!northstar || res.closed || res.parked) return res;
+      const ns = await northstarAdmission({ iss, repo, cwd, io, northstar, model, dryRun, maxMinutes, isTrusted: isTrustedIssueComment, emit });
+      if (!ns) return res;
+      const next = { ...res, northstar: ns, cost_usd: (res.cost_usd ?? 0) + ns.cost_usd };
+      return ns.held ? { ...next, parked: true, kind: "northstar-review", lane, detail: `North Star (${ns.verdict}): ${ns.detail}${ns.proposal ? `; proposed wording: ${ns.proposal.replace(/\s+/g, " ").slice(0, 400)}` : ""}` } : next;
+    };
     const keep = (detail) => ({ ...out, detail: sig.ciSkip ? `skipped CI-green shortcut: ${sig.ciSkip.reason} (${sig.ciSkip.why}); ${detail}` : detail });
     if (sig.ci) {
       out.candidate = true;
@@ -537,7 +546,7 @@ export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAU
       return await close("ci-green", `## Pre-filter: CI failure no longer reproduces\n**Workflow:** ${c.workflow} on \`${c.branch}\`\n**Failing run:** ${c.failedUrl}\n**Latest run (green):** ${c.greenUrl}${c.greenSha ? ` at \`${c.greenSha.slice(0, 12)}\`` : ""}\n\nClosed without a lane. Reopen if the failure comes back.`,
         `CI green again: ${c.greenUrl}`);
     }
-    if (!sig.prs.length && !sig.commits.length && !sig.missingPaths.length) return keep("no already-fixed signal");
+    if (!sig.prs.length && !sig.commits.length && !sig.missingPaths.length) return await withNs(keep("no already-fixed signal"));
     out.candidate = true;
     const why = [...sig.prs.map((p) => `PR #${p.number}`), ...sig.commits.map((c) => c.sha.slice(0, 12)), ...(sig.missingPaths.length ? ["named paths missing"] : [])].join(", ");
     if (dryRun) return keep(`candidate: ${why}`);
@@ -545,11 +554,11 @@ export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAU
     try {
       r = await io.runner({ role: "prefilter", issue, cwd, model, resume: null, system: PREFILTER_SYSTEM, readOnly: true,
         prompt: prefilterPrompt({ issue: iss, lane, signals: sig }), maxMs: Math.round(maxMinutes * 60000) });
-    } catch (e) { return keep(`validation failed (${String(e?.message ?? e).slice(0, 120)}): lane`); }
+    } catch (e) { return await withNs(keep(`validation failed (${String(e?.message ?? e).slice(0, 120)}): lane`)); }
     out.cost_usd = Number.isFinite(r?.costUsd) ? r.costUsd : 0;
     const v = parsePrefilterVerdict(r?.text);
     out.verdict = v?.verdict ?? null;
-    if (!v || v.verdict === "CONFIRMED" || !v.evidence.length) return keep(`candidate (${why}) ${v ? (v.verdict === "CONFIRMED" ? "confirmed" : "without evidence") : "unparseable verdict"}: lane`);
+    if (!v || v.verdict === "CONFIRMED" || !v.evidence.length) return await withNs(keep(`candidate (${why}) ${v ? (v.verdict === "CONFIRMED" ? "confirmed" : "without evidence") : "unparseable verdict"}: lane`));
     const ev = v.evidence.map((x) => `- ${sanitizeMd(x).replace(/\s+/g, " ").slice(0, 400)}`).join("\n");
     return await close("validated", `## Pre-filter: ${v.verdict}\n**Signal:** ${why}\n**Summary:** ${sanitizeMd(v.summary).replace(/\s+/g, " ").slice(0, 600) || "not reported"}\n\n**Evidence:**\n${ev}\n\nValidated by a single read-only check (${model}), without a lane. Reopen if this is wrong.`,
       `${v.verdict.toLowerCase()} (${why})`, v.verdict === "INVALID" ? "not planned" : "completed");

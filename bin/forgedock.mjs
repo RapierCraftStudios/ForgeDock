@@ -1177,6 +1177,7 @@ async function initFlow(c) {
       defaultBranch: draft.branches.default.value,
       stagingBranch: draft.branches.staging.value,
       sandboxes: draft.meta?.sandboxes, // #5450: commented verify.sandboxes proposal
+      ciTiers: draft.meta?.ciTiers, // #6373: commented ci.tiers proposal
     });
     atomicWriteFile(outputPath, content);
     ensureToolStateIgnored(c);
@@ -4310,6 +4311,11 @@ switch (command) {
       if (restArgs[0] === "contract") { // the contract validator, run in the planning session
         const { contractCheckFromCli } = await import("./lean/contract-check.mjs");
         exitCode = contractCheckFromCli(restArgs.slice(1)).exitCode;
+        break;
+      }
+      if (restArgs[0] === "precheck") { // the lane's exact pre-PR command set, as the engine runs it after hand-off
+        const { precheckCheckFromCli } = await import("./engine-cli.mjs");
+        exitCode = (await precheckCheckFromCli(restArgs.slice(1))).exitCode;
         break;
       }
       const { checkFromCli } = await import("./engine-cli.mjs");
