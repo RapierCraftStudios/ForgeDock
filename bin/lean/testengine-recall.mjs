@@ -12,7 +12,7 @@
  */
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { detectSameShaFlip, flakeEntry, quarantineReport } from "./release-flakes.mjs";
+import { detectSameShaFlip, flakeEntry, quarantineReport, quarantineVerdict, UNSKIPPABLE_CLASSES } from "./release-flakes.mjs";
 
 const arr = (v) => (Array.isArray(v) ? v.map(String) : []);
 
@@ -31,14 +31,14 @@ export function appendLedger(file, entry) {
  * The record of one run. `failed` = failing test files (or `@suite` names); `unattributed` = failures no test file could be
  * named for, which count as a miss unless everything was selected.
  */
-export function recallEntry({ selection, ran = "all", config, failed = [], unattributed = [], sha = "", runId = null, event = null, now = Date.now() }) {
+export function recallEntry({ selection, ran = "all", config, failed = [], unattributed = [], sha = "", runId = null, event = null, rerun = false, now = Date.now() }) {
   const inside = new Set([...arr(selection.tests), ...arr(selection.suites)]);
   const fails = [...new Set(arr(failed))].sort(), loose = [...new Set(arr(unattributed))];
   const everything = selection.mode === "all";
   const missed = everything ? [] : fails.filter((f) => !inside.has(f));
   return {
     v: 1, at: new Date(now).toISOString(), sha, run_id: runId === null ? null : String(runId), event, ran, config,
-    mode: selection.mode, selected: arr(selection.tests).length, total: Number(selection.total) || 0,
+    ...(rerun ? { rerun: true } : {}), mode: selection.mode, selected: arr(selection.tests).length, total: Number(selection.total) || 0,
     failed: fails, missed, unattributed: everything ? [] : loose, ok: missed.length === 0 && (everything || loose.length === 0),
   };
 }
@@ -64,9 +64,9 @@ export function graduation(entries, { after = 50, minFailing = 1, config }) {
   return { graduated, streak, needed: after, caught, min_failing: minFailing, last_miss: lastMiss, why };
 }
 
-/** Flake entries (`release-flakes.mjs` shape) from the ledger: a test file that failed and later passed on one sha, full runs only. */
+/** Flake entries (`release-flakes.mjs` shape) from the ledger: a test file that failed and later passed on one sha, in full runs or in a recorded rerun (#6375). */
 export function flakesFromLedger(entries) {
-  const full = entries.filter((e) => e.ran === "all" && e.sha);
+  const full = entries.filter((e) => (e.ran === "all" || e.rerun === true) && e.sha);
   const failedOn = new Map(), lastAt = new Map();
   for (const e of full) {
     const s = failedOn.get(e.sha) ?? failedOn.set(e.sha, new Set()).get(e.sha);
@@ -78,5 +78,13 @@ export function flakesFromLedger(entries) {
 }
 
 /** Quarantine report for `ci.tests.quarantine` (off | report | non-blocking) from the ledger's flips. */
-export const quarantineFromLedger = (entries, cfg, now = Date.now()) =>
-  quarantineReport(flakesFromLedger(entries), { mode: cfg.quarantine, quarantineAfter: cfg.quarantineAfter, windowDays: cfg.quarantineWindowDays }, now);
+export const quarantineFromLedger = (entries, cfg, now = Date.now(), issues) =>
+  quarantineReport(flakesFromLedger(entries), { mode: cfg.quarantine, quarantineAfter: cfg.quarantineAfter, windowDays: cfg.quarantineWindowDays, issues }, now);
+
+/** #6375: the flake policy of a tests config (`ci.tests.*`) in `release-flakes.mjs` terms. */
+export const flakeCfgOf = (cfg) => ({ mode: cfg.quarantine, quarantineAfter: cfg.quarantineAfter, windowDays: cfg.quarantineWindowDays, quarantineMax: 15, unskippable: UNSKIPPABLE_CLASSES });
+
+/** #6375: verdict of the `failed` tests: non-blocking only for a repeated flip whose flake issue is in `openIssues` (targets). */
+export const quarantineVerdictFromLedger = (entries, failed, cfg, { openIssues = [], now = Date.now() } = {}) =>
+  cfg.quarantine === "off" ? failed.map((test) => ({ test, blocking: true, why: "quarantine is off: blocking" }))
+    : quarantineVerdict({ failed, flakes: flakesFromLedger(entries), cfg: flakeCfgOf(cfg), openIssues }, now);
