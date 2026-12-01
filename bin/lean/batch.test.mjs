@@ -2218,6 +2218,18 @@ describe("#5992: base.red is a batch hold, not a per-issue capped deferral", () 
     assert.deepEqual(deferPolicy({ code: "merge.transient", retryInSeconds: 60 }, { now: 0, deferrals: 3, maxDeferrals: 3 }), { capped: true });
   });
 
+  it("base.red row carries the failing output tails and the hold lifts when a same-sha re-probe is green (#6327)", async () => {
+    const { now, sleep } = fakeClock();
+    const sha = "a".repeat(40), updates = [];
+    let probes = 0;
+    const baseProbe = async () => (++probes < 3 ? { red: true, sha, commands: ["guard"], outputs: { guard: "FAIL x.test.mjs" } } : { red: false, sha });
+    const rows = await orchestrate({ issues: [1, 2], parallel: 2, maxDeferrals: 3, now, readBody: async () => "", baseProbe, pollMs: 10, onUpdate: (u) => updates.push(u), sleep,
+      runOne: async (n) => ({ terminalReason: "merged", pr: 100 + n }) });
+    assert.ok(updates.some((u) => u.code === "base.red" && /FAIL x\.test/.test(u.outputs?.guard ?? "")));
+    assert.ok(updates.some((u) => /base\.red cleared/.test(u.detail ?? "")));
+    assert.ok(rows.every((r) => r.outcome === "merged"));
+  });
+
   it("10 lanes + red base: 1 probe run, only the fixer launches, no 'gave up'; a sha move resumes admission in one pass", async () => {
     const { c, now, sleep } = fakeClock();
     const issues = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
