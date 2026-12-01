@@ -705,6 +705,25 @@ ci:
 
 Scheduled runs and `full_branches` always run the full suite, whatever the mode. **Commands that use this section**: `forgedock tests select`, `forgedock tests shard`, `forgedock tests recall`.
 
+### `ci.tiers` CI tier contract (forge#6373)
+
+Declares which workflow files belong to which CI tier, so selection, budget and quarantine work (#6169) read one contract. Block style; each child is a list of workflow file names under `.github/workflows/`. Nothing reads it yet beyond the schema check. Separate from `.forge/release.yaml` `ci.tiers` (a job list per named tier).
+
+```yaml
+ci:
+  tiers:
+    pre_merge: [ci.yml]       # pull requests: selected tests only
+    post_merge: [ci.yml]      # pushes to staging/default: full suite once per merge batch
+    release: [publish.yml]    # release or tag triggers
+    nightly: [e2e.yml]        # schedules: full plus slow end-to-end
+```
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `pre_merge`, `post_merge`, `release`, `nightly` | list | none | Workflow file names in the tier. Any other child of `ci.tiers` is an `unknown-key` error and a non-list value is a `wrong-type` error (`forgedock doctor`). The parser flattens `ci`, so these names stay unique within `ci`. |
+
+`forgedock init` proposes the block, commented, from workflow triggers: `pull_request` is `pre_merge`, `push` to branches is `post_merge`, a `release` trigger or tag push is `release`, `schedule` is `nightly`. It writes nothing when no workflow is found.
+
 ## `execution` (OPTIONAL)
 
 Owner opt-in for the paid API agent backend (#4257). The API backend is **never the default**: under `--backend auto` (the default) ForgeDock uses the `claude` CLI, and when no CLI is available it fails with `CLI_BACKEND_UNAVAILABLE` instead of billing `ANTHROPIC_API_KEY`.
