@@ -3871,3 +3871,7 @@ Two siblings of one epic (same scope, same `**Parent**`) were built and merged 1
 - `githubPause` marks a release freeze (ledger lease or open release PR) `admission: false`; issue-watch then keeps claiming. Only an explicit `_active.intake.paused` stops admission. The merge step stays gated by `releaseMergeHold`.
 - `bin/stats/weekly.mjs` buckets queue gaps by `parked.reason` before the legacy outcome mapping.
 - Not done: priority-class owner scope for holds (#5856), deferred (R4).
+
+## Entry 2026-12-01 — Leak-safe run dataset export (#6422)
+
+`forgedock stats --export-dataset <path> [--repo R] [--since DATE]` (`bin/stats/dataset.mjs`) writes one JSONL row per RUN_START slice of the local run logs. The prediction point is `CONTRACT_FROZEN`: feature columns read only `INPUT_SNAPSHOT`, `BUILDER_PREROUTE`, `CONTEXT_PACK` and the frozen event itself; a run with no frozen contract has null features. `CONTRACT_FROZEN` now also carries `named_files` (additive, both sites in `lean.mjs`). `DECISION_LOG` records (builder_tier is logged after the freeze) are exported in a separate `decisions` column as the action taken, not as features; the context estimate is the `CONTEXT_PACK` size because `CONTEXT_PREDICT` is logged after the freeze. Labels use the whole run; `labels_complete:false` (first_pass and rework fields null) when attempts carry no trigger. Rows are sorted and key-ordered so the output diffs cleanly. Pinned by `bin/stats/dataset.test.mjs`.
