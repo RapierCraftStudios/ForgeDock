@@ -117,6 +117,7 @@ CREDENTIALS_FILE = {forge.yaml → paths.credentials.file}
 SITE_URL         = {forge.yaml → services.gsc_property}
 DOMAIN           = {forge.yaml → services.domain}
 HISTORY_FILE     = {forge.yaml → services.analytics.history_file}
+AH               = python3 "${FORGEDOCK_HOME:-$HOME/.claude/plugins/marketplaces/forgedock}/scripts/analytics-history.py"
 TODAY = (current date in YYYY-MM-DD)
 SEVEN_DAYS_AGO = (TODAY minus 7 days)
 TWENTY_EIGHT_DAYS_AGO = (TODAY minus 28 days)
@@ -127,35 +128,17 @@ All platform-specific constants (project IDs, zone IDs, API keys, base URLs) are
 
 ---
 
-## Phase 0: Load Audit History
+## Phase 0: Load Audit History (mandatory)
 
-**Before any data collection**, read the persistent audit history file. This gives you a multi-run baseline for trend analysis and tells you what issues were created in past audits so you can measure their impact and avoid duplicates.
+**Before any data collection**, load the ledger with the script. History is required: never proceed as a "first audit" on a guess.
 
 ```bash
-HISTORY_FILE="{HISTORY_FILE}"
-
-if [ -f "$HISTORY_FILE" ]; then
-  HISTORY_AVAILABLE=true
-  # Read last 5 audit snapshots (Python for YAML parsing — same pattern as credentials file)
-  python3 -c "
-import yaml, json, sys
-history = yaml.safe_load(open(sys.argv[1])) or []
-# Keep only last 5 entries
-recent = history[-5:] if len(history) >= 5 else history
-print(json.dumps(recent, indent=2))
-" "$HISTORY_FILE"
-else
-  HISTORY_AVAILABLE=false
-  echo 'First audit — no historical baseline. History file will be created at end of this run.'
-fi
+HIST_JSON=$($AH load "{HISTORY_FILE}"); HIST_RC=$?
 ```
 
-**What to extract when HISTORY_AVAILABLE=true**:
-- Last 3-5 audit dates and key metric values (for multi-audit trend table in Phase 3)
-- All `issues_created` entries from recent audits (for Phase 2.5 impact validation and Issue Quality Gate duplicate check)
-- Tracking integrity verdicts from past runs (context for interpreting current integrity)
-
-**Graceful degradation**: If the file is missing, corrupt, or unreadable — set `HISTORY_AVAILABLE=false`, note it in the report, and proceed. All history-dependent sections in Phase 3 are gated on `HISTORY_AVAILABLE` and will be omitted cleanly.
+- Exit 3 (path unset, file missing while sibling/backup history files exist, or unreadable): **STOP and ask the user for the history file path.** Do not collect data.
+- Exit 0: `first_audit` is true only for a configured path with no history anywhere near it. Set `HISTORY_AVAILABLE=false` then; otherwise true.
+- Use from the JSON: the last 5 audits (trend table), their `issues_created`, `falsified_levers`, `metric_definitions`.
 
 ---
 
@@ -523,48 +506,24 @@ Every candidate finding must pass this gate. If any check fails, downgrade to "O
 ### For infra/performance findings:
 - [ ] **Context-appropriate**: Is the metric bad in context? Low cache hit on an API-first platform is expected. High 403 rate with active bot blocking is working-as-designed. Interpret metrics in the context of what the system is designed to do.
 
-### Duplicate detection (history-aware, REQUIRED when HISTORY_AVAILABLE=true):
-- [ ] **Not already tracked**: Before adding a finding to Proposed Actions, check if an open issue in history's `issues_created` list already covers the same finding:
-  ```bash
-  # For each issue number from history's issues_created:
-  gh issue view {PAST_ISSUE_NUMBER} -R {GH_REPO} --json state,title --jq '{state, title}'
-  # If state=OPEN and the title/category matches the current finding → skip creation, note "Already tracked in #{PAST_ISSUE_NUMBER}"
-  ```
-  If the past issue is closed (fixed), the finding may recur — create a new issue and note the recurrence.
+### Falsified levers and duplicates (REQUIRED when HISTORY_AVAILABLE=true):
+- [ ] **Not a falsified lever**: `$AH falsified "{HISTORY_FILE}" "{candidate title and lever}"`; on `"drop": true` remove the candidate and cite the returned `evidence`. Judgment only: if the lever is the same by meaning but uses different words, drop it too.
+- [ ] **Not already tracked**: `$AH recent-issues {GH_REPO} --days 30` lists open issues and issues closed in the last 30 days. A match by title/category to an open one → "Already tracked in #N". A match to a recently closed one → a recurrence: link it, and only file with evidence that the earlier fix did not hold.
 
 ---
 
 ## Phase 2.5: Action Validation (REQUIRED when HISTORY_AVAILABLE=true)
 
-**Skip this entire phase if `HISTORY_AVAILABLE=false`.** When history exists, validate whether past issues moved the needle before the current report is written.
-
-For each issue in the last audit's `issues_created` list, fetch its current metric value and compare to the value recorded at creation time:
+Before any new proposal, grade every `issues_created` entry. Write this audit's metric values to a JSON file `{metric: value}`, then:
 
 ```bash
-# For each past issue from history:
-PAST_ISSUE_NUMBER="{number from history.issues_created}"
-METRIC="{metric field from history, e.g. cf_5xx_7d}"
-THEN_VALUE="{value recorded in history snapshot}"
-NOW_VALUE="{current value from this audit's data collection}"
-
-# Compute verdict:
-# If NOW < THEN * 0.8 → "✓ improved"
-# If NOW > THEN * 1.2 → "⚠ worsened"
-# Otherwise → "→ unchanged"
+$AH grade "{HISTORY_FILE}" "$METRICS_JSON"     # verdict per entry: improved | unchanged | worsened | pending | unverified
+$AH definitions "{HISTORY_FILE}" "$DEFS_JSON"  # DEFS_JSON = {metric: definition text} used this run
 ```
 
-Emit an impact table:
+An issue counts as delivered only with a verdict checked after deploy (`delivered: true`). Merged without a recorded target or measurement is "unverified" and is reported as such. If `definitions` returns `changed`, flag it in the report and do not trend that metric across the change. A `worsened` open issue escalates priority if it recurs. Judgment: if an entry has no `target_metric`, pick one from its `category` for the report only and mark it unverified.
 
-```markdown
-### Impact of Previous Actions (from {LAST_AUDIT_DATE} audit)
-| Issue | Metric | Then | Now | Verdict |
-|-------|--------|------|-----|---------|
-| #{NUM} {title} | {metric} | {then} | {now} | ✓ improved / → unchanged / ⚠ worsened |
-```
-
-**If metric mapping is ambiguous** (e.g. issue title doesn't clearly map to a single metric): use the `category` field from history to guess the most relevant metric (infra → cf_5xx_7d, seo → gsc_clicks, product → first_scrape). If no mapping is possible, mark verdict as "— unmeasured" and do not skip the row.
-
-**If a past issue is still open and shows ⚠ worsened**: Escalate its priority in the current Proposed Actions table if it appears again as a current finding.
+Emit `### Impact of Previous Actions` as a table: Issue | Metric | Then | Now | Verdict.
 
 ---
 
@@ -593,7 +552,7 @@ Show the user a structured report BEFORE creating issues. This is the checkpoint
 <!-- When HISTORY_AVAILABLE=true, insert the two sections below. When HISTORY_AVAILABLE=false, omit both sections entirely (no empty tables). -->
 
 ### Impact of Previous Actions _(omit when HISTORY_AVAILABLE=false)_
-{Paste the impact table from Phase 2.5 here. If all past issues are closed with no recurrence, write: "All tracked issues from last audit closed — no active follow-ups."}
+{Paste the Phase 2.5 grading table here, with merged-but-unverified issues shown as "unverified" (not delivered), and any metric-definition change flagged. If all past issues are closed with no recurrence, write: "All tracked issues from last audit closed — no active follow-ups."}
 
 ### Multi-Audit Trends _(omit when HISTORY_AVAILABLE=false)_
 | Metric | {DATE-3} | {DATE-2} | {DATE-1} | {TODAY} | Trend |
@@ -774,76 +733,24 @@ fi
 
 ### Step 5B: Append Audit Snapshot to History
 
-After displaying the summary, write the current audit snapshot to the history file. This enables Phase 0 of future audits to load it.
+Write the snapshot as JSON to `$SNAP_JSON` and append it: `$AH append "{HISTORY_FILE}" "$SNAP_JSON"`. Shape:
 
-```bash
-HISTORY_FILE="{HISTORY_FILE}"
-
-python3 -c "
-import yaml, os, sys, json
-from datetime import date
-
-# Build snapshot from current audit data
-snapshot = {
-    'date': str(date.today()),
-    'period': '28d',
-    'metrics': {
-        'gsc_clicks':          {GSC_CLICKS},
-        'gsc_impressions':     {GSC_IMPRESSIONS},
-        'gsc_ctr':             {GSC_CTR},
-        'gsc_position':        {GSC_POSITION},
-        'umami_visitors':      {UMAMI_VISITORS},
-        'umami_sessions':      {UMAMI_SESSIONS},
-        'umami_bounce':        {UMAMI_BOUNCE},
-        'umami_avg_duration':  {UMAMI_AVG_DURATION},
-        'stripe_revenue':      {STRIPE_REVENUE},
-        'stripe_charges':      {STRIPE_CHARGES},
-        'stripe_customers_new': {STRIPE_CUSTOMERS_NEW},
-        'stripe_customers_paid': {STRIPE_CUSTOMERS_PAID},
-        'cf_requests_7d':      {CF_REQUESTS_7D},
-        'cf_5xx_7d':           {CF_5XX_7D},
-        'cf_cache_hit':        {CF_CACHE_HIT},
-        'bing_indexed':        {BING_INDEXED},
-        'signups':             {SIGNUPS},
-        'onboarding_complete': {ONBOARDING_COMPLETE},
-        'first_scrape':        {FIRST_SCRAPE},
-        'begin_checkout':      {BEGIN_CHECKOUT},
-        'purchase_events':     {PURCHASE_EVENTS},
-        'ai_referrals':        {AI_REFERRALS},
-    },
-    'issues_created': {ISSUES_CREATED_LIST},
-    'tracking_integrity': {
-        'ga4':     '{GA4_STATUS}',
-        'umami':   '{UMAMI_STATUS}',
-        'clarity': '{CLARITY_STATUS}',
-        'stripe':  '{STRIPE_STATUS}',
-    },
-    'key_findings': {KEY_FINDINGS_LIST},
-}
-
-# Read existing history (or start fresh)
-history = []
-if os.path.exists(sys.argv[1]):
-    try:
-        history = yaml.safe_load(open(sys.argv[1])) or []
-    except Exception:
-        history = []  # corrupt file — start fresh, do not fail
-
-# Append and cap at 12 entries
-history.append(snapshot)
-history = history[-12:]
-
-# Write back
-with open(sys.argv[1], 'w') as f:
-    yaml.dump(history, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
-
-print(f'History updated: {len(history)} entries in {sys.argv[1]}')
-" "$HISTORY_FILE"
+```json
+{"date": "YYYY-MM-DD", "period": "28d",
+ "metrics": {"gsc_clicks": 0, "gsc_impressions": 0, "gsc_ctr": 0, "gsc_position": 0, "umami_visitors": 0, "umami_sessions": 0,
+   "umami_bounce": 0, "umami_avg_duration": 0, "stripe_revenue": 0, "stripe_charges": 0, "stripe_customers_new": 0,
+   "stripe_customers_paid": 0, "cf_requests_7d": 0, "cf_5xx_7d": 0, "cf_cache_hit": 0, "bing_indexed": 0, "signups": 0,
+   "onboarding_complete": 0, "first_scrape": 0, "begin_checkout": 0, "purchase_events": 0, "ai_referrals": 0},
+ "issues_created": [{"number": 1, "title": "", "priority": "P1", "category": "", "target_metric": "cf_5xx_7d",
+   "value_at_filing": 0, "check_after": "YYYY-MM-DD", "better": "down"}],
+ "tracking_integrity": {"ga4": "", "umami": "", "clarity": "", "stripe": ""}, "key_findings": [],
+ "falsified_levers": [{"lever": "", "match": ["keyword"], "evidence": "issue or PR URL"}],
+ "metric_definitions": {"metric": "how it is computed and filtered"}}
 ```
 
-**Placeholder substitution**: Replace `{GSC_CLICKS}`, `{UMAMI_VISITORS}`, etc. with the actual numeric values from the data collection agents. For any platform that was unavailable this run, use `null` (Python None). For `{ISSUES_CREATED_LIST}`, use a list of dicts matching the schema: `[{'number': 123, 'title': '...', 'priority': 'P1', 'category': 'infra'}]`. For `{KEY_FINDINGS_LIST}`, use a list of the top 3-5 finding strings from the Executive Summary. For `{GA4_STATUS}` etc., use one of: `trusted`, `partially_trusted`, `unverified`, `unavailable`.
+Use `null` for metrics from unavailable platforms; status values are `trusted|partially_trusted|unverified|unavailable`; `key_findings` holds the top 3-5 Executive Summary strings. Every issue created needs `target_metric`, `value_at_filing` and `check_after`: the script rejects an entry without them. Add a `falsified_levers` entry whenever Phase 2.5 shows a lever's issue worsened its metric. Pinned `metric_definitions` are never overwritten: edit the ledger to accept a change.
 
-**If the write fails** (permissions, disk full, etc.): Log the error and continue. A failed history write is non-fatal — the audit results are already shown to the user and issues created. Do NOT re-run or retry the entire audit.
+A failed write is non-fatal: log it and continue; do not re-run the audit.
 
 ---
 

@@ -1177,6 +1177,7 @@ async function initFlow(c) {
       defaultBranch: draft.branches.default.value,
       stagingBranch: draft.branches.staging.value,
       sandboxes: draft.meta?.sandboxes, // #5450: commented verify.sandboxes proposal
+      ciTiers: draft.meta?.ciTiers, // #6373: commented ci.tiers proposal
     });
     atomicWriteFile(outputPath, content);
     ensureToolStateIgnored(c);
