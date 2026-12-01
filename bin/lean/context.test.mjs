@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path"; // #5751: the cache path uses the host separator
 import { normaliseFacts, renderFactsRecord, FACTS_MARKER } from "./facts.mjs";
-import { closedResult, gatherContextFacts, compileContextPack, contextPackFor, contextArm, contextPackCacheKey, linkStateStamp, LINK_STAMP_MAX, parseContextPackConfig, resolveContextMode, laneType, priorAttempts, issueSymbols, bodyLinks, parentOf, renderContextRecord, DEFAULT_CONTEXT_BYTES, noComments, subjectTerms, subjectHistory, MAX_SUBJECT_ITEMS, MAX_SUBJECT_QUERIES } from "./context.mjs";
+import { defaultBuildIndex, closedResult, gatherContextFacts, compileContextPack, contextPackFor, contextArm, contextPackCacheKey, linkStateStamp, LINK_STAMP_MAX, parseContextPackConfig, resolveContextMode, laneType, priorAttempts, issueSymbols, bodyLinks, parentOf, renderContextRecord, DEFAULT_CONTEXT_BYTES, noComments, subjectTerms, subjectHistory, MAX_SUBJECT_ITEMS, MAX_SUBJECT_QUERIES } from "./context.mjs";
 
 const REPO = "o/r";
 const BOT = { author_association: "NONE", user: { type: "Bot", login: "forge[bot]" } };
@@ -583,6 +583,20 @@ describe("#5085: subject history and recall status", () => {
       const r = await gather({ io: io(b) }, { sources: ["graph"], recallIndex: "/idx/knowledge.jsonl" });
       assert.deepEqual(r.recall, { present: false, reason: "index ~/.forge/index missing" });
     }
+  });
+
+  it("#6365 defaultBuildIndex does not block the event loop and reports exit status and timeout", async () => {
+    const node = process.execPath;
+    let ticked = false;
+    const t = setTimeout(() => { ticked = true; }, 20);
+    const slow = defaultBuildIndex({ cmd: node, args: ["-e", "setTimeout(()=>{},300)"] });
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(ticked, true, "a timer fired while the build was still pending");
+    assert.equal(await slow, true);
+    clearTimeout(t);
+    assert.equal(await defaultBuildIndex({ cmd: node, args: ["-e", "process.exit(3)"] }), false);
+    assert.equal(await defaultBuildIndex({ cmd: node, args: ["-e", "setTimeout(()=>{},5000)"], timeoutMs: 50 }), false);
+    assert.equal(await defaultBuildIndex({ cmd: "/nonexistent/forge-bin", args: [] }), false);
   });
 
   it("a missing bin/recall.mjs or index is reported in the FORGE:CONTEXT record", async () => {
