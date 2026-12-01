@@ -281,7 +281,7 @@ A forge.yaml outcome_evidence area change needs result outcome_evidence [{area,m
 A new workspace-package dependency in a package.json no deliverable names is blocked by the engine: add it through add-deliverable with a why naming the package, or do not add it.
 If scripts/check-devdocs-freshness.sh exists, a behaviour change under its paths adds a new devdocs/decisions/<issue>-<slug>.md in the same change (a new file never conflicts with parallel lanes); run it against the base first.
 
-Before writing ${RESULT_FILE}, after your last edit, run \`node ${FORGEDOCK_CLI} conformance check\` in the worktree (it is \`check\` plus the engine's conformance findings) and fix until it passes; if it cannot pass, report the problem as blocked.
+Before writing ${RESULT_FILE}, after your last edit, run \`node ${FORGEDOCK_CLI} conformance check\` in the worktree (it is \`check\` plus the engine's conformance findings) and fix until it passes; if it cannot pass, report the problem as blocked. Then run \`node ${FORGEDOCK_CLI} check precheck\` (the engine's own precheck commands) and fix every failure before reporting done.
 A \`FAIL review\` or \`FAIL conformance\` line is exactly what the engine's post-hand-off check and the reviewer would fail on (omission, unimplemented, scope creep, preserve, unjustified deferral, a deliver requirement with no linked test that runs green): fix every one in this session, never report done with one open. Also:
 ${Object.values(FINDING_PITFALLS).map((x) => `- ${x}`).join("\n")}
 

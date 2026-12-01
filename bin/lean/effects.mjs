@@ -57,6 +57,19 @@ const pexec = (bin0, args0, opts) => new Promise((res, rej) => {
   liveChildren.add(child);
 });
 const script = (n) => fileURLToPath(new URL(`../../scripts/${n}`, import.meta.url));
+/** #5820: the scripts/ci-local plan (module-level so `forgedock check precheck` builds the identical plan). */
+export async function ciLocalPlan({ repo: wt, base, baseBranch, releaseBranch = "", files = [] }) {
+  const list = join(wt, ".forge-lean", "ci-precheck", "files.txt");
+  mkdirSync(dirname(list), { recursive: true }); writeFileSync(list, `${files.join("\n")}\n`);
+  try {
+    const { stdout } = await pexec(process.execPath, [script("ci-local/cli.mjs"), "plan", "--repo", wt, "--base", base, "--base-branch", baseBranch, ...(releaseBranch ? ["--release-branch", releaseBranch] : []), "--files-from", list, "--json"], { cwd: wt, timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
+    return JSON.parse(String(stdout));
+  } catch (e) {
+    const why = /CI_LOCAL_RESULT: DEGRADED reason=(.*)/.exec(String(e?.stdout ?? ""))?.[1] ?? String(e?.stderr || e?.message || e).split("\n")[0];
+    throw new Error(why);
+  }
+}
+
 /** Argv-only child with stdin input; resolves stdout, rejects on a non-zero exit with stderr attached. */
 export function runWithInput(bin, args, input, timeout = 120000, env = undefined) {
   return new Promise((res, rej) => {
@@ -591,21 +604,17 @@ export function makeLeanIo({ repo, subagentModel = readSubagentModel() }) {
      * #5820: the scripts/ci-local plan of the lane's change (CI definitions from the base ref plus the lane's edits, change
      * scoped), in a child process so the yq calls never block the lane. Rejects with ci-local's DEGRADED reason (no yq).
      */
-    async ciLocalPlan({ repo: wt, base, baseBranch, releaseBranch = "", files = [] }) {
-      const list = join(wt, ".forge-lean", "ci-precheck", "files.txt");
-      mkdirSync(dirname(list), { recursive: true }); writeFileSync(list, `${files.join("\n")}\n`);
-      try {
-        const { stdout } = await pexec(process.execPath, [script("ci-local/cli.mjs"), "plan", "--repo", wt, "--base", base, "--base-branch", baseBranch, ...(releaseBranch ? ["--release-branch", releaseBranch] : []), "--files-from", list, "--json"], { cwd: wt, timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
-        return JSON.parse(String(stdout));
-      } catch (e) {
-        const why = /CI_LOCAL_RESULT: DEGRADED reason=(.*)/.exec(String(e?.stdout ?? ""))?.[1] ?? String(e?.stderr || e?.message || e).split("\n")[0];
-        throw new Error(why);
-      }
-    },
+    ciLocalPlan: (a) => ciLocalPlan(a),
     /**
      * The engine's own run of `forgedock conformance check` on a lane whose builder never ran it: same code path as the CLI, not recorded
      * as a builder run. Resolves {ok, text, failures}; text is the exact table the builder would have seen.
      */
+    async precheckSelfCheck({ wt, base }) {
+      const { precheckCheckFromCli } = await import("../engine-cli.mjs");
+      const lines = [];
+      const r = await precheckCheckFromCli(["--repo", wt, "--base", base], { out: (l) => lines.push(String(l)), appendFile: async () => {} });
+      return { ok: r.ok === true, text: lines.join("\n"), failing: r.failing, ran: r.ran, fingerprint: r.fingerprint };
+    },
     async conformancePreflight({ wt, base }) {
       const { checkFromCli } = await import("../engine-cli.mjs");
       const lines = [];

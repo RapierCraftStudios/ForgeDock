@@ -97,7 +97,7 @@ import { analyzeRelaxations, relaxationFailures } from "./relaxation.mjs";
 import { startSpeculative } from "./overlap.mjs";
 import { loadGuards, selectGuards, runGuards, supersededIds, supersessionComment, weakGuardNotes } from "./guardgate.mjs";
 import { buildMergeLedger } from "../stats/quality-ledger.mjs";
-import { PREFLIGHT_LOG_FILE, parsePreflightEvents, preflightSummary, failureIds } from "./preflight-log.mjs";
+import { PREFLIGHT_LOG_FILE, PRECHECK_SELFCHECK_EVENT, parsePreflightEvents, preflightSummary, precheckSummary, precheckCleanOnTree, failureIds } from "./preflight-log.mjs";
 import { roundSignature, futileRound } from "./futile-round.mjs";
 import { freshFix, locatedFindings, decisionFinding, issueSummary, firstPassOf, zeroReworkOf, sessionCostDelta, mergeNarrowTasks, capText } from "./fixround.mjs";
 import { resolveAutoShare } from "./abscale.mjs";
@@ -674,6 +674,7 @@ export async function runCore(o) {
   }
   async function heavyStep(phase, fn) { const g = await heavyAcquire(phase); try { return await fn(); } finally { try { g?.release?.(); } catch { /* fail-open */ } } }
   // ---- lane resource ledger (#4179): every owned resource is registered before it is created, released after its teardown ----
+  let precheckSum = null, preflightEvents = []; // precheckSum {precheck_preflight_ran, precheck_preflight_clean}: the builder's own `forgedock check precheck` runs
   let preflightSum = null; // {preflight_ran, preflight_clean}: the builder's own `forgedock conformance check` runs, read at hand-off
   let ledger = null, deleteLocalBranch = false, laneHead = null; // #4958: laneHead = {branch, sha, pushedTo}
   let deletionRefusal = null; // #5819: evidence of a checkpoint that refused tracked-file deletions; the lane ends engine-error, nothing pushed
@@ -812,7 +813,7 @@ export async function runCore(o) {
     // forge#4165: pr, milestone and the conformance verdict ride on the existing RUN_TERMINAL write (verdict-mix queries).
     const term = { event: "RUN_TERMINAL", reason, code, ...(extra.cliResult != null ? { cli_result: extra.cliResult } : {}), ...(typeof extra.cliIsError === "boolean" ? { cli_is_error: extra.cliIsError } : {}), ...(extra.account ? { account: extra.account } : {}), // #5762
       ...(extra.pr ? { pr: extra.pr } : {}), ...(milestone ? { milestone } : {}), ...(verifiedLane != null ? { verified: verifiedLane } : {}),
-      ...(reproQ ? { repro_quality: reproQ } : {}), conformance_mode: conformance === "enforce" || riskEnforced ? "enforce" : "shadow", ...(shadowWould ? { shadow_would: shadowWould } : {}), ...(firstReview ? { first_review: firstReview } : {}), ...(adequacyTel ?? {}), ...(preflightSum ? { preflight_ran: preflightSum.preflight_ran, preflight_clean: preflightSum.preflight_clean } : {}),
+      ...(reproQ ? { repro_quality: reproQ } : {}), conformance_mode: conformance === "enforce" || riskEnforced ? "enforce" : "shadow", ...(shadowWould ? { shadow_would: shadowWould } : {}), ...(firstReview ? { first_review: firstReview } : {}), ...(adequacyTel ?? {}), ...(preflightSum ? { preflight_ran: preflightSum.preflight_ran, preflight_clean: preflightSum.preflight_clean } : {}), ...(precheckSum ? { precheck_preflight_ran: precheckSum.precheck_preflight_ran, precheck_preflight_clean: precheckSum.precheck_preflight_clean } : {}),
       ...(laneHead && reason !== "merged" ? { lane_branch: laneHead.pushedTo ?? "unpushed", lane_sha: laneHead.sha } : {}), context_pack: ctxCfg.mode, ...ctxAb, ...expTag, explore: exploreCfg.mode, wall_ms: now() - t0, ...(guardAddedMs ? { guard_added_ms: guardAddedMs } : {}), model_ms: modelMs, ...(usageUnknown ? { usage_unknown: true } : {}), light, ...(ctxLane ? { lane_type: ctxLane } : {}), ...(pitMatched != null ? { pitfalls_matched: pitMatched } : {}), ...(laneApiResumes ? { api_resumes: laneApiResumes } : {}), builder_sessions: sessionCosts.size, plan_sessions: planAttempts, split_plan: splitPlan === true, // #6207
       ...(tb.record() ? { turns: tb.record() } : {}),
       ...(routingCfg.tier !== "auto" ? { builder_tier_setting: routingCfg.tier } : {}), ...(route ? { builder_tier: route.tier, builder_class: route.class, builder_escalated: escalated, builder_model: route.model ?? "default", ...(route.arm ? { builder_arm: route.arm } : {}) } : {}) }; // forge#4275: the on/off A/B groups runs by these; #4394: per-tier stats
@@ -827,7 +828,7 @@ export async function runCore(o) {
     if (reason === "merged") { // #6203: one MERGE_LEDGER record per merge (first_pass, human touches, test delta, CI attempts, deduped cost, wall per phase)
       try {
         await emit(buildMergeLedger({ firstPass: firstPassOf(builderTriggers), zeroRework: zeroReworkOf(builderTriggers), recovered: Boolean(recover), attempt: recover?.attempt ?? o.attempt ?? 1, ciVerifies: ciVerifies + ciMergeFixRounds, ciFixRounds: builderTriggers.filter((x) => x.trigger === "ci_red" || x.trigger === "merge_ci").length,
-          files: String(await git(["diff", "--name-only", `${base}...HEAD`]).catch(() => "")).split("\n"), comments: allComments(), sinceMs: Date.now() - (now() - t0), costUsd: usage.cost_usd, phases, wallMs: now() - t0, engineVersion: ENGINE_VERSION, tier: route?.tier, arm: route?.arm, model: route?.model, builderSessions: sessionCosts.size, planSessions: planAttempts, splitPlan: splitPlan === true, pr: extra.pr, preflightRan: preflightSum?.preflight_ran, preflightClean: preflightSum?.preflight_clean }));
+          files: String(await git(["diff", "--name-only", `${base}...HEAD`]).catch(() => "")).split("\n"), comments: allComments(), sinceMs: Date.now() - (now() - t0), costUsd: usage.cost_usd, phases, wallMs: now() - t0, engineVersion: ENGINE_VERSION, tier: route?.tier, arm: route?.arm, model: route?.model, builderSessions: sessionCosts.size, planSessions: planAttempts, splitPlan: splitPlan === true, pr: extra.pr, preflightRan: preflightSum?.preflight_ran, preflightClean: preflightSum?.preflight_clean, precheckPreflightRan: precheckSum?.precheck_preflight_ran, precheckPreflightClean: precheckSum?.precheck_preflight_clean }));
       } catch { /* the ledger is best effort */ }
     }
     // #4297: only a final failure the runner never requeues puts needs-human back (needsHuman() relabels on its own path). invalid,
@@ -2083,6 +2084,7 @@ export async function runCore(o) {
       for (const e of events.slice(preflightSeen)) ev({ ...e, event: e.event, by: "builder" });
       preflightSeen = events.length;
       preflightSum = preflightSummary(events);
+      preflightEvents = events; precheckSum = precheckSummary(events);
       return preflightSum;
     };
     /** forge#4195: scripts/hotspots.sh facts in the worktree, or null (no io.hotspots, script failure): never fails a run. */
@@ -3076,7 +3078,12 @@ export async function runCore(o) {
       }
       if (io.fs.write) { try { await io.fs.write(`${wt}/${CONTRACT_FILE}`, `${contractJson(frozen)}\n`); } catch { /* the prompt still names it */ } }
       // #4364: what `forgedock check` needs from the operator's forge.yaml (gitignored, so not in the worktree)
-      if (io.fs.write) { try { await io.fs.write(`${wt}/${CHECK_PLAN_FILE}`, `${JSON.stringify({ v: 1, base, mode: vcfg.mode, learned: learnedCommands, invariants: vcfg.invariants ?? [], maxMinutes: Number(o.precheck?.maxMinutes) > 0 ? Number(o.precheck.maxMinutes) : null, precheckTotalSeconds: vcfg.precheckTotalSeconds, precheckTimeoutSeconds: vcfg.precheckTimeoutSeconds })}\n`); } catch { /* the CLI falls back to forge.yaml */ } }
+      let ciIn = null; // the required-check inputs of the CI-derived precheck jobs, so `forgedock check precheck` derives the same set (ciPrecheckPlan below)
+      try {
+        const cfg0 = o.precheck?.ci ?? parseCiPrecheckConfig(null), rb = String(defaults.find(Boolean) ?? "");
+        if (cfg0.mode !== "off" && !isSplit && io.requiredChecks) ciIn = { cfg: cfg0, lane, required: (await Promise.resolve().then(() => io.requiredChecks(lane)).catch(() => null)) ?? null, ...(rb && rb !== lane ? { releaseBranch: rb, releaseRequired: (await Promise.resolve().then(() => io.requiredChecks(rb)).catch(() => [])) ?? [] } : {}) };
+      } catch { /* the CLI falls back to forge.yaml and the conservative job set */ }
+      if (io.fs.write) { try { await io.fs.write(`${wt}/${CHECK_PLAN_FILE}`, `${JSON.stringify({ v: 1, base, mode: vcfg.mode, learned: learnedCommands, ...(ciIn ? { ci: ciIn } : {}), invariants: vcfg.invariants ?? [], maxMinutes: Number(o.precheck?.maxMinutes) > 0 ? Number(o.precheck.maxMinutes) : null, precheckTotalSeconds: vcfg.precheckTotalSeconds, precheckTimeoutSeconds: vcfg.precheckTimeoutSeconds })}\n`); } catch { /* the CLI falls back to forge.yaml */ } }
       let abShare = routingCfg.largeAb; // #6312: `auto` resolves the repo's live share once per recompute window (never per lane); the share used rides on BUILDER_ROUTE
       if (routingCfg.largeAbAuto && routingCfg.mode === "on" && routingCfg.tier === "auto") {
         try {
@@ -3161,6 +3168,25 @@ export async function runCore(o) {
             await fixRound("conformance", withExact(conformanceResumePrompt(failures, vcfg.mode, lane)), failures, "conformance", failureLog(failures));
             result = (await readResult()) ?? result;
             await syncPreflight();
+          }
+        }
+      }
+      // The builder reported done without a clean `forgedock check precheck` on this tree: the engine runs the same command set once, here, and resumes
+      // the builder with the exact output, so a precheck failure is fixed in the first session instead of a separate precheck fix round (the engine's own
+      // precheck below stays authoritative). A self-check that ran clean on this exact tree (worktree fingerprint) is not run again.
+      if (result?.status === "fixed" && sessionId && !isSplit && typeof io.precheckSelfCheck === "function") {
+        const fp = await worktreeFingerprint({ git, base }).catch(() => null);
+        if (!precheckCleanOnTree(preflightEvents, fp)) {
+          let pc = null;
+          try { pc = await heavyStep("precheck", () => io.precheckSelfCheck({ wt, base })); } catch (e) { ev({ event: PRECHECK_SELFCHECK_EVENT, by: "engine", ok: null, error: String(e?.message ?? e).slice(0, 300) }); }
+          if (pc) {
+            const failing = Array.isArray(pc.failing) ? pc.failing : [];
+            ev({ event: PRECHECK_SELFCHECK_EVENT, by: "engine", ok: pc.ok === true, builder_ran: Boolean(precheckSum?.precheck_preflight_ran), ran: (pc.ran ?? []).slice(0, 40), failing_commands: failing.map((f) => f.command).slice(0, 20), ...(pc.fingerprint ? { fingerprint: pc.fingerprint } : {}) });
+            if (pc.ok !== true && failing.length) {
+              T.decisions.push(`The builder reported done without a clean \`forgedock check precheck\`; the engine ran it (${failing.length} failing command(s)) and resumed the builder once with the exact output`);
+              await fixRound("precheck", `${precheckFailurePrompt(capLogs(failing.map((f) => ({ ...f, log: f.output }))).map((f) => ({ command: f.command, rc: f.rc, output: f.log ?? f.output })), vcfg.mode)}\n\nThe engine ran \`forgedock check precheck\` on your final tree because you did not run it clean; the output above is exact. Run it again yourself until it passes.`, [], "precheck", failing.map((f) => `${f.command}\n${f.output ?? ""}`).join("\n"));
+              result = (await readResult()) ?? result;
+            }
           }
         }
       }

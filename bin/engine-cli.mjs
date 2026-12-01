@@ -24,7 +24,7 @@ import { homedir, hostname, cpus } from "node:os";
 import { localLaneCap, ADMISSION_DEFAULTS } from "./lean/admission.mjs";
 import { memAvailableMb } from "./lean/heavy.mjs";
 import { liveOverload, formatOverload, formatHostLoad } from "./lean/hostload.mjs";
-import { join, resolve as resolvePath } from "node:path";
+import { join, dirname, resolve as resolvePath } from "node:path";
 import { holdResumePlan, holdTtlRefusal, runIssue, DEFAULT_MAX_ATTEMPTS, sanitizeLeaseHost, ENGINE_VERSION } from "./engine.mjs";
 import { sandboxBudgetKey } from "./lean/liveness.mjs";
 import { makeProjector } from "./engine/projector.mjs";
@@ -3082,6 +3082,29 @@ export async function auditsFromCli(argv, deps = {}) {
 }
 
 /**
+ * The inputs both `forgedock check` and `forgedock check precheck` plan from, resolved once so they cannot disagree with the
+ * engine's own precheck: the engine's plan file (else this checkout's forge.yaml), the changed files and the test map.
+ * `picked` is the change-scoped plan over the learned commands alone; the precheck self-check re-plans with the CI-derived jobs.
+ */
+async function resolvePrecheckInputs({ repo, base: baseArg, git, readJson, usage, pre, fsp, deps = {} }) {
+  const { readTestMap, readTestMapAtRef } = await import("./lean/testmap.mjs");
+  const plan = await readJson(pre.CHECK_PLAN_FILE);
+  const base = baseArg ?? plan?.base;
+  if (!base) throw Object.assign(new Error(`check: no check plan from the engine; pass --base REF\n${usage}`), { exitCode: 2 });
+  const verify = plan ? { mode: plan.mode, precheckTotalSeconds: plan.precheckTotalSeconds, precheckTimeoutSeconds: plan.precheckTimeoutSeconds, invariants: Array.isArray(plan.invariants) ? plan.invariants : [] } : { ...parseVerify({}), ...(readVerify(repo) ?? {}) };
+  const learned = plan ? plan.learned : readPrecheckCommands(repo) ?? [];
+  const maxMinutes = plan ? plan.maxMinutes : readPrecheckBudget(repo);
+  // the engine's changed files (lean.mjs changedFiles: base...HEAD still differing from base), plus uncommitted work
+  const names = (x) => String(x ?? "").split("\n").map((f) => f.trim()).filter(Boolean);
+  const touched = names(await git(["diff", "--name-only", `${base}...HEAD`])), differs = new Set(names(await git(["diff", "--name-only", base, "HEAD"])));
+  const files = [...new Set([...touched.filter((f) => differs.has(f)), ...names(await git(["diff", "--name-only", "HEAD"])), ...names(await git(["ls-files", "-o", "--exclude-standard"]))])]
+    .filter((f) => !f.startsWith(".forge-lean/"));
+  const testMap = (await readTestMapAtRef(git, base)) ?? (await readTestMap([repo], (p) => fsp.readFile(p, "utf8")));
+  const picked = pre.planPrecheck({ testMap, files, learned, maxMinutes, verify });
+  return { plan, base, verify, learned, maxMinutes, files, testMap, picked };
+}
+
+/**
  * `forgedock check [--repo DIR] [--base REF] [--json]` (#4364), also `forgedock conformance check` (same run, conformance-first output): runs in the lane worktree what the engine runs after the
  * builder: the frozen validate commands (.forge-lean/contract.json) and the change-scoped pre-PR checks, with the plan
  * the engine wrote (.forge-lean/check-plan.json; else this checkout's forge.yaml) and the caller's env (lane TMPDIR,
@@ -3107,19 +3130,7 @@ export async function checkFromCli(argv, deps = {}) {
   const readJson = async (f) => { try { return JSON.parse(await (deps.readFile ?? ((p) => fsp.readFile(p, "utf8")))(join(repo, f))); } catch { return null; } };
   const contract = await readJson(".forge-lean/contract.json");
   if (!contract) throw Object.assign(new Error(`check: no .forge-lean/contract.json in ${repo}\n${usage}`), { exitCode: 2 });
-  const plan = await readJson(pre.CHECK_PLAN_FILE);
-  const base = o.base ?? plan?.base;
-  if (!base) throw Object.assign(new Error(`check: no check plan from the engine; pass --base REF\n${usage}`), { exitCode: 2 });
-  const verify = plan ? { mode: plan.mode, precheckTotalSeconds: plan.precheckTotalSeconds, precheckTimeoutSeconds: plan.precheckTimeoutSeconds, invariants: Array.isArray(plan.invariants) ? plan.invariants : [] } : { ...parseVerify({}), ...(readVerify(repo) ?? {}) };
-  const learned = plan ? plan.learned : readPrecheckCommands(repo) ?? [];
-  const maxMinutes = plan ? plan.maxMinutes : readPrecheckBudget(repo);
-  // the engine's changed files (lean.mjs changedFiles: base...HEAD still differing from base), plus uncommitted work
-  const names = (x) => String(x ?? "").split("\n").map((f) => f.trim()).filter(Boolean);
-  const touched = names(await git(["diff", "--name-only", `${base}...HEAD`])), differs = new Set(names(await git(["diff", "--name-only", base, "HEAD"])));
-  const files = [...new Set([...touched.filter((f) => differs.has(f)), ...names(await git(["diff", "--name-only", "HEAD"])), ...names(await git(["ls-files", "-o", "--exclude-standard"]))])]
-    .filter((f) => !f.startsWith(".forge-lean/"));
-  const testMap = (await readTestMapAtRef(git, base)) ?? (await readTestMap([repo], (p) => fsp.readFile(p, "utf8")));
-  const picked = pre.planPrecheck({ testMap, files, learned, maxMinutes, verify });
+  const { plan, base, verify, learned, maxMinutes, files, picked } = await resolvePrecheckInputs({ repo, base: o.base, git, readJson, usage, pre, fsp, deps });
   const par = String(env.FORGE_HOST_PARALLELISM ?? "").trim(), pinned = /^\d+$/.test(par) && Number(par) > 0;
   const runCommand = deps.runCommand ?? (await import("./lean/effects.mjs")).runCheckCommand;
   const { selfReviewFindings } = await import("./lean/selfreview.mjs"); // #5345: the reviewer's deterministic checks, before any reviewer
@@ -3163,6 +3174,80 @@ export async function checkFromCli(argv, deps = {}) {
   } catch { /* best effort */ }
   out(o.json ? JSON.stringify({ ...r, base, fingerprint }, null, 2) : pre.formatCheckTable(r));
   return { ...r, base, fingerprint, files, exitCode: r.ok ? 0 : 1 };
+}
+
+/**
+ * `forgedock check precheck [--repo DIR] [--base REF] [--json]`: the builder's in-session run of the SAME pre-PR command set the
+ * engine runs after hand-off. Same inputs (resolvePrecheckInputs: the engine's check plan, changed files, test map), the same
+ * CI-derived jobs (deriveCiPrecheck over the required checks the engine recorded in the plan, via the same ci-local plan builder),
+ * the same selection (planPrecheck: budget, per-command timeout, deferrals), the same runner (runChecks) and the same failure
+ * classification (ciPrecheckOutcome for derived jobs, splitPrecheckResults: a timeout is host load, an unrunnable derived job is
+ * left to CI). Heavy gate: the commands run under the caller's env, so the lane's heavy shims gate heavy binaries exactly as in
+ * `check`; the engine's own run takes a heavy slot per command. Prints each failing command's exact output (the full text goes to
+ * .forge-lean/logs/), appends PRECHECK_SELFCHECK to .forge-lean/preflight-events.jsonl and returns {ok, failing, ran, exitCode}.
+ */
+export async function precheckCheckFromCli(argv, deps = {}) {
+  const usage = "usage: forgedock check precheck [--repo DIR] [--base REF] [--json]";
+  const pre = await import("./lean/precheck.mjs");
+  const cip = await import("./lean/ci-precheck.mjs");
+  const pl = await import("./lean/preflight-log.mjs");
+  const fsp = await import("node:fs/promises");
+  const out = deps.out ?? ((l) => console.log(l)), env = deps.env ?? process.env;
+  const o = {};
+  for (let i = 0; i < argv.length; i++) {
+    const t = argv[i];
+    if (t === "--repo" || t === "--base") { if (!argv[i + 1]) throw Object.assign(new Error(usage), { exitCode: 2 }); o[t.slice(2)] = argv[++i]; }
+    else if (t === "--json") o.json = true;
+    else throw Object.assign(new Error(usage), { exitCode: 2 });
+  }
+  const run0 = deps.git ?? (async (args, cwd) => (await promisify(execFile)("git", args, { cwd, maxBuffer: 64 * 1024 * 1024 })).stdout);
+  const repo = resolvePath(o.repo ?? String(await run0(["rev-parse", "--show-toplevel"], deps.cwd ?? process.cwd())).trim());
+  const git = (args) => run0(args, repo);
+  const readJson = async (f) => { try { return JSON.parse(await (deps.readFile ?? ((p) => fsp.readFile(p, "utf8")))(join(repo, f))); } catch { return null; } };
+  const inputs = await resolvePrecheckInputs({ repo, base: o.base, git, readJson, usage, pre, fsp, deps });
+  const { plan, base, verify, learned, maxMinutes, files, testMap } = inputs;
+  // the CI-derived jobs, as the engine's ciPrecheckPlan builds them (its required-check lookups are recorded in the plan)
+  const ci = plan?.ci ?? {}, cfg = ci.cfg ?? readCiPrecheck(repo) ?? cip.parseCiPrecheckConfig(null);
+  const lane = ci.lane ?? String(base).replace(/^origin\//, "");
+  const perCommandMs = Number(verify.precheckTimeoutSeconds) > 0 ? Number(verify.precheckTimeoutSeconds) * 1000 : 300000;
+  let derived = { commands: [], unrunnable: [] };
+  if (cfg.mode !== "off") {
+    const buildPlan = deps.ciLocalPlan ?? (await import("./lean/effects.mjs")).ciLocalPlan;
+    derived = await cip.deriveCiPrecheck({ buildPlan, required: ci.required ?? null, releaseRequired: ci.releaseRequired ?? null, releaseBranch: ci.releaseBranch ?? "", cfg, wt: repo, base, lane, files, perCommandMs,
+      writeFile: async (rel, text) => { await fsp.mkdir(dirname(join(repo, rel)), { recursive: true }); await fsp.writeFile(join(repo, rel), text); } });
+  }
+  const ciDerived = new Map(derived.commands.map((c) => [c.command, c]));
+  const picked = pre.planPrecheck({ testMap, files, learned: [...learned, ...derived.commands.map((c) => c.command)], maxMinutes, verify });
+  const par = String(env.FORGE_HOST_PARALLELISM ?? "").trim(), pinned = /^\d+$/.test(par) && Number(par) > 0;
+  const runCommand = deps.runCommand ?? (await import("./lean/effects.mjs")).runCheckCommand;
+  const round = await pre.runChecks({ commands: picked.commands, parallelism: pinned ? Number(par) : 1, budgetMs: picked.budgetMs, perCommandMs: picked.perCommandMs, now: deps.now,
+    run: ({ command, timeoutMs, workers }) => runCommand({ command, cwd: repo, timeoutMs, env: pinned ? { FORGE_HOST_PARALLELISM: String(workers) } : null }) });
+  // the engine's classification: an unrunnable or deferred derived job is left to CI; a timeout is host load; the rest that exited non-zero fail
+  const skip = new Set(round.results.filter((x) => ciDerived.has(x.command) && ["unrunnable", "deferred"].includes(cip.ciPrecheckOutcome(x).status)).map((x) => x.command));
+  const failing = pre.splitPrecheckResults(round.results.filter((x) => !skip.has(x.command))).failed
+    .filter((x) => !ciDerived.has(x.command) || cip.ciPrecheckOutcome(x).status === "fail");
+  const ran = round.results.map((x) => x.command);
+  const mk = deps.mkdir ?? ((p) => fsp.mkdir(p, { recursive: true })), wf = deps.writeFile ?? ((p, t) => fsp.writeFile(p, t));
+  const lines = [];
+  for (const [i, f] of failing.entries()) {
+    let logPath = null;
+    try { const rel = `${pre.CHECK_LOG_DIR}/precheck-self-${i + 1}.log`; await mk(join(repo, pre.CHECK_LOG_DIR)); await wf(join(repo, rel), String(f.output ?? "")); logPath = rel; } catch { /* the tail is still printed */ }
+    const name = ciDerived.get(f.command)?.name;
+    f.logPath = logPath;
+    lines.push(`FAIL precheck ${name ? `${name} ` : ""}\`${f.command}\` (exit ${f.rc})\n${pre.redactSecrets(pre.quietFailure(f.output, { lines: 80, maxChars: 8000, logPath }))}`);
+  }
+  const ok = failing.length === 0;
+  let fingerprint = null;
+  try { fingerprint = await pre.worktreeFingerprint({ git, base }); } catch { /* recorded without one: the engine reads it as not clean on this tree */ }
+  const at = new Date((deps.now ?? Date.now)()).toISOString();
+  try { // observable in the lane: the engine reads this at hand-off (PRECHECK_SELFCHECK in the run log, precheck_preflight_ran/clean in the ledger)
+    const rec = pl.preflightRecord(pl.PRECHECK_SELFCHECK_EVENT, { ok, failures: failing.map(() => ({ code: "check_failed" })), at, fingerprint, ran, failingCommands: failing.map((f) => f.command) });
+    await (deps.appendFile ?? (async (p, t) => { await fsp.mkdir(dirname(p), { recursive: true }); await fsp.appendFile(p, t); }))(join(repo, pl.PREFLIGHT_LOG_FILE), `${JSON.stringify(rec)}\n`);
+  } catch { /* observability only */ }
+  const summary = `precheck self-check: ${ok ? "PASS" : `FAIL (${failing.length} of ${ran.length} command(s))`}; ran ${ran.length}${round.deferred.length ? `, ${round.deferred.length} deferred to CI (budget)` : ""}${skip.size ? `, ${skip.size} CI job(s) unrunnable here, left to CI` : ""}`;
+  const text = [...ran.map((c) => `${failing.some((f) => f.command === c) ? "FAIL" : "PASS"}  ${c}`), ...lines, summary].join("\n");
+  out(o.json ? JSON.stringify({ ok, failing: failing.map((f) => ({ command: f.command, rc: f.rc, output: f.output })), ran, deferred: round.deferred, base, fingerprint }, null, 2) : text);
+  return { ok, failing, ran, deferred: round.deferred, base, fingerprint, files, exitCode: ok ? 0 : 1 };
 }
 
 /**
