@@ -514,7 +514,7 @@ export function mockedDeliverable(reason, deliverables) {
   return null;
 }
 /** #6288: a no-repro row's reason, wherever the builder put it: `reason` (canonical), a common alias, or inline after "no-repro:". */
-export const isNoRepro = (repro) => /^no-repro(?=$|[\s:(])/i.test(String(repro ?? "").trim());
+export const isNoRepro = (repro) => /^no-repro(?=$|[\s:(–—]|-(?:\s|$))/i.test(String(repro ?? "").trim());
 export function noReproReason(t) {
   for (const k of ["reason", "repro_reason", "no_repro_reason", "noReproReason"]) if (typeof t?.[k] === "string" && t[k].trim()) return t[k].trim();
   const inline = /^no-repro\b\s*[:(\-–—]\s*(.+?)\)?\s*$/is.exec(String(t?.repro ?? "").trim());

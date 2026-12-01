@@ -314,7 +314,9 @@ jobs:
         # is the safety net that repairs a missed sync before the deploy PR opens.
         continue-on-error: true
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # #6329: a PR opened with GITHUB_TOKEN never triggers the required checks, so auto-merge would wait forever. A PAT or
+          # App token in SYNC_PR_TOKEN (pull-requests:write) lets the sync PR run its checks; without it the step falls back.
+          GH_TOKEN: ${{ secrets.SYNC_PR_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           # Back-propagate the version bump to staging as a version-only commit
           # (never a merge of main) so the next staging->main deploy PR passes
@@ -383,7 +385,7 @@ jobs:
             sleep $((attempt * 3))
           done
           # Loud, not silent: the step fails (the job stays green via continue-on-error so the GitHub Release still runs).
-          echo "::error::staging sync: branch $SYNC_BRANCH is pushed but no PR to staging exists for $VERSION. Open one (gh pr create --base staging --head $SYNC_BRANCH) or staging stays on the old version and the next release PR fails the version-regression check. If this repeats, check Settings > Actions > 'Allow GitHub Actions to create and approve pull requests'."
+          echo "::error::staging sync: branch $SYNC_BRANCH is pushed but no PR to staging exists for $VERSION. Open one (gh pr create --base staging --head $SYNC_BRANCH) or staging stays on the old version and the next release PR fails the version-regression check. If this repeats, check Settings > Actions > 'Allow GitHub Actions to create and approve pull requests'. A PR created with GITHUB_TOKEN does not run required checks: set the SYNC_PR_TOKEN secret."
           exit 1
 
       - name: Create GitHub Release

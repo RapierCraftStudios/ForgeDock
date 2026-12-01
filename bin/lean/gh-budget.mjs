@@ -13,8 +13,8 @@
  *   `admission()` and holds new admissions near the ceiling.
  * Trust-relevant fields (comments, author) are never translated to REST: GraphQL and REST report App logins differently.
  */
-import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { openSync, readSync, writeSync, closeSync, fstatSync, renameSync, mkdirSync, unlinkSync, statSync, constants as FS } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 const errText = (e) => `${e?.stderr ?? ""}\n${e?.message ?? ""}\n${e?.stdout ?? ""}`;
@@ -61,27 +61,68 @@ export function makeGhMeter() {
 
 // ---------------------------------------------------------------- shared rate state
 
-export const defaultRateFile = (env = process.env) => env.FORGEDOCK_GH_RATE_FILE || join(tmpdir(), `forgedock-gh-rate-${typeof process.getuid === "function" ? process.getuid() : "u"}.json`);
+/** #6329: under the user's ~/.forge (created 0700), not the world-writable tmpdir. */
+export const defaultRateFile = (env = process.env) => env.FORGEDOCK_GH_RATE_FILE || join(homedir(), ".forge", "gh-rate.json");
+
+const NOFOLLOW = FS.O_NOFOLLOW ?? 0;
+const MAX_HELD_MS = 70 * 60_000; // a `heldUntil` further out than this is not believed (the file is shared state)
+const spin = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* best effort */ } };
+/** Reads `file` without following a symlink; throws on a symlink, a non-regular file or an oversized file. */
+function readNoFollow(file) {
+  const fd = openSync(file, FS.O_RDONLY | NOFOLLOW);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > 1_000_000) throw new Error("not a plain rate file");
+    const buf = Buffer.alloc(st.size);
+    let off = 0; while (off < st.size) { const n = readSync(fd, buf, off, st.size - off, off); if (!n) break; off += n; }
+    return buf.toString("utf8", 0, off);
+  } finally { closeSync(fd); }
+}
+/** Runs `fn` holding an O_EXCL lockfile next to `file` (a lock older than 10 s is broken); never throws, runs unlocked after ~1 s. */
+function withFileLock(file, fn) {
+  const lock = `${file}.lock`;
+  let held = false;
+  for (let i = 0; i < 50 && !held; i++) {
+    try { closeSync(openSync(lock, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | NOFOLLOW, 0o600)); held = true; } catch (e) {
+      if (e?.code !== "EEXIST") break;
+      try { if (Date.now() - statSync(lock).mtimeMs > 10_000) unlinkSync(lock); } catch { /* raced */ }
+      spin(20);
+    }
+  }
+  try { return fn(); } finally { if (held) { try { unlinkSync(lock); } catch { /* gone */ } } }
+}
 
 /**
  * `gh api rate_limit` sampled into a small JSON file all lane processes and the dispatcher share.
  * resource state: {remaining, limit, reset} (reset in epoch seconds). Never throws.
  */
 export function makeRateState({ file = defaultRateFile(), now = () => Date.now(), sampleMs = 60_000, floorRatio = 0.1, minFloor = 200, hardFloor = 20, gh = null } = {}) {
-  const read = () => { try { return JSON.parse(readFileSync(file, "utf8")) ?? {}; } catch { return {}; } };
-  const write = (s) => { try { mkdirSync(dirname(file), { recursive: true }); const t = `${file}.${process.pid}.tmp`; writeFileSync(t, JSON.stringify(s)); renameSync(t, file); } catch { /* best effort */ } };
+  const read = () => { try { return JSON.parse(readNoFollow(file)) ?? {}; } catch { return {}; } };
+  const write = (s) => {
+    const t = `${file}.${process.pid}.tmp`;
+    try {
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      try { unlinkSync(t); } catch { /* none */ }
+      const fd = openSync(t, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | NOFOLLOW, 0o600);
+      try { writeSync(fd, JSON.stringify(s)); } finally { closeSync(fd); }
+      renameSync(t, file); // replaces a symlink at `file`, never writes through it
+    } catch { try { unlinkSync(t); } catch { /* none */ } }
+  };
+  const heldUntilOf = (s) => (Number.isFinite(s.heldUntil) && s.heldUntil <= now() + MAX_HELD_MS ? s.heldUntil : 0);
   let sampling = null;
   const resetMs = (r) => (Number.isFinite(r?.reset) ? r.reset * 1000 : 0);
   const state = {
     read,
     /** Merge `resource` ({remaining, limit, reset}) and/or a hold into the shared file. */
     note({ resource = "graphql", remaining, limit, reset, heldUntil } = {}) {
+      return withFileLock(file, () => {
       const s = read();
       if (Number.isFinite(remaining)) s[resource] = { remaining, limit: Number.isFinite(limit) ? limit : s[resource]?.limit ?? null, reset: Number.isFinite(reset) ? reset : s[resource]?.reset ?? null };
-      if (Number.isFinite(heldUntil)) s.heldUntil = Math.max(heldUntil, s.heldUntil ?? 0);
+      if (Number.isFinite(heldUntil)) s.heldUntil = Math.max(Math.min(heldUntil, now() + MAX_HELD_MS), heldUntilOf(s));
       s.at = now();
       write(s);
       return s;
+      });
     },
     /** One free `gh api rate_limit` call (rate-limited by sampleMs unless `force`); the last known state on failure. */
     async sample({ force = false } = {}) {
@@ -91,11 +132,13 @@ export function makeRateState({ file = defaultRateFile(), now = () => Date.now()
       sampling ??= (async () => {
         try {
           const r = JSON.parse(String(await gh(["api", "rate_limit"])) || "{}").resources ?? {};
-          const next = read();
-          for (const k of ["graphql", "core"]) if (r[k]) next[k] = { remaining: r[k].remaining, limit: r[k].limit, reset: r[k].reset };
-          next.sampledAt = now(); next.at = now();
-          write(next);
-          return next;
+          return withFileLock(file, () => {
+            const next = read();
+            for (const k of ["graphql", "core"]) if (r[k]) next[k] = { remaining: r[k].remaining, limit: r[k].limit, reset: r[k].reset };
+            next.sampledAt = now(); next.at = now();
+            write(next);
+            return next;
+          });
         } catch { return read(); } finally { sampling = null; }
       })();
       return sampling;
@@ -109,7 +152,8 @@ export function makeRateState({ file = defaultRateFile(), now = () => Date.now()
       const s = read();
       if (gh && (!Number.isFinite(s.sampledAt) || now() - s.sampledAt >= sampleMs)) void state.sample().catch(() => {});
       const t = now();
-      if (Number.isFinite(s.heldUntil) && s.heldUntil > t) return { held: true, resource: "secondary", remaining: null, limit: null, resetAt: s.heldUntil, reason: "GitHub rate-limit error seen" };
+      const hu = heldUntilOf(s);
+      if (hu > t) return { held: true, resource: "secondary", remaining: null, limit: null, resetAt: hu, reason: "GitHub rate-limit error seen" };
       for (const k of ["graphql", "core"]) {
         const r = s[k];
         if (!r || !Number.isFinite(r.remaining)) continue;
@@ -121,7 +165,7 @@ export function makeRateState({ file = defaultRateFile(), now = () => Date.now()
     /** Ms a call of `api` should wait: only when remaining is at the hard floor (or a limit error set a hold) and the window has not reset. */
     waitMs(api, { maxMs = 70 * 60_000 } = {}) {
       const s = read(), t = now();
-      let until = Number.isFinite(s.heldUntil) && s.heldUntil > t ? s.heldUntil : 0;
+      let until = heldUntilOf(s) > t ? heldUntilOf(s) : 0;
       const r = s[api === "graphql" ? "graphql" : "core"];
       if (r && Number.isFinite(r.remaining) && r.remaining <= hardFloor && resetMs(r) > t) until = Math.max(until, resetMs(r));
       return until > t ? Math.min(maxMs, until - t + 1000) : 0;
@@ -200,6 +244,7 @@ export function makeBudgetedGh(inner, { rest = true, cache = true, rate = null, 
   const net = { graphql: 0, rest: 0, not_modified: 0, cache_hits: 0, rest_translated: 0, rate_waits: 0, rate_wait_ms: 0, by_kind: {} };
   const etags = new Map(); // REST path -> {etag, body}
   const memo = new Map(); // args key -> {at, value, validator}
+  let gen = 0; // #6329: bumped when a write drops the caches; a read that started before it must not re-cache its answer
   const bump = (args, via) => { const c = classifyGh(args); net[c.api]++; net.by_kind[c.kind] = (net.by_kind[c.kind] ?? 0) + 1; return via ?? c; };
 
   /** One call that really leaves the process: counted, held while the window is spent, retried after the reset. */
@@ -276,10 +321,12 @@ export function makeBudgetedGh(inner, { rest = true, cache = true, rate = null, 
         if (notModified && hit.validator === "etag") { net.cache_hits++; return hit.value; }
       } catch { /* revalidation failed: read for real */ }
     }
-    const value = await send(args, opts, "graphql");
+    const g = gen;
+    // #6329: prime the validator BEFORE the read: a change landing in between then shows as a 200 on the next conditional GET.
     let primed = false;
     try { await restGet(`repos/${repo}/issues/${m[2]}`, opts); primed = true; } catch { /* no validator: plain read next time */ }
-    memo.set(key, { at: now(), value, validator: primed ? "etag" : null });
+    const value = await send(args, opts, "graphql");
+    if (g === gen) memo.set(key, { at: now(), value, validator: primed ? "etag" : null });
     return value;
   }
 
@@ -287,13 +334,14 @@ export function makeBudgetedGh(inner, { rest = true, cache = true, rate = null, 
   async function run(args, opts) {
     const c = classifyGh(args);
     if (isWrite(c)) { // the read caches describe a world this call is about to change
-      memo.clear(); for (const k of [...etags.keys()]) if (/\/(issues|pulls)\/|\/commits\//.test(k)) etags.delete(k);
+      gen++; memo.clear(); for (const k of [...etags.keys()]) if (/\/(issues|pulls)\/|\/commits\//.test(k)) etags.delete(k);
       return send(args, opts, c.api);
     }
     if (cache && c.kind === "repo.view") {
       const key = JSON.stringify(args), hit = memo.get(key);
       if (hit && now() - hit.at < repoTtlMs) { net.cache_hits++; return hit.value; }
-      const value = await send(args, opts, "graphql"); memo.set(key, { at: now(), value }); return value;
+      const g = gen;
+      const value = await send(args, opts, "graphql"); if (g === gen) memo.set(key, { at: now(), value }); return value;
     }
     if (rest && (c.kind === "pr.view" || c.kind === "issue.view")) {
       try { const t = await translate(args, opts); if (t !== null) return t; } catch (e) { if (!e?.fallback && GH_RATE_LIMITED_RE.test(errText(e))) throw e; /* REST read failed: the original call answers */ }
