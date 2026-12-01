@@ -1,0 +1,1 @@
+{"type":"feature","severity":"P1","exists_in":"staging","flag":null,"exists_in_evidence":{"cite":"bin/lean/orchestrate.mjs:1890-1957 emits hold/hold-expired/hold-alert/pause/held rows with no parked state","repro":{"command":"test -f bin/lean/parked.mjs","red_on_live":true,"green_after":true}}}
