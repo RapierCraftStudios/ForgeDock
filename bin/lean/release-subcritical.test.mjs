@@ -49,4 +49,18 @@ describe("#6443 release self-filing bounds", () => {
     assert.ok(calls.every((a) => a[0] === "api" && a[1] === "graphql" && !a.some((x) => /mutation/.test(x))));
     assert.ok(calls.some((a) => a.some((x) => x.includes("merged:2026-11-03"))), "28-day window");
   });
+  it("review SEC-1 (#6444): non-blocking items take the budget in severity order; CRITICAL always files, even halted", () => {
+    const items = [{ id: "m", severity: "MEDIUM" }, { id: "h", severity: "HIGH" }, { id: "c", severity: "CRITICAL" }, { id: "l", severity: "LOW" }];
+    const none = () => false;
+    const p = planFiling({ items, isBlocking: none, budget: 1 });
+    assert.deepEqual(p.file.map((i) => i.id), ["h", "c"], "the unconfirmed HIGH beats the MEDIUM; the CRITICAL files outside the budget; input order kept");
+    assert.deepEqual(p.overflow.map((i) => i.id), ["m", "l"]);
+    assert.equal(p.nonBlockingFiled, 1);
+    assert.deepEqual(planFiling({ items, isBlocking: none, budget: 3, halted: true }).file.map((i) => i.id), ["c"]);
+  });
+  it("review SPEC-2 (#6444): the measurement is deadline-bounded and throws past it", async () => {
+    let t = 0;
+    const gh = async () => { t += 200_000; return JSON.stringify({ data: { search: { issueCount: 1, pageInfo: { hasNextPage: false }, nodes: [] } } }); };
+    await assert.rejects(trailingSelfFiling({ gh, repo: "o/r", now: Date.parse("2026-12-01T00:00:00Z"), deadlineMs: 180_000, clock: () => t }), /exceeded 180s/);
+  });
 });

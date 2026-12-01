@@ -897,8 +897,8 @@ release:
 1. **Open-finding gate first**: an open `review-finding` issue blocks the release before CI or any reviewer.
 2. **`ci-green` step** before `review`: waits for every required check on the release PR head (protection, rulesets and `gate.required_checks`; `forgedock/verify`, `forge/deploy-gate` and the gate-marker check excluded). A failed check is rerun once; a pass on the rerun counts as green and files a `flaky-test` issue naming the test when the log shows it. A check still red after its rerun gets one CI fix round in the release PR, then CI is awaited again. A draft release PR (host preflight mode) has no Actions CI yet, so the step skips it.
 3. **One review pass** on the green head. Blocking findings are always filed as issues. Non-blocking findings are bounded (#6443, NORTHSTAR rule 1):
-   - at most `release.max_filed_nonblocking` per release are filed (default 1);
-   - while the repo's trailing-28-day self-generation ratio m has a 95% upper bound ≥ 1 (measured with the `forgedock audit` code), none are filed;
+   - at most `release.max_filed_nonblocking` per release are filed (default 1). It is one budget for the whole release, shared by every review pass. Findings take it in severity order, and a CRITICAL is always filed whatever its confidence;
+   - while the repo's trailing-28-day self-generation ratio m has a 95% upper bound ≥ 1 (measured with the `forgedock audit` code, at most 3 minutes, 60 s per call), none are filed. A measurement that fails or times out never halts;
    - the rest are listed under "## Non-blocking notes" on the release PR with the reason, never dropped.
 
    Nothing the review finds is fixed inside the release PR: no review fix lanes and no review-driven delta passes. A head that moves during review stops the job; re-run it.

@@ -16,3 +16,9 @@ Expected Δm on this repo: about −0.05 to −0.08.
 - *Capping blocking findings.* That silently ships blockers.
 - *Halting on a point estimate of m.* That is too noisy on small windows; the interval upper bound is the NORTHSTAR rule.
 - *Dropping overflow findings.* Every finding stays visible as a PR note.
+
+**Review of #6444.** Changes made in response:
+- Non-blocking findings take the budget in severity order, and a CRITICAL always files whatever its confidence. Before this, an unconfirmed HIGH could become a note while a MEDIUM filed.
+- The budget is one per release, kept in `state.selfFilingUsed`. Every review pass shares it: the default pass, the legacy delta passes and the second round, all of which get `filing`.
+- The measurement is bounded: 60 s per `gh` call and a 3-minute deadline. Past either, it is "unmeasured" and never halts.
+

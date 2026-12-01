@@ -29,20 +29,29 @@ export function filingKeys(r) {
   return out;
 }
 
+const SEV_RANK = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
+const sevRank = (i) => SEV_RANK[String(i?.severity ?? "").toUpperCase()] ?? 4;
+/** A CRITICAL finding is filed whatever its confidence or the budget: it is never left only as a note (review SEC-1 on #6444). */
+const mustFile = (i) => sevRank(i) === 0;
+
 /**
- * Split review items into what is filed now and what becomes a note. `isBlocking(item)` decides blocking; blocking items always file.
- * Non-blocking items file in their given order (the classifier's ranking) up to `budget`; `halted` makes the budget 0.
- * @returns {{file: object[], overflow: object[]}}
+ * Split review items into what is filed now and what becomes a note. Blocking (`isBlocking`) and CRITICAL items always file. Non-blocking
+ * items take up to `budget` in severity order; `halted` makes the budget 0.
+ * @returns {{file: object[], overflow: object[], nonBlockingFiled: number}}
  */
 export function planFiling({ items = [], isBlocking, budget = DEFAULT_NONBLOCKING_BUDGET, halted = false }) {
   const room = halted ? 0 : Math.max(0, Number.isInteger(budget) ? budget : DEFAULT_NONBLOCKING_BUDGET);
-  const file = [], overflow = [];
+  // Non-blocking items take the budget in severity order (stable within a severity), so an unconfirmed HIGH is never a note while a
+  // MEDIUM files. Blocking and CRITICAL items always file and do not consume the budget.
+  const ranked = items.map((item, idx) => ({ item, idx })).sort((a, b) => sevRank(a.item) - sevRank(b.item) || a.idx - b.idx);
+  const keep = new Set(), overflow = [];
   let used = 0;
-  for (const item of items) {
-    if (isBlocking(item)) { file.push(item); continue; }
-    if (used < room) { file.push(item); used++; } else overflow.push(item);
+  for (const { item } of ranked) {
+    if (isBlocking(item) || mustFile(item)) { keep.add(item); continue; }
+    if (used < room) { keep.add(item); used++; } else overflow.push(item);
   }
-  return { file, overflow };
+  // `file` keeps the input order (the classifier's); `nonBlockingFiled` is what consumed the budget
+  return { file: items.filter((i) => keep.has(i)), overflow, nonBlockingFiled: used };
 }
 
 const fmt = (x) => (x == null || !Number.isFinite(x) ? "n/a" : x.toFixed(2));
@@ -56,13 +65,17 @@ export function overflowNotes(overflow, { halted = false, guard = null, budget =
   return overflow.map((i) => `- [not filed: ${why}] ${i.severity ? `${String(i.severity).toUpperCase()}: ` : ""}${i.title ?? i.id ?? "finding"}`);
 }
 
+export const GUARD_DEADLINE_MS = 3 * 60 * 1000;
 /**
- * The repo's trailing self-generation ratio from its GitHub history, via the `forgedock audit` code (read-only).
+ * The repo's trailing self-generation ratio from its GitHub history, via the `forgedock audit` code (read-only), bounded by `deadlineMs`.
  * @returns {Promise<{m: number|null, hi: number|null, merged: number, selfFiled: number, halt: boolean}>}
  */
-export async function trailingSelfFiling({ gh, repo, days = GUARD_WINDOW_DAYS, now = Date.now() }) {
+export async function trailingSelfFiling({ gh, repo, days = GUARD_WINDOW_DAYS, now = Date.now(), deadlineMs = GUARD_DEADLINE_MS, clock = Date.now }) {
   const until = new Date(now).toISOString(), since = new Date(now - days * 86400000).toISOString();
-  const data = await collect({ gh, repo, since, until });
+  // Bounded (review SPEC-2 on #6444): past the deadline the next call throws, the caller treats it as unmeasured and never halts.
+  const start = clock();
+  const bounded = async (args) => { if (clock() - start > deadlineMs) throw new Error(`self-filing measurement exceeded ${Math.round(deadlineMs / 1000)}s`); return gh(args); };
+  const data = await collect({ gh: bounded, repo, since, until });
   const o = auditReport({ repo, since, until, ...data, registry: makeRegistry() }).overall;
   const hi = o.m_ci95?.[1] ?? null;
   return { m: o.m, hi, merged: o.merged_prs, selfFiled: o.origin.self, halt: hi != null && hi >= 1 };

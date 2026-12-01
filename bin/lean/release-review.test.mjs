@@ -216,8 +216,8 @@ describe("fixStep", () => {
   it("only CONFIRMED CRITICAL/HIGH blocks; MEDIUM, LOW and unconfirmed findings never trigger a fix or head move (#6164); non-blocking ones file within the release budget (#6443)", async () => {
     const s = fakeSeam({ fins: [fin({ toFile: [{ id: "m", title: "med", severity: "MEDIUM" }, { id: "l", title: "unconfirmed", severity: "HIGH" }, { id: "c", title: "real", severity: "HIGH" }], confirmedIds: ["m", "c"] })] });
     const r = await reviewStep(ctx(s));
-    assert.deepEqual(s.log.filter((e) => e[0] === "file").map((e) => e[1]), ["med", "real"], "the blocker plus one non-blocking finding (default budget 1)");
-    assert.ok(s.log.find((e) => e[0] === "notes")?.[1].some((n) => /not filed: over the release self-filing budget.*unconfirmed/.test(n)), "the overflow is listed as a note");
+    assert.deepEqual(s.log.filter((e) => e[0] === "file").map((e) => e[1]), ["unconfirmed", "real"], "the blocker plus the highest-severity non-blocking finding (default budget 1; review SEC-1 on #6444)");
+    assert.ok(s.log.find((e) => e[0] === "notes")?.[1].some((n) => /not filed: over the release self-filing budget.*med/.test(n)), "the overflow is listed as a note");
     assert.deepEqual(r.blocking, [101], "only the confirmed HIGH blocks");
     const s2 = fakeSeam({ fins: [fin({ toFile: [{ id: "m", title: "med", severity: "MEDIUM" }], confirmedIds: ["m"] })], summary: { code: 0, data: { verdict: "APPROVE FOR DEPLOY", marker: "FORGE:GATE_PASS", ciFailing: 0 }, lines: [] } });
     const r2 = await reviewStep(ctx(s2));
@@ -803,5 +803,18 @@ describe("#6443 release self-filing budget and m halt (NORTHSTAR rule 1)", () =>
     s2.selfFiling = async () => { calls++; return { halt: true }; };
     await reviewStep(ctx(s2, {}, { config: { selfFilingGuard: false } }));
     assert.equal(calls, 0); assert.deepEqual(filedTitles(s2), ["blocker", "nb1"]);
+  });
+  it("review SPEC-1 (#6444): the budget is per release, shared by every review pass (state.selfFilingUsed)", async () => {
+    const s = fakeSeam({ fins: [four()] });
+    const c = ctx(s, {}, { config: { maxFiledNonBlocking: 2 } });
+    c.state.selfFilingUsed = 1;
+    await reviewStep(c);
+    assert.deepEqual(filedTitles(s), ["blocker", "nb1"], "only 1 of the 2 left for this release");
+    assert.equal(c.state.selfFilingUsed, 2);
+    const s2 = fakeSeam({ fins: [four()] });
+    const c2 = ctx(s2, {}, { config: { maxFiledNonBlocking: 2 } });
+    c2.state.selfFilingUsed = 2;
+    await reviewStep(c2);
+    assert.deepEqual(filedTitles(s2), ["blocker"], "an exhausted release budget files only blockers");
   });
 });
