@@ -131,6 +131,7 @@ import { normaliseInvalidation, epicOf, fileAmendment, REPLAN_MARKER } from "./r
 import { claimSurfaces, parseSharedSurfaces, generatorNote } from "./surfaces.mjs";
 import { parseContextPackConfig, resolveContextMode, parentOf, contextArm, contextPackFor, renderContextRecord, laneType, priorAttempts, linkStateStamp, stateOf } from "./context.mjs";
 import { isExternalKill } from "./hostkill.mjs";
+import { classifyUntypedBlock, blockAction, blockEscalationTask } from "./blockladder.mjs"; // #6425
 import { buildResumeDigest } from "./resume.mjs";
 import { parsePredicate, evalPredicate, premiseAnnotation, registerAsk, registryPkgVersion, closedEdgeNote, onlyAsk, fileRemainder } from "./needs-human-premise.mjs";
 import { lightEligibility } from "./light.mjs";
@@ -2211,12 +2212,38 @@ export async function runCore(o) {
       ev({ event: "ISSUE_EDITED", old, new: now, stage });
       T.decisions.push(`Issue edited during the run (${old} -> ${now}); ${stage} uses the current text`);
     }
-    /** A typed block (with one corrective resume for an untyped one) ends the run; returns the terminal or null. */
-    async function endIfBlocked() {
+    /** A typed block ends the run; an untyped one climbs the #6425 ladder (env end, contract recovery, one fresh top session, else one corrective resume). `freshBase`: the plan prompt when no contract is frozen yet. */
+    async function endIfBlocked(freshBase = null) {
       let block = result?.status === "blocked" ? await resolveBlock(result) : null;
       if (block?.kind === "untyped" && sessionId) { // #4124: one corrective resume before any untyped block can reach needs-human
-        T.decisions.push(`Builder block rejected (${block.problem}); resumed once`);
-        await builder(++attemptN, blockCorrectionPrompt(block.problem), sessionId, false, undefined, { trigger: "block_correction" });
+        const cls = classifyUntypedBlock({ problem: block.problem, summary: result.summary });
+        const rt = route ?? preRoute; // the plan runs on the provisional route (#5810)
+        let action = blockAction({ kind: cls.kind, route: rt, escalated });
+        const fromTier = escalated ? "top" : rt?.tier ?? "top";
+        if (action === "escalate" && !frozen && !freshBase) action = "resume"; // no task prompt to hand a fresh session
+        const rec = { event: "BLOCK_ESCALATION", kind: cls.kind, from_tier: fromTier, action, reason: cls.reason };
+        ev(rec); await emit(rec);
+        if (action === "end-env") {
+          T.decisions.push(`Builder block (${block.problem}) is an environment gap (${cls.reason}); ended as ${cls.code}, no builder resume`);
+          return await needsHuman(`Environment error (not a builder block): ${cls.reason}: ${block.problem}\n\nNo builder resume was spent; the lane is recovered where the tool, placement or capability exists.`, cls.code);
+        }
+        if (action === "contract") {
+          T.decisions.push(`Builder block (${block.problem}) names an invalid validate command; routed to contract recovery, no builder resume`);
+          return await needsHuman(`Contract defect (not a builder block): ${block.problem}\n\nNo builder resume was spent; recovery re-plans the validate command.`, cls.code);
+        }
+        if (action === "escalate") {
+          escalated = true;
+          const e = { event: "BUILDER_ESCALATED", from: rt.model, to: builderModel ?? "default", trigger: "block" };
+          ev(e); await emit(e);
+          T.decisions.push(`Builder block rejected (${block.problem}); escalated from ${rt.model} to the top model in a fresh session`);
+          const stat = String(await git(["diff", "--stat", `${base}...HEAD`, "--", ".", `:!${LEAN_DIR}`]).catch(() => ""));
+          const task = blockEscalationTask(block.problem, stat);
+          const prompt = frozen ? fixSessionPrompt({ task, stat, base, contract: frozen, title: iss?.title ?? "", summary: issueSummary(iss?.body) }) : `${freshBase()}\n\n${task}`;
+          await builder(++attemptN, prompt, null, false, () => prompt, { model: null, mode: "fresh", keepSession: true, trigger: "block_escalation" });
+        } else {
+          T.decisions.push(`Builder block rejected (${block.problem}); resumed once`);
+          await builder(++attemptN, blockCorrectionPrompt(block.problem), sessionId, false, undefined, { trigger: "block_correction" });
+        }
         result = await readResult();
         block = result?.status === "blocked" ? await resolveBlock(result) : null;
       }
@@ -2849,7 +2876,7 @@ export async function runCore(o) {
           if (result.status === "invalid") { const f = await resolveFindingLabel({ io, issue, labels: iss.labels, reason: "invalid" }); if (f.error) T.anomalies.push(`finding label not resolved: ${f.error}`); } // #5254
           return await finish("invalid", result.summary ?? result.status, result.status === "already-fixed" ? { close: "already-fixed" } : {});
         }
-        const blocked = await endIfBlocked();
+        const blocked = await endIfBlocked(planPrompt);
         if (blocked) return blocked;
         if (ffFresh && elig.mode === "shadow") { const tri = await ffTriageOf(null); ev(fastForwardEvent(fastForwardEligibility({ title: iss.title, body: iss.body ?? "", labels: iss.labels ?? [], triage: tri, textFiles: namedPaths(iss.body ?? ""), riskPaths, hotspots: (hotFacts?.files ?? []).filter((f) => tri.files.includes(f?.path ?? f)), cfg: o.light ?? {} }), tri, { shadow: true })); } // #5426: zero extra cost, no extra runner call
         { const f = await gateBuild(toolFiles()); if (f) return f; } // #5434, #5804: the contract checks below run commands with the lane env

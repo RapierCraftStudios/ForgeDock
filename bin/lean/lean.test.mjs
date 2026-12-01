@@ -814,7 +814,7 @@ describe("core work-on", () => {
     const over = { status: "blocked", summary: "epic", block: { kind: "split-required", size: { files: 6, lines: 300 }, subissues: [
       { title: "part A", body: "do A", paths: ["src/alerts"] }, { title: "part B", body: "do B", paths: ["src/alerts/routing.ts"] }] } };
     const w = depWorld({ changed: [], result: over }, {});
-    const r = await run(w);
+    const r = await run(w, { builderRouting: { mode: "off" } });
     assert.equal(r.terminalReason, "needs-human");
     assert.equal(r.code, "builder.block_untyped");
     assert.equal(w.created.length, 0, "no sub-issue is filed");
@@ -1000,7 +1000,7 @@ describe("core work-on", () => {
   it("#4124 a prod-data (non-human) or untyped block gets one corrective resume; a builder that then proceeds merges", async () => {
     const w = world({ result: { status: "blocked", summary: "needs live wire capture and prod baselines", block: { kind: "human", why: "prod-data" } },
       resumeResult: { status: "fixed", summary: "captured via read-only monitoring", evidence: [], tests: [] } });
-    const r = await run(w);
+    const r = await run(w, { builderRouting: { mode: "off" } });
     assert.equal(r.terminalReason, "merged");
     const resumed = builders(w).filter((c) => c[2]);
     assert.equal(resumed.length, 2, "the block correction, then the implement call");
@@ -1011,7 +1011,7 @@ describe("core work-on", () => {
   it("#4124 a block that stays untyped after the correction is needs-human with builder.block_untyped; a closed dependency is not a block", async () => {
     const w = depWorld({ changed: [], result: { status: "blocked", summary: "upstream", block: { kind: "dependency", issues: [3] } } },
       { 3: { state: "CLOSED", labels: [] } });
-    const r = await run(w);
+    const r = await run(w, { builderRouting: { mode: "off" } });
     assert.equal(r.terminalReason, "needs-human");
     assert.equal(r.code, "builder.block_untyped");
     assert.equal(builders(w).filter((c) => c[2]).length, 1);
@@ -10962,5 +10962,65 @@ describe("#6332 partial close and Refs", () => {
     assert.equal(builderDefer6332(row("R1", "defer", { bucket: "post-deploy" })), false); // frozen by the plan
     assert.equal(builderDefer6332(row("R1", "defer", { amended: true, bucket: "owner:rotate key" })), false);
     assert.equal(builderDefer6332(row("R1", "deliver", { amended: true })), false);
+  });
+});
+
+describe("#6425 untyped block escalation ladder", () => {
+  const blocked = (summary) => ({ status: "blocked", summary }); // no typed block object: untyped
+  const fixed = { status: "fixed", summary: "done", evidence: [], tests: [] };
+  const events = (dir, name) => readLog(dir, 7).filter((e) => e.event === name);
+  const ladder = (summary) => {
+    const w = world({ result: blocked(summary), resumeResult: fixed });
+    const inner = w.io.runner;
+    w.io.runner = async (c) => { if (/reported blocked/.test(c.prompt)) { w.result = fixed; delete w.files[`${WT}/.forge-lean/result.json`]; } return await inner(c); }; // the fresh session replaces the stale block // the fresh top session proceeds
+    return w;
+  };
+  const opts = (dir) => ({ dir, builderModel: "opus-b" });
+
+  it("an env block ends with its env code and no additional builder attempt", async () => {
+    const w = ladder("python3.12 interpreter is not installed in this sandbox"); const dir = tmpDir("core-");
+    const before = builders(w).length;
+    const r = await run(w, opts(dir));
+    assert.equal(r.code, "env.tool_missing");
+    assert.equal(builders(w).length, before + 1, "only the plan call ran");
+    assert.deepEqual(events(dir, "BLOCK_ESCALATION").map((e) => [e.kind, e.from_tier, e.action]), [["env", "mid", "end-env"]]);
+  });
+
+  it("a mid-tier capability block escalates once to the top model in a fresh session", async () => {
+    const w = ladder("the refactor needs a design that spans three modules"); const dir = tmpDir("core-");
+    const r = await run(w, opts(dir));
+    assert.equal(r.terminalReason, "merged", r.code);
+    const fresh = builders(w).filter((b) => /reported blocked/.test(b[4]));
+    assert.equal(fresh.length, 1);
+    assert.ok(!fresh[0][2], "fresh session: no resume id");
+    assert.equal(fresh[0][3], "opus-b", "top model");
+    assert.equal(builders(w).filter((b) => /not a block that needs a human/.test(b[4]) && b[2]).length, 0, "no block_correction resume");
+    assert.deepEqual(events(dir, "BLOCK_ESCALATION").map((e) => [e.kind, e.from_tier, e.action]), [["capability", "mid", "escalate"]]);
+    assert.equal(events(dir, "BUILDER_ESCALATED").length, 1);
+  });
+
+  it("a top-tier capability block gets exactly one block_correction resume", async () => {
+    const w = ladder("the refactor needs a design that spans three modules"); const dir = tmpDir("core-");
+    const r = await run(w, { dir, builderModel: "opus-b", builderRouting: { mode: "off" } });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(builders(w).filter((b) => b[2] && /not a block that needs a human/.test(b[4])).length, 1);
+    assert.equal(builders(w).filter((b) => /reported blocked/.test(b[4])).length, 0);
+    assert.deepEqual(events(dir, "BLOCK_ESCALATION").map((e) => e.action), ["resume"]);
+  });
+
+  it("a typed block and a builder that never blocks log no BLOCK_ESCALATION", async () => {
+    const dir = tmpDir("core-");
+    const w = world({ result: { status: "blocked", summary: "need creds", block: { kind: "human", why: "credentials" } } });
+    assert.equal((await run(w, opts(dir))).terminalReason, "needs-human");
+    const dir2 = tmpDir("core-");
+    assert.equal((await run(world(), opts(dir2))).terminalReason, "merged");
+    assert.deepEqual([...events(dir, "BLOCK_ESCALATION"), ...events(dir2, "BLOCK_ESCALATION")], []);
+  });
+
+  it("a contract block routes to contract.invalid_command with no builder resume", async () => {
+    const w = ladder("the frozen validate command is rejected: unknown option -q"); const dir = tmpDir("core-");
+    const r = await run(w, opts(dir));
+    assert.equal(r.code, "contract.invalid_command");
+    assert.deepEqual(events(dir, "BLOCK_ESCALATION").map((e) => [e.kind, e.action]), [["contract", "contract"]]);
   });
 });
