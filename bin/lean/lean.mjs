@@ -86,6 +86,7 @@ import { guardAfterMerge, withHistoryRows } from "./guards.mjs";
 import { parseProdParity, prodParityFailures as prodParityOf } from "./prodparity.mjs";
 import { routePathsFromFiles, routeReachabilityFailures } from "./routecheck.mjs";
 import { outcomeEvidenceFailures, rawChecksAt } from "./outcomeevidence.mjs";
+import { recordGateVerdict } from "./gate-stats.mjs"; // #6208
 import { pageFailures, designSpecApproved, designLabelApproved, pageFiles, designOnlyFiles } from "./pagegate.mjs"; // #5428
 import { changedRoutes, captureVisualCheck, publishToRef, visualMarkdown } from "./page-capture.mjs"; // #5770
 import { uiBuildRule, uiIssue, uiChanged } from "./ui-quality.mjs"; // #5330
@@ -1200,7 +1201,7 @@ export async function runCore(o) {
           ev({ event: "CHECKPOINT_DELETIONS_REFUSED", reason, deleted: dg.deleted.length, foreign: dg.foreign.length, sample: dg.foreign.slice(0, 20), restored: Boolean(dg.restored), ...(dg.error ? { error: dg.error } : {}) });
           T.anomalies.push(deletionRefusal);
         }
-        if (await unstageToolState(git)) await git(["commit", "--no-verify", "-m", `wip(forge): checkpoint after ${reason}`]); // #4590: tool state is never staged
+        if (await unstageToolState(git, { keep, ev })) await git(["commit", "--no-verify", "-m", `wip(forge): checkpoint after ${reason}`]); // #4590: tool state is never staged
         if (deletionRefusal) { ev({ event: "CHECKPOINT", reason, dirty: true, pushed: false, refused: true }); return false; } // committed locally, never pushed; the worktree is kept
       }
       const ahead = String(await git(["diff", "--name-only", `${base}...HEAD`])).trim();
@@ -2555,6 +2556,8 @@ export async function runCore(o) {
       const pit = io.pitfalls ? pendingPitfall(trigger, text) : null;
       if (pit) { try { pit.before = String(await git(["rev-parse", "HEAD"])).trim(); pendingPits.push(pit); } catch { /* best effort */ } }
     }
+    /** #6208: one gate verdict into the block-rate ledger (observational; never throws). */
+    const gateRec = (gate, outcome, truePositive = null) => { try { recordGateVerdict({ gate, outcome, truePositive, issue, at: now() }); } catch { /* the ledger is a cache */ } };
     /** #4375: the gate of `triggers` (all when none) passed: record its pending rework rounds as pitfalls. Never fails a run. */
     async function gatePassed(...triggers) {
       for (const pit of pendingPits.filter((x) => !triggers.length || triggers.includes(x.trigger))) {
@@ -3654,7 +3657,7 @@ export async function runCore(o) {
         const row = (res) => { T.verify = [res, `mode ${vcfg.mode}, ${ciRounds} fix round(s)${v.runUrl ? `, ${v.runUrl}` : ""}`]; };
         if (v.result === "pass" || v.result === "skipped") {
           ciVerifiedHead = head;
-          if (v.result === "pass") await gatePassed("ci_red", "merge_ci");
+          if (v.result === "pass") { await gatePassed("ci_red", "merge_ci"); gateRec("ci", ciRounds > 0 ? "block" : "pass", ciRounds > 0 ? true : null); } // #6208
           row(v.result === "pass" ? `CI green at ${head.slice(0, 12)}` : "skipped (docs-only change)");
           if (v.result === "skipped") T.decisions.push(`CI verification skipped: ${v.detail}`);
           return { fixes };
@@ -3938,6 +3941,7 @@ export async function runCore(o) {
       if (note !== guardNoted) { guardNoted = note; T.decisions.push(note); }
       const weak = weakGuardNotes(r.runs); // #5752: a broken weak guard (literal-presence test) is a review note, not a park
       guardEv = { event: "guard_run", selected: sel.map((x) => x.guard.issue), reasons: Object.fromEntries(sel.map((x) => [x.guard.issue, x.reason])), batches: r.batches, ran: r.runs.length, broken: r.failures.length, weak: weak.length, skipped: r.skipped.length, wall_ms: r.ms };
+      gateRec("guard", r.failures.length ? "block" : "pass"); // #6208
       for (const f of r.failures) ev({ event: "guard_broken", guard: f.guard, test: f.test });
       for (const w of weak) { ev({ event: "guard_weak", guard: w.guard, test: w.test }); if (!T.decisions.includes(w.note)) T.decisions.push(w.note); }
       return r.failures;
@@ -4045,6 +4049,8 @@ export async function runCore(o) {
       const designFail = [...specRouteRows({ files, cfg: designConfig, comments: (iss?.comments ?? []).filter(isTrustedIssueComment), added: addedNow }), ...designFailures({ cfg: designConfig, files, added: addedNow, bugFix: bugFixIssue, covered: pagesConfig?.require?.includes("design") ? [...pageFiles(files, pagesConfig, { readFile: (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } } }), ...designOnlyFiles(files, pagesConfig)] : [], diff: String(await git(["diff", "-U0", `${base}...HEAD`]).catch(() => "")), specs: designSpecOk({ comments: (iss?.comments ?? []).filter(isTrustedIssueComment), labels: iss?.labels, cfg: designConfig }), readFile: (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } } })];
       // #5284: forge.yaml topology.prod_parity: declared production-only surfaces this diff touches need a check result or a justification
       const parityRules = parseProdParity(prodParity);
+      if (pagesConfig) gateRec("page", pageFail?.length ? "block" : "pass"); // #6208
+      if (designConfig) gateRec("design", designFail.length ? "block" : "pass"); // #6208
       const prodParityFailures = parityRules.length && io.runCommand ? await prodParityOf({ rules: parityRules, changedFiles: files, result, run: async ({ command }) => (await io.runCommand({ command, cwd: wt, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, env: laneEnv() }).then((x) => x?.r ?? x)) ?? { rc: 127 } }) : [];
       // #5338: a declared interface whose provider and consumer no longer agree (route, signature, payload) is flagged at lane review
       const seamRecs = [...readDecisionIndex(repo), ...pendingDecisions].filter((r) => r.seam);
@@ -4291,7 +4297,7 @@ export async function runCore(o) {
         (firstRounds ??= []).push({ state: outcome.state, failures: (outcome.failures ?? []).map((f) => f?.code) });
         firstReview = firstReviewRecord({ rounds: firstRounds, firstReply, labels: iss?.labels, files });
         for (const f of [...(outcome.failures ?? []), ...(outcome.wouldFail ?? [])]) if (f?.code) failureClasses.add(f.code);
-        if (outcome.state === "conforms") { await gatePassed("conformance"); break; }
+        if (outcome.state === "conforms") { await gatePassed("conformance"); firstRounds.length > 1 ? gateRec("conformance", "block", true) : gateRec("conformance", "pass"); break; } // #6208: a fix round that ended conforming means the block caught a real gap
         const explained = explainFailures(outcome.failures, effective); // #4265: name the unmet requirement, not only the code
         const list = explained.slice(0, 15).map((f) => `- ${f.code}: ${f.detail}`).join("\n");
         if (outcome.state === "environment") return await envNeedsHuman(outcome.failures);
@@ -4962,6 +4968,7 @@ export async function runCore(o) {
       // #4651: a failed DCO check blocks the merge even when it is not a required check on the lane branch (it would block the release PR)
       let dcoFailed = [];
       try { dcoFailed = ((lastStates ?? await io.checkStates?.(pr)) ?? []).filter((x) => /\bdco\b/i.test(String(x?.name ?? "")) && x.state === "failure" && (!x.head || !localHead || String(x.head).startsWith(localHead) || localHead.startsWith(String(x.head)))); } catch { dcoFailed = []; }
+      gateRec("dco", dcoFailed.length ? "block" : "pass", dcoFailed.length ? true : null); // #6208: a failed DCO check is a real missing sign-off
       if (dcoFailed.length) return await needsHuman(`DCO check failed on PR #${pr} (${[...new Set(dcoFailed.map((x) => x.name))].join(", ")}); a commit lacks a sign-off or has a placeholder author, which would block the release. Nothing merged.`, OUTCOME_CODES.CI_DCO);
       // #5709: a merge into the integration branch restarts CI of an open release PR (head = this branch): hold until it ends
       let heldSince = null, holdPolicy = null;
