@@ -3413,7 +3413,7 @@ describe("comment templates", () => {
   it("plan and implement prompts carry the stage templates and the contract schema within budget", () => {
     const plan = builderPlanPrompt(7), impl = builderImplementPrompt();
     assert.ok(approxTokens(plan) <= 2800, `plan prompt is ${approxTokens(plan)} tokens`); // 2800: #6310 // 2700: #5750 (outcome vs guidance split) on top of 2650; 2550: first-pass check-id + dependency-block rule; 2500: #5445 (Test plan heading); 2475: staging; 2375: #5432 (duplicate rule); 2075: #5284 (prod_parity plan line); 2050: #4769 (activation-row rule); 2000: #4730 (owner-step remainder); 1950: #4724 (deferred-row bucket rule) // 2325: #5333 (git stash rule + stage stamp line)
-    assert.ok(approxTokens(impl) <= 2100, `implement prompt is ${approxTokens(impl)} of 2100 tokens`); // 2100: #6310 // 2050: #5979; 2000: #5752 // 1650: #4726 e2e rule; 1550: #4596 i18n translate rule // 1850: #5333 (git stash rule + stage stamp) // 1900: #5760 (CI budget rule)
+    assert.ok(approxTokens(impl) <= 2150, `implement prompt is ${approxTokens(impl)} of 2150 tokens`); // 2150: staging #6377 grew the prompt to 2103 (#6080) // 2100: #6310 // 2050: #5979; 2000: #5752 // 1650: #4726 e2e rule; 1550: #4596 i18n translate rule // 1850: #5333 (git stash rule + stage stamp) // 1900: #5760 (CI budget rule)
     for (const h of ["### What Was Claimed", "### What We Found", "### Root Cause", "### Affected Files", "### Sibling Sweep", "### History", "### Recommendation", "### Related Issues", "### Test plan",
       "investigation.md", "contract.json", "PLANNING ONLY", '"requirements"', '"deliverables"', '"preserve"', '"validate"', "verbatim", "defer", "post-deploy"]) assert.ok(plan.includes(h), h);
     for (const h of ["### Approach", "### Changes", "### Acceptance Criteria Status", "### Verification", "### Notes", "implementation.md", "result.json",
@@ -9420,7 +9420,7 @@ describe("#4395 lane profile", () => {
       assert.match(p, /One turn, many calls: when several reads, greps, git show\/log\/blame or gh calls do not depend on each other, issue them all in the same turn/);
       assert.match(p, /Read each file's ranges once .* and keep notes; don't re-read it\./);
     }
-    assert.ok(approxTokens(builderImplementPrompt()) <= 2100, `implement prompt is ${approxTokens(builderImplementPrompt())} of 2100 tokens`); // 2100: #6310 // 2050: #5979; 1900: #5760; 2000: #5752
+    assert.ok(approxTokens(builderImplementPrompt()) <= 2150, `implement prompt is ${approxTokens(builderImplementPrompt())} of 2150 tokens`); // 2150: #6080 (staging #6377) // 2100: #6310 // 2050: #5979; 1900: #5760; 2000: #5752
     assert.ok(approxTokens(builderPlanPrompt(7)) <= 2800, `plan prompt is ${approxTokens(builderPlanPrompt(7))} of 2800 tokens`);
   });
 
@@ -9774,7 +9774,7 @@ describe("prompt budgets (#4969)", () => {
     assert.notEqual(moved, impl);
     assert.equal(approxTokens(moved), approxTokens(impl));
     assert.equal(approxTokens(impl.replaceAll(INSTALL_ROOT, "C:\\fd")), approxTokens(impl));
-    assert.ok(approxTokens(moved) <= 2100, `implement prompt from a deep checkout is ${approxTokens(moved)} of 2100 tokens`); // 2100: #6310 // 1900: #5760; 2000: #5752
+    assert.ok(approxTokens(moved) <= 2150, `implement prompt from a deep checkout is ${approxTokens(moved)} of 2150 tokens`); // 2150: #6080 (staging #6377) // 2100: #6310 // 1900: #5760; 2000: #5752
   });
 });
 
