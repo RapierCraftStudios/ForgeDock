@@ -1041,11 +1041,11 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     await reclaimIdle();
     laneTick(); // #6061
     await warm.maintain(maxLifeMs);
-    if (pendingResize && capacity().active === 0) {
+    if (pendingResize && capacity().active === 0 && launching === 0) { // #6329: a launch between admission and its record is not yet active
       const r = await resize(pendingResize);
       log.info?.(`pending resize applied: HTTP ${r.status} ${JSON.stringify(r.body)}`);
     }
-    if (pendingUpgrade && capacity().active === 0) { pendingUpgrade = null; log.info?.("pending upgrade: idle, updating"); selfUpdate(); } // #6290
+    if (pendingUpgrade && capacity().active === 0 && launching === 0) { pendingUpgrade = null; log.info?.("pending upgrade: idle, updating"); selfUpdate(); } // #6290
     const knownVols = new Set(Object.values(sb()).filter((r) => !r.workDir).map((r) => workVolume(r.name)));
     for (const v of await docker.listVolumes("cs-work-", AGENT)) if (!knownVols.has(v)) { await docker.removeVolume(v); log.info?.(`removed orphan volume ${v}`); }
     if (t - lastWorkSweep >= WORK_SWEEP_MS) {

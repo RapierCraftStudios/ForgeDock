@@ -328,13 +328,17 @@ async function verifyClosed({ n, repo, io, state, now, lane }) {
     await io.gh(["issue", "comment", String(n), "-R", repo, "--body", verifyComment(r, now)]);
     settled(); state.merged.push(n); state.verified.push(n); return;
   }
-  let waiting = r.route === "promotion"; // #6336: merged upstream of the lane and not promoted yet, or already labelled awaiting-promotion: a wait, not a failed merge
-  if (!waiting) try { waiting = (JSON.parse(String(await io.gh(["issue", "view", String(n), "-R", repo, "--json", "labels"]))).labels ?? []).some((l) => (l?.name ?? l) === "awaiting-promotion"); } catch { waiting = false; }
+  // #6336/#6365: merged upstream of the lane and not promoted yet is a wait, not a failed merge. A bare awaiting-promotion label only counts when the
+  // base mismatch is the sole failure (r.baseMismatch: green, not review-degraded); a review-degraded PR or a red check escalates whatever the label says.
+  const byRoute = r.route === "promotion";
+  let waiting = byRoute;
+  if (!waiting && r.baseMismatch) try { waiting = (JSON.parse(String(await io.gh(["issue", "view", String(n), "-R", repo, "--json", "labels"]))).labels ?? []).some((l) => (l?.name ?? l) === "awaiting-promotion"); } catch { waiting = false; }
   if (routeEscalation({ promotionWait: waiting }).route === ROUTES.AWAITING_PROMOTION) { // #6336: merged on a branch that still has to be promoted: wait, no needs-human, no reopen
     state.escalation = { ...(state.escalation ?? {}) };
     const w = (state.escalation[n] ??= {});
     if (!w.comment) { await io.gh(["issue", "comment", String(n), "-R", repo, "--body", `## Issue watch: awaiting promotion\nThe fix is merged upstream of ${lane} and waits on a promotion, so this is not treated as a failed merge. It is re-verified after promotion.\n${r.evidence.map((l) => `- ${l}`).join("\n")}`]); w.comment = true; }
-    await io.gh(["issue", "edit", String(n), "-R", repo, "--add-label", "awaiting-promotion"]);
+    if (!w.label) { await io.gh(["issue", "edit", String(n), "-R", repo, "--add-label", "awaiting-promotion"]); w.label = true; }
+    if (!byRoute) { delete state.verifyFrom[n]; return; } // #6365: a label-only wait stays in pendingVerify and is re-verified each tick (verifyFrom cleared so a draining watch is not held)
     delete state.escalation[n];
     settled(); state.merged.push(n); return;
   }
