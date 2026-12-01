@@ -23,3 +23,6 @@ No behavior change outside the census output and batch report; no new env vars.
 
 ## Precheck fix
 spec-markers precheck failed on a host-load timing assertion in scripts/ci-local.test.sh (4059); rerun passes 339/0. No code change needed; recorded as amendment.
+
+### Precheck note
+spec-markers precheck failed only at scripts/symbol-move.test.sh (libcst required via SYMBOL_MOVE_REQUIRE_LIBCST=1, no python with libcst on this host; 10 passed, 1 failed). All other steps passed (check-spec-bash 36/0, ci-local 339/0, etc.). The branch does not touch symbol-move; host-dependent, recorded as an amendment in result.json.
