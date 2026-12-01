@@ -34,7 +34,7 @@ function split(el) {
   walk(el)
 }
 document.querySelectorAll('.rv').forEach(split)
-document.querySelectorAll('.s, .foot').forEach((sec) => sec.querySelectorAll('.rv-fade').forEach((el, k) => el.style.setProperty('--d', k)))
+document.querySelectorAll('.s, .faq, .foot').forEach((sec) => sec.querySelectorAll('.rv-fade').forEach((el, k) => el.style.setProperty('--d', k)))
 
 // ---------- loader ----------
 const ldnum = document.getElementById('ldnum')
@@ -195,7 +195,7 @@ const io = new IntersectionObserver(
     }),
   { threshold: 0.18 },
 )
-document.querySelectorAll('.s, .foot').forEach((s) => io.observe(s))
+document.querySelectorAll('.s, .faq, .foot').forEach((s) => io.observe(s))
 document.getElementById('forge').classList.add('in')
 
 function countUp(sec) {

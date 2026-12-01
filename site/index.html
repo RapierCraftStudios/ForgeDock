@@ -6,12 +6,33 @@
     <title>ForgeDock — file issues, ship merged PRs</title>
     <meta name="description" content="ForgeDock is the open-source delivery engine for Claude Code. Every GitHub issue becomes a lane that validates, plans, builds, reviews, passes CI and merges, with every step recorded on GitHub." />
     <meta name="theme-color" content="#0a0908" />
+    <meta name="robots" content="index, follow, max-image-preview:large" />
+    <link rel="canonical" href="https://forgedock.io/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="ForgeDock" />
+    <meta property="og:url" content="https://forgedock.io/" />
     <meta property="og:title" content="ForgeDock — file issues, ship merged PRs" />
-    <meta property="og:description" content="The open-source delivery engine for Claude Code." />
-    <meta property="og:image" content="https://forgedock.io/mark.png" />
-    <link rel="icon" href="/mark.png" />
+    <meta property="og:description" content="The open-source delivery engine for Claude Code. One lane per GitHub issue: validate, plan, build, review, CI, merge, with every step recorded on GitHub." />
+    <meta property="og:image" content="https://forgedock.io/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="The ForgeDock mark in glowing particles beside the headline: File issues. Ship merged PRs." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="ForgeDock — file issues, ship merged PRs" />
+    <meta name="twitter:description" content="The open-source delivery engine for Claude Code." />
+    <meta name="twitter:image" content="https://forgedock.io/og.png" />
+    <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
+    <link rel="icon" href="/icon-192.png" sizes="192x192" type="image/png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/site.webmanifest" />
+    <link rel="alternate" type="text/markdown" href="/index.md" title="ForgeDock (Markdown)" />
+    <link rel="alternate" type="text/plain" href="/llms.txt" title="llms.txt" />
+    <link rel="alternate" type="application/json" href="/forgedock.json" title="ForgeDock facts (JSON)" />
+    <link rel="sitemap" type="application/xml" href="/sitemap.xml" />
+    <script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "Organization", "@id": "https://forgedock.io/#org", "name": "RapierCraft Studios", "url": "https://forgedock.io/", "logo": "https://forgedock.io/icon-512.png", "sameAs": ["https://github.com/RapierCraftStudios"]}, {"@type": "WebSite", "@id": "https://forgedock.io/#site", "url": "https://forgedock.io/", "name": "ForgeDock", "publisher": {"@id": "https://forgedock.io/#org"}}, {"@type": "SoftwareApplication", "@id": "https://forgedock.io/#app", "name": "ForgeDock", "applicationCategory": "DeveloperApplication", "operatingSystem": "Linux, macOS, Windows (Node.js 18+)", "softwareVersion": "1.75.0", "license": "https://www.gnu.org/licenses/agpl-3.0.html", "description": "Open-source delivery engine for Claude Code: turns GitHub issues into reviewed, tested, merged pull requests, one lane per issue, with every step recorded on GitHub.", "url": "https://forgedock.io/", "downloadUrl": "https://www.npmjs.com/package/forgedock", "installUrl": "https://docs.forgedock.io/getting-started", "softwareRequirements": "Node.js 18+, GitHub CLI (authenticated), Claude Code", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "publisher": {"@id": "https://forgedock.io/#org"}, "image": "https://forgedock.io/og.png"}, {"@type": "SoftwareSourceCode", "name": "ForgeDock", "codeRepository": "https://github.com/RapierCraftStudios/ForgeDock", "programmingLanguage": "JavaScript", "license": "https://www.gnu.org/licenses/agpl-3.0.html", "targetProduct": {"@id": "https://forgedock.io/#app"}}, {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "What is ForgeDock?", "acceptedAnswer": {"@type": "Answer", "text": "ForgeDock is an open-source delivery engine for Claude Code. It turns GitHub issues into reviewed, tested, merged pull requests: each issue gets a lane that validates it, freezes a plan as a contract, builds in an isolated worktree, passes a separate review and CI, then merges. Every step is recorded on the issue."}}, {"@type": "Question", "name": "What do I need to run it?", "acceptedAnswer": {"@type": "Answer", "text": "Claude Code (a subscription or an ANTHROPIC_API_KEY), the GitHub CLI authenticated with gh auth login, and Node.js 18 or newer. Install with npm install -g forgedock, or try it on a throwaway repo with npx forgedock demo."}}, {"@type": "Question", "name": "What does it cost?", "acceptedAnswer": {"@type": "Answer", "text": "The core is open source under AGPL-3.0. ForgeDock runs on your own Claude account and resells no compute, so the only cost is your model usage. forgedock stats --efficiency reports cost per merged PR. A commercial license is available for proprietary use."}}, {"@type": "Question", "name": "Which tools and forges does it support?", "acceptedAnswer": {"@type": "Answer", "text": "GitHub only, for issues, pull requests, labels and Actions. The runtime is Claude Code; OpenCode is supported with documented parity limits."}}, {"@type": "Question", "name": "What does it decide on its own, and what does it ask me?", "acceptedAnswer": {"@type": "Answer", "text": "It recovers mechanical failures itself: red CI, merge conflicts, engine errors. Product direction, spend, credentials, customer-facing actions and releases are always escalated to a person, never decided by an agent."}}, {"@type": "Question", "name": "What happens when a lane fails?", "acceptedAnswer": {"@type": "Answer", "text": "It ends with a typed outcome such as ci.red, base.conflict, budget.exceeded or needs-human. Mechanical outcomes are retried automatically; the rest wait for a person with the evidence attached."}}, {"@type": "Question", "name": "Is it safe to point at my main branch?", "acceptedAnswer": {"@type": "Answer", "text": "Lanes merge into a staging branch. Staging is promoted to your default branch only after a staging review by a panel of domain reviewers posts a gate marker that CI checks."}}]}]}</script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="preload" as="image" href="/mark.png" />
     <link href="https://fonts.googleapis.com/css2?family=Mona+Sans:wdth,wght@75..125,300..800&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
   </head>
   <body>
@@ -204,12 +225,42 @@
         </div>
       </section>
 
+      <!-- FAQ -->
+      <section class="faq" id="faq" aria-labelledby="faq-h">
+        <div class="faq-in">
+          <h2 id="faq-h" class="rv">Questions people ask before installing.</h2>
+          <div class="faq-list rv-fade">
+            <details open><summary><span class="fq-n">Q.01</span>What is ForgeDock?</summary><p>ForgeDock is an open-source delivery engine for Claude Code. It turns GitHub issues into reviewed, tested, merged pull requests: each issue gets a lane that validates it, freezes a plan as a contract, builds in an isolated worktree, passes a separate review and CI, then merges. Every step is recorded on the issue.</p></details>
+            <details><summary><span class="fq-n">Q.02</span>What do I need to run it?</summary><p>Claude Code (a subscription or an <code>ANTHROPIC_API_KEY</code>), the GitHub CLI authenticated with <code>gh auth login</code>, and Node.js 18 or newer. Install with <code>npm install -g forgedock</code>, or try it on a throwaway repo with <code>npx forgedock demo</code>.</p></details>
+            <details><summary><span class="fq-n">Q.03</span>What does it cost?</summary><p>The core is open source under AGPL-3.0. ForgeDock runs on your own Claude account and resells no compute, so the only cost is your model usage. <code>forgedock stats --efficiency</code> reports cost per merged PR. A commercial license is available for proprietary use.</p></details>
+            <details><summary><span class="fq-n">Q.04</span>Which tools and forges does it support?</summary><p>GitHub only, for issues, pull requests, labels and Actions. The runtime is Claude Code; OpenCode is supported with documented parity limits.</p></details>
+            <details><summary><span class="fq-n">Q.05</span>What does it decide on its own, and what does it ask me?</summary><p>It recovers mechanical failures itself: red CI, merge conflicts, engine errors. Product direction, spend, credentials, customer-facing actions and releases are always escalated to a person, never decided by an agent.</p></details>
+            <details><summary><span class="fq-n">Q.06</span>What happens when a lane fails?</summary><p>It ends with a typed outcome such as <code>ci.red</code>, <code>base.conflict</code>, <code>budget.exceeded</code> or <code>needs-human</code>. Mechanical outcomes are retried automatically; the rest wait for a person with the evidence attached.</p></details>
+            <details><summary><span class="fq-n">Q.07</span>Is it safe to point at my main branch?</summary><p>Lanes merge into a staging branch. Staging is promoted to your default branch only after a staging review by a panel of domain reviewers posts a gate marker that CI checks.</p></details>
+          </div>
+        </div>
+      </section>
+
       <footer class="foot">
-        <div class="foot-cols">
-          <p>The delivery engine for Claude Code.<br />Unrelated to ForgeRock.</p>
-          <div><h4>Product</h4><a href="https://docs.forgedock.io/">Docs</a><a href="https://github.com/RapierCraftStudios/ForgeDock/releases">Changelog</a><a href="https://www.npmjs.com/package/forgedock">npm</a></div>
-          <div><h4>Source</h4><a href="https://github.com/RapierCraftStudios/ForgeDock">GitHub</a><a href="https://github.com/RapierCraftStudios/ForgeDock/issues">Issues</a><a href="https://github.com/RapierCraftStudios/ForgeDock/blob/main/LICENSE">License</a></div>
-          <div><h4>Company</h4><a href="https://github.com/RapierCraftStudios/ForgeDock/blob/main/COMMERCIAL-LICENSE.md">For companies</a><a href="https://github.com/RapierCraftStudios/ForgeDock/blob/main/SECURITY.md">Security</a></div>
+        <div class="maker">
+          <i class="rivet r1"></i><i class="rivet r2"></i><i class="rivet r3"></i><i class="rivet r4"></i>
+          <div class="mk-id">
+            <img src="/mark.png" alt="" width="40" height="40" />
+            <div><b>ForgeDock</b><span>Delivery engine for Claude Code</span></div>
+          </div>
+          <dl class="mk-spec">
+            <dt>Model</dt><dd>FD · 1.75.0</dd>
+            <dt>License</dt><dd>AGPL-3.0</dd>
+            <dt>Made by</dt><dd>RapierCraft Studios</dd>
+            <dt>Built with</dt><dd>itself · 2,197 of 2,925 merged PRs</dd>
+          </dl>
+          <nav class="mk-cols" aria-label="Footer">
+            <div><h3>Product</h3><a href="https://docs.forgedock.io/">Docs</a><a href="https://docs.forgedock.io/getting-started">Quick start</a><a href="https://github.com/RapierCraftStudios/ForgeDock/releases">Changelog</a><a href="https://www.npmjs.com/package/forgedock">npm</a></div>
+            <div><h3>Source</h3><a href="https://github.com/RapierCraftStudios/ForgeDock">GitHub</a><a href="https://github.com/RapierCraftStudios/ForgeDock/issues">Issues</a><a href="https://github.com/RapierCraftStudios/ForgeDock/blob/main/LICENSE">License</a><a href="https://github.com/RapierCraftStudios/ForgeDock/blob/main/SECURITY.md">Security</a></div>
+            <div><h3>For agents</h3><a href="/llms.txt">llms.txt</a><a href="/index.md">This page as Markdown</a><a href="/forgedock.json">forgedock.json</a><a href="/AGENTS.md">AGENTS.md</a></div>
+            <div><h3>Company</h3><a href="https://github.com/RapierCraftStudios/ForgeDock/blob/main/COMMERCIAL-LICENSE.md">Commercial license</a><a href="https://docs.forgedock.io/for-companies">For companies</a></div>
+          </nav>
+          <p class="mk-fine">© 2026 RapierCraft Studios. ForgeDock is unrelated to ForgeRock.</p>
         </div>
         <div class="wordmark" aria-hidden="true">ForgeDock</div>
       </footer>

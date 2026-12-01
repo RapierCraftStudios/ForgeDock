@@ -63,16 +63,47 @@ void main(){
   s4.xz = rot(uRot * 0.6) * s4.xz;
   s6.xy = rot(uRot * 0.25) * s6.xy;
   float w0 = wt(0.), w1 = wt(1.), w2 = wt(2.), w3 = wt(3.), w4 = wt(4.), w5 = wt(5.), w6 = wt(6.);
-  vec3 p = s0*w0 + s1*w1 + s2*w2 + s3*w3 + s4*w4 + s5*w5 + s6*w6;
 
-  // turbulence: always a little, a lot mid-morph
-  float f = fract(uStage);
-  float trans = sin(3.14159265 * f);
+  // ---- choreographed transitions: which pair, in what order, along what path ----
+  float k = floor(clamp(uStage, 0.0, 5.999));
+  float f = clamp(uStage - k, 0.0, 1.0);
+  vec3 A = k < 0.5 ? s0 : k < 1.5 ? s1 : k < 2.5 ? s2 : k < 3.5 ? s3 : k < 4.5 ? s4 : s5;
+  vec3 B = k < 0.5 ? s1 : k < 1.5 ? s2 : k < 2.5 ? s3 : k < 3.5 ? s4 : k < 4.5 ? s5 : s6;
+  float ord;
+  if (k < 0.5) ord = 1.0 - smoothstep(-1.8, 1.8, s0.y);            // mark: bottom first, like sparks
+  else if (k < 1.5) ord = 1.0 - clamp((vr - VRMIN) / (VR - VRMIN), 0.0, 1.0); // vortex: rim first
+  else if (k < 2.5) ord = clamp((A.x + 6.0) / 12.0, 0.0, 1.0);     // lanes: left to right
+  else if (k < 3.5) ord = clamp(length(A) / 2.2, 0.0, 1.0);        // crystal: core first
+  else if (k < 4.5) ord = clamp((B.x + 5.0) / 10.0, 0.0, 1.0);     // sphere: unspools along x
+  else ord = aRand.y;
+  ord = mix(ord, aRand.y, 0.25);
+  float t = smoothstep(ord * 0.5, ord * 0.5 + 0.5, f);
+  float te = t * t * (3.0 - 2.0 * t);
+  float arc = sin(3.14159265 * t);
+  vec3 p = mix(A, B, te);
   vec3 q = p * 0.45 + vec3(0.0, 0.0, uTime * 0.12);
   vec3 n = vec3(snoise(q), snoise(q + vec3(17.1, 3.2, 9.7)), snoise(q + vec3(5.3, 11.8, 2.1)));
-  // the mark and the frozen contract stay still; turbulence only while morphing
+  if (k < 0.5) {
+    p.y += arc * (1.1 + aRand.x * 1.8);
+    p.xz += n.xz * arc * 0.9;
+  } else if (k < 1.5) {
+    p.x += arc * (aRand.x - 0.5) * 5.0;
+    p.y *= 1.0 - 0.6 * arc;
+  } else if (k < 2.5) {
+    p *= 1.0 - 0.6 * arc;
+    p += n * arc * 0.25;
+  } else if (k < 3.5) {
+    p.xz = rot(arc * 2.4 * (aRand.x > 0.5 ? 1.0 : -1.0)) * p.xz;
+  } else if (k < 4.5) {
+    p.y += sin(p.x * 2.0 + uTime) * 0.7 * arc;
+    p.z += cos(p.x * 2.0) * 0.7 * arc;
+  } else {
+    p.xy = rot(arc * 3.0 * (1.0 - clamp(length(p.xy) / 4.0, 0.0, 1.0))) * p.xy;
+  }
+  float flight = arc;
+  // the mark and the frozen contract stay still; a faint shimmer elsewhere
   float calm = (1.0 - 0.9 * w0) * (1.0 - 0.97 * w3);
-  p += n * (0.035 * calm + trans * uMorph * (0.5 + aRand.x));
+  p += n * 0.035 * calm;
 
   // intro: fly in from a wide cloud, staggered
   float it = clamp(uIntro * 1.5 - aRand.y * 0.5, 0.0, 1.0);
@@ -115,6 +146,8 @@ void main(){
   // contract: cold steel, a few hot nodes
   c = mix(c, mix(c * vec3(0.92, 0.96, 1.05), ember * 1.4, step(0.965, aRand.x)), w3);
 
+  // particles in flight between formations run ember-hot
+  c += ember * flight * (0.35 + 0.6 * aRand.x);
   vColor = c;
   vAlpha = mix(0.16 + 0.3 * aRand.z, 0.95, hot) * (0.25 + 0.75 * it) * mix(1.0, vfade, w1);
 }`
