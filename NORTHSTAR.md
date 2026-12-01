@@ -39,7 +39,7 @@ Tiers are ordered. A lower tier never buys a win by breaking a higher one. Stars
 10. **Use the target repo's own truth.** Its toolchain, lint, boundary config, docs and CI are authoritative. ForgeDock runs them and doesn't reimplement them.
 11. **Specs stay small.** Procedure goes into scripts. Specs hold only judgment and routing, within a size budget.
 12. **Humans decide** product direction, spend, credentials, customer-facing actions and releases. Agents escalate these and never decide them.
-13. **Open-core boundary.** This repo is AGPL. Never import, embed or copy code to or from `forgedock-platform`. The two share only data contracts.
+13. **Open-core boundary.** This repo is AGPL. Never import, embed or copy code to or from the private commercial platform. The two share only data contracts.
 
 ## Where a fix belongs (Pipeline Hardening Principles)
 
