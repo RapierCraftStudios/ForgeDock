@@ -12,7 +12,7 @@
  * The pack also reports whether the Forge Ledger recall index exists, so a missing index is never skipped silently.
  */
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -49,7 +49,14 @@ const RECALL_INSTALL = fileURLToPath(new URL("../recall.mjs", import.meta.url));
 const RECALL_INDEX = join(homedir(), ".forge", "index", "knowledge.jsonl");
 const BUILD_INDEX_CLI = fileURLToPath(new URL("../../scripts/build-knowledge-index.mjs", import.meta.url));
 /** #6338: build the Forge Ledger index once, bounded (3 min), never mirroring to the orphan branch; true when it exited 0. */
-const defaultBuildIndex = async () => { try { return spawnSync(process.execPath, [BUILD_INDEX_CLI, "--full-rebuild", "--no-mirror"], { stdio: "ignore", timeout: 180000 }).status === 0; } catch { return false; } };
+export const defaultBuildIndex = ({ timeoutMs = 180000, cmd = process.execPath, args = [BUILD_INDEX_CLI, "--full-rebuild", "--no-mirror"] } = {}) => new Promise((resolve) => { // #6365: async spawn, so the lane's event loop keeps running during the build
+  try {
+    const child = spawn(cmd, args, { stdio: "ignore" });
+    const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* already gone */ } resolve(false); }, timeoutMs);
+    child.on("error", () => { clearTimeout(timer); resolve(false); });
+    child.on("close", (code) => { clearTimeout(timer); resolve(code === 0); });
+  } catch { resolve(false); }
+});
 export const REPO_FACT_FILES = Object.freeze([REPO_FACTS_FILE, TEST_MAP_FILE]);
 const ATTEMPT_MARKERS = ["NEEDS_HUMAN", "BASE_SYNC", "FIX_CI"];
 const LINE_MAX = 200;
