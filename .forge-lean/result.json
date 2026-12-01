@@ -117,6 +117,10 @@
    "kind": "environment",
    "check": "gha:check-commands:spec-markers",
    "why": "scripts/symbol-move.test.sh fails only because this host has no python with libcst (CI sets SYMBOL_MOVE_REQUIRE_LIBCST=1; all other suites in the step passed). The branch touches no file under scripts/ or symbol-move, so the failure is unrelated to #5821 and passes on CI where libcst is installed."
+  },
+  {
+   "id": "A-structure-delta-timing",
+   "why": "scripts/structure-delta.test.sh asserts a 300-file diff finishes under 2000 ms; it took 2381 ms under shared-host load in the precheck and passed (21/0) on rerun. The branch changes no file under scripts/, so this is a host-load timing flake, not a defect."
   }
  ],
  "not_members": [

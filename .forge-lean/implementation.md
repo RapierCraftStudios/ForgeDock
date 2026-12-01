@@ -36,3 +36,6 @@ The R5 repro test in effects-cap.test.mjs now asserts the API result passes thro
 
 ## Precheck failure (spec-markers)
 symbol-move.test.sh needs python libcst (SYMBOL_MOVE_REQUIRE_LIBCST=1), absent on this host. Branch does not touch scripts/; recorded as an environment amendment in result.json, no code change.
+
+## Precheck rerun (spec-markers)
+Only failure was a timing assertion in scripts/structure-delta.test.sh (2381 ms vs 2000 ms limit) under host load; branch does not touch scripts/. Rerun passed 21/0. Recorded as an amendment in result.json.
