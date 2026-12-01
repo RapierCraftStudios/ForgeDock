@@ -26,7 +26,7 @@ export const CLOSED = {
   // #6373 tier contract: each child is a list of workflow file names. Flat names, because the parser flattens `ci`.
   "ci.tiers": ["pre_merge", "post_merge", "release", "nightly"],
   // #5760 CI budget gate (bin/lean/ci-gate.mjs). Flattened under `ci` too: monthly_minutes is the same key as #5278's ci.monthly_minutes.
-  "ci.budget": ["max_workflows", "max_ci_jobs", "monthly_minutes", "shared_regression_job"],
+  "ci.budget": ["max_workflows", "max_ci_jobs", "monthly_minutes", "shared_regression_job", "pre_merge_minutes", "post_merge_minutes", "release_minutes", "nightly_minutes", "auto_approve_minutes"], // #6377: per-tier runner-minute ceilings (flat names: the parser flattens `ci`)
   // #5712: the deploy stage engine (bin/lean/deploy-stages.mjs); the stage entries themselves are checked by validateEngine
   "deploy.engine": ["enabled", "live_release_command", "stage_timeout_s", "colour", "services", "canary", "rollback", "stages"],
   "deploy.engine.colour": ["active_command", "names"],
@@ -76,6 +76,11 @@ export const TYPES = {
   "ci.budget.max_ci_jobs": "number",
   "ci.budget.monthly_minutes": "number",
   "ci.budget.shared_regression_job": "scalar",
+  "ci.budget.pre_merge_minutes": "number",
+  "ci.budget.post_merge_minutes": "number",
+  "ci.budget.release_minutes": "number",
+  "ci.budget.nightly_minutes": "number",
+  "ci.budget.auto_approve_minutes": "number",
   "orchestration.stacking": { enum: ["off", "plan", "full"] }, // #5831: plan lanes for dependents of in-batch dependencies (bin/lean/stacking.mjs)
   "execution.provider": { enum: ["local", "container", "remote", "pool", "actions"] }, // #5748
   "execution.ci_reserve": "number",

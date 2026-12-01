@@ -1806,6 +1806,10 @@ ci:
 | `max_ci_jobs` | number | unset (no cap) | Jobs across all workflows; same rule. |
 | `monthly_minutes` | number | unset | Actions minutes per month, shown in the release-bundle `CI_NET:` line. The forge.yaml parser flattens `ci`, so this is the same key as `ci.monthly_minutes` (#5278). Keep the other `ci.budget` names unique within `ci`. |
 | `shared_regression_job` | string | unset | Where new one-file checks belong; a step added to this job (or running a file under this dir) needs no annotation. |
+| `pre_merge_minutes`, `post_merge_minutes`, `release_minutes`, `nightly_minutes` | number | unset | Runner-minute/month ceiling per `ci.tiers` tier (#6377), summed from the `FORGE:CI_BUDGET minutes=` annotations of that tier's workflow files. Flat names, because the parser flattens `ci`. |
+| `auto_approve_minutes` | number | unset | Growth of a tier over its ceiling up to this many minutes/month is auto-approved. |
+
+Mechanical verdict (#6377, replaces human approval): `forgedock`'s `ci-gate.mjs net` prints `CI_BUDGET: approved|denied (reason)` after `CI_NET` when a tier ceiling is set. A tier over its ceiling is approved when the change does not grow CI (offset by cuts) or grows the tier by at most `auto_approve_minutes`; otherwise denied. It is a report: 0 LLM calls, no human gate. Lane test-folding rule: add new tests to an auto-discovered suite (see `ci.tests`), never a new CI job or single-test-file step.
 
 Failure kinds (`conformance.unimplemented`): `ci_budget_unannotated`, `ci_budget_annotation_invalid`, `ci_budget_exceeded`, and `ci_hygiene`. `ci_hygiene` covers a new workflow or job with no `concurrency`, no job-level `timeout-minutes`, no `paths`/`paths-ignore` on `push`/`pull_request`, or no job-level `if:` on `issues`/`issue_comment`/`pull_request_review_comment`/`discussion_comment` events. The staging review prints the bundle's net change (`CI_NET: workflows ±N, jobs ±M, est. minutes/month ±K`). This block is separate from the `.forge/release.yaml` `ci.budget` (`on_exceed`) block.
 
