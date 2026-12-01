@@ -1064,7 +1064,7 @@ describe("readPrecheckCommands (#4240)", () => {
   it("#5760 readEnvConfig reads forge.yaml ci.budget into ciBudget; absent block = no key", () => {
     const d = tmpDir("env-cibudget-");
     writeFileSync(join(d, "forge.yaml"), "ci:\n  budget:\n    max_workflows: 12\n    shared_regression_job: regression\n");
-    assert.deepEqual(readEnvConfig(d).ciBudget, { maxWorkflows: 12, maxCiJobs: null, monthlyMinutes: null, sharedJob: "regression" });
+    assert.deepEqual(readEnvConfig(d).ciBudget, { maxWorkflows: 12, maxCiJobs: null, monthlyMinutes: null, sharedJob: "regression", tierMinutes: {}, autoApproveMinutes: null, tiers: { pre_merge: [], post_merge: [], release: [], nightly: [] } }); // tier fields: bounded-CI tiers (ci-gate.mjs)
     writeFileSync(join(d, "forge.yaml"), "ci:\n  mode: auto\n");
     assert.equal("ciBudget" in readEnvConfig(d), false);
   });
