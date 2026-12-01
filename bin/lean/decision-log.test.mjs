@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { decisionRecord, ruleDecision, builderTierDecision, experimentDecision, terminalFields } from "./decision-log.mjs";
+import { propensityRecord, ruleDecision, builderTierDecision, experimentDecision, terminalFields } from "./decision-log.mjs";
 import { routeBuilder } from "./routing.mjs";
 
 const sum = (d) => Object.values(d.arms).reduce((a, b) => a + b, 0);
@@ -34,8 +34,8 @@ describe("DECISION_LOG (#6421)", () => {
     assert.equal(d.decision, "experiment:e"); assert.equal(d.p, 0.75); assert.equal(d.arms.a, 0.25); assert.equal(d.seed, "e:7");
   });
   it("rejects malformed records", () => {
-    assert.throws(() => decisionRecord({ decision: "x", arm: "a", arms: { a: 0.5, b: 0.4 } }));
-    assert.throws(() => decisionRecord({ decision: "x", arm: "c", arms: { a: 0.5, b: 0.5 } }));
+    assert.throws(() => propensityRecord({ decision: "x", arm: "a", arms: { a: 0.5, b: 0.4 } }));
+    assert.throws(() => propensityRecord({ decision: "x", arm: "c", arms: { a: 0.5, b: 0.5 } }));
   });
   it("terminalFields carries decision, arm, p", () => {
     assert.deepEqual(terminalFields([ruleDecision("builder_tier", "top")]), { decisions: [{ decision: "builder_tier", arm: "top", p: 1 }] });
