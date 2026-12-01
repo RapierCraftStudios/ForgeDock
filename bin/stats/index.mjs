@@ -21,6 +21,8 @@ import { batchEfficiency, windowEfficiency, compareEfficiency, formatEfficiencyL
 import { releaseMetrics, renderReleaseMetrics, metricsComment, postMetrics, runReleaseLedger, parseLedgerConfig, ledgerSince } from "./release.mjs";
 import { experimentReport, renderExperiment } from "./experiment.mjs";
 import { readExperiment } from "../experiment.mjs";
+import { BUILDER_TIER_EXPERIMENT, builderTierPolicyReport, renderBuilderTier } from "./builder-tier.mjs"; // #6423
+import { readOutcomes } from "../lean/contextual.mjs";
 import { compoundingReport, gatherCompounding, renderCompounding, DEFAULT_BUCKETS, DEFAULT_WINDOW_MS } from "./compounding.mjs";
 import { poolUtilisation, formatPoolLines } from "./pool.mjs";
 import { chainsReport, formatChainLines } from "./chains.mjs";
@@ -36,6 +38,7 @@ import { batchRoot } from "../lean/batch.mjs";
 import { conformanceOutcomes, gatherConformanceOutcomes, joinedNumbers, renderConformanceOutcomes, replayPrs, renderReplay, DEFAULT_OUTCOME_MIN_N, DEFAULT_WINDOW_DAYS, DEFAULT_LOOKBACK_DAYS } from "./conformance-outcomes.mjs";
 import { conformanceVerdicts, readBatchRows } from "./query.mjs";
 import { gitProbes } from "./compounding.mjs";
+import { DATASET_HELP, readDatasetRows, writeDataset } from "./dataset.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -58,6 +61,7 @@ export const HELP = `Usage: forgedock stats escapes [--days 14] [--repo <owner/r
        forgedock stats --efficiency [--batch <id>] [--window 7d,30d] [--compare <date|version>] [--offline] [--repo <owner/repo>] [--json]
        forgedock stats --card [--week|--month] [--include-repo-names] [--public-repo] [--out <dir>] [--repo <owner/repo>]
        forgedock stats --depth [--since <version|date>] [--min-n N] [--offline] [--repo <owner/repo>] [--json]
+       forgedock stats --export-dataset <path> [--repo <owner/repo>] [--since <date>]   (leak-safe run dataset, JSONL)
        forgedock stats --release-ledger [--repo <owner/repo>] [--since <date|21d>] [--baseline save|compare] [--baseline-file <path>]
                       [--deploy-workflow <name|file>] [--release-head <branch|any>] [--no-cache] [--json]
 
@@ -174,13 +178,15 @@ Lane profile baseline (forge#4436; local run logs only, every run of each issue,
   --lane-profile        first-turn baseline_tokens per lane profile (full, memory-off, lane) and phase, and the
                         conformance rate per profile; --json for JSON
   --issues <list>       pin the report to these issues (comma list), for a before/after on the same issue set
+
+${DATASET_HELP}
 `;
 
 /** #4634: 0, or 1 when --require-met and the experiment's targets are not all met (a named post-deploy check gates on it). */
 export function experimentExit(opts, report) { return opts.requireMet && report.targets_met !== true ? 1 : 0; }
 
 export function parseArgs(argv) {
-  const o = { card: false, week: false, month: false, includeRepoNames: false, publicRepo: false, out: null, depth: false, conformanceOutcomes: false, windowDays: null, since: null, repo: null, edge: null, milestone: null, contextAb: false, exploreAb: false, tiers: false, compounding: false, selfFiled: false, origin: false, firstMerge: false, bucket: null, laneProfile: false, issues: null, efficiency: false, pool: false, chains: false, attempts: false, ciAwareness: false, batch: null, windows: null, compare: null, by: null, experiment: null, emitEvent: false, requireMet: false, postMetrics: null, offline: false, json: false, refresh: false, compact: false, local: true, cache: true, minN: DEFAULT_MIN_N, releaseTimes: null, help: false };
+  const o = { exportDataset: null, card: false, week: false, month: false, includeRepoNames: false, publicRepo: false, out: null, depth: false, conformanceOutcomes: false, windowDays: null, since: null, repo: null, edge: null, milestone: null, contextAb: false, exploreAb: false, tiers: false, compounding: false, selfFiled: false, origin: false, firstMerge: false, bucket: null, laneProfile: false, issues: null, efficiency: false, pool: false, chains: false, attempts: false, ciAwareness: false, batch: null, windows: null, compare: null, by: null, experiment: null, emitEvent: false, requireMet: false, postMetrics: null, offline: false, json: false, refresh: false, compact: false, local: true, cache: true, minN: DEFAULT_MIN_N, releaseTimes: null, help: false };
   const val = (i, name) => {
     const v = argv[i + 1];
     if (v == null || v.startsWith("--")) throw new Error(`${name} needs a value`);
@@ -217,6 +223,7 @@ export function parseArgs(argv) {
     else if (name === "--pool") o.pool = true;
     else if (name === "--chains") o.chains = true;
     else if (name === "--attempts") o.attempts = true;
+    else if (name === "--export-dataset") o.exportDataset = take();
     else if (name === "--release-ledger") o.releaseLedger = true;
     else if (name === "--baseline") { const v = take(); if (v !== "save" && v !== "compare") throw new Error("--baseline must be save or compare"); o.baseline = v; }
     else if (name === "--baseline-file") o.baselineFile = take();
@@ -527,6 +534,7 @@ export async function buildReport(opts, deps = {}) {
   }
   const report = aggregate({ runs: [...model.runs, ...local], events: model.events, issues: model.issues },
     { minN: opts.minN, releaseTimes, ...parseSince(opts.since) });
+  if (opts.experiment === BUILDER_TIER_EXPERIMENT) return { repo, sources: { local: { runs: local.length } }, query: { builder_tier: builderTierPolicyReport(deps.outcomes ?? readOutcomes(deps.runsDir ?? runsDir(env), repo), { repo }) } }; // #6423: built in, no forge.yaml experiment
   if (opts.experiment) { // forge#4629
     const exp = deps.experiment ?? readExperiment();
     if (!exp || exp.id !== opts.experiment) throw new Error(`experiment ${opts.experiment} is not declared in forge.yaml (experiment: id, arms, ...)`);
@@ -557,6 +565,16 @@ export async function runStats(argv, deps = {}) {
     process.stderr.write(`forgedock stats: could not resolve a valid owner/repo (pass --repo owner/repo)\n`);
     return 2;
   }
+  if (opts.exportDataset) { // #6422: local run logs only
+    try {
+      const p = parseSince(opts.since);
+      if (p.sinceVersion) throw new Error("--export-dataset: --since must be a date (YYYY-MM-DD)");
+      const rows = readDatasetRows(deps.runsDir ?? runsDir(deps.env ?? process.env), { repo: opts.repo, sinceMs: p.sinceMs ?? null });
+      writeDataset(opts.exportDataset, rows);
+      process.stdout.write(`forgedock stats: wrote ${rows.length} run row(s) to ${opts.exportDataset}\n`);
+      return 0;
+    } catch (err) { process.stderr.write(`forgedock stats: ${err.message}\n`); return 1; }
+  }
   if (opts.releaseLedger) { // #5718: its own read path (Actions runs/jobs/steps), no telemetry crawl
     try {
       const gh = deps.gh ?? defaultGh;
@@ -586,6 +604,7 @@ export async function runStats(argv, deps = {}) {
       return 0;
     }
     if (report.query?.experiment && opts.emitEvent) await (deps.emitExperiment ?? (async (r, x) => (await import("../engine-cli.mjs")).experimentEventSink(r, x)))(opts.repo, report.query.experiment);
+    if (report.query?.builder_tier) { process.stdout.write(`${opts.json ? renderJson(report) : renderBuilderTier(report.query.builder_tier)}\n`); return 0; }
     if (report.query?.experiment) { process.stdout.write(`${opts.json ? renderJson(report) : renderExperiment(report.query.experiment)}\n`); return experimentExit(opts, report.query.experiment); }
     if (report.query?.scoreboard && !opts.json) { process.stdout.write(`${renderScoreboard(report.query.scoreboard)}\n`); return 0; }
     if (report.query?.lane_profile && !opts.json) { process.stdout.write(`${renderLaneProfiles(report.query.lane_profile)}\n`); return 0; }
