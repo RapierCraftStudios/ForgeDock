@@ -652,6 +652,21 @@ ci:
 | `local-attested` | As `local-first`, and the host result is posted as a `forgedock/ci-local` commit status; paid CI only for release/nightly. Trust trade-off: the status is attested by ForgeDock, not run by Actions, the same trust as a self-hosted runner. |
 | `auto` | `remote` while the projected month stays under `monthly_minutes` less `reserve_pct`; otherwise `local-first`, announced in the next batch/release report. A public repo (free hosted minutes) is never switched; an unreadable billing API stays `remote`. |
 
+#### CI by attestation (`ci.attest_required`, #6109)
+
+```yaml
+ci:
+  mode: local-attested
+  attest_required: true   # default false: the repo's explicit opt-in
+```
+
+With `mode: local-attested` **and** `attest_required: true`, a lane that ran the repo's own required-check commands green on its base-synced tree posts one commit status per required check (same context name, so branch protection is satisfied) and merges without waiting for Actions. Without the opt-in, an attestation never satisfies a required check and the lane waits on real CI as before.
+
+- **Parity gate (#6049):** a required context is attested only when every job mapped to it ran green locally and has no parity gap (no local job covers it, an unrunnable job touches it, or it is a release-branch parity gap). Any other context falls back to remote CI automatically, per context.
+- **Merged tree:** attestation requires the prechecked head to be the PR head and to contain the current base tip. A base sync or fix round after the attestation revokes it, and a base that moves before the merge re-syncs the lane and waits on remote CI.
+- **Verifiable:** each status description names the commands digest, node version, lane and tree; the full record (commands, versions, result, lane, issue, tree) is in the `CI_ATTESTED` trace event. Fallbacks are `CI_ATTEST_FALLBACK` / `CI_ATTEST_SKIPPED`.
+- **Release CI:** staging to main always runs the full suite; attestation applies to lane PRs only.
+
 `forgedock ci budget [--repo owner/repo] [--json] [--digest] [--propose [--base REF]]` prints the plan, included minutes, month-to-date usage across the account (billing usage API: needs a token that can read the org or user billing), the projection, the active mode, alerts (projected overage, a new burn source such as a repo flipped private) and the parity hit rate (local green -> remote red, per suite). `--digest` adds the per-repo and per-workflow month digest; `--propose` lists the runnable local jobs derived from the repo's workflow files (same tool pins). `--set-mode`, `--budget`, `--reserve`, `--plan` write the `ci` block (see `/forgedock-ci-setup`). Runner minutes are weighted by OS (Linux 1, Windows 2, macOS 10). Caches live in `~/.forge/ci-budget/` (`FORGEDOCK_CI_BUDGET_DIR`).
 
 ### `ci.tests` test engine (forge#5710)
