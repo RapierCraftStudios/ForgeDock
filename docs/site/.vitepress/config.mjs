@@ -1,15 +1,14 @@
 import { defineConfig } from 'vitepress'
 
-// Deploy base path for GitHub Pages. This is the single source of truth for the
-// `/ForgeDock/` path segment — SITE_HOSTNAME below derives from it instead of
-// hardcoding the same segment a second time, so the two can never drift apart
-// if this ever changes (custom domain, repo rename). (Ref: forge#2141)
-const BASE_PATH = '/ForgeDock/'
+// Deploy base path. The site is served at the root of forgedock.io (Cloudflare
+// Workers static assets, see wrangler.jsonc). SITE_HOSTNAME below derives from it
+// so the two can never drift apart. (Ref: forge#2141)
+const BASE_PATH = '/'
 
-// Canonical hostname for the deployed GitHub Pages site. Shared by `sitemap.hostname`
+// Canonical origin for the deployed site. Shared by `sitemap.hostname`
 // and the per-page canonical/og:url logic in `transformHead` below so the two can never
 // drift apart (see FORGE:ARCHITECT — hostname drift was the #1 risk flagged for this file).
-const SITE_HOSTNAME = `https://rapiercraftstudios.github.io${BASE_PATH}`
+const SITE_HOSTNAME = `https://forgedock.io${BASE_PATH}`
 const SOCIAL_IMAGE = 'https://avatars.githubusercontent.com/in/4051319?s=400'
 
 export default defineConfig({
@@ -17,7 +16,7 @@ export default defineConfig({
   description: 'Autonomous AI development pipeline that uses GitHub as a structured knowledge graph for Claude Code agents.',
   lang: 'en-US',
 
-  // Deploy to GitHub Pages at /
+  // Served at the domain root (Cloudflare Workers, wrangler.jsonc)
   base: BASE_PATH,
 
   // Emits sitemap.xml at build time, listing every page under SITE_HOSTNAME.

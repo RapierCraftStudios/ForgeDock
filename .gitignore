@@ -40,3 +40,5 @@ node_modules/
 
 # Scratch diff dumps (root-level only — e.g. _bin_diff.txt, _cmd_diff.txt)
 /_*_diff.txt
+docs/site/.vitepress/dist/
+docs/site/.vitepress/cache/

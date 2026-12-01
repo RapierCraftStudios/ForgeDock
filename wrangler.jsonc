@@ -1,0 +1,19 @@
+// forgedock.io — static docs site (VitePress build) served by Cloudflare Workers static assets.
+// Deployed by .github/workflows/deploy-docs.yml on push to main. Needs repo secrets
+// CLOUDFLARE_API_TOKEN (scoped: Workers Scripts Write + forgedock.io zone) and CLOUDFLARE_ACCOUNT_ID.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "forgedock-site",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./docs/site/.vitepress/dist",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  },
+  "routes": [
+    { "pattern": "forgedock.io", "custom_domain": true },
+    { "pattern": "www.forgedock.io", "custom_domain": true }
+  ],
+  "workers_dev": true,
+  "preview_urls": false
+}
