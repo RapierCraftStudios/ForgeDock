@@ -3,6 +3,9 @@
 // #6238: one shared dedupe primitive for engine-filed issues. GitHub's text search does not reliably match hidden HTML-comment
 // markers, so the lookup lists issues (state all) and filters bodies locally with `includes`; the search is only a hint.
 
+import { issueAssociation } from "./gh-assoc.mjs";
+import { isTrustedActor } from "../engine/phases.mjs";
+
 const DAY_MS = 86_400_000;
 export const REOPEN_WITHIN_MS = 30 * DAY_MS;
 const WAITERS_RE = /<!-- FORGE:WAITERS ([\d,]*) -->/;
@@ -14,15 +17,27 @@ const numberOf = (out) => Number(/\/issues\/(\d+)/.exec(String(out))?.[1]) || nu
 /** The plain alphanumeric token of a marker (`<!-- FORGE:X a.b -->` -> `FORGEXab`): safe as a search query, never a qualifier. */
 export function plainToken(key) { return String(key).replace(/[^A-Za-z0-9]/g, ""); }
 
-/** Issues whose body carries `key`, newest first. Tries a plain-token search, then the unfiltered list; empty on failure. */
+// #6262: anyone can paste a hidden marker into an issue; only issues by a bot, a trusted login or a trusted association are dedupe targets.
+async function trustedRows({ ghc, repo, rows }) {
+  const out = [];
+  for (const r of rows) {
+    const a = r?.author;
+    let ok = isTrustedActor({ type: a?.is_bot ? "Bot" : "User", login: a?.login });
+    if (!ok) ok = isTrustedActor({ association: await issueAssociation(ghc, repo, r.number), type: "User", login: a?.login }); // list json has no association (#4859); unreadable = untrusted
+    if (ok) out.push(r);
+  }
+  return out;
+}
+
+/** Issues whose body carries `key` and whose author is trusted, newest first. Tries a plain-token search, then the unfiltered list; empty on failure. */
 export async function findFiledIssues({ ghc, repo, key }) {
-  const cols = ["--state", "all", "--json", "number,state,closedAt,createdAt,body", "--limit", "100"];
+  const cols = ["--state", "all", "--json", "number,state,closedAt,createdAt,body,author", "--limit", "100"];
   const local = (rows) => rows.filter((r) => String(r?.body ?? "").includes(key)).sort((x, y) => Number(y.number) - Number(x.number));
   try {
     const tok = plainToken(key);
-    const hits = tok ? local(parse(await ghc(["issue", "list", "-R", repo, "--search", tok, ...cols]))) : [];
+    const hits = tok ? await trustedRows({ ghc, repo, rows: local(parse(await ghc(["issue", "list", "-R", repo, "--search", tok, ...cols]))) }) : [];
     if (hits.length) return hits;
-    return local(parse(await ghc(["issue", "list", "-R", repo, ...cols])));
+    return await trustedRows({ ghc, repo, rows: local(parse(await ghc(["issue", "list", "-R", repo, ...cols]))) });
   } catch { return []; }
 }
 
