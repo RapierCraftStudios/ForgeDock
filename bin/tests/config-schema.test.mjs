@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { validateForgeYaml, scanKeys, TOP_LEVEL } from "../config-schema.mjs";
+import { validateForgeYaml, scanKeys, TOP_LEVEL, CLOSED } from "../config-schema.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const BASE = 'project:\n  owner: "o"\n  repo: "r"\npaths:\n  root: "/x"\nbranches:\n  default: "main"\n';
@@ -74,6 +74,18 @@ describe("ci.tiers block (#6373)", () => {
   it("flags an unknown tier and a non-list value", () => {
     assert.deepEqual(codes(BASE + "ci:\n  tiers:\n    premerge: [ci.yml]\n"), ["unknown-key:ci.tiers.premerge"]);
     assert.deepEqual(codes(BASE + "ci:\n  tiers:\n    pre_merge: ci.yml\n"), ["wrong-type:ci.tiers.pre_merge"]);
+  });
+});
+
+describe("ci.tiers documentation (#6373)", () => {
+  it("docs/CONFIG.md and forge.yaml.example name every closed ci.tiers key", () => {
+    const docs = readFileSync(join(root, "docs/CONFIG.md"), "utf8");
+    const example = readFileSync(join(root, "forge.yaml.example"), "utf8");
+    assert.match(docs, /^### `ci\.tiers`/m);
+    for (const k of CLOSED["ci.tiers"]) {
+      assert.ok(docs.includes("`" + k + "`"), `docs/CONFIG.md misses ${k}`);
+      assert.match(example, new RegExp(`^#     ${k}: \\[`, "m"));
+    }
   });
 });
 
