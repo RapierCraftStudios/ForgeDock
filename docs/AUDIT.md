@@ -1,0 +1,46 @@
+# forgedock audit
+
+**Does your agent pipeline manufacture its own work?** `forgedock audit` reads a repository's GitHub history, read-only, and measures it. It works on any GitHub repository, whether or not ForgeDock runs there: Copilot coding agent, Devin, Claude, Cursor, OpenHands, review bots, or plain human work.
+
+```bash
+npx forgedock audit --repo owner/name --since 2026-06-01
+npx forgedock audit --repo owner/name --json --out audit.json
+```
+
+## What it reports
+
+| Measure | Definition |
+|---|---|
+| **m**, self-generation ratio | Issues filed by review about the system's own output, per merged PR. An issue counts as self-filed if it carries a self-filing label (`review-finding`, `staging-review`, `follow-up`, `ai-review`…), links to a PR review comment, or is authored by a pure review bot. |
+| **m_eff** | Only the self-filed issues that were later completed, not closed as not planned. This is the work the system actually carried out. |
+| **Regime** | From the 95% interval on m_eff: **subcritical** if the upper bound is below 1, **supercritical** if the lower bound is above 1, **near-critical** otherwise. |
+| **W = 1/(1−m)** | Work multiplier: expected merged changes per intended change, if every change spawns m more on average (a branching process). At m ≥ 1 the backlog grows without bound, whatever the throughput. A diagnostic, not a forecast. |
+| **Origin of new issues** | Requested / self-filed / production signal (`post-deploy`, `incident`, `monitoring`…). |
+| **AI review footprint** | Share of merged PRs with a GitHub review by an AI reviewer account, and how often more commits followed the first AI review. |
+| **Escape signals** | Reverts, and bug issues that cite a PR merged up to `--window-days` earlier next to a causal word ("regression", "introduced by"…). Both are lower bounds: most fixes never cite their cause. |
+
+Every measure is reported for the whole window and per calendar month.
+
+## How it reads GitHub
+
+- **GraphQL search only.** Windows are split until each query is under GitHub's 1,000-result search cap, so large repositories complete. No page-based REST listing.
+- **Nothing is written to GitHub.**
+- **Size.** A six-month audit of a repository with about 3,000 merged PRs and 3,300 issues takes a few hundred GraphQL calls.
+
+## Who counts as an agent or reviewer
+
+The built-in registry is in `bin/audit/registry.mjs`: coding-agent accounts, AI review bots and agent branch prefixes such as `copilot/` and `codex/`.
+
+- **Add your own accounts** with `--agent-authors a,b` and `--reviewers a,b`.
+- **General coding agents filing issues are not counted as self-filed.** They also file work a human asked for.
+
+## Known limits
+
+- **Agents running under a human account are invisible** unless their branch prefix gives them away, as with Codex or Claude Code over the CLI.
+- **Review posted as plain comments is not counted** in the AI review footprint. Only GitHub reviews are counted, and ForgeDock's own reviewer posts comments.
+- **Labels drive the origin split.** A repository that files review findings without a label or a link reads as `requested`.
+- **The m interval treats self-filed issues as a Poisson count.** It is wide for small windows.
+
+## Background
+
+The self-generation ratio and its critical point at m = 1 come from a 13-month study of agent-authored development. In that study, a review-heavy pipeline reached m ≈ 1.27 in one period, and replacing the review panels with deterministic checks brought it to about 0.04. `forgedock audit` packages the measurement so any team can check its own repository.
