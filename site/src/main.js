@@ -1,4 +1,5 @@
 import './style.css'
+import './assets.css'
 import Lenis from 'lenis'
 import { createScene } from './gl.js'
 
@@ -33,7 +34,7 @@ function split(el) {
   walk(el)
 }
 document.querySelectorAll('.rv').forEach(split)
-document.querySelectorAll('.s, .foot').forEach((sec) => sec.querySelectorAll('.rv-fade').forEach((el, k) => el.style.setProperty('--d', k)))
+document.querySelectorAll('.s, .faq, .foot').forEach((sec) => sec.querySelectorAll('.rv-fade').forEach((el, k) => el.style.setProperty('--d', k)))
 
 // ---------- loader ----------
 const ldnum = document.getElementById('ldnum')
@@ -47,13 +48,54 @@ function setProgress(p) {
   ldbar.style.transform = `scaleX(${p})`
 }
 
+// ---------- vortex labels: real issues riding the intake spiral ----------
+const TAGS = [
+  [6351, 'Route needs-human by cause'],
+  [6350, 'Detect sibling issues'],
+  [6348, 'Route host-only lanes'],
+  [6345, 'Design decisions bind the contract'],
+  [6342, 'Normalise failure signatures'],
+  [6340, '0 tests is contract.invalid'],
+  [6330, 'Legacy ids keep 200k window'],
+  [6363, 'Park futile fix rounds'],
+  [6361, 'Plan + contract in one session'],
+]
+const tagLayer = document.getElementById('tags')
+const tagEls = TAGS.map(([n, t]) => {
+  const el = document.createElement('div')
+  el.className = 'tag'
+  el.innerHTML = `<i></i><b>#${n}</b><span>${t}</span>`
+  tagLayer.append(el)
+  return el
+})
+const maxTags = window.innerWidth < 760 ? 4 : TAGS.length
+function onFrame({ labels }) {
+  if (!labels) {
+    if (tagLayer.dataset.on) {
+      tagEls.forEach((el) => (el.style.opacity = 0))
+      delete tagLayer.dataset.on
+    }
+    return
+  }
+  tagLayer.dataset.on = '1'
+  labels.forEach((l, i) => {
+    const el = tagEls[i]
+    if (i >= maxTags) return (el.style.opacity = 0)
+    // on phones the copy sits in the lower half: keep labels out of it
+    const W = window.innerWidth
+    const keep = W < 760 ? Math.min(1, Math.max(0, (window.innerHeight * 0.4 - l.y) / 60)) : Math.min(1, Math.max(0, (W - 300 - l.x) / 80))
+    el.style.opacity = (l.a * keep).toFixed(3)
+    el.style.transform = `translate3d(${l.x.toFixed(1)}px, ${l.y.toFixed(1)}px, 0)`
+  })
+}
+
 // ---------- scene ----------
 const canvas = document.getElementById('gl')
 let scene = null
 const t0 = performance.now()
 const fontsReady = document.fonts ? document.fonts.ready.catch(() => {}) : Promise.resolve()
 try {
-  scene = await createScene(canvas, { reduced, onProgress: (p) => setProgress(p * 0.9) })
+  scene = await createScene(canvas, { reduced, onProgress: (p) => setProgress(p * 0.9), onFrame })
 } catch (e) {
   console.warn('WebGL unavailable', e)
   root.classList.add('no-gl')
@@ -94,6 +136,7 @@ const railLinks = [...document.querySelectorAll('.rail a')]
 const railbar = document.getElementById('railbar')
 const nav = document.querySelector('.nav')
 const veil = document.getElementById('veil')
+const veilR = document.getElementById('veilR')
 let geo = []
 function measure() {
   geo = sections.map((s) => ({ top: s.offsetTop, h: s.offsetHeight }))
@@ -124,7 +167,9 @@ function onScroll() {
   const max = document.documentElement.scrollHeight - window.innerHeight
   railbar.style.transform = `scaleY(${max > 0 ? y / max : 0})`
   nav.classList.toggle('solid', y > 40)
-  veil.classList.toggle('off', stage > 5.5)
+  const onRight = Math.abs(stage - 3) < 0.5 || stage > 5.5
+  veil.classList.toggle('off', onRight || (stage > 4.5 && stage <= 5.5))
+  veilR.classList.toggle('off', !onRight)
 }
 measure()
 onScroll()
@@ -150,7 +195,7 @@ const io = new IntersectionObserver(
     }),
   { threshold: 0.18 },
 )
-document.querySelectorAll('.s, .foot').forEach((s) => io.observe(s))
+document.querySelectorAll('.s, .faq, .foot').forEach((s) => io.observe(s))
 document.getElementById('forge').classList.add('in')
 
 function countUp(sec) {
@@ -171,7 +216,7 @@ function countUp(sec) {
   })
 }
 
-// ---------- live lane board ----------
+// ---------- lane schematic: ingots travel station to station, then drop onto main ----------
 const POOL = [
   [6361, 'Plan and contract in one session'],
   [6363, 'Park futile fix rounds'],
@@ -184,51 +229,189 @@ const POOL = [
   [6330, 'Legacy model ids keep the 200k window'],
   [6340, '0 tests collected is contract.invalid'],
 ]
-const STEPS = ['validate', 'plan', 'build', 'review', 'ci', 'merge']
-const rowsEl = document.getElementById('rows')
+const schem = document.getElementById('schem')
+const mainLine = schem.querySelector('.schem-main')
 const mergedEl = document.getElementById('mergedN')
 let nextIssue = 0
 let merged = 0
-const lanes = [4, 2, 3, 1, 0].map((stage) => ({ issue: POOL[nextIssue++ % POOL.length], stage, fix: false }))
-function label(l) {
-  if (l.stage >= 6) return ['st-ok', 'merged']
-  if (l.fix) return ['st-info', 'fix round']
-  return ['st-run', STEPS[l.stage]]
+const lanes = [3, 1, 2, 0, 4].map((stage) => {
+  const el = document.createElement('div')
+  el.className = 'lane-row'
+  el.innerHTML = `<span class="lr-label"></span><span class="lr-title"></span><i class="lr-line"></i>${[0, 1, 2, 3, 4]
+    .map((k) => `<i class="stn" style="left:calc(var(--lx) + (100% - var(--lx) - var(--bus) - 12px) * ${k / 4})"></i>`)
+    .join('')}<i class="ingot"></i>`
+  schem.insertBefore(el, mainLine)
+  const lane = { el, ingot: el.querySelector('.ingot'), stns: [...el.querySelectorAll('.stn')], stage, fix: false, busy: false }
+  setIssue(lane, POOL[nextIssue++ % POOL.length])
+  paint(lane)
+  return lane
+})
+function setIssue(lane, issue) {
+  lane.issue = issue
+  lane.el.querySelector('.lr-label').textContent = `#${issue[0]}`
+  lane.el.querySelector('.lr-title').textContent = issue[1]
 }
-function drawBoard() {
-  rowsEl.innerHTML = lanes
-    .map((l) => {
-      const cells = STEPS.map((_, k) => {
-        let cls = 'cell'
-        if (k < l.stage || l.stage >= 6) cls += ' done'
-        else if (k === l.stage) cls += l.fix ? ' fix' : ' run'
-        return `<i class="${cls}"></i>`
-      }).join('')
-      const [c, t] = label(l)
-      return `<div class="row${l.stage < 6 && l.stage === 3 ? ' hot' : ''}"><b>#${l.issue[0]}</b><span class="t">${l.issue[1]}</span>${cells}<span class="st ${c}">${t}</span></div>`
-    })
-    .join('')
-  mergedEl.textContent = merged
+function paint(lane) {
+  const x = Math.min(lane.stage, 4) / 4
+  lane.el.style.setProperty('--x', x)
+  lane.ingot.classList.toggle('fix', lane.fix)
+  lane.stns.forEach((s, k) => s.classList.toggle('past', k < lane.stage))
 }
 function laneTick() {
-  const l = lanes[Math.floor(Math.random() * lanes.length)]
-  if (l.stage >= 6) {
-    l.issue = POOL[nextIssue++ % POOL.length]
-    l.stage = 0
-    l.fix = false
-  } else if (l.stage === 3 && !l.fix && Math.random() < 0.4) l.fix = true
-  else {
-    l.fix = false
-    l.stage++
-    if (l.stage >= 6) merged++
+  const free = lanes.filter((l) => !l.busy)
+  if (!free.length) return
+  const l = free[Math.floor(Math.random() * free.length)]
+  if (l.stage === 3 && !l.fix && Math.random() < 0.4) {
+    l.fix = true // review found something: a fix round
+    return paint(l)
   }
-  drawBoard()
+  l.fix = false
+  if (l.stage < 4) {
+    l.stage++
+    return paint(l)
+  }
+  // through ci: drop onto main
+  l.busy = true
+  l.stns.forEach((s) => s.classList.add('past'))
+  l.ingot.classList.add('merged')
+  setTimeout(() => {
+    mainLine.classList.add('flash')
+    merged++
+    mergedEl.textContent = merged
+    l.ingot.classList.add('gone')
+  }, 850)
+  setTimeout(() => mainLine.classList.remove('flash'), 1250)
+  setTimeout(() => {
+    // next issue enters at validate, with no transition back across the rail
+    l.el.classList.add('reset')
+    l.ingot.classList.add('reset')
+    l.ingot.classList.remove('merged', 'gone')
+    l.stage = 0
+    setIssue(l, POOL[nextIssue++ % POOL.length])
+    paint(l)
+    void l.el.offsetWidth
+    l.el.classList.remove('reset')
+    l.ingot.classList.remove('reset')
+    l.busy = false
+  }, 1500)
 }
-drawBoard()
-if (!reduced) setInterval(laneTick, 900)
+if (!reduced) setInterval(laneTick, 850)
+
+// ---------- barcode from the issue number (Code-39-ish bar widths, deterministic) ----------
+document.querySelectorAll('.barcode').forEach((el) => {
+  const seed = String(el.dataset.code)
+  let h = 2166136261
+  for (const ch of seed + '*forgedock*') h = Math.imul(h ^ ch.charCodeAt(0), 16777619)
+  let bars = ''
+  for (let i = 0; i < 38; i++) {
+    h = Math.imul(h ^ (h >>> 13), 1274126177)
+    const w = 1 + ((h >>> 3) & 3)
+    const gap = 1 + ((h >>> 7) & 1)
+    bars += `<b style="width:${w}px;margin-right:${gap}px"></b>`
+  }
+  el.innerHTML = bars
+})
+
+// ---------- console types itself out when it comes into view ----------
+const typed = document.getElementById('typed')
+if (typed) {
+  const lines = JSON.parse(typed.dataset.lines)
+  const esc = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+  const render = (upto, partial) =>
+    lines
+      .slice(0, upto)
+      .map(([k, t]) => (k === 'p' ? `<span class="p">$</span> ${esc(t)}` : `<span class="${k}">${esc(t)}</span>`))
+      .concat(partial === undefined ? [] : [partial])
+      .join('\n')
+  if (reduced) typed.innerHTML = render(lines.length)
+  else {
+    typed.innerHTML = '<span class="caret"></span>'
+    const go = () => {
+      let i = 0
+      const next = () => {
+        if (i >= lines.length) return (typed.innerHTML = render(lines.length) + '<span class="caret"></span>')
+        const [k, t] = lines[i]
+        if (k !== 'p') {
+          i++
+          typed.innerHTML = render(i) + '\n<span class="caret"></span>'
+          return setTimeout(next, k === 'o' ? 500 : 260)
+        }
+        let c = 0
+        const type = () => {
+          c++
+          typed.innerHTML = render(i, `<span class="p">$</span> ${esc(t.slice(0, c))}<span class="caret"></span>`)
+          if (c < t.length) setTimeout(type, 28 + Math.random() * 40)
+          else {
+            i++
+            setTimeout(next, 420)
+          }
+        }
+        type()
+      }
+      next()
+    }
+    new IntersectionObserver((es, o) => {
+      if (es.some((e) => e.isIntersecting)) {
+        o.disconnect()
+        setTimeout(go, 600)
+      }
+    }, { threshold: 0.5 }).observe(typed)
+  }
+}
+
+// ---------- workbench station keys ----------
+document.querySelectorAll('.st-copy').forEach((b) =>
+  b.addEventListener('click', async () => {
+    const row = b.closest('.st-row')
+    try {
+      await navigator.clipboard.writeText(b.dataset.copy)
+      b.textContent = 'copied'
+    } catch {
+      const r = document.createRange()
+      r.selectNodeContents(row.querySelector('.st-cmd'))
+      const sel = window.getSelection()
+      sel.removeAllRanges()
+      sel.addRange(r)
+      b.textContent = 'selected'
+    }
+    row.classList.add('lit')
+    setTimeout(() => {
+      b.textContent = 'copy'
+      row.classList.remove('lit')
+    }, 1600)
+  }),
+)
+
+// ---------- ignition switch: flip, light, copy, and fire the forge ----------
+document.querySelectorAll('[data-ignite]').forEach((b) => {
+  const state = b.querySelector('.ign-state')
+  const idle = state.textContent
+  let timer = 0
+  b.addEventListener('click', async () => {
+    b.classList.add('on')
+    scene?.ignite()
+    let ok = true
+    try {
+      await navigator.clipboard.writeText(b.dataset.copy)
+    } catch {
+      ok = false
+      const r = document.createRange()
+      r.selectNodeContents(b.querySelector('.ign-cmd'))
+      const sel = window.getSelection()
+      sel.removeAllRanges()
+      sel.addRange(r)
+    }
+    state.textContent = ok ? 'Ignited · copied to clipboard' : 'Ignited · command selected'
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      b.classList.remove('on')
+      state.textContent = idle
+    }, 2600)
+  })
+})
 
 // ---------- copy buttons ----------
-document.querySelectorAll('[data-copy]').forEach((b) =>
+document.querySelectorAll('[data-copy]:not([data-ignite]):not(.st-copy)').forEach((b) =>
   b.addEventListener('click', async () => {
     const hint = b.querySelector('.hint')
     try {
@@ -250,29 +433,3 @@ document.querySelectorAll('[data-copy]').forEach((b) =>
     }
   }),
 )
-
-// ---------- cursor ----------
-const cursor = document.getElementById('cursor')
-if (!reduced && window.matchMedia('(hover: hover)').matches) {
-  let x = -100
-  let y = -100
-  let cx = -100
-  let cy = -100
-  window.addEventListener(
-    'pointermove',
-    (e) => {
-      x = e.clientX
-      y = e.clientY
-      cursor.classList.add('on')
-    },
-    { passive: true },
-  )
-  document.addEventListener('pointerover', (e) => cursor.classList.toggle('big', !!e.target.closest('a, button')))
-  const loop = () => {
-    cx += (x - cx) * 0.2
-    cy += (y - cy) * 0.2
-    cursor.style.transform = `translate3d(${cx}px, ${cy}px, 0)`
-    requestAnimationFrame(loop)
-  }
-  loop()
-}

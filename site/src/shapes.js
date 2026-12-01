@@ -165,7 +165,7 @@ export function mergeShape(N) {
   const out = new Float32Array(N * 3)
   const branches = []
   for (let k = 0; k < 6; k++) {
-    const xs = -4.6 + k * 1.45 + rnd(-0.2, 0.2)
+    const xs = -3.4 + k * 1.3 + rnd(-0.15, 0.15)
     branches.push({ xs, xe: xs + rnd(1.2, 2.1), a: (k % 2 ? -1 : 1) * rnd(0.55, 1.05), z: rnd(-0.4, 0.4) })
   }
   const S = 0.78
@@ -175,7 +175,7 @@ export function mergeShape(N) {
     let y
     let z = 0
     if (t < 0.34) {
-      x = rnd(-6, 6)
+      x = rnd(-3.9, 6.5)
       y = gauss() * 0.014
       z = gauss() * 0.014
     } else if (t < 0.86) {
@@ -232,6 +232,62 @@ export function startShape(N) {
   for (let i = 0; i < N; i++) {
     const v = new THREE.Vector3(gauss(), gauss(), gauss()).normalize().multiplyScalar(6 + Math.random() * 8)
     out.set([v.x, v.y * 0.6, v.z - 4], i * 3)
+  }
+  return out
+}
+
+// 1b. Intake vortex. Stored as POLAR params (r0, theta0, h); the shader spins them inward over time.
+// Clusters are dense issue "packets"; their params are exported so HTML labels can track them.
+export const VORTEX = { R: 2.25, rMin: 0.16, speed: 0.16, spin: 0.22, tilt: -1.05 }
+export const VORTEX_CLUSTERS = Array.from({ length: 9 }, (_, k) => ({ r0: 0.45 + (k / 9) * 1.75, th0: k * 2.399, size: 0.06 + (k % 3) * 0.02 }))
+export function vortexShape(N) {
+  const out = new Float32Array(N * 3)
+  for (let i = 0; i < N; i++) {
+    let r0
+    let th
+    let h
+    if (Math.random() < 0.16) {
+      const c = VORTEX_CLUSTERS[i % VORTEX_CLUSTERS.length]
+      r0 = c.r0 + gauss() * c.size * 0.6
+      th = c.th0 + (gauss() * c.size) / Math.max(0.4, c.r0)
+      h = gauss() * c.size * 0.5
+    } else {
+      const arm = i % 4
+      r0 = rnd(VORTEX.rMin, VORTEX.R)
+      th = arm * (Math.PI / 2) + Math.log(r0 + 0.25) * 2.2 + gauss() * 0.28
+      h = gauss() * 0.03
+    }
+    out.set([r0, th, h], i * 3)
+  }
+  return out
+}
+
+// 3b. The frozen contract: a perfect cubic crystal grid (lines + bright nodes).
+export function gridShape(N) {
+  const out = new Float32Array(N * 3)
+  const n = 7
+  const sp = 0.34
+  const half = ((n - 1) * sp) / 2
+  const idx = () => Math.floor(Math.random() * n) * sp - half
+  for (let i = 0; i < N; i++) {
+    let x
+    let y
+    let z
+    if (Math.random() < 0.58) {
+      const along = Math.random() * 2 * half - half
+      const ax = Math.floor(Math.random() * 3)
+      const a = idx()
+      const b = idx()
+      ;[x, y, z] = ax === 0 ? [along, a, b] : ax === 1 ? [a, along, b] : [a, b, along]
+      x += gauss() * 0.004
+      y += gauss() * 0.004
+      z += gauss() * 0.004
+    } else {
+      x = idx() + gauss() * 0.014
+      y = idx() + gauss() * 0.014
+      z = idx() + gauss() * 0.014
+    }
+    out.set([x, y, z], i * 3)
   }
   return out
 }
