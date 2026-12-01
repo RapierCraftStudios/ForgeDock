@@ -32,7 +32,7 @@ export const TRIGGER_CAUSE = Object.freeze({
   ci_unavailable: "env",
   timeout_restart: "engine", context_restart: "engine", budget_wrapup: "engine", recovery: "engine",
   precheck: "code", structure: "code", docs: "code", enumerating: "code", sequence: "code", post_merge: "code", duplicate: "code", ci_red: "code", conformance: "code", exec_bits: "code",
-  merge_ci: "code", block_correction: "code", contract_correction: "code",
+  merge_ci: "code", block_correction: "code", block_escalation: "code", contract_correction: "code",
   review: "review",
 });
 
@@ -70,11 +70,12 @@ export function issueSlices(events) {
   let cur = null;
   for (const e of Array.isArray(events) ? events : []) {
     if (!e || typeof e !== "object") continue;
-    if (e.event === "RUN_START") { cur = { startTs: e.ts ?? null, repo: e.repo ?? null, terminal: null, shape: "full", conformance: null, attempts: [] }; out.push(cur); continue; }
+    if (e.event === "RUN_START") { cur = { startTs: e.ts ?? null, repo: e.repo ?? null, terminal: null, shape: "full", conformance: null, blockActions: [], attempts: [] }; out.push(cur); continue; }
     if (!cur) continue;
     if (e.event === "LIGHT_DONE") cur.shape = "light";
     else if (e.event === "CONFORMANCE" && typeof e.state === "string") cur.conformance = e.state; // #4491: the slice's last verdict
     else if (e.event === "LIGHT_UPGRADE") cur.shape = "upgraded";
+    else if (e.event === "BLOCK_ESCALATION" && typeof e.action === "string") cur.blockActions.push(e.action); // #6425
     if (e.event === "PHASE_ATTEMPT_USAGE") {
       cur.attempts.push({ phase: e.phase ?? "other", trigger: e.trigger ?? null, restart_of: e.restart_of ?? null, model: e.model ?? null,
         turns: num(e.turns), cacheRead: num(e.usage?.cache_read_input_tokens), cost: costOf(e), durationMs: num(e.duration_ms), baseline: num(e.baseline_tokens), profile: typeof e.lane_profile === "string" ? e.lane_profile : null, // #4491, #5348
@@ -202,6 +203,8 @@ export function efficiencyMetrics({ entries = [], logs = new Map(), issues = nul
   const verdicts = rows.map(({ row, settleAt }) => inScope(row, settleAt).map((s) => s.conformance).filter(Boolean).at(-1)).filter(Boolean);
   const withTools = merged.filter((m) => m.tools);
   const total = sum(Object.values(retries));
+  const blockEscalations = {}; // #6425: BLOCK_ESCALATION actions over every slice of every row
+  for (const { row, settleAt } of entries) for (const sl of inScope(row, settleAt)) for (const a of sl.blockActions ?? []) blockEscalations[a] = (blockEscalations[a] ?? 0) + 1;
   // no possible action: parked post-deploy follow-ups and promotion-blocked lanes (#4389), over all rows
   const noAction = {};
   for (const { row } of entries) {
@@ -234,6 +237,7 @@ export function efficiencyMetrics({ entries = [], logs = new Map(), issues = nul
     by_model: Object.fromEntries(Object.entries(byModel).map(([k, g]) => [k, { merges: g.merges.size, attempts: g.attempts, turns: g.turns, cost_usd: r(g.cost, 1e6),
       usd_per_merge: r(per(g.cost, g.merges.size)), turns_per_merge: r(per(g.turns, g.merges.size), 10), context_per_turn: r(per(g.cache, g.turns), 1) }])),
     retries: { total, per_merge: r(per(total, merged.length), 100), by_cause: retries, lane_reruns: sum(merged.map((m) => Math.max(0, m.slices - 1))) },
+    block_escalations: blockEscalations,
     no_action: { lanes: sum(Object.values(noAction).map((g) => g.n)), cost_usd: r(sum(Object.values(noAction).map((g) => g.cost_usd)), 1e6),
       by_kind: Object.fromEntries(Object.entries(noAction).map(([k, g]) => [k, { ...g, cost_usd: r(g.cost_usd, 1e6) }])) },
     quality, acceptance, lanes, baseline_by_profile: baselineByProfile, wait: summarizeWaits(merged.map((m) => m.phases)), // #5349: non-model time by phase and cause
@@ -397,6 +401,8 @@ export function formatEfficiencyLines(m, label = "") {
   lines.push(`efficiency by model: ${models.length ? models.map(([k, g]) => `${k} n=${g.merges} ${usd(g.usd_per_merge)}/merge turns/merge ${f(g.turns_per_merge, 1)} context/turn ${int(g.context_per_turn)}`).join("; ") : "n/a"}`);
   const rc = m.retries?.by_cause ?? {};
   lines.push(`retries/merge ${f(m.retries?.per_merge)} (${RETRY_CAUSES.map((c) => `${c} ${rc[c] ?? 0}`).join(", ")}; lane reruns ${m.retries?.lane_reruns ?? 0})`);
+  const be = Object.entries(m.block_escalations ?? {});
+  if (be.length) lines.push(`block escalations: ${be.map(([k, n]) => `${k} ${n}`).join(", ")}`); // #6425: only when a lane laddered, so existing reports keep their lines
   const kinds = Object.entries(m.no_action?.by_kind ?? {});
   lines.push(`no action: ${m.no_action?.lanes ?? 0} lanes, ${usd(m.no_action?.cost_usd ?? 0)}${kinds.length ? ` (${kinds.map(([k, g]) => `${k} ${g.n}`).join(", ")})` : ""}`);
   const note = (m.notes ?? []).find((x) => /^issue quality/.test(x));

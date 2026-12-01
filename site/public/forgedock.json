@@ -1,0 +1,47 @@
+{
+  "name": "ForgeDock",
+  "description": "Open-source delivery engine for Claude Code: turns GitHub issues into reviewed, tested, merged pull requests, one lane per issue.",
+  "version": "__FD_VERSION__",
+  "license": "AGPL-3.0",
+  "commercialLicense": "https://github.com/RapierCraftStudios/ForgeDock/blob/main/COMMERCIAL-LICENSE.md",
+  "homepage": "https://forgedock.io/",
+  "docs": "https://docs.forgedock.io/",
+  "repository": "https://github.com/RapierCraftStudios/ForgeDock",
+  "package": { "registry": "npm", "name": "forgedock", "url": "https://www.npmjs.com/package/forgedock" },
+  "requirements": {
+    "node": ">=18",
+    "github_cli": "authenticated (gh auth login)",
+    "claude_code": "subscription or ANTHROPIC_API_KEY",
+    "forge": "GitHub only"
+  },
+  "commands": {
+    "install": "npm install -g forgedock",
+    "setup": "forgedock",
+    "doctor": "forgedock doctor",
+    "run_issue": "forgedock run-issue <issue>",
+    "orchestrate": "forgedock orchestrate <issue...> --parallel <k>",
+    "status": "forgedock status",
+    "stats": "forgedock stats --efficiency",
+    "release": "forgedock release",
+    "demo": "npx forgedock demo",
+    "claude_code_slash_commands": ["/work-on <issue>", "/orchestrate"]
+  },
+  "lane_steps": ["validate", "plan (frozen contract)", "build", "review", "ci", "merge"],
+  "escalated_to_humans": ["product direction", "spend", "credentials", "customer-facing actions", "releases"],
+  "outcome_codes_examples": ["merged", "ci.red", "base.conflict", "budget.exceeded", "needs-human", "contract.invalid"],
+  "agent_resources": {
+    "llms_txt": "https://forgedock.io/llms.txt",
+    "agents_md": "https://forgedock.io/AGENTS.md",
+    "markdown": "https://forgedock.io/index.md",
+    "docs_full_text": "https://docs.forgedock.io/llms-full.txt"
+  },
+  "stats": {
+    "merged_prs_total": __FD_MERGED_TOTAL_RAW__,
+    "merged_prs_opened_by_forgedock_bots": __FD_MERGED_BOTS_RAW__,
+    "merged_prs_last_month": __FD_MONTH_COUNT_RAW__,
+    "last_month": "__FD_MONTH_LONG__",
+    "releases": __FD_RELEASES_RAW__,
+    "recount": "gh api search/issues -f q=\"repo:RapierCraftStudios/ForgeDock is:pr is:merged\" --jq .total_count"
+  },
+  "updated": "__FD_ASOF_ISO__"
+}

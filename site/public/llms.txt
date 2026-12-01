@@ -1,0 +1,35 @@
+# ForgeDock
+
+> ForgeDock is an open-source (AGPL-3.0) delivery engine for Claude Code. It turns GitHub issues into reviewed, tested, merged pull requests: one lane per issue that validates the issue, freezes a plan as a contract, builds in an isolated git worktree, passes a separate review and CI, then merges. Every step is recorded on GitHub. It runs on the user's own Claude account and resells no compute.
+
+Requirements: Claude Code (subscription or ANTHROPIC_API_KEY), GitHub CLI authenticated (`gh auth login`), Node.js 18+. GitHub only.
+
+Install and run:
+
+- `npm install -g forgedock` installs the CLI and the durable engine
+- `forgedock` checks the environment, installs the slash commands, writes a forge.yaml for review
+- `forgedock run-issue 42` takes one issue from open to merged
+- `forgedock orchestrate 41 42 43 --parallel 3` runs a batch, ordered by each issue's `Depends on #N` lines
+- `npx forgedock demo` runs the whole pipeline on a throwaway repo
+- Inside Claude Code: `/work-on 42` and `/orchestrate`
+
+## For agents
+
+- [AGENTS.md](https://forgedock.io/AGENTS.md): step-by-step instructions for an AI agent asked to set up ForgeDock in a repository, including what must be left to a human
+- [forgedock.json](https://forgedock.io/forgedock.json): machine-readable facts (version, requirements, commands, outcome codes, links)
+- [This page as Markdown](https://forgedock.io/index.md); `/` also returns Markdown when requested with `Accept: text/markdown`
+
+## Docs
+
+- [Getting started](https://docs.forgedock.io/getting-started): install, configure forge.yaml, run the first issue
+- [How it works](https://docs.forgedock.io/how-it-works): lanes, FORGE annotations, workflow labels
+- [Command reference](https://docs.forgedock.io/command-reference): every command and flag
+- [Troubleshooting](https://docs.forgedock.io/troubleshooting): outcome codes and recovery
+- [Docs llms.txt](https://docs.forgedock.io/llms.txt) and [llms-full.txt](https://docs.forgedock.io/llms-full.txt): full documentation text
+
+## Source
+
+- [GitHub repository](https://github.com/RapierCraftStudios/ForgeDock)
+- [npm package](https://www.npmjs.com/package/forgedock)
+- [Releases](https://github.com/RapierCraftStudios/ForgeDock/releases)
+- [Commercial license](https://github.com/RapierCraftStudios/ForgeDock/blob/main/COMMERCIAL-LICENSE.md)

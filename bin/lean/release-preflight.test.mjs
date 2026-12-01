@@ -147,6 +147,16 @@ describe("staging-health gate (#6013)", () => {
     assert.equal((await stagingHealthStep(ctx("1.10.0"))).ok, true);
     assert.equal((await stagingHealthStep({ ...ctxOf(checks([])), def: "main" })).ok, true);
   });
+  it("works with the real synchronous gh (ghRunner returns a string or throws), not only an async mock", async () => {
+    // the CLI's io.gh is synchronous; calling .then on its result crashed every release run
+    const sync = (list, protectionThrows) => ({ ...fakeIo(), gh: (a) => {
+      if (a[1].includes("/protection/")) { if (protectionThrows) throw new Error("gh api failed: HTTP 404"); return "[]"; }
+      return a[1].includes("/check-runs") ? JSON.stringify(list) : `${HEAD}\n`;
+    } });
+    assert.equal((await stagingHealthStep(ctxOf(sync([])))).ok, true);
+    const r = await stagingHealthStep(ctxOf(sync(red, true)));
+    assert.ok(r.refused && /black/.test(r.refused));
+  });
   it("refuses a red head naming every failed check with its cause", async () => {
     const r = await stagingHealthStep(ctxOf(checks(red)));
     assert.match(r.refused, /black \(regression\)/);

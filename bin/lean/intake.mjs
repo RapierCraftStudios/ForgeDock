@@ -90,7 +90,7 @@ export async function intakeFromCli(argv, deps = {}) {
     print(`intake: ${g.paused ? "PAUSED" : "running"}${g.reason ? ` (${g.reason})` : ""}${a?.at ? `  last change ${a.at}` : ""}`);
     return { ok: true, ...g };
   }
-  const by = deps.by ?? (await io.gh(["api", "user", "-q", ".login"]).then((s) => String(s).trim()).catch(() => null));
+  const by = deps.by ?? (await Promise.resolve().then(() => io.gh(["api", "user", "-q", ".login"])).then((s) => String(s).trim()).catch(() => null));
   const r = await setIntake({ io, repo, paused: op === "pause", reason: flag(argv, "--reason"), by, tracker, release: flag(argv, "--release"), now: io.now?.() ?? Date.now() });
   if (!r.ok) throw new Error(`intake ${op} failed: ${r.refused ?? "lost the _active race"}`);
   print(`intake ${op === "pause" ? "paused" : "resumed"}${tracker ? ` (label ${INTAKE_LABEL} on #${tracker}${typeof r.label === "string" ? `: ${r.label}` : ""})` : ""}`);

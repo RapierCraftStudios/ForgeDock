@@ -9,6 +9,7 @@
  */
 import { createHash } from "node:crypto";
 import { parseAutoBounds } from "./abscale.mjs";
+import { parseContextual } from "./contextual.mjs";
 import { riskClassOf, riskPathHits } from "./review-trigger.mjs";
 
 export const ROUTING_MODES = Object.freeze(["on", "off"]);
@@ -23,14 +24,15 @@ export const ESCALATE_TRIGGERS = Object.freeze(["precheck", "ci_red", "merge_ci"
 const MODEL_RE = /^[A-Za-z0-9._:[\]-]+$/;
 
 /** {mode, midModel, tier, largeAb, largeAbAuto?}: an unknown mode is on, an invalid model id falls back to the default mid model, an unknown tier is auto, an out-of-range or non-numeric largeAb is 0 (off). */
-export function parseBuilderRouting({ mode, midModel, tier, largeAb, largeAbMin, largeAbMax, largeAbStart } = {}) {
+export function parseBuilderRouting({ mode, midModel, tier, largeAb, largeAbMin, largeAbMax, largeAbStart, contextualMode, contextualFloor, contextualMinSample, contextualHalfLifeDays } = {}) {
   const m = String(mode ?? "").trim().toLowerCase();
   const id = String(midModel ?? "").trim();
   const t = String(tier ?? "").trim().toLowerCase();
   const auto = String(largeAb ?? "").trim().toLowerCase() === "auto";
-  const ab = auto || String(largeAb ?? "").trim() === "" ? 0 : Number(largeAb);
+  const contextual = String(largeAb ?? "").trim().toLowerCase() === "contextual"; // #6423: opt-in contextual bandit; the share is per lane, so largeAb stays 0 here
+  const ab = auto || contextual || String(largeAb ?? "").trim() === "" ? 0 : Number(largeAb);
   // `auto`: largeAbAuto holds the bounds; the engine resolves the live share per repo (abscale.mjs) and passes it as a numeric largeAb
-  return { mode: ROUTING_MODES.includes(m) ? m : "on", midModel: MODEL_RE.test(id) ? id : DEFAULT_MID_MODEL, tier: BUILDER_TIERS.includes(t) ? t : "auto", largeAb: Number.isFinite(ab) && ab > 0 ? Math.min(1, ab) : 0, ...(auto ? { largeAbAuto: parseAutoBounds({ min: largeAbMin, max: largeAbMax, start: largeAbStart }) } : {}) };
+  return { mode: ROUTING_MODES.includes(m) ? m : "on", midModel: MODEL_RE.test(id) ? id : DEFAULT_MID_MODEL, tier: BUILDER_TIERS.includes(t) ? t : "auto", largeAb: Number.isFinite(ab) && ab > 0 ? Math.min(1, ab) : 0, ...(auto ? { largeAbAuto: parseAutoBounds({ min: largeAbMin, max: largeAbMax, start: largeAbStart }) } : {}), ...(contextual ? { largeAbContextual: parseContextual({ mode: contextualMode, floor: contextualFloor, minSample: contextualMinSample, halfLifeDays: contextualHalfLifeDays }) } : {}) };
 }
 
 /**

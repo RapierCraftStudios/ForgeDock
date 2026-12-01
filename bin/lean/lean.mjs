@@ -22,6 +22,7 @@ import { codeForTerminalReason, parkedLabel, OUTCOME_CODES, ENV_VALIDATE_TIMEOUT
 import { ciPollDelayMs, ENGINE_VERSION, DEFAULT_MAX_SESSION_LIMIT_PAUSES, DEFAULT_SESSION_LIMIT_WAIT_MS, parseLeaseHolder, sanitizeLeaseHost } from "../engine.mjs";
 import { openDependency, laneMergedPrs, dependencyOnLane, isTrustedComment, decomposedSubissues, isDecomposedRecord, reopenRevokedDecomposition } from "../engine/phases.mjs";
 import { createHash, randomBytes } from "node:crypto";
+import { buildInputSnapshot } from "./input-snapshot.mjs"; // #6420
 import { otherLaneOwner } from "./lanelock.mjs";
 import { stampText, checkStamp } from "./stagestamp.mjs";
 import { acquireBranchLock, waitPidsExit } from "./branchlock.mjs";
@@ -122,6 +123,8 @@ import { SPLIT_LABEL } from "./refactor.mjs";
 import { writeHeavyShims, sumWaits, isHeavyProcess } from "./heavy.mjs";
 import { priorityFromLabels } from "./sched.mjs";
 import { applyArmOverrides } from "../experiment.mjs";
+import { builderTierDecision, contextualDecision, experimentDecision, terminalFields } from "./decision-log.mjs"; // #6421
+import { contextOf, decideContextual, readOutcomes } from "./contextual.mjs"; // #6423
 import { parseExploreConfig, explorerAgents, explorePlanRule, exploreBuildRule } from "./explore.mjs";
 import { normaliseFacts, renderFactsRecord, FACTS_MARKER } from "./facts.mjs";
 import { readDecisionIndex, withDecisionRows, recordDecisions } from "./decisions.mjs";
@@ -131,6 +134,7 @@ import { normaliseInvalidation, epicOf, fileAmendment, REPLAN_MARKER } from "./r
 import { claimSurfaces, parseSharedSurfaces, generatorNote } from "./surfaces.mjs";
 import { parseContextPackConfig, resolveContextMode, parentOf, contextArm, contextPackFor, renderContextRecord, laneType, priorAttempts, linkStateStamp, stateOf } from "./context.mjs";
 import { isExternalKill } from "./hostkill.mjs";
+import { classifyUntypedBlock, blockAction, blockEscalationTask } from "./blockladder.mjs"; // #6425
 import { buildResumeDigest } from "./resume.mjs";
 import { parsePredicate, evalPredicate, premiseAnnotation, registerAsk, registryPkgVersion, closedEdgeNote, onlyAsk, fileRemainder } from "./needs-human-premise.mjs";
 import { lightEligibility } from "./light.mjs";
@@ -406,7 +410,7 @@ export async function runCore(o) {
   const riskPaths = Array.isArray(o.reviewTrigger?.riskPaths) ? o.reviewTrigger.riskPaths : [];
   const enforceDomains = parseEnforceDomains(o.reviewTrigger?.enforceDomains ?? []); // #5099
   const verifierCfg = parseVerifierConfig(o.verifier ?? {});
-  const routingCfg = parseBuilderRouting({ ...(o.builderRouting ?? {}), tier: o.builderModelTier, largeAb: o.builderLargeAb, largeAbMin: o.builderLargeAbMin, largeAbMax: o.builderLargeAbMax, largeAbStart: o.builderLargeAbStart }); // #6207: engine.builder_model_tier
+  const routingCfg = parseBuilderRouting({ ...(o.builderRouting ?? {}), tier: o.builderModelTier, largeAb: o.builderLargeAb, largeAbMin: o.builderLargeAbMin, largeAbMax: o.builderLargeAbMax, largeAbStart: o.builderLargeAbStart, contextualMode: o.builderContextualMode, contextualFloor: o.builderContextualFloor, contextualMinSample: o.builderContextualMinSample, contextualHalfLifeDays: o.builderContextualHalfLifeDays }); // #6207: engine.builder_model_tier
   // #4394: the build's model tier, routed from the frozen contract; a failed validate round on the mid tier escalates once
   // #5810: before the contract, the pre-contract sessions run on a provisional route from the issue's own signals
   let route = null, escalated = false, preRoute = null;
@@ -441,7 +445,10 @@ export async function runCore(o) {
     try { return await fn(); } finally { const ms = Math.max(0, now() - s0); phaseLedger.addStep("sandbox_start", name, ms); ev({ event: "SANDBOX_STEP", step: name, ms }); }
   };
   const expTag = armed.tag; // #4629: same arm for the whole run; #5206: plus the applied overrides
+  let ctxKind; // #6423: issue kind of a contextual-router lane, carried on RUN_TERMINAL so later decisions can warm-start per context
+  const decisionLog = []; // #6421: every DECISION_LOG of the lane, carried on RUN_TERMINAL and MERGE_LEDGER
   const emit = async (rec) => { try { await emitTelemetry?.({ ...rec, issue }); } catch { /* never fails a run */ } };
+  if (expTag.arm && o.experiment) { try { const dec = experimentDecision(o.experiment, expTag.arm, o.issue); decisionLog.push(dec); ev(dec); await emit(dec); } catch { /* #6421 */ } }
   let ghCache = null; // #4507: the run's own gh HTTP cache (set once the run tmp dir exists)
   const authState = { refreshed: false }; // #4662: one token refresh at a time, shared by every gh call of the run
   const ghc = (args) => refreshAuthOnce(() => ghCacheRetry((env) => io.gh(args, env ? { env } : undefined), ghCache), { refresh: io.refreshAuth ?? runRefreshScript, state: authState });
@@ -816,7 +823,7 @@ export async function runCore(o) {
       ...(reproQ ? { repro_quality: reproQ } : {}), conformance_mode: conformance === "enforce" || riskEnforced ? "enforce" : "shadow", ...(shadowWould ? { shadow_would: shadowWould } : {}), ...(firstReview ? { first_review: firstReview } : {}), ...(adequacyTel ?? {}), ...(preflightSum ? { preflight_ran: preflightSum.preflight_ran, preflight_clean: preflightSum.preflight_clean } : {}), ...(precheckSum ? { precheck_preflight_ran: precheckSum.precheck_preflight_ran, precheck_preflight_clean: precheckSum.precheck_preflight_clean } : {}),
       ...(laneHead && reason !== "merged" ? { lane_branch: laneHead.pushedTo ?? "unpushed", lane_sha: laneHead.sha } : {}), context_pack: ctxCfg.mode, ...ctxAb, ...expTag, explore: exploreCfg.mode, wall_ms: now() - t0, ...(guardAddedMs ? { guard_added_ms: guardAddedMs } : {}), model_ms: modelMs, ...(usageUnknown ? { usage_unknown: true } : {}), light, ...(ctxLane ? { lane_type: ctxLane } : {}), ...(pitMatched != null ? { pitfalls_matched: pitMatched } : {}), ...(laneApiResumes ? { api_resumes: laneApiResumes } : {}), builder_sessions: sessionCosts.size, plan_sessions: planAttempts, split_plan: splitPlan === true, // #6207
       ...(tb.record() ? { turns: tb.record() } : {}),
-      ...(routingCfg.tier !== "auto" ? { builder_tier_setting: routingCfg.tier } : {}), ...(route ? { builder_tier: route.tier, builder_class: route.class, builder_escalated: escalated, builder_model: route.model ?? "default", ...(route.arm ? { builder_arm: route.arm } : {}) } : {}) }; // forge#4275: the on/off A/B groups runs by these; #4394: per-tier stats
+      ...(routingCfg.tier !== "auto" ? { builder_tier_setting: routingCfg.tier } : {}), ...(route ? { builder_tier: route.tier, builder_class: route.class, builder_escalated: escalated, builder_model: route.model ?? "default", ...(route.arm ? { builder_arm: route.arm } : {}), ...(ctxKind ? { builder_kind: ctxKind } : {}) } : {}), ...terminalFields(decisionLog) }; // forge#4275: the on/off A/B groups runs by these; #4394: per-tier stats
     Object.assign(term, overheadStats(null, term.wall_ms, term.model_ms)); // fixed_overhead_ms + model_share for the SLO
     const phases = phaseLedger.snapshot(); // #4908: run log gets the nested ledger, FORGE:TELEMETRY the flattened scalars
     const ghCalls = ghCallsEvent({ meter: ghMeter, budget: io.ghBudget, since: ghBudgetAtStart });
@@ -828,7 +835,7 @@ export async function runCore(o) {
     if (reason === "merged") { // #6203: one MERGE_LEDGER record per merge (first_pass, human touches, test delta, CI attempts, deduped cost, wall per phase)
       try {
         await emit(buildMergeLedger({ firstPass: firstPassOf(builderTriggers), zeroRework: zeroReworkOf(builderTriggers), recovered: Boolean(recover), attempt: recover?.attempt ?? o.attempt ?? 1, ciVerifies: ciVerifies + ciMergeFixRounds, ciFixRounds: builderTriggers.filter((x) => x.trigger === "ci_red" || x.trigger === "merge_ci").length,
-          files: String(await git(["diff", "--name-only", `${base}...HEAD`]).catch(() => "")).split("\n"), comments: allComments(), sinceMs: Date.now() - (now() - t0), costUsd: usage.cost_usd, phases, wallMs: now() - t0, engineVersion: ENGINE_VERSION, tier: route?.tier, arm: route?.arm, model: route?.model, builderSessions: sessionCosts.size, planSessions: planAttempts, splitPlan: splitPlan === true, pr: extra.pr, preflightRan: preflightSum?.preflight_ran, preflightClean: preflightSum?.preflight_clean, precheckPreflightRan: precheckSum?.precheck_preflight_ran, precheckPreflightClean: precheckSum?.precheck_preflight_clean }));
+          files: String(await git(["diff", "--name-only", `${base}...HEAD`]).catch(() => "")).split("\n"), comments: allComments(), sinceMs: Date.now() - (now() - t0), costUsd: usage.cost_usd, phases, wallMs: now() - t0, engineVersion: ENGINE_VERSION, tier: route?.tier, arm: route?.arm, model: route?.model, decisions: decisionLog, builderSessions: sessionCosts.size, planSessions: planAttempts, splitPlan: splitPlan === true, pr: extra.pr, preflightRan: preflightSum?.preflight_ran, preflightClean: preflightSum?.preflight_clean, precheckPreflightRan: precheckSum?.precheck_preflight_ran, precheckPreflightClean: precheckSum?.precheck_preflight_clean }));
       } catch { /* the ledger is best effort */ }
     }
     // #4297: only a final failure the runner never requeues puts needs-human back (needsHuman() relabels on its own path). invalid,
@@ -1736,7 +1743,8 @@ export async function runCore(o) {
   ev({ event: "RUN_START", run: `core_${issue}_${t0}`, issue, lane, path: "core", version: ENGINE_VERSION, forge_version: ENGINE_VERSION, repo });
   await emit({ event: "RUN_START", run: `core_${issue}_${t0}`, lane, path: "core" }); // #4630: lifecycle event stream
   try {
-    iss = JSON.parse(await ghc(["issue", "view", String(issue), "-R", repo, "--json", "number,title,body,state,comments,labels,updatedAt,createdAt"]));
+    iss = JSON.parse(await ghc(["issue", "view", String(issue), "-R", repo, "--json", "number,title,body,state,comments,labels,updatedAt,createdAt,milestone,author"]));
+    ev(buildInputSnapshot(iss)); // #6420: the lane input, engine markup stripped, from this same read
   } catch (e) {
     if (e?.deferCode) return finish("deferred", e.deferDetail ?? String(e.message), { code: e.deferCode, ...(e.retryInSeconds ? { retryInSeconds: e.retryInSeconds } : {}), ...(e.backendId ? { backendId: e.backendId } : {}), ...(e.cliResult != null ? { cliResult: e.cliResult } : {}), ...(typeof e.cliIsError === "boolean" ? { cliIsError: e.cliIsError } : {}), ...(e.account ? { account: e.account } : {}) }, e.deferCode); // #4662; #5168 backendId
     return finish("engine-error", `cannot read issue: ${e.message}`);
@@ -2211,12 +2219,40 @@ export async function runCore(o) {
       ev({ event: "ISSUE_EDITED", old, new: now, stage });
       T.decisions.push(`Issue edited during the run (${old} -> ${now}); ${stage} uses the current text`);
     }
-    /** A typed block (with one corrective resume for an untyped one) ends the run; returns the terminal or null. */
-    async function endIfBlocked() {
+    // Declared before endIfBlocked, which reads `frozen` (#6425); it is first assigned in the plan step below.
+    let frozen = null, hash = null, planned = false, files = [], split = null, planMisses = null; // planMisses (#5331): validate preflight misses from this run
+    /** A typed block ends the run; an untyped one climbs the #6425 ladder (env end, contract recovery, one fresh top session, else one corrective resume). `freshBase`: the plan prompt when no contract is frozen yet. */
+    async function endIfBlocked(freshBase = null) {
       let block = result?.status === "blocked" ? await resolveBlock(result) : null;
       if (block?.kind === "untyped" && sessionId) { // #4124: one corrective resume before any untyped block can reach needs-human
-        T.decisions.push(`Builder block rejected (${block.problem}); resumed once`);
-        await builder(++attemptN, blockCorrectionPrompt(block.problem), sessionId, false, undefined, { trigger: "block_correction" });
+        const cls = classifyUntypedBlock({ problem: block.problem, summary: result.summary });
+        const rt = route ?? preRoute; // the plan runs on the provisional route (#5810)
+        let action = blockAction({ kind: cls.kind, route: rt, escalated });
+        const fromTier = escalated ? "top" : rt?.tier ?? "top";
+        if (action === "escalate" && !frozen && !freshBase) action = "resume"; // no task prompt to hand a fresh session
+        const rec = { event: "BLOCK_ESCALATION", kind: cls.kind, from_tier: fromTier, action, reason: cls.reason };
+        ev(rec); await emit(rec);
+        if (action === "end-env") {
+          T.decisions.push(`Builder block (${block.problem}) is an environment gap (${cls.reason}); ended as ${cls.code}, no builder resume`);
+          return await needsHuman(`Environment error (not a builder block): ${cls.reason}: ${block.problem}\n\nNo builder resume was spent; the lane is recovered where the tool, placement or capability exists.`, cls.code);
+        }
+        if (action === "contract") {
+          T.decisions.push(`Builder block (${block.problem}) names an invalid validate command; routed to contract recovery, no builder resume`);
+          return await needsHuman(`Contract defect (not a builder block): ${block.problem}\n\nNo builder resume was spent; recovery re-plans the validate command.`, cls.code);
+        }
+        if (action === "escalate") {
+          escalated = true;
+          const e = { event: "BUILDER_ESCALATED", from: rt.model, to: builderModel ?? "default", trigger: "block" };
+          ev(e); await emit(e);
+          T.decisions.push(`Builder block rejected (${block.problem}); escalated from ${rt.model} to the top model in a fresh session`);
+          const stat = String(await git(["diff", "--stat", `${base}...HEAD`, "--", ".", `:!${LEAN_DIR}`]).catch(() => ""));
+          const task = blockEscalationTask(block.problem, stat);
+          const prompt = frozen ? fixSessionPrompt({ task, stat, base, contract: frozen, title: iss?.title ?? "", summary: issueSummary(iss?.body) }) : `${freshBase()}\n\n${task}`;
+          await builder(++attemptN, prompt, null, false, () => prompt, { model: null, mode: "fresh", keepSession: true, trigger: "block_escalation" });
+        } else {
+          T.decisions.push(`Builder block rejected (${block.problem}); resumed once`);
+          await builder(++attemptN, blockCorrectionPrompt(block.problem), sessionId, false, undefined, { trigger: "block_correction" });
+        }
         result = await readResult();
         block = result?.status === "blocked" ? await resolveBlock(result) : null;
       }
@@ -2550,7 +2586,6 @@ export async function runCore(o) {
     }
     /** #4694: the engine appends guard-derived H preserve rows from the local index (one file read; the same contract when none apply). */
     const historyRows = (c) => { const w = withHistoryRows(c, { repo, issue }); const n = (w.preserve ?? []).length - (c.preserve ?? []).length; if (w !== c && n > 0) T.decisions.push(`History preserve rows: ${w.preserve.filter((p) => p.source === "guard").map((p) => p.id).join(", ")} from guards (#4694)`); return w; };
-    let frozen = null, hash = null, planned = false, files = [], split = null, planMisses = null; // planMisses (#5331): validate preflight misses from this run
     /** #5804: paths that place the change: the issue's named paths, then the frozen deliverables once they exist */
     const toolFiles = () => [...namedPaths(iss?.body ?? ""), ...(frozen?.deliverables ?? []).map((d) => d?.path)].filter(Boolean);
     let priorAmendments = []; // #4899: accepted amendments recovered with the frozen contract
@@ -2809,8 +2844,8 @@ export async function runCore(o) {
           if (body.length > MAX_COMMENT_CHARS - 500) body = renderContract(frozen, hash, { compact: true, scope: scopeHash, base: lane });
           await post(["FORGE:CONTRACT", "FORGE:PLAN"], body);
           await claimSurfaceSlots(frozen);
-          ev({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: 0, derived: "light" });
-          await emit({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: 0, derived: "light" });
+          ev({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: 0, derived: "light", named_files: namedPaths(iss.body ?? "").length });
+          await emit({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: 0, derived: "light", named_files: namedPaths(iss.body ?? "").length });
           ev({ event: "LIGHT_DONE", files: lr.files.length, test_failures: lr.testFailures, repro: lr.repro, cost_usd: usage.cost_usd });
           T.decisions.push(`Light lane: one builder session, contract ${hash} derived from the diff and the test`);
           if (ffGo) { T.decisions.push(skippedLine(lightElig)); await flushStages({ status: "fixed" }, ["investigation"]); } // #5426: FORGE:INVESTIGATION is read downstream
@@ -2849,7 +2884,7 @@ export async function runCore(o) {
           if (result.status === "invalid") { const f = await resolveFindingLabel({ io, issue, labels: iss.labels, reason: "invalid" }); if (f.error) T.anomalies.push(`finding label not resolved: ${f.error}`); } // #5254
           return await finish("invalid", result.summary ?? result.status, result.status === "already-fixed" ? { close: "already-fixed" } : {});
         }
-        const blocked = await endIfBlocked();
+        const blocked = await endIfBlocked(planPrompt);
         if (blocked) return blocked;
         if (ffFresh && elig.mode === "shadow") { const tri = await ffTriageOf(null); ev(fastForwardEvent(fastForwardEligibility({ title: iss.title, body: iss.body ?? "", labels: iss.labels ?? [], triage: tri, textFiles: namedPaths(iss.body ?? ""), riskPaths, hotspots: (hotFacts?.files ?? []).filter((f) => tri.files.includes(f?.path ?? f)), cfg: o.light ?? {} }), tri, { shadow: true })); } // #5426: zero extra cost, no extra runner call
         { const f = await gateBuild(toolFiles()); if (f) return f; } // #5434, #5804: the contract checks below run commands with the lane env
@@ -2969,8 +3004,8 @@ export async function runCore(o) {
         if (body.length > MAX_COMMENT_CHARS - 500) body = renderContract(frozen, hash, { compact: true, scope: scopeHash, base: lane }); // the JSON must survive the comment cap
         await post(["FORGE:CONTRACT", "FORGE:PLAN"], body);
         const deferredN = frozen.requirements.filter((r) => TRACKED.includes(r.disposition)).length;
-        ev({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: deferredN });
-        await emit({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: deferredN });
+        ev({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: deferredN, named_files: namedPaths(iss.body ?? "").length });
+        await emit({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: deferredN, named_files: namedPaths(iss.body ?? "").length });
         T.decisions.push(`Contract frozen (${hash}): ${frozen.requirements.length} requirement(s), ${deferredN} deferred pending review`);
       } else {
         T.validate = lightDone ? "light lane (no plan session)" : resumed ? "resumed (existing branch)" : "recovered (frozen contract)";
@@ -3102,7 +3137,24 @@ export async function runCore(o) {
           }
         } catch { abShare = routingCfg.largeAbAuto.start; }
       }
-      route = floorRoute(routeBuilder({ contract: frozen, riskPaths, cfg: { ...routingCfg, largeAb: abShare }, topModel: builderModel, issue: { title: iss.title, labels: iss.labels ?? [], namedFiles: namedPaths(iss.body ?? ""), prior: !!(resumed || salvagedRef || recover) }, seed: `${repo}#${issue}` }), preRoute, builderModel); // #4394; #5810: an issue risk signal floors it at top
+      const routeIssue = { title: iss.title, labels: iss.labels ?? [], namedFiles: namedPaths(iss.body ?? ""), prior: !!(resumed || salvagedRef || recover) };
+      let ctxDec = null; // #6423: the contextual router decides only for a large non-risk lane (the lanes the A/B covers); shadow logs it and keeps the current share
+      if (routingCfg.largeAbContextual && routingCfg.mode === "on" && routingCfg.tier === "auto") {
+        try {
+          const r0 = routeBuilder({ contract: frozen, riskPaths, cfg: { ...routingCfg, largeAb: 0 }, topModel: builderModel, issue: routeIssue, seed: `${repo}#${issue}` });
+          if (r0.class === "large") {
+            ctxDec = decideContextual({ outcomes: readOutcomes(dir, repo), context: contextOf({ repo, cls: r0.class, title: iss.title, labels: iss.labels }), seed: `${repo}#${issue}`, now: now(), cfg: routingCfg.largeAbContextual });
+            ctxKind = ctxDec.context.kind;
+            if (routingCfg.largeAbContextual.mode === "on") abShare = ctxDec.arms.mid;
+          }
+        } catch { ctxDec = null; /* the router never fails a lane: the current policy routes */ }
+      }
+      route = floorRoute(routeBuilder({ contract: frozen, riskPaths, cfg: { ...routingCfg, largeAb: abShare }, topModel: builderModel, issue: routeIssue, seed: `${repo}#${issue}` }), preRoute, builderModel); // #4394; #5810: an issue risk signal floors it at top
+      try {
+        const live = !!(ctxDec && routingCfg.largeAbContextual.mode === "on" && route.arm);
+        const dec = live ? contextualDecision(ctxDec, { live: true }) : builderTierDecision(route, abShare, `${repo}#${issue}`); decisionLog.push(dec); ev(dec); await emit(dec);
+        if (ctxDec && !live) { const sh = contextualDecision(ctxDec); decisionLog.push(sh); ev(sh); await emit(sh); }
+      } catch { /* #6421: the decision log never fails a lane */ }
       {
         const rec = { event: "BUILDER_ROUTE", mode: route.mode, class: route.class, tier: route.tier, model: route.model ?? "default", risk: route.risk, ...(route.arm ? { arm: route.arm, large_ab: abShare, ...(routingCfg.largeAbAuto ? { large_ab_auto: true } : {}) } : {}), ...(route.pre ? { pre_tier: route.pre.tier, pre_class: route.pre.class, change: route.change } : {}), ...(route.floor ? { floor: route.floor } : {}) };
         ev(rec); await emit(rec);
