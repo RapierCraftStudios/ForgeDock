@@ -170,17 +170,37 @@
 
       <!-- 06 START -->
       <section class="s s-final" id="start" data-stage="6">
-        <div class="col col-center">
-          <h2 class="rv big">Point it at a repo.</h2>
-          <div class="plate console rv-fade">
-            <div class="plate-strip"><span>~/your-repo</span><span>TTY · 01</span></div>
-            <pre id="typed" data-lines='[["c","# the CLI and the durable engine"],["p","npm install -g forgedock"],["c","# checks gh + Claude Code, writes forge.yaml"],["p","forgedock"],["c","# one issue, start to merge"],["p","forgedock run-issue 42"],["o","✓ validate ✓ plan ✓ build ✓ review ✓ ci → merged"]]'></pre>
+        <div class="col col-bench">
+          <h2 class="rv">Load a repo. Pull the lever.</h2>
+          <p class="lede rv-fade">Three commands on any machine with Node 18+, an authenticated <code>gh</code> and Claude Code. The first issue goes from open to merged while you watch.</p>
+          <ol class="bench rv-fade">
+            <li class="st-row">
+              <span class="st-no">I</span>
+              <div class="st-body"><span class="st-k">Install the CLI and the durable engine</span><code class="st-cmd">npm install -g forgedock</code></div>
+              <button class="st-copy" type="button" data-copy="npm install -g forgedock" aria-label="Copy npm install -g forgedock">copy</button>
+            </li>
+            <li class="st-row">
+              <span class="st-no">II</span>
+              <div class="st-body"><span class="st-k">Check gh and Claude Code, write forge.yaml for review</span><code class="st-cmd">forgedock</code></div>
+              <button class="st-copy" type="button" data-copy="forgedock" aria-label="Copy forgedock">copy</button>
+            </li>
+            <li class="st-row">
+              <span class="st-no">III</span>
+              <div class="st-body"><span class="st-k">One issue, start to merge</span><code class="st-cmd">forgedock run-issue 42</code></div>
+              <button class="st-copy" type="button" data-copy="forgedock run-issue 42" aria-label="Copy forgedock run-issue 42">copy</button>
+            </li>
+          </ol>
+          <div class="bench-foot rv-fade">
+            <button class="ign" type="button" data-copy="npx forgedock demo" data-ignite aria-label="Copy the command npx forgedock demo">
+              <span class="ign-well" aria-hidden="true"><span class="ign-lever"></span></span>
+              <span class="ign-plate">
+                <span class="ign-k"><i class="ign-led" aria-hidden="true"></i><span class="ign-state">No repo yet? Throwaway demo</span></span>
+                <span class="ign-cmd"><span class="p">$</span> npx forgedock demo</span>
+              </span>
+            </button>
+            <a class="howlink" href="https://github.com/RapierCraftStudios/ForgeDock">Read the source on GitHub <span aria-hidden="true">↗</span></a>
           </div>
-          <div class="cta cta-center rv-fade">
-            <button class="btn btn-primary" type="button" data-copy="npx forgedock demo">Try the demo: npx forgedock demo</button>
-            <a class="btn btn-ghost" href="https://github.com/RapierCraftStudios/ForgeDock">Star on GitHub <span aria-hidden="true">↗</span></a>
-          </div>
-          <p class="fine rv-fade">Runs on your own Claude Code account. Resells no compute. AGPL-3.0, <a href="https://github.com/RapierCraftStudios/ForgeDock/blob/main/COMMERCIAL-LICENSE.md">commercial license</a> available.</p>
+          <p class="fine rv-fade">Runs on your own Claude Code account and resells no compute. AGPL-3.0 core, with a <a href="https://github.com/RapierCraftStudios/ForgeDock/blob/main/COMMERCIAL-LICENSE.md">commercial license</a> for companies.</p>
         </div>
       </section>
 

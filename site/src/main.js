@@ -167,8 +167,8 @@ function onScroll() {
   const max = document.documentElement.scrollHeight - window.innerHeight
   railbar.style.transform = `scaleY(${max > 0 ? y / max : 0})`
   nav.classList.toggle('solid', y > 40)
-  const onRight = Math.abs(stage - 3) < 0.5
-  veil.classList.toggle('off', onRight || stage > 4.5)
+  const onRight = Math.abs(stage - 3) < 0.5 || stage > 5.5
+  veil.classList.toggle('off', onRight || (stage > 4.5 && stage <= 5.5))
   veilR.classList.toggle('off', !onRight)
 }
 measure()
@@ -359,9 +359,33 @@ if (typed) {
   }
 }
 
+// ---------- workbench station keys ----------
+document.querySelectorAll('.st-copy').forEach((b) =>
+  b.addEventListener('click', async () => {
+    const row = b.closest('.st-row')
+    try {
+      await navigator.clipboard.writeText(b.dataset.copy)
+      b.textContent = 'copied'
+    } catch {
+      const r = document.createRange()
+      r.selectNodeContents(row.querySelector('.st-cmd'))
+      const sel = window.getSelection()
+      sel.removeAllRanges()
+      sel.addRange(r)
+      b.textContent = 'selected'
+    }
+    row.classList.add('lit')
+    setTimeout(() => {
+      b.textContent = 'copy'
+      row.classList.remove('lit')
+    }, 1600)
+  }),
+)
+
 // ---------- ignition switch: flip, light, copy, and fire the forge ----------
 document.querySelectorAll('[data-ignite]').forEach((b) => {
   const state = b.querySelector('.ign-state')
+  const idle = state.textContent
   let timer = 0
   b.addEventListener('click', async () => {
     b.classList.add('on')
@@ -381,13 +405,13 @@ document.querySelectorAll('[data-ignite]').forEach((b) => {
     clearTimeout(timer)
     timer = setTimeout(() => {
       b.classList.remove('on')
-      state.textContent = 'Ignition · flip to copy'
+      state.textContent = idle
     }, 2600)
   })
 })
 
 // ---------- copy buttons ----------
-document.querySelectorAll('[data-copy]:not([data-ignite])').forEach((b) =>
+document.querySelectorAll('[data-copy]:not([data-ignite]):not(.st-copy)').forEach((b) =>
   b.addEventListener('click', async () => {
     const hint = b.querySelector('.hint')
     try {
