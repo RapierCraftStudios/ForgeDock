@@ -307,6 +307,7 @@ jobs:
           echo "### Lane image NOT published for ${VERSION}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Sync version to staging
+        id: staging_sync
         if: env.SKIP_PUBLISH != 'true'
         # Non-fatal to the job: the release is already on npm by this point, so a failed
         # back-sync must not block the GitHub Release step. The step itself still fails
@@ -396,3 +397,12 @@ jobs:
           || gh release view "v${{ env.VERSION }}" --json tagName --jq '"Release v${{ env.VERSION }} already exists — skipping creation"'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Report a failed staging sync
+        if: always() && env.SKIP_PUBLISH != 'true' && steps.staging_sync.outcome == 'failure'
+        run: |
+          # The release is already published and the GitHub Release created: turn the run red so the missed back-sync is visible (#6284).
+          echo "### Staging version sync FAILED for ${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+          echo "No PR to staging exists for chore/sync-version-${VERSION}. Run: gh pr create --base staging --head chore/sync-version-${VERSION}. If it repeats, enable Settings > Actions > 'Allow GitHub Actions to create and approve pull requests'." >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::staging version sync for ${VERSION} failed; the next release PR fails the version-regression check until staging carries it"
+          exit 1
