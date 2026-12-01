@@ -37,21 +37,21 @@ const mustFile = (i) => sevRank(i) === 0;
 /**
  * Split review items into what is filed now and what becomes a note. Blocking (`isBlocking`) and CRITICAL items always file. Non-blocking
  * items take up to `budget` in severity order; `halted` makes the budget 0.
- * @returns {{file: object[], overflow: object[], nonBlockingFiled: number}}
+ * @returns {{file: object[], overflow: object[], nonBlockingFiled: number, charged: Set<object>}} (`charged`: items that consume the budget)
  */
 export function planFiling({ items = [], isBlocking, budget = DEFAULT_NONBLOCKING_BUDGET, halted = false }) {
   const room = halted ? 0 : Math.max(0, Number.isInteger(budget) ? budget : DEFAULT_NONBLOCKING_BUDGET);
   // Non-blocking items take the budget in severity order (stable within a severity), so an unconfirmed HIGH is never a note while a
   // MEDIUM files. Blocking and CRITICAL items always file and do not consume the budget.
   const ranked = items.map((item, idx) => ({ item, idx })).sort((a, b) => sevRank(a.item) - sevRank(b.item) || a.idx - b.idx);
-  const keep = new Set(), overflow = [];
+  const keep = new Set(), charged = new Set(), overflow = [];
   let used = 0;
   for (const { item } of ranked) {
     if (isBlocking(item) || mustFile(item)) { keep.add(item); continue; }
-    if (used < room) { keep.add(item); used++; } else overflow.push(item);
+    if (used < room) { keep.add(item); charged.add(item); used++; } else overflow.push(item);
   }
   // `file` keeps the input order (the classifier's); `nonBlockingFiled` is what consumed the budget
-  return { file: items.filter((i) => keep.has(i)), overflow, nonBlockingFiled: used };
+  return { file: items.filter((i) => keep.has(i)), overflow, nonBlockingFiled: used, charged };
 }
 
 const fmt = (x) => (x == null || !Number.isFinite(x) ? "n/a" : x.toFixed(2));

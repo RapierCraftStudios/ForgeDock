@@ -209,8 +209,9 @@ async function runReview({ seam, pr, def, delta = null, green = null, blockSet =
     if (!n) return blocked(`could not file the finding "${item.title ?? item.id}"`);
     filed.push(n);
     if (blockingItem(item)) blocking.push(n);
+    // charged per filed issue (review SPEC-3 on #6444): a later filing failure or a crash mid-pass never forgets what was already filed
+    if (plan.charged?.has(item)) filing?.onFiled?.(1);
   }
-  filing?.onFiled?.(plan.nonBlockingFiled ?? 0); // one budget per release, shared by every review pass of it
   const capNotes = overflowNotes(plan.overflow, { halted: Boolean(guard?.halt), guard, budget: filing?.configured ?? filing?.budget });
   if ((st.notes ?? []).length || capNotes.length) await seam.addNotes(pr, [...(st.notes ?? []), ...capNotes]);
   const sum = await seam.summary({ pr, filed });
@@ -234,7 +235,7 @@ export function filingOf(ctx, seam) {
   const configured = Number.isInteger(config?.maxFiledNonBlocking) ? config.maxFiledNonBlocking : DEFAULT_NONBLOCKING_BUDGET;
   const used = Number(ctx?.state?.selfFilingUsed ?? 0) || 0;
   const guard = config?.selfFilingGuard === false || typeof seam?.selfFiling !== "function" ? null : () => seam.selfFiling();
-  const onFiled = (n) => { if (!n || !ctx?.state) return; ctx.state.selfFilingUsed = used + n; ctx.save?.(); };
+  const onFiled = (n) => { if (!n || !ctx?.state) return; ctx.state.selfFilingUsed = (Number(ctx.state.selfFilingUsed ?? 0) || 0) + n; ctx.save?.(); };
   return { budget: Math.max(0, configured - used), configured, guard, onFiled };
 }
 export async function reviewStep(ctx) {

@@ -817,4 +817,25 @@ describe("#6443 release self-filing budget and m halt (NORTHSTAR rule 1)", () =>
     await reviewStep(c2);
     assert.deepEqual(filedTitles(s2), ["blocker"], "an exhausted release budget files only blockers");
   });
+  it("review SPEC-4 (#6444): the legacy fix step's delta review draws on the same release budget, charged per filed issue", async () => {
+    const failed = { pr: 7, head: H1, verdict: "BLOCK DEPLOY", marker: "FORGE:GATE_FAILURE", blocking: [101], filed: [101], ciFailing: 0 };
+    const s = fakeSeam({ heads: [H2], fins: [fin({ toFile: [{ id: "n1", title: "nb1", severity: "MEDIUM" }, { id: "n2", title: "nb2", severity: "MEDIUM" }], confirmedIds: ["n1", "n2"] })] });
+    let saves = 0;
+    const c = ctx(s, { review: { result: failed } }, { config: { reviewFixes: true, maxFiledNonBlocking: 2 } });
+    c.save = () => { saves++; };
+    c.state.selfFilingUsed = 1;
+    await fixStep(c);
+    assert.deepEqual(filedTitles(s), ["nb1"], "only the 1 remaining of this release's budget of 2");
+    assert.equal(c.state.selfFilingUsed, 2);
+    assert.ok(saves > 0, "the charge is saved");
+  });
+  it("review SPEC-3 (#6444): a filing failure after a charged issue keeps the charge", async () => {
+    const s = fakeSeam({ fins: [fin({ toFile: [{ id: "n1", title: "nb1", severity: "MEDIUM" }, { id: "b", title: "blocker", severity: "HIGH" }], confirmedIds: ["n1", "b"] })] });
+    let n = 0;
+    s.fileIssue = async ({ item }) => { s.log.push(["file", item.title]); return ++n === 1 ? 200 : null; };
+    const c = ctx(s, {}, { config: { maxFiledNonBlocking: 2 } });
+    const r = await reviewStep(c);
+    assert.ok(r.blocked);
+    assert.equal(c.state.selfFilingUsed, 1);
+  });
 });
