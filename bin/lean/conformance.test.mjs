@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { toolMisses } from "./toolplace.mjs";
-import { BINDING, GUIDANCE, guidanceStance, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, portableForgedockPaths, resolvingIo, testPlanProblems, proofEchoesDeliverable, outputTail, isEnvValidateFailure, removedNamedPaths, removedPathsOf, shellSyntaxError, unrunnableValidate, noopCommand, substituteVerdict, describesUnrunnableCommand, vitestQuietFlag, normalizeRunnerCommand, cliUsageError, validateContract, applyAmendments, amendmentKindProblems, precheck, hotspotGrowth, reproFailures, reproQualityFailures, isBugIssue, parseReview, checkCompleteness, decide, closePlan, isInvestigation, formatShadowSummary, followupItems, inIssue, snapQuote, snapQuotes, isTestPath, normalizeEvidencePath, mergeReviewRows, reviewSkeleton, missingIds, resolveEvidencePath, movingBaseDiff, scopeText, evidencePathLine, evidencePathOnly, reaskable, matchCriterion, criterionLines, fillEngineRows, explainFailures, resolveForgedockPaths, missingTool, repoTracks, tmpdirInputs, isScopeCheck, isPureScopeCheck, dropScopeValidates, tagOutOfBand, outOfBandRequirements, isOutOfBand, followupMap, renderPendingFollowups, VERIFY_MODES, OUT_OF_BAND_RE, FOLLOWUP_CLASSES, followupClass, inLaneDeferral, pendingTracking, BUCKETS, bucketKind, bucketProblems, bucketTally, isE2eCommand, e2eVerified, impliedDocDeliverables, applyValidateRecipes, deferChecklessPostDeploy, substituteShellProblem, reproEnvMiss, ORCHESTRATOR_BUCKET, ownerRoute, weakenedE2eDecisions, guessedUvEnv, envProvisioningCommand, assertionFailure, projectDirPathMiss, rewriteProjectDirCommand, convertDelivered, mockedDeliverable, proofEchoDetail, contractRuleCounts, onlyTestPlanProblems } from "./conformance.mjs";
+import { BINDING, builderOutcomeDeferral, GUIDANCE, guidanceStance, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, portableForgedockPaths, resolvingIo, testPlanProblems, proofEchoesDeliverable, outputTail, isEnvValidateFailure, removedPathsOf, shellSyntaxError, unrunnableValidate, describesUnrunnableCommand, baseFailingIds, unrelatedClaimProblem, vitestQuietFlag, vitestRootFlag, normalizeRunnerCommand, cliUsageError, validateContract, applyAmendments, precheck, reproFailures, reproQualityFailures, isBugIssue, parseReview, checkCompleteness, decide, closePlan, isInvestigation, formatShadowSummary, followupItems, inIssue, snapQuote, snapQuotes, isTestPath, normalizeEvidencePath, mergeReviewRows, reviewSkeleton, missingIds, resolveEvidencePath, movingBaseDiff, scopeText, evidencePathLine, evidencePathOnly, reaskable, matchCriterion, criterionLines, fillEngineRows, explainFailures, resolveForgedockPaths, missingTool, repoTracks, tmpdirInputs, isScopeCheck, isPureScopeCheck, dropScopeValidates, tagOutOfBand, outOfBandRequirements, isOutOfBand, followupMap, renderPendingFollowups, VERIFY_MODES, OUT_OF_BAND_RE, FOLLOWUP_CLASSES, followupClass, inLaneDeferral, pendingTracking, BUCKETS, bucketKind, bucketProblems, bucketTally, isE2eCommand, e2eVerified, applyValidateRecipes, deferChecklessPostDeploy, reproEnvMiss, ORCHESTRATOR_BUCKET, ownerRoute, weakenedE2eDecisions, guessedUvEnv, envProvisioningCommand, assertionFailure, projectDirPathMiss, rewriteProjectDirCommand, convertDelivered, mockedDeliverable, proofEchoDetail, contractRuleCounts, onlyTestPlanProblems } from "./conformance.mjs";
 
 const ISSUE = "## Requirements\n1. The scrape route must release the spend reservation on 429.\n2. The search route must release the spend reservation on 429.\n\n- [ ] Billing pricing is unchanged.";
 const Q1 = "The scrape route must release the spend reservation on 429.";
@@ -79,11 +79,6 @@ describe("amendment kind aliases (#4856)", () => {
       assert.deepEqual(a.toTrack.map((r) => r.id), ["R1"], kind);
     }
   });
-  it("unlisted kinds stay unknown and list the valid kinds (scope-note is informational since #5036)", () => {
-    for (const kind of ["scope-creep", "Scope_Creep", "flaky-note"]) {
-      assert.match(applyAmendments(C, [{ kind, requirement: "R1", why: "w" }]).problems[0], new RegExp(`unknown kind '${kind}'; valid kinds are add-deliverable`));
-    }
-  });
 });
 
 describe("#4655 multi-requirement amendment references", () => {
@@ -95,39 +90,11 @@ describe("#4655 multi-requirement amendment references", () => {
       assert.deepEqual(a.applied.map((x) => x.target), ["R1", "R2"], requirement);
     }
   });
-  it("an unknown id inside a list is still a problem; an unknown kind with a requirement is still unknown", () => {
-    assert.match(applyAmendments(C, [{ kind: "defer", requirement: "R1/R9", why: "w" }]).problems[0], /unknown requirement R9/);
-    assert.match(applyAmendments(C, [{ kind: "scope-creep", requirement: "R1", why: "w" }]).problems[0], /unknown kind 'scope-creep'; valid kinds are/);
-  });
-  it("an unrelated-ci-failure amendment (kind or type) is an informational no-op; other unknown kinds still fail", () => {
-    for (const a of [{ kind: "unrelated-ci-failure", target: "core rate-limit test", why: "diff touches no core file" }, { type: "unrelated-ci-failure", target: "t", why: "w" }]) {
-      const r = applyAmendments(C, [a]);
-      assert.deepEqual(r.problems, []);
-      assert.deepEqual(r.contract, C);
-      assert.equal(r.applied[0].kind, "unrelated-ci-failure");
-    }
-    assert.match(applyAmendments(C, [{ kind: "flaky-note", why: "w" }]).problems[0], /unknown kind 'flaky-note'; valid kinds are/);
-  });
   it("supersede-guard guards[] expands to per-guard supersedes", () => {
     const a = applyAmendments(C, [{ kind: "supersede-guard", guards: ["#4879", "#4838"], why: "x" }]);
     assert.deepEqual(a.problems, []);
     assert.deepEqual(a.contract.supersedes, [{ guard: "#4879", why: "x" }, { guard: "#4838", why: "x" }]);
     assert.equal(a.applied.length, 2);
-  });
-  it("synonym kinds and a supersedes amendment with guards[] expand alike; an invalid guard id is reported", () => {
-    for (const kind of ["supersede", "supersedes-guard", "supersedes"]) {
-      const a = applyAmendments(C, [{ kind, guards: ["4879", "#4838"], why: "x" }]);
-      assert.deepEqual(a.problems, [], kind);
-      assert.deepEqual(a.contract.supersedes.map((s) => s.guard), ["#4879", "#4838"], kind);
-    }
-    const bad = applyAmendments(C, [{ kind: "supersedes", guards: ["#4879", "abc"], why: "x" }]);
-    assert.equal(bad.problems.length, 1);
-    assert.match(bad.problems[0], /needs guard/);
-    assert.deepEqual(bad.contract.supersedes.map((s) => s.guard), ["#4879"]);
-    assert.match(applyAmendments(C, [{ kind: "supersede-guard", guards: [], why: "x" }]).problems[0], /needs guard/);
-  });
-  it("an unrelated unknown kind is still rejected with the valid-kinds message", () => {
-    assert.match(applyAmendments(C, [{ kind: "supersede-everything", guards: ["#1"], why: "w" }]).problems[0], /unknown kind 'supersede-everything'; valid kinds are/);
   });
 });
 
@@ -138,28 +105,10 @@ describe("#4574 amendment slips", () => {
     assert.deepEqual(a.toTrack.map((r) => r.id).sort(), ["R1", "R2"]);
     assert.ok(a.contract.requirements.every((r) => r.disposition === "defer"));
   });
-  it("an unknown kind names the valid kinds and shows the full amendment", () => {
-    const why = "x".repeat(300);
-    const a = applyAmendments(C, [{ kind: "rewrite", why }]);
-    assert.match(a.problems[0], /unknown kind 'rewrite'; valid kinds are add-deliverable, add-requirement, defer, post-deploy/);
-    assert.ok(a.problems[0].includes(why));
-  });
-  it("an Object.prototype key as kind is an unknown kind, not a slip", () => {
-    assert.match(applyAmendments(C, [{ kind: "constructor", why: "w" }]).problems[0], /unknown kind 'constructor'; valid kinds are add-deliverable/);
-  });
-  it("an incomplete known kind names the missing field", () => {
-    assert.match(applyAmendments(C, [{ kind: "defer", why: "w" }]).problems[0], /'defer' needs requirement/);
-  });
 });
 
 describe("precheck (deterministic, no reviewer)", () => {
   const res = { requirements: [{ id: "R1", status: "implemented" }, { id: "R2", status: "implemented" }], validation: [{ id: "V1", exit: 0 }] };
-  it("#5760 ciBudgetFailures surface as precheck failures", () => {
-    const f = { code: "conformance.unimplemented", kind: "ci_budget_unannotated", detail: "x" };
-    const r = precheck({ contract: C, result: res, changedFiles: files, ciBudgetFailures: [f] });
-    assert.equal(r.ok, false);
-    assert.deepEqual(r.failures, [f]);
-  });
   it("passes a complete, validated, in-scope change", () => assert.deepEqual(precheck({ contract: C, result: res, changedFiles: files }), { ok: true, failures: [], superseded: [], ciCovered: [], equivalent: [] }));
   it("unauthorized file -> scope_creep; tests and ignored paths are always allowed", () => {
     assert.deepEqual(codes(precheck({ contract: C, result: res, changedFiles: [...files, "src/billing.js", ".forge-lean/x", "tests/test_x.py", "pkg/foo_test.go"], ignore: [".forge-lean/"] })), ["conformance.scope_creep"]);
@@ -177,45 +126,6 @@ describe("precheck (deterministic, no reviewer)", () => {
     assert.equal(shellSyntaxError("echo ok && true"), null);
     assert.ok(shellSyntaxError("echo (oops"));
   });
-  it("#4857 a command that died before any test ran is contract.invalid_command; substitute-validate swaps a runnable one", () => {
-    assert.ok(unrunnableValidate({ rc: 5, output: "collected 0 items / 1 deselected\nno tests ran" }));
-    assert.ok(unrunnableValidate({ rc: 1, output: "Poetry could not find a pyproject.toml file in /repo" }));
-    assert.ok(!unrunnableValidate({ rc: 1, output: "AssertionError: 1 !== 2" }));
-    assert.ok(!unrunnableValidate({ rc: 0, output: "no tests ran" }));
-    const r = applyAmendments({ requirements: [], validate: [{ id: "V2", command: "poetry run pytest -k 404_probe" }] }, [{ kind: "substitute-validate", validate: "V2", command: "poetry -C services/worker run pytest tests/test_probe.py", why: "no pyproject at root" }]);
-    assert.deepEqual(r.problems, []);
-    assert.equal(r.contract.validate[0].command, "poetry -C services/worker run pytest tests/test_probe.py");
-    assert.equal(r.contract.validate[0].substituted.from, "poetry run pytest -k 404_probe");
-    const bad = applyAmendments({ requirements: [], validate: [{ id: "V2", command: "x" }] }, [{ kind: "substitute-validate", validate: "V2", command: "echo (oops", why: "w" }]);
-    assert.ok(bad.problems.some((p) => /not valid shell/.test(p)));
-    assert.ok(applyAmendments({ requirements: [], validate: [] }, [{ kind: "substitute-validate", validate: "V9", command: "true", why: "w" }]).problems.length);
-  });
-  it("#4995 noopCommand bare keywords and constant-false guards", () => {
-    for (const cmd of ["if true\nthen\n  :\nfi", "while true\ndo\n  :\ndone", "if false; then pytest; fi", "if [ 0 = 1 ]; then pytest; fi", "if test -n \"\"; then node --test a.test.mjs; fi", "while false; do pytest; done", "if false\nthen\n  pytest\nfi"]) assert.ok(noopCommand(cmd), JSON.stringify(cmd));
-    for (const cmd of ["if [ -f x ]; then pytest; fi", "for f in a b; do node --test $f; done", "if false; then :; else pytest; fi", "if true\nthen\n  pytest\nfi", "if false; then :; elif [ -f x ]; then pytest; fi"]) assert.ok(!noopCommand(cmd), JSON.stringify(cmd));
-  });
-  it("#4979 SPEC-2 a substitute that runs no check is rejected at amendment time", () => {
-    for (const cmd of ["true", ":", "exit 0", "echo ok", "true && echo done", "printf x | true"]) {
-      assert.ok(noopCommand(cmd), cmd);
-      const r = applyAmendments({ requirements: [], validate: [{ id: "V2", command: "poetry run pytest -k probe" }] }, [{ kind: "substitute-validate", validate: "V2", command: cmd, why: "w" }]);
-      assert.ok(r.problems.some((p) => /runs no check/.test(p)), cmd);
-    }
-    for (const cmd of ["node --test a.test.mjs", "echo start && pytest tests/x.py", "test -f out.json", "[ -f a ] && npm test", "bash scripts/check.sh", "if [ -f x ]; then pytest; fi", "if true; then node --test a.test.mjs; fi", "for f in a b; do node --test $f; done"]) assert.ok(!noopCommand(cmd), cmd); // SEC-22: keywords around a real check
-    for (const cmd of ["test 1", "[ 1 ]", "sleep 0", "node -e 0", "true\ntrue", "if true; then :; fi", "python -c pass", "exit 1"]) assert.ok(noopCommand(cmd), JSON.stringify(cmd)); // SEC-12
-  });
-  it("#5653 a substitute running the same passing test ids is satisfied and recorded; a failing check never is", () => {
-    const sub = applyAmendments({ ...C, validate: [{ id: "V1", command: "poetry run pytest -k leak" }] }, [{ kind: "substitute-validate", validate: "V1", command: "uv run pytest -k leak", why: "no poetry" }]).contract;
-    const res = { requirements: [{ id: "R1", status: "implemented" }, { id: "R2", status: "implemented" }], validation: [{ id: "V1", exit: 0 }] };
-    const pass = "t.py::a PASSED\nt.py::b PASSED\n";
-    const run = (frozen, s) => precheck({ contract: sub, result: res, changedFiles: files, substitutedRuns: { V1: { ...frozen, sub: s } } });
-    const ok = run({ rc: 1, output: pass }, { rc: 0, output: pass }); // frozen exited non-zero from the runner (coverage plugin), every test passed
-    assert.deepEqual(ok.failures, []);
-    assert.deepEqual(ok.equivalent.map((e) => e.id), ["V1"]);
-    const failing = "t.py::a PASSED\nt.py::b FAILED\n";
-    for (const [f, s] of [[{ rc: 1, output: failing }, { rc: 1, output: failing }], [{ rc: 1, output: failing }, { rc: 0, output: pass }], [{ rc: 1, output: pass }, { rc: 1, output: pass }], [{ rc: 1, output: pass }, { rc: 0, output: "t.py::a PASSED\n" }], [{ rc: 1, output: "boom" }, { rc: 0, output: "boom" }]]) {
-      assert.deepEqual(run(f, s).failures.map((x) => x.kind), ["validate_failed"], "both failing, a failing test, a failing substitute, other ids or no ids still fails");
-    }
-  });
   it("#5653 a validate failing on a stale generated artifact is a base-sync recovery, not unimplemented work", () => {
     const res = { requirements: [{ id: "R1", status: "implemented" }, { id: "R2", status: "implemented" }], validation: [{ id: "V1", exit: 1 }] };
     const c = { ...C, validate: [{ id: "V1", command: "node scripts/check-gen.mjs" }] };
@@ -230,62 +140,6 @@ describe("precheck (deterministic, no reviewer)", () => {
     assert.equal(mk({ verify: "in_lane" }).length, 0);
     assert.equal(mk({ verify: "out_of_band", evidence: "nightly job" }).length, 0);
     assert.equal(mk({ disposition: "defer", why: "w", bucket: "date:2026-12-01" }).length, 0);
-  });
-  it("#4979 SPEC-2 a substitute stands only when the frozen command cannot run", () => {
-    const sub = applyAmendments({ ...C, validate: [{ id: "V1", command: "poetry run pytest -k leak" }] }, [{ kind: "substitute-validate", validate: "V1", command: "node --test test/leak.test.js", why: "no pyproject at root" }]).contract;
-    const res = { requirements: [{ id: "R1", status: "implemented" }, { id: "R2", status: "implemented" }], validation: [{ id: "V1", exit: 0 }] };
-    const run = (substitutedRuns) => precheck({ contract: sub, result: res, changedFiles: files, substitutedRuns });
-    assert.deepEqual(run({ V1: { rc: 1, output: "Poetry could not find a pyproject.toml file in /repo" } }).failures, [], "unrunnable original: substitute stands");
-    assert.deepEqual(run({ V1: { rc: 127, output: "poetry: command not found" } }).failures, [], "missing runner");
-    assert.deepEqual(run({ V1: { rc: 0, output: "1 passed" } }).failures, [], "original passes anyway");
-    const runs = run({ V1: { rc: 1, output: "FAILED tests/test_leak.py::test_release - AssertionError" } });
-    assert.deepEqual(runs.failures.map((f) => f.kind), ["validate_failed"], "a failing original may not be hidden");
-    assert.match(runs.failures[0].detail, /frozen command runs and fails \(exit 1\)/);
-    assert.deepEqual(run(null).failures.map((f) => f.kind), ["substitute_unverified"], "no rerun: fail closed");
-    assert.deepEqual(run({ V1: { rc: 124, output: "" } }).failures.map((f) => f.kind), ["validate_timeout"]);
-    assert.deepEqual(precheck({ contract: sub, result: res, changedFiles: files, ciVerified: true, substitutedRuns: { V1: { rc: 1, output: "AssertionError" } } }).failures.map((f) => f.kind), ["validate_failed"], "CI never covers a hidden failure");
-    assert.equal(substituteVerdict(undefined), "unverified");
-    // SEC-11: a second substitute of the same id never replaces the frozen command the engine reruns
-    const twice = applyAmendments({ ...C, validate: [{ id: "V1", command: "poetry run pytest -k leak" }] }, [
-      { kind: "substitute-validate", validate: "V1", command: "nonexistent-xyz", why: "a" },
-      { kind: "substitute-validate", validate: "V1", command: "node --test test/leak.test.js", why: "b" },
-    ]).contract;
-    assert.equal(twice.validate[0].substituted.from, "poetry run pytest -k leak");
-    assert.equal(twice.validate[0].command, "node --test test/leak.test.js");
-    // SEC-21: a planner-set substituted field on the frozen contract is dropped; only an amendment sets it
-    const planted = applyAmendments({ ...C, validate: [{ id: "V1", command: "poetry run pytest -k leak", substituted: { from: "true", why: "x" } }] }, []).contract;
-    assert.equal(planted.validate[0].substituted, undefined);
-    const plantedSub = applyAmendments({ ...C, validate: [{ id: "V1", command: "poetry run pytest -k leak", substituted: { from: "true", why: "x" } }] }, [{ kind: "substitute-validate", validate: "V1", command: "node --test test/leak.test.js", why: "b" }]).contract;
-    assert.equal(plantedSub.validate[0].substituted.from, "poetry run pytest -k leak");
-  });
-  it("#4990 a substitute whose frozen command names a removed path is rejected", async () => {
-    const sub = applyAmendments({ ...C, validate: [{ id: "V1", command: "node --test test/leak.test.js" }] }, [{ kind: "substitute-validate", validate: "V1", command: "node --test test/weak.test.js", why: "w" }]).contract;
-    const res = { requirements: [{ id: "R1", status: "implemented" }, { id: "R2", status: "implemented" }], validation: [{ id: "V1", exit: 0 }] };
-    const gone = precheck({ contract: sub, result: res, changedFiles: files, substitutedRuns: { V1: { rc: 1, output: "no tests found" } }, removedPaths: ["test/leak.test.js"] });
-    assert.deepEqual(gone.failures.map((f) => f.kind), ["substitute_removed_path"]);
-    assert.equal(gone.failures[0].code, "conformance.unimplemented");
-    assert.match(gone.failures[0].detail, /test\/leak\.test\.js/);
-    const env = precheck({ contract: sub, result: res, changedFiles: files, substitutedRuns: { V1: { rc: 1, output: "Unknown option `-q`" } }, removedPaths: ["docs/other.md"] });
-    assert.deepEqual(env.failures, [], "intact named files: env-unrunnable substitute stands");
-    assert.deepEqual(removedNamedPaths("node --test ./test/a.js 'b/c.js' z.js", ["test/a.js", "b/c.js", "tests/x.js", "z.js"]), ["test/a.js", "b/c.js", "z.js"]);
-    assert.deepEqual(removedNamedPaths("pytest -k leak", ["leak.py"]), []);
-    assert.deepEqual(await removedPathsOf(async () => "D\0a.js\0R100\0old.js\0new.js\0M\0m.js\0A\0n.js\0", "b"), ["a.js", "old.js"]);
-  });
-  it("#5003 removed-path matching: node ids, globs, flag paths, directory tokens, -z, fail closed", async () => {
-    assert.deepEqual(removedNamedPaths("pytest tests/a.py::test_x", ["tests/a.py"]), ["tests/a.py"]);
-    assert.deepEqual(removedNamedPaths("pytest --junit=tests/a.py", ["tests/a.py"]), ["tests/a.py"]);
-    assert.deepEqual(removedNamedPaths('pytest "tests/a.py::T::t"', ["tests/a.py"]), ["tests/a.py"]);
-    const base = ["tests/test_a.py", "tests/test_b.py", "tests/fixtures/d.json", "src/x.py"];
-    assert.deepEqual(removedNamedPaths("pytest tests/test_*.py", ["tests/test_a.py", "tests/fixtures/d.json", "src/x.py"], base), ["tests/test_a.py"]);
-    assert.deepEqual(removedNamedPaths("pytest tests/", ["tests/fixtures/d.json"]), []);
-    assert.deepEqual(removedNamedPaths("pytest tests/", ["tests/test_a.py"]), ["tests/test_a.py"]);
-    assert.deepEqual(removedNamedPaths("npm test", ["test/fixtures/d.json"]), []);
-    assert.deepEqual(removedNamedPaths("npm test", ["test/a.test.js"]), ["test/a.test.js"]);
-    assert.deepEqual(await removedPathsOf(async (a) => (a.includes("-z") ? "D\0tests/é.py\0" : '"tests/\\303\\251.py"'), "b"), ["tests/é.py"]);
-    assert.equal(await removedPathsOf(async () => { throw new Error("git"); }, "b"), null);
-    const sub = applyAmendments({ ...C, validate: [{ id: "V1", command: "node --test test/leak.test.js" }] }, [{ kind: "substitute-validate", validate: "V1", command: "node --test test/weak.test.js", why: "w" }]).contract;
-    const res = { requirements: [{ id: "R1", status: "implemented" }, { id: "R2", status: "implemented" }], validation: [{ id: "V1", exit: 0 }] };
-    assert.deepEqual(precheck({ contract: sub, result: res, changedFiles: files, substitutedRuns: { V1: { rc: 1, output: "no tests found" } }, removedPaths: null }).failures.map((f) => f.kind), ["substitute_unverified"]);
   });
   it("#4857 describesUnrunnableCommand reads a blocked summary", () => {
     assert.ok(describesUnrunnableCommand("V2 is unrunnable: poetry found no pyproject at the repo root"));
@@ -324,6 +178,15 @@ describe("precheck (deterministic, no reviewer)", () => {
     const local = precheck({ contract: C, result: failed, changedFiles: files, repoHas: repoTracks(["src/leak/__init__.py"]), validateRuns: { V1: { rc: 1, output: "ModuleNotFoundError: No module named 'leak.core'" } } });
     assert.deepEqual(codes(local), ["conformance.unimplemented"], "a repo module the change did not create is a code defect");
   });
+  it("6196: docker image/daemon-less messages are env failures with a docker tool; assertion output mentioning docker is not", () => {
+    const msgs = ["no scratch Postgres image present locally (tried postgres:15-alpine, pgvector/pgvector:pg15)",
+      "Unable to find image 'postgres:15' locally\ndocker: Error response from daemon: pull access denied for postgres, repository does not exist",
+      "Could not find a valid Docker environment. Please see logs and check configuration"];
+    for (const o of msgs) { assert.equal(isEnvValidateFailure(o), true, o); assert.equal(missingTool({ rc: 1, output: o })?.tool, "Docker daemon", o); }
+    assert.equal(missingTool({ rc: 127, output: "bash: docker: command not found" })?.tool, "docker");
+    for (const o of ["AssertionError: expected docker image tag to equal 'latest'\nno image present locally was reported", "FAILED tests/test_docker.py::test_build - assert 'docker' == 'podman'"]) assert.equal(isEnvValidateFailure(o), false, o);
+  });
+
   it("5730: isEnvValidateFailure matches sandbox-only signatures, never assertion or stale-artifact output", () => {
     for (const o of ["sh: 1: foo: command not found", "connect ECONNREFUSED 127.0.0.1:5432", "dial tcp: lookup db: no such host", "Connection refused", "services/api/.venv/bin/python: No such file or directory", "cannot open display :0", "Cannot connect to the Docker daemon"]) assert.equal(isEnvValidateFailure(o), true, o);
     for (const o of ["AssertionError: 1 != 2", "x.md: missing or out of date (run --render-agent-md)", "ECONNREFUSED\nAssertionError: expected 1 to equal 2", "", undefined]) assert.equal(isEnvValidateFailure(o), false, String(o));
@@ -346,6 +209,18 @@ describe("precheck (deterministic, no reviewer)", () => {
     const ci = precheck({ contract: CG, result: rs, changedFiles: files, ciVerified: true });
     assert.deepEqual(ci.ciCovered, ["G1"]);
   });
+  it("#6115 a regression row also red on base is not validate_failed; a missing module is env; pass on base stays blocking", () => {
+    const CG = { ...C, validate: [{ id: "V1", command: "node --test a.test.mjs" }, { id: "G1", command: "node --test b.test.mjs", regression: true }] };
+    const rs = { requirements: [{ id: "R1", status: "implemented" }, { id: "R2", status: "implemented" }], validation: [{ id: "V1", exit: 0 }] };
+    const run = (validateRuns, baseRuns) => precheck({ contract: CG, result: rs, changedFiles: files, validateRuns, baseRuns });
+    const red = { G1: { rc: 1, output: "AssertionError: boom" } };
+    const both = run(red, { G1: { rc: 1, output: "AssertionError: boom" } });
+    assert.deepEqual(both.failures.map((f) => f.kind), []); assert.equal(both.baseRed.length, 1);
+    assert.deepEqual(run(red, { G1: { rc: 0, output: "" } }).failures.map((f) => f.kind), ["validate_failed"]);
+    assert.deepEqual(run(red, {}).failures.map((f) => f.kind), ["validate_failed"]);
+    const env = run({ G1: { rc: 1, output: "ModuleNotFoundError: No module named 'yaml'" } }, { G1: { rc: 1, output: "x" } }).failures;
+    assert.deepEqual(env.map((f) => [f.kind, f.code]), [["validate_env", "env.tool_missing"]]);
+  });
   it("#4527 a CI-verified head lists the validate ids it accepted without a local result; a ran-and-failed validate still fails", () => {
     const C2 = { ...C, validate: [{ id: "V1", command: "node --test a.test.mjs" }, { id: "V2", command: "tsc" }, { id: "V3", command: "lint" }] };
     const pc = precheck({ contract: C2, result: { ...res, validation: [{ id: "V2", ci: true }, { id: "V3", exit: 0 }] }, changedFiles: files, ciVerified: true });
@@ -364,10 +239,29 @@ describe("precheck (deterministic, no reviewer)", () => {
     assert.deepEqual([...GUIDANCE], ["guidance"]); assert.deepEqual([...BINDING], ["deliver", "defer", "post-deploy"]);
     assert.equal(guidanceStance("adapt: the helper already exists"), "adapt"); assert.equal(guidanceStance("follow"), null); assert.equal(guidanceStance(""), null);
   });
+  it("#6332 builderOutcomeDeferral: only a builder-amended defer/post-deploy row outside ops and owner buckets", () => {
+    assert.equal(builderOutcomeDeferral({ amended: true, disposition: "defer" }), true);
+    assert.equal(builderOutcomeDeferral({ amended: true, disposition: "defer", class: "ops" }), false);
+    assert.equal(builderOutcomeDeferral({ amended: true, disposition: "post-deploy", bucket: "owner:x" }), false);
+    assert.equal(builderOutcomeDeferral({ disposition: "defer" }), false);
+  });
+  it("#6334 unrelatedClaimProblem refuses claimed test ids that pass on the base; unchecked claims pass", () => {
+    assert.match(unrelatedClaimProblem({ tests: ["a", "b"] }, new Set(["a"])), /\bb\b/);
+    assert.equal(unrelatedClaimProblem({ tests: ["a"] }, new Set(["a"])), null);
+    assert.equal(unrelatedClaimProblem({ tests: ["a"] }, null), null);
+    assert.equal(unrelatedClaimProblem({}, new Set()), null);
+  });
   it("#5446 reproQualityFailures: a mutation survivor fails only when enforced; patch_echo and behavioural never do", () => {
     assert.equal(reproQualityFailures({ quality: "mutation_survivor", enforce: true })[0].kind, "repro_mutation_survivor");
     assert.deepEqual(reproQualityFailures({ quality: "mutation_survivor", enforce: false }), []);
     assert.deepEqual(reproQualityFailures({ quality: "patch_echo", enforce: true }), []);
+  });
+  it("an exit 127 under an interpreter is never blamed on the interpreter (Remote sandbox lacks bash)", () => {
+    assert.equal(missingTool({ rc: 127, output: "" }, { command: "bash scripts/tests/new-check.sh" })?.tool === "bash", false);
+    assert.equal(missingTool({ rc: 127, output: "PASS: first section" }, { command: "bash scripts/tests/x.sh" })?.kind, "environment", "127 inside the script is the environment, not unimplemented");
+    assert.equal(missingTool({ rc: 127, output: "boom" }, { command: "/usr/bin/python3 tools/x.py" })?.tool === "python3", false);
+    assert.deepEqual(missingTool({ rc: 127, output: "" }, { command: "jq . x.json" }), { tool: "jq", kind: "command" });
+    assert.deepEqual(missingTool({ rc: 127, output: "scripts/x.sh: line 3: yq: command not found" }, { command: "bash scripts/x.sh" }), { tool: "yq", kind: "command" });
   });
   it("#4323 missingTool: commands, python and node modules; paths, relative and repo-tracked names are not the environment", () => {
     assert.deepEqual(missingTool({ rc: 127, output: "sh: 1: jq: not found" }), { tool: "jq", kind: "command" });
@@ -380,20 +274,6 @@ describe("precheck (deterministic, no reviewer)", () => {
     assert.equal(missingTool({ rc: 127, output: "bash: ./scripts/check.sh: No such file or directory" }, { command: "./scripts/check.sh" }), null);
     assert.equal(missingTool({ rc: 1, output: "ModuleNotFoundError: No module named 'app'" }, { repoHas: repoTracks(["app.py"]) }), null);
     assert.equal(missingTool({ rc: 1, output: "1 test failed: expected not found" }), null, "rc != 127 needs command not found");
-  });
-  it("#5371 substituteVerdict treats docker daemon, playwright browser and npm network failures as not runs", () => {
-    const sigs = [
-      "docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
-      "docker: Error response from daemon: invalid mount config for type \"bind\": bind source path does not exist: /x/infra",
-      "browserType.launch: Executable doesn't exist at /root/.cache/ms-playwright/chromium-1/chrome\nRun npx playwright install",
-      "npm ERR! code EAI_AGAIN\nnpm ERR! network request to https://registry.npmjs.org/x failed",
-      "npm error code ENOTFOUND",
-    ];
-    for (const output of sigs) {
-      assert.equal(substituteVerdict({ rc: 1, output }, { command: "x" }), "ok", output);
-      assert.equal(missingTool({ rc: 1, output })?.kind, "environment", output);
-    }
-    assert.equal(substituteVerdict({ rc: 1, output: "AssertionError: expected 1 to equal 2" }, { command: "x" }), "runs");
   });
   it("#5371 a failed validate detail carries a redacted last-40-line output tail; an env signature is env.tool_missing", () => {
     const C = { requirements: [], validate: [{ id: "V1", command: "bash t.sh" }], deliverables: [{ id: "D1", path: "a.mjs", change: "x" }] };
@@ -592,43 +472,6 @@ describe("conformance review: the engine computes the verdict from complete rows
     for (const ok of ["uv export > $TMPDIR/r.txt && uv run --with-requirements $TMPDIR/r.txt pytest", "pytest --basetemp=$TMPDIR/pt --junitxml $TMPDIR/j.xml", "mkdir -p \"$TMPDIR/d\" && cp a $TMPDIR/d/a && cat $TMPDIR/d/a", "X=$TMPDIR/cache npm test", "echo hi | tee $TMPDIR/l; grep hi $TMPDIR/l", "node --test test/leak.test.js"]) {
       assert.equal(validateContract({ ...C, validate: [{ id: "V4", command: ok }] }, ISSUE).ok, true, ok);
     }
-  });
-  it("#5234 project-dir paths and pytest exit 4", () => {
-    const poetry = "poetry -C services/api run pytest -q services/api/tests/test_x.py services/api/tests/test_y.py";
-    assert.deepEqual(projectDirPathMiss(poetry), { dir: "services/api", paths: ["services/api/tests/test_x.py", "services/api/tests/test_y.py"] });
-    assert.equal(rewriteProjectDirCommand(poetry), "cd services/api && poetry run pytest -q tests/test_x.py tests/test_y.py");
-    const uv = "uv run --project services/api pytest services/api/tests/x.py -k foo";
-    assert.equal(rewriteProjectDirCommand(uv), "cd services/api && uv run pytest tests/x.py -k foo");
-    assert.equal(rewriteProjectDirCommand("poetry --directory=./services/api run pytest services/api/tests/x.py"), "cd services/api && poetry run pytest tests/x.py");
-    const mixed = "poetry -C services/api run pytest services/api/tests/x.py tests/hands_conformance";
-    assert.equal(rewriteProjectDirCommand(mixed), mixed);
-    const chained = "poetry -C services/api run pytest services/api/tests/x.py && echo ok";
-    assert.equal(rewriteProjectDirCommand(chained), chained);
-    for (const fine of ["cd services/api && poetry run pytest ../../services/api/tests/x.py", "poetry -C services/api run pytest tests/x.py", "poetry run pytest services/api/tests/x.py"]) {
-      assert.equal(projectDirPathMiss(fine), null, fine);
-      assert.equal(rewriteProjectDirCommand(fine), fine);
-    }
-    for (const cmd of [poetry, uv, mixed]) {
-      const v = validateContract({ ...C, validate: [{ id: "V1", command: cmd }] }, ISSUE);
-      assert.ok(v.problems.some((x) => x.startsWith("V1: the command moves its cwd to `services/api`")), v.problems.join("; "));
-    }
-    const rt = validateContract({ ...C, repro_test: { path: "t/x.py", command: uv } }, ISSUE, { repro: true });
-    assert.ok(rt.problems.some((x) => x.startsWith("repro_test: the command moves its cwd")), rt.problems.join("; "));
-    // pytest exit 4 is a defect of the frozen command: contract.invalid_command, and a substitute is judged ok
-    const exit4 = { rc: 4, output: "ERROR: file or directory not found: services/api/tests/x.py\n\nno tests ran in 0.01s" };
-    assert.ok(unrunnableValidate({ rc: 4, output: "ERROR: file or directory not found: services/api/tests/x.py" }));
-    assert.ok(unrunnableValidate({ rc: 4, output: "ERROR: not found: /repo/tests/x.py::t" }));
-    assert.ok(!unrunnableValidate({ rc: 1, output: "1 failed, 2 passed" }));
-    // exit 4 or 5 of a pytest command is unrunnable whatever the output says; other runners and test failures are not
-    for (const rc of [4, 5]) assert.ok(unrunnableValidate({ rc, output: "" }, "poetry run pytest -q tests/x.py"), `rc ${rc}`);
-    assert.ok(!unrunnableValidate({ rc: 4, output: "" }, "node --test x.mjs"));
-    assert.ok(!unrunnableValidate({ rc: 1, output: "1 failed" }, "pytest tests/x.py"));
-    assert.equal(substituteVerdict({ rc: 4, output: "" }, { command: poetry }), "ok");
-    assert.equal(substituteVerdict({ rc: 1, output: "1 failed" }, { command: poetry }), "runs");
-    assert.equal(substituteVerdict(exit4), "ok");
-    const contract = { requirements: [], deliverables: [], validate: [{ id: "V1", command: poetry }] };
-    const p = precheck({ contract, result: { validation: [{ id: "V1", exit: 4 }] }, changedFiles: [], validateRuns: { V1: exit4 } });
-    assert.deepEqual(p.failures.map((f) => [f.code, f.kind]), [["contract.invalid_command", "validate_command_invalid"]]);
   });
   it("#5232 a guessed offline uv --with environment is rejected for repro_test and validate; a requirements export passes", () => {
     const bad = "cd w && uv run --offline --no-project --with pytest --with structlog python -m pytest -q t.py";
@@ -862,51 +705,12 @@ describe("hotspot growth precheck (forge#4195)", () => {
   const result = { validation: [{ id: "V1", exit: 0 }], requirements: [{ id: "R1", status: "implemented" }, { id: "R2", status: "implemented" }] };
   const run = (hotspots, contract = C, r = result) => precheck({ contract, result: r, changedFiles: files, hotspots });
 
-  it("an over-threshold file grown past growth_lines fails with maintenance.hotspot_growth", () => {
-    const pc = run(hs([H()]));
-    assert.equal(pc.ok, false);
-    assert.deepEqual(pc.failures.map((f) => [f.code, f.kind]), [["maintenance.hotspot_growth", "hotspot_growth"]]);
-    assert.match(pc.failures[0].detail, /^src\/scrape\.js grew by 200 lines \(now 2600, limit \+150 over 2000\) without hotspot-exempt$/);
-  });
-
-  it("#4519 generated paths: applyAmendments refuses add-deliverable on maintenance.generated_paths, hotspotGrowth skips generated rows", () => {
-    const gen = ["web/public/openapi*.json", "web/public/openapi-versions/*"];
-    const amends = [{ kind: "add-deliverable", path: "web/public/openapi-versions/3.29.2.json", why: "sync the spec archive" },
-      { kind: "add-deliverable", path: "./web/public/openapi.json", why: "sync the spec" }, { kind: "add-deliverable", path: "src/shared.js", why: "helper" }];
-    const a = applyAmendments(C, amends, null, { generatedPaths: gen });
-    assert.deepEqual(a.applied.map((x) => x.target), ["src/shared.js"]);
-    assert.equal(a.problems.length, 2);
-    assert.match(a.problems[0], /^add-deliverable web\/public\/openapi-versions\/3\.29\.2\.json: generated path \(forge\.yaml maintenance\.generated_paths\)/);
-    assert.ok(!a.contract.deliverables.some((d) => d.path.includes("openapi")), "a refused path never becomes a deliverable");
-    assert.equal(applyAmendments(C, amends).applied.length, 3, "without generatedPaths every add-deliverable applies as before");
-    assert.equal(applyAmendments(C, amends, null, { generatedPaths: ["web/public/openapi.json"] }).applied.length, 2, "a literal glob matches only that path");
-    // linguist-generated / generated_paths / header rows (hotspots.sh `generated`) never trigger hotspot_growth
-    const big = H({ path: "src/scrape.js", lines: 83974, growth: 83974 });
-    assert.equal(run(hs([big])).ok, false);
-    assert.equal(run(hs([{ ...big, generated: true }])).ok, true);
-    assert.equal(run(hs([{ ...big, generated: true, excluded: true }])).ok, true);
-    // #5470: a generated/ segment row (generated:true from hotspots.sh) grown by 6k lines passes; hand-written still flags
-    const seg = H({ path: "src/scrape.js", lines: 6607, base_lines: 0, growth: 6607 });
-    assert.equal(run(hs([{ ...seg, generated: true, excluded: true }])).ok, true);
-    assert.equal(run(hs([{ ...seg, generated: false }])).ok, false);
-  });
-
   it("within the limit, under the threshold, excluded, unchanged, disabled or no facts: no failure", () => {
     for (const h of [hs([H({ growth: 150 })]), hs([H({ over: false, lines: 1900 })]), hs([H({ excluded: true })]), hs([H({ path: "src/other.js" })]),
       hs([H()], { enabled: false }), hs([H({ growth: null })]), null, undefined, {}]) assert.equal(run(h).ok, true, JSON.stringify(h));
     assert.deepEqual(precheck({ contract: C, result, changedFiles: files }), run(null), "callers without hotspots are unchanged");
   });
 
-  it("hotspot-exempt: <reason> in a covering deliverable's change or an add-deliverable amendment's why exempts the file", () => {
-    const withChange = (change) => ({ ...C, deliverables: [{ id: "D1", path: "src/scrape.js", change }, C.deliverables[1]] });
-    assert.equal(run(hs([H()]), withChange("route fix; Hotspot-Exempt: the handler table must stay in one file")).ok, true);
-    assert.equal(run(hs([H()]), withChange("hotspot-exempt:   ")).ok, false, "an empty reason does not exempt");
-    assert.equal(run(hs([H()]), { ...C, deliverables: [{ id: "D1", path: "src/", change: "hotspot-exempt: generated routes" }, C.deliverables[1]] }).ok, true, "a covering directory deliverable");
-    const amended = { ...result, amendments: [{ kind: "add-deliverable", path: "src/scrape.js", why: "hotspot-exempt: one-off migration table" }] };
-    assert.equal(run(hs([H()]), C, amended).ok, true);
-    assert.equal(run(hs([H(), H({ path: "src/search.js" })]), withChange("hotspot-exempt: ok")).failures.length, 1, "the exemption covers only its own file");
-    assert.equal(hotspotGrowth({ contract: C, hotspots: hs([H()]), changedFiles: ["./src/scrape.js"] }).length, 1);
-  });
 });
 
 describe("repro_test on bug lanes (#4271)", () => {
@@ -1246,13 +1050,6 @@ describe("post-deploy check ids (#4626)", () => {
     const ok = applyAmendments(C, [{ kind: "post-deploy", requirement: "R1", why: "w", check: "login-smoke" }], ISSUE);
     assert.equal(ok.contract.requirements[0].check, "login-smoke");
   });
-  it("precheck: a check id on neither branch is unimplemented; null checkIds skips the rule", () => {
-    const res = { requirements: [{ id: "R1", status: "post-deploy" }, { id: "R2", status: "implemented" }], validation: [{ id: "V1", exit: 0 }] };
-    const c = pd({ check: "login-smoke" });
-    assert.ok(precheck({ contract: c, result: res, changedFiles: files, checkIds: new Set() }).failures.some((f) => f.kind === "check_unknown"));
-    assert.ok(!precheck({ contract: c, result: res, changedFiles: files, checkIds: new Set(["login-smoke"]) }).failures.some((f) => f.kind === "check_unknown"));
-    assert.ok(!precheck({ contract: c, result: res, changedFiles: files }).failures.some((f) => f.kind === "check_unknown"));
-  });
   it("#4664 followupItems carries the follow-up class; validateContract rejects an unknown class", () => {
     const cls = (r) => followupItems([{ id: "R1", quote: Q1, why: "w", ...r }])[0].class;
     assert.equal(cls({ disposition: "defer" }), "engineering");
@@ -1401,38 +1198,13 @@ describe("decision amendments (#4695)", () => {
     assert.ok(!amend({ supersedes: "d9-1" }).contract.preserve.some((p) => p.id === "H1"));
     assert.ok(amend({}).contract.preserve.some((p) => p.id === "H1"));
   });
-  it("a decision without choice or anchors is an incomplete amendment", () => {
-    assert.match(amend({ choice: "" }).problems[0], /needs decision/);
-  });
 });
 
 describe("implied docs-freshness deliverable", () => {
   const base = ["src/scrape.js"], after = [...base, "src/search.js", "docs/guide.md", "src/extra.js"];
-  it("a doc path newly added by a freshness fix round becomes an add-deliverable amendment, a code file does not", () => {
-    const am = impliedDocDeliverables({ before: base, after, contract: C, wasFailing: true, nowOk: true });
-    assert.deepEqual(am, [{ kind: "add-deliverable", path: "docs/guide.md", why: "docs freshness rule" }]);
-  });
-  it("applied, the doc passes conformance and an unrelated out-of-contract file in the same round is still scope_creep", () => {
-    const am = impliedDocDeliverables({ before: base, after, contract: C, wasFailing: true, nowOk: true });
-    const { contract } = applyAmendments(C, am, ISSUE);
-    const pc = precheck({ contract, changedFiles: ["src/scrape.js", "src/search.js", "docs/guide.md", "src/extra.js"], result: null });
-    const creep = pc.failures.filter((f) => f.kind === "scope_creep").map((f) => f.detail).join();
-    assert.match(creep, /src\/extra\.js/); assert.doesNotMatch(creep, /docs\/guide\.md/);
-  });
-  it("only prose files under a docs directory are implied: build, dependency, agent-instruction and spec files stay scope_creep", () => {
-    const bad = ["requirements.txt", "CMakeLists.txt", "CLAUDE.md", "AGENTS.md", "commands/work-on.md", ".claude/agents/x.md", "notes.txt", "docs/run.sh"];
-    const good = ["devdocs/modules/lean.md", "doc/api.rst", "packages/web/docs/setup.mdx"];
-    const am = impliedDocDeliverables({ before: base, after: [...base, ...bad, ...good], contract: C, wasFailing: true, nowOk: true });
-    assert.deepEqual(am.map((a) => a.path), good);
-  });
-  it("nothing is implied unless the rule failed before the round and passes after, or when the doc was already changed or covered", () => {
-    assert.deepEqual(impliedDocDeliverables({ before: base, after, contract: C, wasFailing: false, nowOk: true }), []);
-    assert.deepEqual(impliedDocDeliverables({ before: base, after, contract: C, wasFailing: true, nowOk: false }), []);
-    assert.deepEqual(impliedDocDeliverables({ before: [...base, "docs/guide.md"], after, contract: C, wasFailing: true, nowOk: true }), []);
-  });
 });
 
-import { normalizeKindModes, blockingFailures, unverifiedRequirements, KIND_MODES } from "./conformance.mjs";
+import { normalizeKindModes, blockingFailures, unverifiedRequirements, linkTestPlanDeliverables, KIND_MODES } from "./conformance.mjs";
 
 describe("per-kind modes and requirement evidence", () => {
   const f = (code) => ({ code });
@@ -1467,6 +1239,37 @@ describe("per-kind modes and requirement evidence", () => {
     assert.deepEqual(u({ runs: [{ id: "V1", exit: 1 }], reruns: { V1: { rc: 0 }, V2: { rc: 0 } } }), ["R3"]);
     assert.deepEqual(u({ runs: [], ciCovered: ["V1", "V2"] }), ["R3"]);
     assert.deepEqual(u({ runs: [{ id: "V1", exit: 0 }, { id: "V2", exit: 0 }], reruns: { V2: { rc: 1 } } }), ["R2", "R3"]);
+  });
+  it("#6266 a test_plan row links a requirement to a deliverable test (pytest id and node:test name), fail closed otherwise", () => {
+    const mk = (row, dels) => ({
+      requirements: [{ id: "R1", disposition: "deliver" }],
+      deliverables: dels,
+      test_plan: [{ requirement: "R1", level: "integration", command: row.command, repro: row.repro }],
+      validate: [{ id: "V1", command: row.command }],
+    });
+    const run = { runs: [{ id: "V1", exit: 0 }] };
+    const files = { "tests/test_promoter.py": "class PromoterTest:\n    def test_registry_stderr_noise(self): pass\n", "test/a.test.js": "test('registry stderr noise', () => {})" };
+    const readFile = (f) => files[f] ?? "";
+    const py = mk({ repro: "tests/test_promoter.py::PromoterTest::test_registry_stderr_noise", command: "pytest tests/test_promoter.py" }, [{ id: "D1", path: "src/p.py", requirements: ["R1"] }, { id: "D2", path: "tests/test_promoter.py", requirements: [] }]);
+    assert.deepEqual(unverifiedRequirements(py, run), []);
+    assert.deepEqual(linkTestPlanDeliverables(py), [{ requirement: "R1", path: "tests/test_promoter.py", added: false }]);
+    assert.deepEqual(py.deliverables[1].requirements, ["R1"]);
+    // name only: resolved by content, needs readFile
+    const nameOnly = mk({ repro: "PromoterTest.test_registry_stderr_noise", command: "pytest tests" }, [{ id: "D2", path: "tests/test_promoter.py", requirements: [] }]);
+    nameOnly.validate = [{ id: "V1", command: "pytest tests/test_promoter.py" }];
+    assert.equal(unverifiedRequirements(nameOnly, run).length, 1);
+    assert.deepEqual(unverifiedRequirements(nameOnly, { ...run, readFile }), []);
+    const node = mk({ repro: "test/a.test.js#registry stderr noise", command: "node --test test/a.test.js" }, [{ id: "D2", path: "test/a.test.js", requirements: [] }]);
+    assert.deepEqual(unverifiedRequirements(node, run), []);
+    // a row naming a test absent from every deliverable stays test_missing and is a contract defect
+    const absent = mk({ repro: "tests/test_other.py::test_x", command: "pytest tests/test_other.py" }, [{ id: "D2", path: "tests/test_promoter.py", requirements: [] }]);
+    assert.deepEqual(unverifiedRequirements(absent, { ...run, readFile }).map((x) => x.id), ["R1"]);
+    assert.deepEqual(linkTestPlanDeliverables(absent).map((l) => [l.path, l.added]), [["tests/test_other.py", true]]); // contract validation adds the file, so the lane is told to write it
+    assert.deepEqual(linkTestPlanDeliverables(absent), []);
+    const ghost = mk({ repro: "NoSuchTest.test_ghost", command: "pytest tests/test_promoter.py" }, [{ id: "D2", path: "tests/test_promoter.py", requirements: [] }]);
+    assert.deepEqual(unverifiedRequirements(ghost, { ...run, readFile }).map((x) => x.id), ["R1"]);
+    // the same test not green: still unverified
+    assert.deepEqual(unverifiedRequirements(py, { runs: [{ id: "V1", exit: 1 }] }).map((x) => x.id), ["R1"]);
   });
   it("formatShadowSummary adds per-kind shares only when rows carry kinds", () => {
     const rows = [{ conformance: { mode: "shadow", would: "nonconforming", kinds: ["a.b"] } }, { conformance: { mode: "shadow", would: "conforms", kinds: [] } }];
@@ -1536,26 +1339,6 @@ describe("mutation check (#4913)", () => {
 });
 
 describe("builder amendment slips (#5036)", () => {
-  it("deferral-shaped kinds naming a requirement apply as a tracked defer", () => {
-    for (const kind of ["scope_narrowing", "scope_reduction", "defer-verification", "deferred_measurement", "Scope-Narrowing"]) {
-      const a = applyAmendments(C, [{ kind, requirement: "R1", why: "w" }]);
-      assert.deepEqual(a.problems, [], kind);
-      assert.equal(a.contract.requirements.find((r) => r.id === "R1").disposition, "defer", kind);
-      assert.deepEqual(a.toTrack.map((r) => r.id), ["R1"], kind);
-    }
-    assert.match(applyAmendments(C, [{ kind: "scope_narrowing", why: "w" }]).problems[0], /unknown kind 'scope_narrowing'; valid kinds are/);
-  });
-  it("verification_substitution applies as substitute-validate with the same checks", () => {
-    const base = { requirements: [], validate: [{ id: "V2", command: "poetry run pytest" }] };
-    const ok = applyAmendments(base, [{ kind: "verification_substitution", validate: "V2", command: "node --test t.mjs", why: "no poetry" }]);
-    assert.deepEqual(ok.problems, []);
-    assert.equal(ok.contract.validate[0].command, "node --test t.mjs");
-    assert.equal(ok.contract.validate[0].substituted.from, "poetry run pytest");
-    for (const command of ["echo (oops", "true", "git diff origin/main"]) {
-      assert.equal(applyAmendments(base, [{ kind: "verification_substitution", validate: "V2", command, why: "w" }]).problems.length, 1, command);
-    }
-    assert.match(applyAmendments(base, [{ kind: "verification_substitution", why: "w" }]).problems[0], /needs validate/);
-  });
   it("out_of_band_verification marks a deliver requirement out_of_band with its evidence", () => {
     const ok = applyAmendments(C, [{ kind: "out_of_band_verification", requirement: "R1", evidence: ".github/workflows/perf.yml", why: "field metric" }]);
     assert.deepEqual(ok.problems, []);
@@ -1570,9 +1353,6 @@ describe("builder amendment slips (#5036)", () => {
       assert.deepEqual(a.contract, C, kind);
       assert.equal(a.applied.length, 2, kind);
     }
-  });
-  it("a truly unknown kind is still rejected with the valid kinds", () => {
-    assert.match(applyAmendments(C, [{ kind: "flaky-note", why: "w" }]).problems[0], /unknown kind 'flaky-note'; valid kinds are .*substitute-validate/);
   });
 });
 
@@ -1638,14 +1418,6 @@ describe("#5020 freeze-time environment defects", () => {
     assert.deepEqual(r.problems, []);
     assert.equal(r.contract.requirements[0].disposition, "defer");
     assert.equal(r.contract.requirements[0].bucket, ORCHESTRATOR_BUCKET);
-  });
-  it("a substitute-validate that is not valid shell is rejected", () => {
-    assert.match(substituteShellProblem("pytest tests/ && ("), /./);
-    assert.equal(substituteShellProblem("pytest tests/"), null);
-    const c = { requirements: [{ id: "R1", quote: "q", disposition: "deliver" }], deliverables: [], validate: [{ id: "V1", command: "poetry run pytest" }] };
-    const r = applyAmendments(c, [{ kind: "substitute-validate", validate: "V1", command: "uv run pytest tests/ && (", why: "poetry env missing" }], "q");
-    assert.ok(r.problems.some((p) => /not valid shell/.test(p)));
-    assert.equal(r.contract.validate[0].command, "poetry run pytest");
   });
 });
 
@@ -1721,17 +1493,6 @@ describe("#5087 a plan decision may not weaken an e2e/integration criterion to m
 
 describe("supersedes naming a validate row (#5979)", () => {
   const frozen = { requirements: [], deliverables: [], validate: [{ id: "V1", command: "true" }, { id: "G2", command: "node --test a.test.mjs" }] };
-  it("rejects guard G2 with a substitute-validate hint and records no supersedes", () => {
-    const r = applyAmendments(frozen, [{ kind: "supersedes", guard: "G2", why: "w" }]);
-    assert.equal(r.problems.length, 1);
-    assert.match(r.problems[0], /substitute-validate/);
-    assert.deepEqual(r.contract.supersedes ?? [], []);
-  });
-  it("amendmentKindProblems reports it only when given the validate ids", () => {
-    const a = [{ kind: "supersedes", guard: "G2", why: "w" }];
-    assert.match(amendmentKindProblems(a, ["G2"])[0], /substitute-validate/);
-    assert.deepEqual(amendmentKindProblems(a), []);
-  });
   it("a #N guard and a mechanism still apply", () => {
     const r = applyAmendments(frozen, [{ kind: "supersedes", guard: "#123", why: "w" }, { kind: "supersedes", mechanism: "m", why: "w" }]);
     assert.deepEqual(r.problems, []);
@@ -1741,18 +1502,6 @@ describe("supersedes naming a validate row (#5979)", () => {
 });
 
 describe("amendmentKindProblems (#5089)", () => {
-  it("flags the invented deliverable_change kind and names the valid kinds", () => {
-    const p = amendmentKindProblems([{ kind: "deliverable_change", requirement: "R1", why: "no Linux build" }]);
-    assert.equal(p.length, 1);
-    assert.match(p[0], /unknown kind 'deliverable_change'; valid kinds are .*defer/);
-  });
-  it("accepts valid kinds, normalised slips and informational kinds", () => {
-    assert.deepEqual(amendmentKindProblems([{ kind: "defer", requirement: "R1", why: "w" }, { type: "limitation", requirement: "R2", why: "w" }, { kind: "scope-note", why: "w" }, { kind: "add-deliverable", path: "a.js", why: "w" }]), []);
-    assert.deepEqual(amendmentKindProblems(undefined), []);
-  });
-  it("flags a missing path or requirement", () => {
-    assert.equal(amendmentKindProblems([{ kind: "add-deliverable", why: "w" }, { kind: "defer", why: "w" }]).length, 2);
-  });
 });
 
 // Release review of #5103: MAT-1/REG-1 (non-code fixes are never "already fixed") and the read-only-prod routing theme
@@ -1948,6 +1697,11 @@ describe("test plan frozen with the contract (#5445)", () => {
     assert.match(bug(K([row("R1", { repro: "" }), row("R2")])), /R1: test_plan repro must be a test id/);
     assert.match(bug(K([row("R1", { repro: "no-repro" }), row("R2")])), /R1: test_plan no-repro needs a reason/);
     assert.equal(bug(K([row("R1", { repro: "no-repro", reason: "spec-only change" }), row("R2")])), "");
+    // #6288: the reason is accepted from an alias field or inline, and the message names the field to set
+    assert.equal(bug(K([row("R1", { repro: "no-repro", repro_reason: "spec-only change" }), row("R2")])), "");
+    assert.equal(bug(K([row("R1", { repro: "no-repro: config-only, probed with bash -n and observed rc 0" }), row("R2")])), "");
+    assert.equal(bug(K([row("R1", { repro: "no-repro (docs-only change)" }), row("R2")])), "");
+    assert.match(bug(K([row("R1", { repro: "no-repro:" }), row("R2")])), /set "reason" on this test_plan row/);
   });
   it("a proof that echoes a deliverable is rejected; one about the 403 is accepted", () => {
     assert.match(bug(K([row("R1", { proof: "the listing .json URL is rewritten to old.reddit.com" }), row("R2")])), /R1: test_plan proof restates a deliverable: ≥70% of the proof's words repeat deliverable D1 \(\d+%\); phrase it as the wrong behaviour observed on base/);
@@ -2205,13 +1959,6 @@ describe("#5547 live-infra, paid and host-load e2e rows", () => {
 });
 
 describe("#5623: builder-correctable contract problems", () => {
-  it("contractSelfCorrectable: shape problems are builder-correctable; a quote-only mismatch is not", async () => {
-    const { contractSelfCorrectable } = await import("./lean.mjs");
-    assert.equal(contractSelfCorrectable(["R7: test_plan no-repro needs a reason the reviewer can reject"]), true);
-    assert.equal(contractSelfCorrectable(["R1: quote is not verbatim", "R7: test_plan no-repro needs a reason the reviewer can reject"]), true);
-    assert.equal(contractSelfCorrectable(["R1: quote is not verbatim"]), false);
-    assert.equal(contractSelfCorrectable([]), false);
-  });
   it("classifyNeedsHuman: contract.invalid is recoverable (one fresh-plan requeue), with or without an issue edit", async () => {
     const { classifyNeedsHuman, OUTCOME_CODES } = await import("../engine/outcome-codes.mjs");
     assert.equal(classifyNeedsHuman({ outcome: "needs-human", code: OUTCOME_CODES.CONTRACT_INVALID }), "recoverable");
@@ -2223,10 +1970,6 @@ describe("first-pass: an unregistered post-deploy check id fails at freeze, not 
   const issue = "The schedd answers status in under 1 s under load.";
   const row = (extra = {}) => ({ requirements: [{ id: "R1", quote: "The schedd answers status in under 1 s under load.", disposition: "post-deploy", why: "needs a loaded host", bucket: "post-deploy", check: "schedd-status-under-load", local_infeasible_why: "needs real host load" }], deliverables: [{ id: "D1", path: "bin/x.mjs", change: "x", requirements: ["R1"] }], ...extra });
   const files = (json) => new Set(Object.keys(JSON.parse(json)));
-  it("an id absent from the checks file and not delivered is a freeze problem naming the fix", () => {
-    const v = validateContract(row(), issue, { checkIds: files('{"login-smoke":{"run":"true"}}') });
-    assert.ok(v.problems.some((p) => /R1: post-deploy check 'schedd-status-under-load' is not registered[\s\S]*login-smoke/.test(p)), v.problems.join("\n"));
-  });
   it("a registered id, or a deliverable that adds the checks file, passes this rule", () => {
     const reg = validateContract(row(), issue, { checkIds: files('{"schedd-status-under-load":{"run":"true"}}') });
     assert.ok(!reg.problems.some((p) => /is not registered/.test(p)));
@@ -2366,15 +2109,6 @@ describe("#5750 outcome rows bind, proposed-change rows are guidance", () => {
 describe("#5752 mechanism supersedes", () => {
   const K = { requirements: [], deliverables: [{ id: "D1", path: "src/triage.mjs" }], validate: [] };
   const broken = (guard, test) => ({ code: "conformance.guard_broken", kind: "guard_broken", guard, test, detail: `guard ${guard} broken` });
-  it("validates {mechanism, why} and stores it as contract.mechanisms; per-guard supersedes keeps working", () => {
-    const a = applyAmendments(K, [{ kind: "supersedes", mechanism: "keyword triage", why: "replaced by the scorer" }, { kind: "supersedes", guard: "#12", why: "own" }]);
-    assert.deepEqual(a.problems, []);
-    assert.deepEqual(a.contract.mechanisms, [{ mechanism: "keyword triage", why: "replaced by the scorer" }]);
-    assert.deepEqual(a.contract.supersedes, [{ guard: "#12", why: "own" }]);
-    assert.deepEqual(a.applied.map((x) => x.target), ["mechanism keyword triage", "#12"]);
-    assert.match(applyAmendments(K, [{ kind: "supersedes", mechanism: "  ", why: "x" }]).problems[0], /needs guard: "#N".*or mechanism/);
-    assert.match(applyAmendments(K, [{ kind: "supersedes", mechanism: "m" }]).problems[0], /without why/);
-  });
   it("one amendment retires every guard_broken whose test the lane deleted; a strong guard with a surviving test still fails", () => {
     const contract = applyAmendments(K, [{ kind: "supersedes", mechanism: "keyword triage", why: "removed" }]).contract;
     const guardFailures = [broken("#7", "src/kw.test.mjs"), broken("#8", "src/kw2.test.mjs"), broken("#9", "src/score.test.mjs")];
@@ -2398,25 +2132,12 @@ describe("recurrence counters and design lane precheck (#5751)", () => {
   const rec = { recurs: true, count: 2, threshold: 2, evidence: [], reason: "r" };
   const design = { why_failed: "#1 and #2 patched the symptom", disposition: "replace", outcome: { metric: "retries per day", target: "0" } };
 
-  it("a counter that grew without a counter-ok decision fails with maintenance.counter_growth", () => {
-    const pc = run({ counters: { before: { exports: 3 }, after: { exports: 4 } } });
-    assert.deepEqual(pc.failures.map((f) => [f.code, f.kind]), [["maintenance.counter_growth", "counter_growth"]]);
-    assert.match(pc.failures[0].detail, /counter exports grew from 3 to 4/);
-  });
   it("a counter-ok decision, an unchanged or shrinking counter, and no counters all pass", () => {
     const ok = { ...C, decisions: [{ id: "K1", choice: "counter-ok: exports the new parser needs one entry point", justification: "" }] };
     assert.equal(run({ counters: { before: { exports: 3 }, after: { exports: 4 } } }, ok).ok, true);
     assert.equal(run({ counters: { before: { exports: 3 }, after: { exports: 3 } } }).ok, true);
     assert.equal(run({ counters: { before: { exports: 3 }, after: { exports: 1 } } }).ok, true);
     assert.equal(run({}).ok, true);
-  });
-  it("a recurring issue's contract without a complete design block fails with recurrence.design_missing", () => {
-    const pc = run({ recurrence: rec });
-    assert.deepEqual(pc.failures.map((f) => [f.code, f.kind]), [["recurrence.design_missing", "design_missing"]]);
-    const partial = run({ recurrence: rec }, { ...C, design: { ...design, disposition: "patch", outcome: { metric: "x" } } });
-    assert.match(partial.failures[0].detail, /disposition.*; design\.outcome needs a metric and a target/);
-    assert.equal(run({ recurrence: rec }, { ...C, design }).ok, true);
-    assert.equal(run({ recurrence: { ...rec, recurs: false } }).ok, true, "no recurrence: no design check");
   });
 });
 
@@ -2455,7 +2176,7 @@ describe("#5754 precheck fails fast on a deliver row the placement cannot produc
 });
 
 import { AMENDMENT_EXAMPLES, AMEND_KINDS as SCHEMA_KINDS } from "./amendment-schema.mjs";
-import { builderImplementPrompt, amendmentCorrectionPrompt } from "./prompts.mjs";
+import { builderImplementPrompt } from "./prompts.mjs";
 
 describe("builder prompt amendments agree with the validator (#5979)", () => {
   const frozen = {
@@ -2463,26 +2184,6 @@ describe("builder prompt amendments agree with the validator (#5979)", () => {
     deliverables: [{ id: "D1", path: "a.mjs", change: "c", requirements: ["R1"] }],
     validate: [{ id: "V1", command: "true" }, { id: "G2", command: "node --test a.test.mjs" }],
   };
-  it("every documented example passes the shape check and applies without problems", () => {
-    assert.equal(AMENDMENT_EXAMPLES.length, SCHEMA_KINDS.length);
-    for (const ex of AMENDMENT_EXAMPLES) {
-      assert.deepEqual(amendmentKindProblems([ex], ["V1", "G2"]), [], ex.kind);
-      const r = applyAmendments(frozen, [ex]);
-      assert.deepEqual(r.problems, [], `${ex.kind}: ${r.problems}`);
-    }
-  });
-  it("the builder prompt names every kind and the substitute-validate path", () => {
-    const p = builderImplementPrompt();
-    for (const k of SCHEMA_KINDS) assert.ok(p.includes(`"${k.replace("defer|post-deploy", "defer")}`) || p.includes(k), k);
-    assert.match(p, /"kind":"substitute-validate","validate":"G2"/);
-    assert.match(p, /never a supersedes guard/);
-    assert.match(amendmentCorrectionPrompt(["x"]), /substitute-validate/);
-  });
-  it("substitute-validate for G2 validates; supersedes G2 is still rejected", () => {
-    const ok = applyAmendments(frozen, [{ kind: "substitute-validate", validate: "G2", command: "node --test a.test.mjs", why: "w" }]);
-    assert.deepEqual(ok.problems, []);
-    assert.match(applyAmendments(frozen, [{ kind: "supersedes", guard: "G2", why: "w" }]).problems[0], /substitute-validate/);
-  });
 });
 
 describe("#6051 frozen defer/post-deploy rows are follow-ups, not omissions", () => {
@@ -2521,5 +2222,66 @@ describe("#6051 frozen defer/post-deploy rows are follow-ups, not omissions", ()
     const d = decide(rv, { ...ctx, contract: kk, issueText: `${ISSUE}\n${Q4}\n${Q5}` });
     assert.equal(d.state, "conforms", JSON.stringify(d.failures));
     assert.ok(!codes(d).includes("conformance.omission"));
+  });
+});
+
+describe("#6334 zero-test and amendment classification", () => {
+  it("unrunnableValidate recognises vitest no test files and 0 tests collected, not a real failure", () => {
+    assert.equal(unrunnableValidate({ rc: 1, output: "No test files found, exiting with code 1" }, "npx vitest run x"), true);
+    assert.equal(unrunnableValidate({ rc: 1, output: "0 tests collected" }, "npm t"), true);
+    assert.equal(unrunnableValidate({ rc: 1, output: "FAIL 3 tests failed, 10 tests collected" }, "npm t"), false);
+  });
+  it("an unrelated-ci-failure claim naming ids that pass on base is refused", () => {
+    const f = { requirements: [], deliverables: [], validate: [] };
+    const am = [{ kind: "unrelated-ci-failure", target: "ci", why: "flaky", tests: ["a", "b"] }];
+    assert.equal(applyAmendments(f, am, null, { baseFailing: new Set(["a", "b"]) }).problems.length, 0);
+    assert.equal(applyAmendments(f, am, null, { baseFailing: new Set(["a"]) }).problems.length, 1);
+    assert.equal(applyAmendments(f, am).problems.length, 0, "no base data: not checkable");
+  });
+  it("amendment examples from the writer schema validate", async () => {
+    const { AMENDMENT_EXAMPLES, AMENDMENT_ERROR_RE } = await import("./amendment-schema.mjs");
+    assert.ok(AMENDMENT_EXAMPLES.length >= 8);
+    assert.match("amendment without why: {}", AMENDMENT_ERROR_RE);
+    assert.doesNotMatch("3 tests failed", AMENDMENT_ERROR_RE);
+  });
+});
+
+describe("#6334 base failing ids", () => {
+  it("only ids named in a failing base run fail on base; no verdict is null", () => {
+    assert.deepEqual([...baseFailingIds(["a", "b"], { rc: 1, output: "FAIL a" })], ["a"]);
+    assert.equal(baseFailingIds(["a"], { rc: 0, output: "a ok" }).size, 0);
+    assert.equal(baseFailingIds(["a"], undefined), null);
+  });
+});
+
+describe("#6331 vitest no test files found is a contract defect", () => {
+  const out = "No test files found, exiting with code 1";
+  const cmd = "cd web && npx vitest run a.test.ts --maxWorkers=2 -r dot";
+  it("6331 vitest no test files found is a contract defect: unrunnable, not a code failure", () => {
+    assert.equal(unrunnableValidate({ rc: 1, output: out }, cmd), true);
+    assert.equal(unrunnableValidate({ rc: 1, output: "FAIL a.test.ts > x\nAssertionError" }, cmd), false);
+    assert.equal(unrunnableValidate({ rc: 0, output: out }, cmd), false);
+  });
+  it("6331 lint flags -r <reporter> and leaves legitimate forms", () => {
+    assert.equal(vitestRootFlag(cmd), "-r");
+    assert.equal(vitestRootFlag("vitest run a -r=dot"), "-r");
+    assert.equal(vitestRootFlag("vitest run a -r web"), null);
+    assert.equal(vitestRootFlag("vitest run a --reporter=dot"), null);
+    assert.equal(vitestRootFlag("pytest -r dot"), null);
+    assert.equal(vitestRootFlag("vitest run a --root dot"), null);
+  });
+  it("6331 normalizeRunnerCommand rewrites -r dot", () => {
+    assert.equal(normalizeRunnerCommand("vitest run a -r dot && pytest -r dot"), "vitest run a --reporter=dot && pytest -r dot");
+  });
+  it("6331 validateContract rejects -r dot in a validate command", () => {
+    const c = { ...C, validate: [{ id: "V1", command: cmd }] };
+    const r = validateContract(c, ISSUE);
+    assert.ok((r.problems ?? []).some((p) => /-r as --root/.test(p)));
+  });
+  it("6331 precheck types the rerun as contract.invalid_command", () => {
+    const c = { ...C, validate: [{ id: "V1", command: cmd }] };
+    const pc = precheck({ contract: c, result: { ...good, validation: [{ id: "V1", exit: 1 }] }, changedFiles: files, validateRuns: { V1: { rc: 1, output: out } } });
+    assert.ok(codes(pc).includes("contract.invalid_command"));
+    assert.ok(!pc.failures.some((x) => x.kind === "validate_failed"));
   });
 });

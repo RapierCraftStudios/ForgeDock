@@ -145,3 +145,67 @@ t6014("#6014: attempt cap refuses a third rerun, records attempt and forfeited r
   assert6014.equal(e.attempt, 2); assert6014.match(e.reuse_forfeited, /reuse forfeited/);
   assert6014.equal("attempt" in flakeEntry({ check: "c", kind: "infra", at: "t" }), false);
 });
+
+describe("classifyFailedStep and deploy-class reruns (#6015)", async () => {
+  const { classifyFailedStep, isDeployWorkflow } = await import("./release-flakes.mjs");
+  const L = (step, msg) => `deploy\t${step}\t2026-01-01T00:00:00Z ${msg}`;
+  it("names the class and transience of the failed step", () => {
+    const k = (o) => { const r = classifyFailedStep(o); return [r.class, r.transient]; };
+    assert.deepEqual(k({ log: L("Decrypt secrets", "sops: failed to decrypt") }), ["secrets", false]);
+    assert.deepEqual(k({ log: L("Deploy via SSH", "ssh: connect to host h port 22: Connection timed out ETIMEDOUT") }), ["ssh", false]);
+    assert.deepEqual(k({ log: L("Migration Rehearsal", "ECONNRESET") }), ["rehearsal", false]);
+    assert.deepEqual(k({ log: L("Run migrations", "failed") }), ["migration", false]);
+    assert.deepEqual(k({ log: L("Pull images", "ECONNRESET") }), ["infra", true]);
+    assert.deepEqual(k({ log: L("Build", "tsc error") }), ["deterministic", false]);
+    assert.deepEqual(k({ log: "", reason: "LIVE_CHECK failed" }), ["live-check", false]);
+    assert.deepEqual(k({ log: "", reason: "the run set DEPLOY_FREEZE" }), ["freeze", false]);
+    assert.equal(classifyFailedStep({ steps: [{ name: "Deploy via SSH", conclusion: "failure" }], log: "" }).step, "Deploy via SSH");
+  });
+  it("matches no deploy class for ordinary CI names", () => {
+    assert.equal(isDeployWorkflow("Migration Rehearsal"), true); assert.equal(isDeployWorkflow("Deploy production"), true);
+    assert.equal(isDeployWorkflow("unit"), false); assert.equal(isDeployWorkflow("lint"), false);
+  });
+  it("rerunInfraFlakes skips deploy-class runs", async () => {
+    const calls = [];
+    const io = { now: () => NOW, api: async () => ({}), gh: async (a) => { calls.push(a); return a[1] === "list" ? JSON.stringify([{ databaseId: 5, name: "Deploy production" }]) : "Unable to upload artifact"; } };
+    const fence = { lctx: { io, repo: "o/r", credential: "driver" }, lease: { holder: "A", epoch: 1, release: "r1" }, record: async () => {}, now: () => "t" };
+    const r = await rerunInfraFlakes({ io, repo: "o/r", head: "abc", fence, policy: { ci: { rerun_budget_min: 30 } } });
+    assert.deepEqual(r.reran, []); assert.match(r.skipped[0].why, /deploy-class/); assert.equal(calls.filter((c) => c[1] === "rerun").length, 0);
+  });
+});
+
+describe("flaky quarantine verdict and filing (#6375)", async () => {
+  const { quarantineReport, quarantineVerdict, quarantineFlakes, flakeEntry: fe } = await import("./release-flakes.mjs");
+  const now = Date.parse("2026-11-15T00:00:00Z");
+  const flips = (check, test, n) => Array.from({ length: n }, (_, i) => fe({ check, test, kind: "flip", sha: `s${i}`, runIds: [i], at: new Date(now - i * 3_600_000).toISOString() }));
+  const fcfg = { mode: "non-blocking", quarantineAfter: 3, windowDays: 14, quarantineMax: 15, unskippable: UNSKIPPABLE_CLASSES };
+  const fakeGh = () => { const issues = [], calls = []; return { calls, gh: async (a) => { calls.push(a); if (a[1] === "list") return JSON.stringify(issues); issues.push({ number: 9 + issues.length, body: a[a.indexOf("--body") + 1] }); return `https://github.com/o/r/issues/${8 + issues.length}`; } }; };
+  const all = [...flips("tests", "t/a.test.js", 3), ...flips("tests", "tests/migration/test_up.py", 3), ...flips("tests", "t/b.test.js", 2)];
+
+  it("files one issue per repeated flip, idempotently, and never for an unskippable class", async () => {
+    const { gh, calls } = fakeGh();
+    const r = await quarantineFlakes({ gh, repo: "o/r", flakes: all, cfg: fcfg, now });
+    assert.deepEqual(r.issues, ["tests:t/a.test.js", "tests:tests/migration/test_up.py"].filter((t) => !t.includes("migration/")).concat(r.issues.filter((t) => t.includes("migration/"))));
+    assert.equal(calls.filter((c) => c[1] === "create").length, r.filed.length);
+    const again = await quarantineFlakes({ gh, repo: "o/r", flakes: all, cfg: fcfg, now });
+    assert.equal(calls.filter((c) => c[1] === "create").length, r.filed.length, "second call files nothing new");
+    assert.ok(again.filed.every((f) => f.created === false));
+    assert.equal((await quarantineFlakes({ gh, repo: "o/r", flakes: flips("migration:up", null, 3), cfg: fcfg, now })).filed.length, 0);
+  });
+  it("a repeated flip with an open flake issue is non-blocking; without the issue, unskippable, or without a flip it blocks", () => {
+    const v = (failed, openIssues) => Object.fromEntries(quarantineVerdict({ failed, flakes: all, cfg: fcfg, openIssues }, now).map((x) => [x.test, x.blocking]));
+    assert.deepEqual(v(["t/a.test.js", "t/b.test.js", "t/c.test.js"], ["tests:t/a.test.js"]), { "t/a.test.js": false, "t/b.test.js": true, "t/c.test.js": true });
+    assert.equal(v(["t/a.test.js"], [])["t/a.test.js"], true, "no open issue");
+    assert.equal(v(["tests/migration/test_up.py"], ["tests:tests/migration/test_up.py"])["tests/migration/test_up.py"], true, "unskippable");
+  });
+  it("the quarantine cap and the window restore blocking", async () => {
+    const { gh } = fakeGh();
+    const many = ["a", "b", "c"].flatMap((t) => flips("tests", `t/${t}.test.js`, 3));
+    assert.equal((await quarantineFlakes({ gh, repo: "o/r", flakes: many, cfg: { ...fcfg, quarantineMax: 2 }, now })).issues.length, 2);
+    const old = flips("tests", "t/a.test.js", 3).map((f) => ({ ...f, at: new Date(now - 30 * DAY).toISOString() }));
+    assert.deepEqual(quarantineVerdict({ failed: ["t/a.test.js"], flakes: old, cfg: fcfg, openIssues: ["tests:t/a.test.js"] }, now).map((x) => x.blocking), [true]);
+  });
+  it("report gates non-blocking on `issues` only when given", () => {
+    assert.equal(quarantineReport(all, { mode: "non-blocking", issues: [] }, now)[0].blocking, true);
+  });
+});

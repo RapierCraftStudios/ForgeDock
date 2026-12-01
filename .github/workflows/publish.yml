@@ -35,6 +35,7 @@ on:
       - 'docs/**'
       - 'scripts/**'
       - 'templates/**'
+      - 'pool/**'
       - 'package.json'
       - '.github/workflows/publish.yml'
   workflow_dispatch:  # Manual retrigger for bot-token merges
@@ -86,7 +87,7 @@ jobs:
             echo "SKIP_PUBLISH=false" >> $GITHUB_ENV
           else
             CHANGED=$(git diff --name-only "$LAST_TAG"..HEAD -- \
-              commands/ bin/ .claude-plugin/ docs/ scripts/ templates/ package.json 2>/dev/null || echo "")
+              commands/ bin/ .claude-plugin/ docs/ scripts/ templates/ pool/ package.json 2>/dev/null || echo "")
             if [ -z "$CHANGED" ]; then
               echo "No publish-relevant files changed since $LAST_TAG — skipping spurious dispatch"
               echo "SKIP_PUBLISH=true" >> $GITHUB_ENV
@@ -98,7 +99,7 @@ jobs:
           fi
 
       - name: Use Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           registry-url: 'https://registry.npmjs.org'
@@ -210,14 +211,113 @@ jobs:
           git commit -m "chore: bump version to ${{ env.VERSION }} [skip ci]"
           git push
 
-      - name: Sync version to staging
+      # #6166: pool hosts PULL this image on upgrade instead of building it (10-20 min per host, fails on IPv6-only dial errors).
+      # Non-fatal: the release is already on npm; a host whose pull fails falls back to its local build.
+      - name: Compute lane image recipe hash
+        id: lane
         if: env.SKIP_PUBLISH != 'true'
-        # Non-fatal: the release is already on npm by this point, so a failed
-        # back-sync must never turn it red. commands/deploy-pr.md Phase 2A.5 is
-        # the safety net that repairs a missed sync before the deploy PR opens.
+        continue-on-error: true
+        run: echo "recipe=$(node -e "import('./bin/pool/version.mjs').then((m) => process.stdout.write(m.versionOf().image))")" >> "$GITHUB_OUTPUT"
+
+      # The image installs forgedock@VERSION from npm, which can take 10-20 min to serve a just-published version (1.71.0
+      # built seconds after publish and failed ETARGET). Wait for it before building.
+      - name: Wait for npm to serve this version
+        id: npm_ready
+        if: env.SKIP_PUBLISH != 'true' && steps.lane.outputs.recipe != ''
+        continue-on-error: true
+        run: |
+          for i in $(seq 1 60); do
+            if [ "$(npm view "forgedock@${VERSION}" version --prefer-online 2>/dev/null)" = "${VERSION}" ]; then echo "npm serves forgedock@${VERSION}"; exit 0; fi
+            sleep 30
+          done
+          echo "::error::npm did not serve forgedock@${VERSION} within 30 min; rebuild the image later with the lane-image workflow"; exit 1
+
+      - name: Set up Docker Buildx
+        if: env.SKIP_PUBLISH != 'true' && steps.npm_ready.outcome == 'success'
+        continue-on-error: true
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to ghcr.io
+        if: env.SKIP_PUBLISH != 'true' && steps.npm_ready.outcome == 'success'
+        continue-on-error: true
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push lane image (linux/amd64)
+        id: lane_push
+        if: env.SKIP_PUBLISH != 'true' && steps.npm_ready.outcome == 'success'
+        continue-on-error: true
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: pool/image
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            FORGEDOCK_VERSION=${{ env.VERSION }}
+            FORGEDOCK_RECIPE=${{ steps.lane.outputs.recipe }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          tags: |
+            ghcr.io/rapiercraftstudios/forgedock-lane:${{ env.VERSION }}
+            ghcr.io/rapiercraftstudios/forgedock-lane:r-${{ steps.lane.outputs.recipe }}
+          cache-from: type=gha,scope=lane-image
+          cache-to: type=gha,mode=max,scope=lane-image
+
+      - name: Record the lane image digest (lane-image.json release asset)
+        id: lane_digest
+        if: env.SKIP_PUBLISH != 'true' && steps.lane_push.outcome == 'success'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.lane_push.outputs.digest }}
+          RECIPE: ${{ steps.lane.outputs.recipe }}
+        run: |
+          # #6185: agents pull the lane image by this digest, not by the mutable version tag.
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::lane_push produced no sha256 digest"; exit 1; }
+          printf '{"version":"%s","recipe":"%s","digest":"%s"}\n' "$VERSION" "$RECIPE" "$DIGEST" > lane-image.json
+          cat lane-image.json
+          TAG="lane-image-v${VERSION}"
+          gh release create "$TAG" lane-image.json --repo "$GITHUB_REPOSITORY" --title "Lane image ${VERSION}" --notes "ghcr.io/rapiercraftstudios/forgedock-lane@${DIGEST}" \
+            || gh release upload "$TAG" lane-image.json --repo "$GITHUB_REPOSITORY" --clobber
+          echo "### Lane image ${VERSION}: ${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build and push lane_tools variants
+        timeout-minutes: 40
+        if: env.SKIP_PUBLISH != 'true' && steps.lane_push.outcome == 'success'
+        continue-on-error: true
+        run: node scripts/lane-variants.mjs "${VERSION}" --build
+
+      - name: Check the lane image is publicly pullable
+        if: env.SKIP_PUBLISH != 'true' && steps.lane_push.outcome == 'success'
+        continue-on-error: true
+        run: |
+          # Agents pull anonymously. A new ghcr.io package starts private: set it public once (org Packages > forgedock-lane > Package settings > Change visibility).
+          docker logout ghcr.io
+          docker pull "ghcr.io/rapiercraftstudios/forgedock-lane:${VERSION}" >/dev/null \
+            || echo "::warning::ghcr.io/rapiercraftstudios/forgedock-lane is not anonymously pullable; set the package public (pool hosts fall back to a local build until then)"
+
+      - name: Report a failed lane image publish
+        if: env.SKIP_PUBLISH != 'true' && steps.lane.outputs.recipe != '' && steps.lane_push.outcome != 'success'
+        continue-on-error: true
+        run: |
+          echo "::error::lane image ghcr.io/rapiercraftstudios/forgedock-lane:${VERSION} was NOT published (npm wait: ${{ steps.npm_ready.outcome }}, push: ${{ steps.lane_push.outcome }}). Pool hosts fall back to a local build. Rebuild: gh workflow run lane-image.yml -f version=${VERSION}"
+          echo "### Lane image NOT published for ${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Sync version to staging
+        id: staging_sync
+        if: env.SKIP_PUBLISH != 'true'
+        # Non-fatal to the job: the release is already on npm by this point, so a failed
+        # back-sync must not block the GitHub Release step. The step itself still fails
+        # loudly (::error:: + exit 1) when no PR exists; commands/deploy-pr.md Phase 2A.5
+        # is the safety net that repairs a missed sync before the deploy PR opens.
+        continue-on-error: true
+        env:
+          # #6329: a PR opened with GITHUB_TOKEN never triggers the required checks, so auto-merge would wait forever. A PAT or
+          # App token in SYNC_PR_TOKEN (pull-requests:write) lets the sync PR run its checks; without it the step falls back.
+          GH_TOKEN: ${{ secrets.SYNC_PR_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           # Back-propagate the version bump to staging as a version-only commit
           # (never a merge of main) so the next staging->main deploy PR passes
@@ -267,21 +367,27 @@ jobs:
                 && git commit -m "chore: sync version ${VERSION} to staging" \
                 && git push -f origin "HEAD:refs/heads/$SYNC_BRANCH"
             ) || { echo "::warning::staging sync: push of $SYNC_BRANCH failed (attempt $attempt), retrying"; continue; }
-            SYNC_PR=$(gh pr list --head "$SYNC_BRANCH" --base staging --state open --json url --jq '.[0].url // empty') || SYNC_PR=""
+            # Idempotent PR: reuse an open PR for the branch, else create one, then re-check that one exists (#6284: a create that
+            # failed or returned no PR used to end in exit 0 with only a warning, leaving staging on the old version).
+            SYNC_PR=$(gh pr list --head "$SYNC_BRANCH" --base staging --state open --json url --jq '.[0].url // empty' 2>/dev/null) || SYNC_PR=""
+            if [ -z "$SYNC_PR" ]; then
+              gh pr create --base staging --head "$SYNC_BRANCH" \
+                --title "chore: sync version $VERSION to staging" \
+                --body "Version-only back-sync of package.json and .claude-plugin/plugin.json after the $VERSION release, so the next staging->main deploy PR passes the Deploy Version Guard. Generated by publish.yml." \
+                || echo "::warning::staging sync: gh pr create failed (attempt $attempt)"
+              SYNC_PR=$(gh pr list --head "$SYNC_BRANCH" --base staging --state open --json url --jq '.[0].url // empty' 2>/dev/null) || SYNC_PR=""
+            fi
             if [ -n "$SYNC_PR" ]; then
-              echo "Updated existing staging sync PR $SYNC_PR to version $VERSION"
+              echo "Staging sync PR for $VERSION: $SYNC_PR"
+              # Best effort: merges once required checks pass, when the repo allows auto-merge.
+              gh pr merge "$SYNC_PR" --auto --squash || echo "::warning::staging sync: auto-merge not enabled for $SYNC_PR; merge it by hand"
               exit 0
             fi
-            if SYNC_PR=$(gh pr create --base staging --head "$SYNC_BRANCH" \
-                 --title "chore: sync version $VERSION to staging" \
-                 --body "Version-only back-sync of package.json and .claude-plugin/plugin.json after the $VERSION release, so the next staging->main deploy PR passes the Deploy Version Guard. Generated by publish.yml."); then
-              echo "Opened staging sync PR $SYNC_PR"
-              exit 0
-            fi
-            echo "::warning::staging sync: could not open a PR for $SYNC_BRANCH (attempt $attempt), retrying; the host forgedock release post-merge step will open it if this fails"
+            sleep $((attempt * 3))
           done
-          echo "::warning::staging sync failed after 3 attempts; the host forgedock release post-merge step will open the PR (deploy-pr Phase 2A.5 is the fallback)"
-          exit 0
+          # Loud, not silent: the step fails (the job stays green via continue-on-error so the GitHub Release still runs).
+          echo "::error::staging sync: branch $SYNC_BRANCH is pushed but no PR to staging exists for $VERSION. Open one (gh pr create --base staging --head $SYNC_BRANCH) or staging stays on the old version and the next release PR fails the version-regression check. If this repeats, check Settings > Actions > 'Allow GitHub Actions to create and approve pull requests'. A PR created with GITHUB_TOKEN does not run required checks: set the SYNC_PR_TOKEN secret."
+          exit 1
 
       - name: Create GitHub Release
         if: env.SKIP_PUBLISH != 'true'
@@ -293,3 +399,12 @@ jobs:
           || gh release view "v${{ env.VERSION }}" --json tagName --jq '"Release v${{ env.VERSION }} already exists — skipping creation"'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Report a failed staging sync
+        if: always() && env.SKIP_PUBLISH != 'true' && steps.staging_sync.outcome == 'failure'
+        run: |
+          # The release is already published and the GitHub Release created: turn the run red so the missed back-sync is visible (#6284).
+          echo "### Staging version sync FAILED for ${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+          echo "No PR to staging exists for chore/sync-version-${VERSION}. Run: gh pr create --base staging --head chore/sync-version-${VERSION}. If it repeats, enable Settings > Actions > 'Allow GitHub Actions to create and approve pull requests'." >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::staging version sync for ${VERSION} failed; the next release PR fails the version-regression check until staging carries it"
+          exit 1

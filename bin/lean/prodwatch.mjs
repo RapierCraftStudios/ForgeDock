@@ -16,6 +16,7 @@ import { acquireLock, watchDir, loadWatches } from "./issuewatch.mjs";
 import { loadPolicy } from "./decision-engine.mjs";
 import { parseSources, runAdapter } from "./prodwatch-sources.mjs";
 import { cluster, fingerprint, classifyCluster, validateCluster, tallyClusters, parseAlertRules, signalRef, trailerOf, neutralize } from "./prodwatch-triage.mjs";
+import { outcomeMarker } from "./probe.mjs";
 import { admit } from "./prodwatch-governor.mjs";
 import { computeMetrics, sourceMode, emitMetrics } from "./prodwatch-metrics.mjs";
 
@@ -235,7 +236,7 @@ async function verify({ cfg, io, state, issues, signals, rep, nowMs, write }) {
   for (const i of todo) {
     const fp = FP_TAG.exec(trailerOf(i.body))[1];
     if (live.has(fp)) { rep.errors.push(`#${i.number}: signal ${fp} persists after the fix`); continue; }
-    const ok = await write(`verify #${i.number}`, () => io.gh(["issue", "comment", String(i.number), "--body", `<!-- FORGE:VERIFIED fp=${fp} -->\nprod-watch: deployed probe passed and the signal is gone.`]));
+    const ok = await write(`verify #${i.number}`, () => io.gh(["issue", "comment", String(i.number), "--body", `<!-- FORGE:VERIFIED fp=${fp} -->\n${outcomeMarker("pass", { evidence: `prod-watch fp=${fp}` })}\nprod-watch: deployed probe passed and the signal is gone.`]));
     if (ok !== null) { state.verified[fp] = nowMs; rep.verified.push(i.number); }
   }
 }

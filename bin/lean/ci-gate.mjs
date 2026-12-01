@@ -1,24 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /**
- * #5760: CI budget gate. A lane that adds a workflow file, a job, or a CI step running one test file must fold it into the
- * forge.yaml `ci.budget.shared_regression_job` or carry a `# FORGE:CI_BUDGET trigger=<scope> minutes=<N>/month why=<text>`
- * comment in the workflow YAML; a new workflow or job needs concurrency, timeout-minutes, path scoping and (issue/comment
- * events) a job-level `if:`; `max_workflows`/`max_ci_jobs` cap the counts unless the same diff removes as many. Deterministic,
- * 0 LLM calls, no YAML dependency (an indentation scan like bin/forge-utils.mjs). The one-level forge.yaml parser flattens
+ * #5760: CI budget reporting (the lane gate that parked on a missing `# FORGE:CI_BUDGET` annotation was cut in #6083; only the
+ * `CI_NET` report of the net workflow/job/minutes change remains). Deterministic, 0 LLM calls, no YAML dependency (an indentation scan like bin/forge-utils.mjs). The one-level forge.yaml parser flattens
  * `ci.budget.*` into `ci`, so `ci.budget.monthly_minutes` is the same key as #5278's `ci.monthly_minutes`.
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { OUTCOME_CODES } from "../engine/outcome-codes.mjs";
 import { parseForgeYaml } from "../forge-utils.mjs";
 
-const C = OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED;
 export const WORKFLOW_RE = /^\.github\/workflows\/[^/]+\.ya?ml$/;
-const COMMENT_EVENTS = ["issues", "issue_comment", "pull_request_review_comment", "discussion_comment"];
-const PATH_EVENTS = ["push", "pull_request", "pull_request_target"];
 // A runner at command position: segment start, after env assignments and a launcher, never inside a path or extension (#5787).
 const RUNNER_RE = /^(?:\w+=\S*\s+)*(?:(?:npx|bunx|pnpm(?:\s+exec)?|yarn|uv\s+run|poetry\s+run|python3?\s+-m)\s+)?(?:[^\s;&|]*\/)?(?:node\s+(?:[^\s]+\s+)*--test|vitest|jest|pytest|go\s+test|playwright\s+test|mocha|bash|sh)(?=\s|$)/;
 const YAML_KEY_RE = /^["']?[A-Za-z_][\w-]*["']?\s*:(?:\s|$)/;
@@ -33,10 +26,38 @@ const indentOf = (l) => l.match(/^ */)[0].length;
 const blank = (l) => /^\s*(#.*)?$/.test(l);
 const keyOf = (l) => l.match(/^\s*["']?([A-Za-z_][\w-]*)["']?\s*:(?:\s+(.*))?$/);
 
-/** forge.yaml `ci` section (flat) -> {maxWorkflows, maxCiJobs, monthlyMinutes, sharedJob}; junk is null. */
+export const TIER_NAMES = Object.freeze(["pre_merge", "post_merge", "release", "nightly"]);
+const names = (v) => (Array.isArray(v) ? v : typeof v === "string" ? v.replace(/^\[|\]$/g, "").split(",") : []).map((x) => String(x).trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+
+/** forge.yaml `ci` section (flat) -> {maxWorkflows, maxCiJobs, monthlyMinutes, sharedJob, tierMinutes:{tier: ceiling}, autoApproveMinutes, tiers:{tier: [workflow file]}}; junk is null. */
 export function parseCiBudget(sec) {
   const s = sec && typeof sec === "object" ? sec : {};
-  return { maxWorkflows: posInt(s.max_workflows), maxCiJobs: posInt(s.max_ci_jobs), monthlyMinutes: posInt(s.monthly_minutes), sharedJob: str(s.shared_regression_job) };
+  const tierMinutes = {};
+  const tiers = {};
+  for (const t of TIER_NAMES) {
+    const c = posInt(s[`${t}_minutes`]);
+    if (c != null) tierMinutes[t] = c;
+    tiers[t] = names(s[t]);
+  }
+  return { maxWorkflows: posInt(s.max_workflows), maxCiJobs: posInt(s.max_ci_jobs), monthlyMinutes: posInt(s.monthly_minutes), sharedJob: str(s.shared_regression_job), tierMinutes, autoApproveMinutes: posInt(s.auto_approve_minutes), tiers };
+}
+
+/**
+ * Mechanical budget verdict (#6377), 0 LLM calls. `tiers` is {tier: {head, delta}} annotated minutes/month; `net` the all-tier delta.
+ * A tier over its ceiling is approved when the change does not grow CI (tier or net delta <= 0: offset by cuts) or grows the tier by at most
+ * `autoApproveMinutes`; otherwise denied. No ceilings configured: null (no verdict).
+ */
+export function ciBudgetDecision({ tiers = {}, net = 0, cfg = null } = {}) {
+  const caps = cfg?.tierMinutes ?? {};
+  const over = [];
+  for (const [t, cap] of Object.entries(caps)) {
+    const { head = 0, delta = 0 } = tiers[t] ?? {};
+    if (head <= cap || delta <= 0 || net <= 0) continue;
+    if (cfg.autoApproveMinutes != null && delta <= cfg.autoApproveMinutes) continue;
+    over.push(`${t} ${head}/${cap} min (+${delta})`);
+  }
+  if (!Object.keys(caps).length) return null;
+  return over.length ? { status: "denied", reason: `over ceiling without offset: ${over.join(", ")}` } : { status: "approved", reason: "within ceilings, offset by cuts, or under the auto-approve threshold" };
 }
 
 /** `# FORGE:CI_BUDGET trigger=<scope> minutes=<N>[/month] why=<text>` -> {trigger, minutes, why, missing:[...]}, or null when no marker. */
@@ -107,15 +128,6 @@ export function scanWorkflow(text) {
   return { lines, triggers, pathsExempt, concurrency: top.some((t) => t.key === "concurrency"), jobs, annotations };
 }
 
-/** Lines of `head` not matched by a line of `base` (multiset on trimmed text), as indexes into head. */
-function addedLineIdx(base, head) {
-  const left = new Map();
-  for (const l of String(base ?? "").split(/\r?\n/)) left.set(l.trim(), (left.get(l.trim()) ?? 0) + 1);
-  const out = [];
-  String(head ?? "").split(/\r?\n/).forEach((l, i) => { const k = l.trim(); if (left.get(k) > 0) left.set(k, left.get(k) - 1); else out.push(i); });
-  return out;
-}
-
 /** The single test file a run line invokes, or null (a test runner with exactly one test-file argument). */
 export function singleTestFile(line) {
   const cmd = String(line ?? "").replace(/^\s*-?\s*(?:run\s*:\s*[|>]?)?/, "").trim();
@@ -130,77 +142,17 @@ export function singleTestFileSteps(addedLines) {
   return (addedLines ?? []).map((l, i) => ({ line: i, file: singleTestFile(l) })).filter((x) => x.file);
 }
 
-const fail = (kind, detail) => ({ code: C, kind, detail });
-const FIX = (shared) => `${shared ? `fold it into the shared job \`${shared}\` (forge.yaml ci.budget.shared_regression_job) or ` : ""}add \`# FORGE:CI_BUDGET trigger=<scope> minutes=<N>/month why=<why a shared job cannot hold it>\` in the workflow YAML`;
-
-/** Annotation verdict over the scan's annotations inside [from, to]: "ok" | {invalid: missing[]} | null (none). */
-function annotated(scan, from, to) {
-  const inScope = scan.annotations.filter((a) => a.line >= from && a.line <= to);
-  if (inScope.some((a) => !a.missing.length)) return "ok";
-  return inScope.length ? { invalid: inScope[0].missing } : null;
-}
-function annotationFailure(where, verdict, shared) {
-  if (verdict === "ok") return [];
-  if (verdict?.invalid) return [fail("ci_budget_annotation_invalid", `${where}: the FORGE:CI_BUDGET annotation is missing ${verdict.invalid.join(", ")} (needs trigger=, minutes= and why=)`)];
-  return [fail("ci_budget_unannotated", `${where} adds CI with no cost statement: ${FIX(shared)}`)];
-}
-
-function hygiene(file, scan, job, { wholeFile }) {
-  const gaps = [];
-  if (!scan.concurrency && !job.concurrency) gaps.push("concurrency");
-  if (!job.timeout) gaps.push("timeout-minutes");
-  const pathTriggers = PATH_EVENTS.filter((e) => scan.triggers[e] && !scan.triggers[e].paths && !(e === "push" && scan.triggers[e].tagOnly) && !scan.pathsExempt);
-  if (pathTriggers.length && (wholeFile || !job.if)) gaps.push(`path scoping (paths/paths-ignore on ${pathTriggers.join(", ")}; tag-only push is exempt, or add \`# FORGE:CI_PATHS_EXEMPT why=<text>\`)`);
-  if (COMMENT_EVENTS.some((e) => scan.triggers[e]) && !job.if) gaps.push("a job-level if: filter for issue/comment events");
-  return gaps.length ? [fail("ci_hygiene", `${file} job \`${job.id}\` is new but has no ${gaps.join(", no ")}`)] : [];
-}
-
-const countJobs = (scans) => Object.values(scans).reduce((n, s) => n + s.jobs.length, 0);
-
-/**
- * The gate over base and head workflow maps ({path: text}, only `.github/workflows/*.yml|yaml` are read).
- * @returns {{code, kind, detail}[]} kinds: ci_budget_unannotated, ci_budget_annotation_invalid, ci_budget_exceeded, ci_hygiene
- */
-export function ciGateFindings({ cfg = parseCiBudget(null), base = {}, head = {} } = {}) {
-  const wf = (m) => Object.fromEntries(Object.entries(m ?? {}).filter(([p]) => WORKFLOW_RE.test(p)).map(([p, t]) => [p, scanWorkflow(t)]));
-  const b = wf(base), h = wf(head), out = [];
-  const shared = cfg?.sharedJob ?? null;
-  const sharedDir = shared && shared.includes("/") ? shared.replace(/\/+$/, "") + "/" : null;
-  for (const [file, scan] of Object.entries(h)) {
-    if (!b[file]) {
-      out.push(...annotationFailure(`new workflow ${file}`, annotated(scan, 0, scan.lines.length), shared));
-      for (const j of scan.jobs) out.push(...hygiene(file, scan, j, { wholeFile: true }));
-      continue;
-    }
-    const baseIds = new Set(b[file].jobs.map((j) => j.id));
-    const added = new Set(addedLineIdx(base[file], head[file]));
-    for (const j of scan.jobs) {
-      if (baseIds.has(j.id)) continue;
-      out.push(...annotationFailure(`${file} new job \`${j.id}\``, annotated(scan, j.start, j.end), shared));
-      out.push(...hygiene(file, scan, j, { wholeFile: false }));
-    }
-    for (const i of added) {
-      const test = singleTestFile(scan.lines[i]);
-      if (!test) continue;
-      const j = scan.jobs.find((x) => i >= x.start && i <= x.end);
-      if (!j || !baseIds.has(j.id)) continue; // outside a job, or inside a new job (judged above)
-      if (shared && (j.id === shared || (sharedDir && test.replace(/^\.\//, "").startsWith(sharedDir)))) continue;
-      out.push(...annotationFailure(`${file} job \`${j.id}\` step running only ${test}`, annotated(scan, j.start, j.end), shared));
-    }
-  }
-  const [wb, wh, jbn, jhn] = [Object.keys(b).length, Object.keys(h).length, countJobs(b), countJobs(h)];
-  if (cfg?.maxWorkflows != null && wh > cfg.maxWorkflows && wh > wb) out.push(fail("ci_budget_exceeded", `${wh} workflow files exceed ci.budget.max_workflows ${cfg.maxWorkflows} (+${wh - wb} in this diff): remove or fold as many workflows as you add`));
-  if (cfg?.maxCiJobs != null && jhn > cfg.maxCiJobs && jhn > jbn) out.push(fail("ci_budget_exceeded", `${jhn} CI jobs exceed ci.budget.max_ci_jobs ${cfg.maxCiJobs} (+${jhn - jbn} in this diff): fold the new job(s) into an existing job or remove as many`));
-  return out;
-}
-
 /** Net CI change between two workflow maps: {workflows, jobs, minutes, line}. */
-export function netCiChange({ base = {}, head = {}, cfg = null } = {}) {
+export function netCiChange({ base: base_ = {}, head: head_ = {}, cfg = null } = {}) {
   const wf = (m) => Object.entries(m ?? {}).filter(([p]) => WORKFLOW_RE.test(p)).map(([, t]) => scanWorkflow(t));
-  const [b, h] = [wf(base), wf(head)];
+  const [b, h] = [wf(base_), wf(head_)];
   const mins = (s) => s.reduce((n, x) => n + x.annotations.reduce((k, a) => k + (a.minutes ?? 0), 0), 0);
   const jobs = (s) => s.reduce((n, x) => n + x.jobs.length, 0);
   const r = { workflows: h.length - b.length, jobs: jobs(h) - jobs(b), minutes: mins(h) - mins(b) };
+  const tierSum = (m, files) => Object.entries(m ?? {}).filter(([p]) => WORKFLOW_RE.test(p) && files.includes(p.split("/").pop())).reduce((n, [, t]) => n + mins([scanWorkflow(t)]), 0);
+  const tiers = {};
+  for (const t of Object.keys(cfg?.tierMinutes ?? {})) { const f = cfg.tiers?.[t] ?? []; const head = tierSum(head_, f); tiers[t] = { head, delta: head - tierSum(base_, f) }; }
+  r.budget = ciBudgetDecision({ tiers, net: r.minutes, cfg });
   const sg = (n) => (n >= 0 ? `+${n}` : String(n));
   return { ...r, line: `CI_NET: workflows ${sg(r.workflows)}, jobs ${sg(r.jobs)}, est. minutes/month ${sg(r.minutes)}${cfg?.monthlyMinutes ? ` of ${cfg.monthlyMinutes} budget` : ""}` };
 }
@@ -213,14 +165,6 @@ async function workflowsAt(git, ref) {
   return out;
 }
 
-/** Lane wiring: [] after one `git diff` when the diff touches no workflow file; else the gate over merge-base vs HEAD. */
-export async function ciBudgetFailures({ cfg = null, base, git }) {
-  const changed = String(await git(["diff", "--name-only", `${base}...HEAD`, "--", ".github/workflows"])).split("\n").map((x) => x.trim()).filter((p) => WORKFLOW_RE.test(p));
-  if (!changed.length) return [];
-  const mb = String(await git(["merge-base", base, "HEAD"])).trim() || base;
-  return ciGateFindings({ cfg: cfg ?? parseCiBudget(null), base: await workflowsAt(git, mb), head: await workflowsAt(git, "HEAD") });
-}
-
 /** `node bin/lean/ci-gate.mjs net --base REF --head REF [--cwd DIR]`: prints the CI_NET line; exit 0, `CI_NET: unknown (<why>)` on failure. */
 export async function ciGateCli(argv, { print = (s) => process.stdout.write(s + "\n"), cwd: cwdIn = process.cwd() } = {}) {
   const arg = (k) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : null; };
@@ -230,7 +174,9 @@ export async function ciGateCli(argv, { print = (s) => process.stdout.write(s + 
     const git = async (a) => execFileSync("git", a, { cwd, encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] });
     let cfg = null;
     try { cfg = parseCiBudget(parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.ci); } catch { /* no forge.yaml */ }
-    print(netCiChange({ base: await workflowsAt(git, arg("--base")), head: await workflowsAt(git, arg("--head")), cfg }).line);
+    const net = netCiChange({ base: await workflowsAt(git, arg("--base")), head: await workflowsAt(git, arg("--head")), cfg });
+    print(net.line);
+    if (net.budget) print(`CI_BUDGET: ${net.budget.status} (${net.budget.reason})`);
   } catch (e) {
     print(`CI_NET: unknown (${String(e?.stderr || e?.message || e).split("\n")[0].trim()})`);
   }

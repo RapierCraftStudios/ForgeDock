@@ -25,6 +25,35 @@ function harness({ cost = {}, rc = {} } = {}) {
   return h;
 }
 
+describe("runChecks concurrency, gate and failure reporting (precheck speed-up)", () => {
+  it("independent commands overlap up to the bound, never above it", async () => {
+    const h = harness();
+    const cmds = ["a", "b", "c", "d", "e"];
+    const r = await runChecks({ commands: cmds, parallelism: 3, budgetMs: 600000, perCommandMs: 600000, now: h.now, run: h.run });
+    assert.equal(h.peak, 3, "three at once, bound respected");
+    assert.deepEqual(r.results.map((x) => x.command), cmds, "input order kept");
+  });
+
+  it("every running command holds a heavy-step slot and releases it, including on failure; the slot count never exceeds the gate", async () => {
+    const h = harness({ rc: { b: 1 } });
+    let held = 0, maxHeld = 0, released = 0;
+    const acquire = async () => { held++; maxHeld = Math.max(maxHeld, held); return { release: () => { held--; released++; } }; };
+    const r = await runChecks({ commands: ["a", "b", "c", "d"], parallelism: 2, budgetMs: 600000, perCommandMs: 600000, now: h.now, acquire, run: h.run });
+    assert.equal(released, 4); assert.equal(held, 0);
+    assert.ok(maxHeld <= 2, `held ${maxHeld} slots with parallelism 2`);
+    assert.equal(r.results.length, 4);
+  });
+
+  it("a failing command is reported with its exact rc and output while the others still run", async () => {
+    const h = harness({ rc: { lint: 2 } });
+    const r = await runChecks({ commands: ["fmt", "lint", "types"], parallelism: 3, budgetMs: 600000, perCommandMs: 600000, now: h.now, run: h.run });
+    const { failed, timedOut } = splitPrecheckResults(r.results);
+    assert.deepEqual(failed.map((f) => [f.command, f.rc, f.output]), [["lint", 2, "lint out"]]);
+    assert.equal(timedOut.length, 0);
+    assert.deepEqual(r.results.filter((x) => x.rc === 0).map((x) => x.command), ["fmt", "types"]);
+  });
+});
+
 describe("runChecks (#4331)", () => {
   it("runs up to `parallelism` commands at once and returns results in input order with ms", async () => {
     const h = harness();
@@ -284,6 +313,14 @@ describe("check timeout is infrastructure (#4589)", () => {
 });
 
 describe("#5332 timed-out checks are not failing checks", () => {
+  it("#6242 a mapped heavy-gate denial (rc 124) is timedOut, not failed", async () => {
+    const { runCheckCommand } = await import("./effects.mjs");
+    const { HEAVY_DEFER_MARKER } = await import("./heavy.mjs");
+    const r = await runCheckCommand({ command: `echo '${HEAVY_DEFER_MARKER} x deferred, down' >&2; exit 75`, cwd: process.cwd(), timeoutMs: 20000 });
+    const { failed, timedOut } = splitPrecheckResults([{ command: "x", ...r }]);
+    assert.equal(failed.length, 0);
+    assert.equal(timedOut.length, 1);
+  });
   it("splitPrecheckResults separates rc 124 from real failures", () => {
     const r = [{ command: "a", rc: 0 }, { command: "b", rc: 124 }, { command: "c", rc: 1 }];
     const { failed, timedOut } = splitPrecheckResults(r);

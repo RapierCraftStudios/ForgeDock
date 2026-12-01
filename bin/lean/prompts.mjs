@@ -13,6 +13,7 @@ import { visualReviewCheck } from "./ui-quality.mjs";
 import { amendmentPromptLines, AMEND_KINDS } from "./amendment-schema.mjs"; // #5979
 import { stampRule } from "./stagestamp.mjs";
 import { FINDING_PITFALLS, PLANNER_TIGHTENING } from "./selfreview.mjs";
+import { bindingNote, isDesignSpecComment } from "./design-gate.mjs";
 import { isTrustedIssueComment } from "./prefilter.mjs"; // call-time use only: prefilter.mjs imports this module
 
 export const approxTokens = (s) => Math.ceil(String(s).length / 4);
@@ -73,6 +74,12 @@ export function postMergeFailurePrompt(failures, mode = "local") {
 export function duplicateExportsPrompt(findings, mode = "local") {
   const rows = findings.slice(0, 30).map((d) => `- ${d.symbol}: ${d.path} (also exported by ${(d.others ?? []).join(", ")})`).join("\n");
   return `This change exports names that another module of the same app or package already exports:\n${rows}\n\nRename the new export or reuse the existing one, and update every reference and any registry, map or test keyed by the name (same-named entries collide or leave one unprobed). ${rerun(mode)}, commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub.`;
+}
+
+/** #6239: files at mode 100644 that must be executable (shebang, directly invoked *.sh) or lost +x. */
+export function execBitsPrompt(findings, mode = "local") {
+  const rows = findings.slice(0, 30).map((f) => `- ${f.path}: ${f.why}`).join("\n");
+  return `These files have the wrong git mode (the repo's executable-bit check rejects them):\n${rows}\n\nRun \`git update-index --chmod=+x -- <path>\` and \`chmod +x <path>\` for each (unless the file is meant to be non-executable), then verify with \`git ls-files -s <path>\` (100755). ${rerun(mode)}, commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub.`;
 }
 
 /** #4596: new keys the lane copied from the source-locale catalog into another locale's catalog. */
@@ -228,7 +235,7 @@ A new default-off flag or rollout key needs an activation row: defer, bucket \`o
 A [type:e2e] requirement needs a validate that runs a real e2e check (repo e2e set, Playwright, live stack), not a stubbed unit test; else post-deploy.
 A validate or repro command must not read a $TMPDIR file it did not create: each run gets a fresh TMPDIR.
 Scope is enforced by the engine: it checks the changed files against the deliverables plus typed amendments itself, so do not write a file-allowlist or denylist validate (git diff --name-only | grep); the engine drops such a validate at freeze.
-A new dependency between workspace packages (a workspace package added to a package.json dependencies, devDependencies or peerDependencies) must be a deliverable on that package.json whose change names the package and gives the reason, citing the architecture doc where there is one; "the lint allows it" or "there is a precedent" is not a reason on its own. Record each non-obvious choice in "decisions" with where its justification comes from (doc, lint, precedent or spec); omit the field when none. Then stop. Finish your reply with "Build reads:", the files (with line ranges) and searches the build needs; the build opens by issuing them all in one turn.
+A new dependency between workspace packages (a workspace package added to a package.json dependencies, devDependencies or peerDependencies) must be a deliverable on that package.json whose change names the package and gives the reason, citing the architecture doc where there is one; "the lint allows it" or "there is a precedent" is not a reason on its own. Record each non-obvious choice in "decisions" with where its justification comes from (doc, lint, precedent or spec); omit the field when none. Before you stop, run \`node ${FORGEDOCK_CLI} check contract --issue-file <the issue text saved to a file>\` (add \`--test-plan\` for a bug issue); it runs the engine's own contract validator and prints each problem with the field and shape it expects. Fix every problem it prints in this session: the engine fixes mechanical slips itself, but each problem it still finds costs a separate correction attempt. The engine's validation stays authoritative. Then stop. Finish your reply with "Build reads:", the files (with line ranges) and searches the build needs; the build opens by issuing them all in one turn.
 
 Blast radius: list neighbours (callers, shared modules, sibling configs) from the code graph; add \`"regression":[{"id":"G1","command":"","covers":""}]\` (engine runs it as validate). A post-deploy row needs \`local_infeasible_why\` and a \`check\` id from .forge/post-deploy-checks.json on the base, or a deliverable adding it there. Never narrow a requirement that needs another open issue's code: block {"kind":"dependency","issues":[N]}. developing or fixing the signal is never post-deploy.
 
@@ -267,15 +274,15 @@ ${amendmentPromptLines()}
 New keys: translate, never copy English; status entries in place.
 Never report a deliver requirement as "deferred" or "follow-up" without an amendment.
 Never name or number migration files by hand; use the generator.
-New CI (#5760): join ci.budget.shared_regression_job, else annotate \`# FORGE:CI_BUDGET trigger= minutes= why=\`; a new workflow/job needs concurrency, timeout-minutes, paths, event if:.
+New CI (#5760): join ci.budget.shared_regression_job, else annotate \`# FORGE:CI_BUDGET trigger= minutes= why=\`; a new workflow/job needs concurrency, timeout-minutes, paths, event if:. Add new tests to an auto-discovered suite; never a new CI job or a single-test-file step (#6377).
 A [type:e2e] requirement needs a validate that runs a real e2e check (repo e2e set, Playwright, live stack), not a stubbed unit test; else post-deploy.
 A new keyword/regex classifier ships negative examples (inputs it must not match).
 A forge.yaml outcome_evidence area change needs result outcome_evidence [{area,metric,corpus,before,after,better}] measured on recorded real inputs; its post-deploy checks get a numeric baseline.
 A new workspace-package dependency in a package.json no deliverable names is blocked by the engine: add it through add-deliverable with a why naming the package, or do not add it.
 If scripts/check-devdocs-freshness.sh exists, a behaviour change under its paths adds a new devdocs/decisions/<issue>-<slug>.md in the same change (a new file never conflicts with parallel lanes); run it against the base first.
 
-Before writing ${RESULT_FILE}, after your last edit, run \`node ${FORGEDOCK_CLI} check\` in the worktree and fix until it passes; if it cannot pass, report the problem as blocked.
-A \`FAIL review\` line from check is a finding the reviewer would raise; fix it. Also:
+Before writing ${RESULT_FILE}, after your last edit, run \`node ${FORGEDOCK_CLI} conformance check\` in the worktree (it is \`check\` plus the engine's conformance findings) and fix until it passes; if it cannot pass, report the problem as blocked.
+A \`FAIL review\` or \`FAIL conformance\` line is exactly what the engine's post-hand-off check and the reviewer would fail on (omission, unimplemented, scope creep, preserve, unjustified deferral, a deliver requirement with no linked test that runs green): fix every one in this session, never report done with one open. Also:
 ${Object.values(FINDING_PITFALLS).map((x) => `- ${x}`).join("\n")}
 
 When done and committed, write ${IMPLEMENTATION_FILE} (markdown, no HTML comments):
@@ -322,15 +329,7 @@ export function buildOpeningNote({ paths = [], tests = [], packFiles = [] } = {}
 /** #4857: validate-command rules for the plan prompt (the implement session resumes it), kept out of the shared templates (their token caps are guarded). */
 export function unrunnableValidateNote(testRunners = null) {
   const map = testRunners && typeof testRunners === "object" ? Object.entries(testRunners).map(([k, v]) => `${k}/ -> ${v}`).join("; ") : "";
-  return `\n\nValidate and repro commands must pass bash -n (no prose notes), select tests that exist, and run from the right cwd (never combine \`poetry -C <dir>\` or \`uv run --project <dir>\` with repo-root-relative paths: use \`cd <dir> && poetry run pytest <dir-relative paths>\`)${map ? ` (forge.yaml verification.test_runners: ${map})` : ""}. An unrunnable validate (missing tool, wrong cwd, no tests selected) is never a block or "human" product-decision: run an equivalent through the repo's toolchain and record {"kind":"substitute-validate","validate":"V#","command":"<runnable equivalent>","why":""} in ${RESULT_FILE} amendments. A post-deploy requirement needs a registered check id; one that is a manual or production-credential action with no runnable check is disposition "defer" with bucket "owner:<action>" only when it needs credentials, spend, an account, a third party or a customer; read-only prod data is "host". forge.yaml validate.recipes rewrite matching commands at freeze, and the engine rewrites an unrunnable command from the repo's CI-derived command catalogue: prefer the repo's own CI test commands over free-form paths. A substitute that runs the same test ids with the same result is recorded, not failed. A criterion only time or production can show (a 14-day metric, a corpus re-run, a published scorecard) is post-deploy or defer with a bucket: never narrow it into something the lane can observe.`;
-}
-
-/** #5419: the R-docs rule for the planner; "" when forge.yaml docs.required_for is unset. */
-export function docsPlanNote(cfg) {
-  if (!cfg?.required_for?.length) return "";
-  const where = cfg.paths?.length ? ` under ${cfg.paths.join(", ")}` : "";
-  const reg = cfg.registries?.length ? ` and their registration (${cfg.registries.join(", ")})` : "";
-  return `\n\nThis repo requires user docs for user-facing surfaces (${cfg.required_for.join(", ")}). When the issue adds or changes one (a public API endpoint, MCP tool, dashboard page or feature, CLI command or SDK method), ${CONTRACT_FILE} must carry a requirement R-docs and a deliverable for each docs page${where} to create or update${reg}. A \`/docs/...\` link the change adds must resolve to a page. If no docs apply, say why in the result file as docs: [{"surface":"<kind>","justification":"<why>"}].`;
+  return `\n\nValidate and repro commands must pass bash -n (no prose notes), select tests that exist, and run from the right cwd (never combine \`poetry -C <dir>\` or \`uv run --project <dir>\` with repo-root-relative paths: use \`cd <dir> && poetry run pytest <dir-relative paths>\`)${map ? ` (forge.yaml verification.test_runners: ${map})` : ""}. An unrunnable validate (missing tool, wrong cwd, no tests selected) is never a block or "human" product-decision: run an equivalent through the repo's toolchain and report its real result in ${RESULT_FILE}. A post-deploy requirement needs a registered check id; one that is a manual or production-credential action with no runnable check is disposition "defer" with bucket "owner:<action>" only when it needs credentials, spend, an account, a third party or a customer; read-only prod data is "host". forge.yaml validate.recipes rewrite matching commands at freeze, and the engine rewrites an unrunnable command from the repo's CI-derived command catalogue: prefer the repo's own CI test commands over free-form paths. A criterion only time or production can show (a 14-day metric, a corpus re-run, a published scorecard) is post-deploy or defer with a bucket: never narrow it into something the lane can observe.`;
 }
 
 /** #5428: the page_gate rule for the planner; "" when forge.yaml pages is off. */
@@ -439,27 +438,23 @@ export function apiEditPrompt(task, files) {
   return `${body}\n\nTask: ${String(task).split(/\n\n(?=Run |Re-run|Rerun)/)[0].slice(0, 6000)}\n\nReturn the edits.`;
 }
 
-/** #5089: the builder's amendments name an unknown kind or miss a field; one correction before the conformance gate. */
-export function amendmentCorrectionPrompt(problems) {
-  return `The amendments in ${RESULT_FILE} are not valid:\n${problems.slice(0, 20).map((p) => `- ${p}`).join("\n")}\n\nRewrite them with a valid kind (${AMEND_KINDS.join(", ")}). A validate-row id (G2) is never a supersedes guard: use {"kind":"substitute-validate","validate":"G2","command":"<runnable equivalent>","why":""}. A deliverable that is impossible on this platform is {"kind":"defer","requirement":"R#","why":""}, not a changed deliverable. Edit only ${RESULT_FILE} (commit nothing else) and stop. Do not push or touch GitHub.`;
-}
-
 /** The one bounded correction round, in the builder's own session. */
 export function conformanceResumePrompt(failures, mode = "local", lane = "") {
   const baseMoved = lane && failures.some((f) => f?.kind === "validate_failed")
     ? `\n\nIf a validate command fails only because origin/${lane} moved on after this branch started (the change itself is fine), bring the branch up to date with \`git merge --no-edit origin/${lane}\` (already fetched; never rebase or force), resolve any conflicts, then re-run every validate command and record the results.`
     : "";
-  return `The change does not conform to the frozen contract and the issue:\n${failures.slice(0, 30).map((f) => `- ${f.code}: ${String(f.detail).slice(0, 900)}`).join("\n")}${baseMoved}\n\nFix each item in the code, or record a typed amendment with a why in ${RESULT_FILE}. ${rerun(mode)}, commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub.`;
+  // #6058: a requirement with no status row was skipped, not failed: name each id with its quote and ask for the work and a row
+  const skipped = failures.filter((f) => f?.kind === "requirement_no_status" && f.reqId);
+  const rest = skipped.length ? failures.filter((f) => !skipped.includes(f)) : failures;
+  const targeted = skipped.length
+    ? `You skipped ${skipped.length === 1 ? "a requirement" : `${skipped.length} requirements`}: ${RESULT_FILE} has no status row for ${skipped.map((f) => f.reqId).join(", ")}, so ${skipped.length === 1 ? "it was" : "they were"} not addressed at all:\n${skipped.map((f) => `- ${f.reqId}: "${String(f.quote ?? "").slice(0, 400)}"`).join("\n")}\n\nFor each one, implement it now (a file it needs that no deliverable names is an \`add-deliverable\` amendment), then add its row {"id","status","evidence"} to the requirements array of ${RESULT_FILE}, keeping the rows already there.${rest.length ? "\n\nAlso:\n" : ""}`
+    : "The change does not conform to the frozen contract and the issue:\n";
+  return `${targeted}${rest.slice(0, 30).map((f) => `- ${f.code}: ${String(f.detail).slice(0, 900)}`).join("\n")}${baseMoved}\n\nFix each item in the code, or record a typed amendment with a why in ${RESULT_FILE}. ${rerun(mode)}, commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub.`;
 }
 
 /** forge#4159: the one resume for package.json edges between workspace packages the contract does not name. */
 export function structurePrompt(edges, mode = "local") {
   return `This change adds dependencies between workspace packages that the frozen contract does not name:\n${edges.slice(0, 30).map((e) => `- ${e.from} -> ${e.to} (${e.kind}, ${e.manifest})`).join("\n")}\n\nFor each one, add it to the contract with a reason, or remove it: either record {"kind":"add-deliverable","path":"<that package.json>","why":"<names the package and why this dependency is right>"} in ${RESULT_FILE}, or drop the dependency from the package.json and the code that needs it. ${rerun(mode)}, commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub.`;
-}
-
-/** The repo's devdocs freshness rule failed on the committed change: add a decision record (conflict-free) and commit. */
-export function docsPrompt(output, mode = "local") {
-  return `The repository's docs freshness check (scripts/check-devdocs-freshness.sh) fails on this change:\n${String(output ?? "").slice(0, 4000)}\n\nAdd a new devdocs/decisions/<issue>-<slug>.md describing the behaviour you changed in a few lines (a new file never conflicts with parallel lanes; edit a shared dossier only when the check accepts nothing else). ${rerun(mode)}, commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub.`;
 }
 
 /**
@@ -498,6 +493,7 @@ const BLOCK_RULES = `"blocked" needs a typed "block" in ${RESULT_FILE}, one of:
 - {"kind":"split-required","subissues":[{"title":"","body":"","depends_on":[0],"files":["<path>"]}],"size":{"files":N,"lines":N}}: too big for one change. The engine files the sub-issues (depends_on = indexes of earlier sub-issues; files = the files or dirs each will edit, also accepted as "paths") only when every sub-issue's files are disjoint from the others' or the whole change's size estimate exceeds ${SPLIT_MIN_FILES} files or ${SPLIT_MIN_LINES} lines; otherwise keep one lane: an ordered checklist in the contract with a validate per item. In an admitted split, siblings editing the same hub (barrel or index export list, union type, shared fixture, index doc) get its slots pre-staged in the earliest sub-issue, which the others depend on, or their own per-feature files; the engine serialises sub-issues still sharing a file.
 - {"kind":"design-invalidated","decision":"<what no longer holds>","why":"","epic":N}: the design is wrong; the engine files one amendment and holds open siblings.
 - {"kind":"human","why":"${HUMAN_BLOCK_REASONS.join("|")}"}: only an external action agents cannot take, or a product decision too critical for agents. Optional "remainder":[{"title","body"}]: the agent-doable rest, filed as its own issue.
+Merging the base into this lane's own branch is the engine's base-sync, never "blocked" or human: say so in the summary and carry on.
 "An upstream issue must land first", "needs a split" and "needs prod data that read-only monitoring can read" are never "human".
 A check that times out (rc 124) is host load, never a block: run the narrowest targeted command for your changed files and say the full one could not finish.
 Remote sandbox lacking a host-only capability (sops, prod_monitor, ops_credentials): name it in the summary.`;
@@ -576,7 +572,6 @@ export function boundDiff(diff, { stat = "", base = "", maxBytes = REVIEW_DIFF_M
 }
 
 const isDecision = (b) => /^<!-- FORGE:DECISION\b/.test(String(b ?? "").trim());
-const DECISION_NOTE_MAX = 4000;
 /**
  * #4901: the trusted `FORGE:DECISION` comments posted after the last `FORGE:CONTRACT` comment (issue order), as a binding note for a
  * lane that resumes a frozen contract without a plan session. The lane's own recovery records are skipped; the newest decisions survive the cap.
@@ -584,11 +579,7 @@ const DECISION_NOTE_MAX = 4000;
  */
 export function decisionNote(comments = []) {
   const list = Array.isArray(comments) ? comments : [];
-  const at = list.map((c) => String(c?.body ?? "").trimStart().startsWith("<!-- FORGE:CONTRACT")).lastIndexOf(true);
-  const ds = list.slice(at + 1).filter((c) => isTrustedIssueComment(c) && isDecision(c?.body) && !/^##\s*Decision: recovery pass/m.test(String(c.body))).map((c) => String(c.body).trim());
-  let kept = [], n = 0;
-  for (const d of ds.reverse()) { if (n + d.length > DECISION_NOTE_MAX && kept.length) break; kept.unshift(d.length > DECISION_NOTE_MAX ? d.slice(0, DECISION_NOTE_MAX) : d); n += d.length; }
-  return kept.length ? `\n\nBinding decisions posted after the contract froze (trusted; they override the issue text where they conflict, and the frozen contract still applies):\n${kept.join("\n---\n")}` : "";
+  return bindingNote(list.filter((c) => isTrustedIssueComment(c) || String(c?.body ?? "").trimStart().startsWith("<!-- FORGE:CONTRACT")), { afterContract: true }); // #6335: the approved FORGE:DESIGN_SPEC binds with the decisions
 }
 
 /** #5099: one check line per review domain (domains from review-trigger.mjs pathDomains); mirrors the /review-pr personas. */
@@ -625,8 +616,9 @@ export function splitCacheablePrefix(prompt) {
 
 export function reviewerPrompt({ issue, comments = [], contract, result, files = [], diff, stat = "", base = "", structure = "", ignore = [`${LEAN_DIR}/`], skeleton = null, investigationVerdict = null, domains = [], relaxations = [], reproFlag = null }) {
   const notes = comments.map((c) => String(c?.body ?? "")).filter((b) => !/^<!-- FORGE:/.test(b.trim()));
-  const decisions = comments.filter((c) => isDecision(c?.body) && isTrustedIssueComment(c)).map((c) => String(c.body)); // #4901: operator decisions bind the review; other FORGE: records stay out
-  notes.push(...decisions);
+  const decisions = comments.filter((c) => isDecision(c?.body) && isTrustedIssueComment(c)).map((c) => `Binding operator decision (trusted; judge the rows against it, as the builder was told):\n${String(c.body)}`); // #4901/#6051: operator decisions bind the review and the builder alike; other FORGE: records stay out
+  const specs = comments.filter((c) => isDesignSpecComment(c) && isTrustedIssueComment(c)).slice(-1).map((c) => `Approved design spec (trusted; the diff must build the spec's routes and no route it defers):\n${String(c.body)}`); // #6335
+  notes.push(...decisions, ...specs);
   const sk = JSON.stringify(skeleton ?? reviewSkeleton(contract ?? {}, files, ignore), null, 1);
   return `Issue #${issue.number}: ${issue.title}\n\n<issue_body>\n${cap(issue.body ?? "", 20000)}\n</issue_body>\n\n<issue_comments>\n${cap(notes.join("\n---\n"), 8000)}\n</issue_comments>\n\n<contract>\n${cap(JSON.stringify(contract ?? {}, null, 1), 12000)}\n</contract>\n\n<builder_result>\n${cap(JSON.stringify(result ?? {}, null, 1), 6000)}\n</builder_result>\n\n${investigationVerdict ? `<investigation_verdict>${investigationVerdict}</investigation_verdict>\n${VERDICT_RULE}\n\n` : ""}<changed_files>\n${files.join("\n")}\n</changed_files>\n\n<rubric>\n${REVIEW_RUBRIC}\n</rubric>\n\n<row_skeleton>\n${cap(sk, 30000)}\n</row_skeleton>\n\n<diff>\n${boundDiff(diff, { stat, base })}\n</diff>${structure ? `\n<structure>${String(structure).replace(/[\r\n]+/g, " ")}</structure>` : ""}${domainChecksBlock(domains)}${relaxationBlock(relaxations)}${reproFlagNote(reproFlag)}`;
 }

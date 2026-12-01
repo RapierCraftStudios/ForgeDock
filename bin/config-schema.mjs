@@ -13,7 +13,7 @@ export const TOP_LEVEL = [
   "hygiene", "pipeline", "execution", "engine", "prod_watch", "selftest", "release", "issue_watch", "followups", "rollouts",
   "post_deploy", "events", "lean", "stats", "verify", "ci", "env", "build", "decomposition", "services", "review", "devdocs",
   "verification", "billing", "adaptive_scripts", "branding", "marketing", "acceptance_probe", "attribution", "autopilot",
-  "deploy", "design", "gate", "experiment", "learned", "maintenance", "milestones", "pattern_feeds", "topology", "validate", "outcome_evidence",
+  "deploy", "design", "gate", "experiment", "learned", "maintenance", "milestones", "pattern_feeds", "topology", "validate", "outcome_evidence", "northstar",
 ];
 
 /** Sections whose direct children are a closed set: another child is an unknown key. */
@@ -23,8 +23,10 @@ export const CLOSED = {
   "env.proxies": ["npm", "pypi", "apt", "git"],
   // #5710 test engine. The one-level parser flattens these under `ci`, so every name is unique within `ci`.
   "ci.tests": ["selection", "suites", "run_all", "ignore", "test_globs", "full_branches", "graduate_after", "graduate_min_failing", "shards", "shard_target_s", "quarantine", "quarantine_after", "quarantine_window_days", "recall_ledger"],
+  // #6373 tier contract: each child is a list of workflow file names. Flat names, because the parser flattens `ci`.
+  "ci.tiers": ["pre_merge", "post_merge", "release", "nightly"],
   // #5760 CI budget gate (bin/lean/ci-gate.mjs). Flattened under `ci` too: monthly_minutes is the same key as #5278's ci.monthly_minutes.
-  "ci.budget": ["max_workflows", "max_ci_jobs", "monthly_minutes", "shared_regression_job"],
+  "ci.budget": ["max_workflows", "max_ci_jobs", "monthly_minutes", "shared_regression_job", "pre_merge_minutes", "post_merge_minutes", "release_minutes", "nightly_minutes", "auto_approve_minutes"], // #6377: per-tier runner-minute ceilings (flat names: the parser flattens `ci`)
   // #5712: the deploy stage engine (bin/lean/deploy-stages.mjs); the stage entries themselves are checked by validateEngine
   "deploy.engine": ["enabled", "live_release_command", "stage_timeout_s", "colour", "services", "canary", "rollback", "stages"],
   "deploy.engine.colour": ["active_command", "names"],
@@ -43,10 +45,11 @@ export const TYPES = {
   "verification.ci_local.extra_commands": "list",
   "verification.ci_local.budget_minutes": "number",
   "verification.ci_local.max_parallel": "number",
+  "review.max_parallel": "posint", // #6098: release-review reviewers in flight at once (default max(2, cores/2))
   "orchestration.merge_train": { enum: ["off", "on"] }, // #5836: lanes end pr-ready and the batch merge train merges (default off)
   "orchestration.merge_train_batch": "posint", // #5837: up to N green PRs of one base validated together on a candidate ref (default 4)
   "orchestration.max_attempts_per_issue": "posint", // #5986: lifetime lanes per issue before one FORGE:ESCALATION (default 4)
-  "orchestration.max_identical_signature": "posint", // #5986: identical failure signatures tolerated per issue (default 2)
+  "orchestration.max_identical_signature": "posint", // #5986: identical failure signatures at which an issue breaches (default 2: the 2nd breaches)
   "env.snapshots.enabled": "bool",
   "env.snapshots.store": { enum: ["local", "oci"] },
   "env.snapshots.keep": "number",
@@ -65,15 +68,25 @@ export const TYPES = {
   "ci.tests.shard_target_s": "number",
   "ci.tests.quarantine_after": "number",
   "ci.tests.quarantine_window_days": "number",
+  "ci.tiers.pre_merge": "list",
+  "ci.tiers.post_merge": "list",
+  "ci.tiers.release": "list",
+  "ci.tiers.nightly": "list",
   "ci.budget.max_workflows": "number",
   "ci.budget.max_ci_jobs": "number",
   "ci.budget.monthly_minutes": "number",
   "ci.budget.shared_regression_job": "scalar",
+  "ci.budget.pre_merge_minutes": "number",
+  "ci.budget.post_merge_minutes": "number",
+  "ci.budget.release_minutes": "number",
+  "ci.budget.nightly_minutes": "number",
+  "ci.budget.auto_approve_minutes": "number",
   "orchestration.stacking": { enum: ["off", "plan", "full"] }, // #5831: plan lanes for dependents of in-batch dependencies (bin/lean/stacking.mjs)
   "execution.provider": { enum: ["local", "container", "remote", "pool", "actions"] }, // #5748
   "execution.ci_reserve": "number",
   "execution.job_limit": "number",
   "execution.public_default": { enum: ["actions"] }, // #5900: opt-in actions lanes for a public repo with no execution.mode
+  "engine.sibling_dedupe": { enum: ["off", "shadow", "enforce"] }, // #6337: bin/lean/sibling-dup.mjs, default shadow
   "engine.path": { enum: ["core", "full", "lean", "auto"] },
   "deploy.engine.enabled": "bool",
   "deploy.engine.stage_timeout_s": "number",

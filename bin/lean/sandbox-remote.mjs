@@ -16,10 +16,11 @@
  * or a session gateway fronts. Tests use an in-memory transport.
  */
 import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { mergeRemoteLog } from "../engine/runlog.mjs";
+import { latestStage, mergeStage } from "./stage.mjs"; // #6245
 import { safeSegment } from "./ledger.mjs";
 import { scopedEnv } from "./execution.mjs";
 import { OUTCOME_CODES } from "../engine/outcome-codes.mjs";
@@ -75,11 +76,15 @@ export function httpTransport({ endpoint, token = null, fetchFn = globalThis.fet
     const hop = r.status === 401 && ["router", "agent"].includes(r.data?.hop) ? r.data.hop : null;
     const who = hop === "agent" && typeof r.data?.agent === "string" ? `agent ${r.data.agent.slice(0, 64)}` : hop;
     const reason = hop && typeof r.data?.reason === "string" ? r.data.reason.replace(/^(router|agent) auth: /, "").replace(/[^\x20-\x7e]/g, "").slice(0, 80) : "";
-    const e = new Error(`sandbox ${what}: HTTP ${r.status}${who ? ` (${who} auth${reason ? `: ${reason}` : ""})` : ""}`);
+    // 2026-11-26: non-auth failures keep the pool's error text (printable, ≤160 chars, never a token), so a seed 409/422 says why
+    const live = typeof token === "function" ? (() => { try { return token(); } catch { return null; } })() : token;
+    const err = !hop && typeof r.data?.error === "string" ? redact(r.data.error, [live]).replace(/[^\x20-\x7e]/g, "").slice(0, 160) : "";
+    const e = new Error(`sandbox ${what}: HTTP ${r.status}${who ? ` (${who} auth${reason ? `: ${reason}` : ""})` : ""}${err ? `: ${err}` : ""}`);
     e.status = r.status;
     if (hop) e.hop = hop;
     if (typeof r.data?.code === "string" && r.data.code.startsWith("pool.")) e.poolCode = r.data.code; // #5985: the pool's refusal code reaches the deferral row
     if (r.data?.live && typeof r.data.live === "object") e.live = { load_per_core: r.data.live.load_per_core, mem_available_gb: r.data.live.mem_available_gb };
+    if (typeof r.data?.agent === "string") e.agent = r.data.agent.replace(/[^\x20-\x7e]/g, "").slice(0, 64); // #6267: the host that refused
     if (reason) e.reason = reason;
     if ([500, 502, 503, 504].includes(r.status)) e.transient = true; // #4672: a router restart or gateway blip, retried by the lane poll; #5095: 500 too
     if (r.status === 429 || r.status === 503) e.retryable = true;
@@ -88,8 +93,9 @@ export function httpTransport({ endpoint, token = null, fetchFn = globalThis.fet
     return e;
   };
   const p = (id) => `/sandboxes/${encodeURIComponent(id)}`;
+  const placedEngine = new Map(); // sandbox id -> lane-engine version of the agent the router placed it on (R3: the ran version is recorded even when the lane reports none)
   return {
-    async launch(spec) { const r = await call("POST", "/sandboxes", spec); if (!r.ok) throw fail("launch", r); return r.data ?? {}; },
+    async launch(spec) { const r = await call("POST", "/sandboxes", spec); if (!r.ok) throw fail("launch", r); if (typeof r.data?.engine_version === "string" && typeof spec?.id === "string") placedEngine.set(spec.id, r.data.engine_version); return r.data ?? {}; },
     /** #4912: hand the lane to a ready warm sandbox. 200/201 = claimed; 204/404/405 (none ready, or a pool without warm sandboxes) = null. */
     async claim(spec) { const r = await call("POST", "/sandboxes/claim", spec); if (r.status === 200 || r.status === 201) return r.data ?? {}; if (r.status === 204 || r.status === 404 || r.status === 405) return null; throw fail("claim", r); },
     async status(id) {
@@ -100,7 +106,9 @@ export function httpTransport({ endpoint, token = null, fetchFn = globalThis.fet
       return s === "running" || s === "pending" || s === "starting" || s === "paused" ? "running" : s === "gone" ? "gone" : "exited";
     },
     async logs(id, cursor = 0) { const r = await call("GET", `${p(id)}/logs?cursor=${encodeURIComponent(cursor)}`); return r.ok ? { text: String(r.data?.text ?? ""), cursor: r.data?.cursor ?? cursor } : { text: "", cursor }; },
-    async result(id) { const r = await call("GET", `${p(id)}/result`); if (r.status === 401) throw Object.assign(fail("result", r), { transient: true }); if (r.ok && r.data?.disk_pressure === true) return { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_DISK_PRESSURE, retryInSeconds: 120, cost_usd: 0, detail: `sandbox ${id} was stopped to save the host drive (disk pressure); worktree and volume kept, requeued to resume` }; /* #5891 */ if (r.ok && r.data?.drained === true) return { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_CAPACITY, retryInSeconds: 60, cost_usd: 0, detail: `sandbox ${id} was drained to free capacity for reserved work (${String(r.data.reason ?? "").slice(0, 120)}); rescheduled` }; /* #5856 */ if (r.ok && r.data && typeof r.data === "object") { const v = r.data.engineVersion ?? r.data.engine_version ?? r.data.forge_version ?? /ForgeDock\s*[·-]\s*v?(\d+\.\d+(?:\.\d+)?)/.exec(String(r.data.banner ?? r.data.log ?? ""))?.[1]; return v && !r.data.engineVersion ? { ...r.data, engineVersion: String(v) } : r.data; } return null; }, /* #5931 */
+    async result(id) { const r = await call("GET", `${p(id)}/result`); if (r.status === 401) throw Object.assign(fail("result", r), { transient: true }); if (r.ok && r.data?.disk_pressure === true) return { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_DISK_PRESSURE, retryInSeconds: 120, cost_usd: 0, detail: `sandbox ${id} was stopped to save the host drive (disk pressure); worktree and volume kept, requeued to resume` }; /* #5891 */ if (r.ok && r.data?.mem_pressure === true) return { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_MEM_PRESSURE, retryInSeconds: 120, cost_usd: 0, detail: `sandbox ${id} was stopped after a long host-memory pause (mem pressure); worktree kept, requeued to resume` }; /* #6270 */ if (r.ok && r.data?.drained === true) return { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_CAPACITY, retryInSeconds: 60, cost_usd: 0, detail: `sandbox ${id} was drained to free capacity for reserved work (${String(r.data.reason ?? "").slice(0, 120)}); rescheduled` }; /* #5856 */ if (r.ok && r.data && typeof r.data === "object") { const v = r.data.engineVersion ?? r.data.engine_version ?? r.data.forge_version ?? /ForgeDock\s*[·-]\s*v?(\d+\.\d+(?:\.\d+)?)/.exec(String(r.data.banner ?? r.data.log ?? ""))?.[1]; const pv = v ?? placedEngine.get(id); return pv && !r.data.engineVersion ? { ...r.data, engineVersion: String(pv) } : r.data; } return null; }, /* #5931 */
+    /** #6117: the lane's run log (jsonl text, capped) and the last ~200 lines of its stderr/stdout; null from a pool without the endpoint (404/405) or any error. Kept by the agent for a grace period after destroy. */
+    async runlog(id) { const r = await call("GET", `${p(id)}/runlog`); return r.ok && r.data && typeof r.data === "object" ? { runLog: String(r.data.run_log ?? ""), tail: String(r.data.tail ?? "") } : null; },
     async usage(id) { const r = await call("GET", `${p(id)}/usage`); return r.ok && Number.isFinite(Number(r.data?.minutes)) ? { minutes: Number(r.data.minutes), ...(typeof r.data.agent === "string" && r.data.agent ? { agent: r.data.agent } : {}) } : null; }, // agent: #4549, optional
     async stop(id) { const r = await call("POST", `${p(id)}/stop`); if (r.ok) return true; if (r.status === 404 || r.status === 405) return false; throw fail("stop", r); },
     async destroy(id) { const r = await call("DELETE", p(id)); if (r.ok || r.status === 404) return true; throw fail("destroy", r); },
@@ -169,7 +177,9 @@ export function httpTransport({ endpoint, token = null, fetchFn = globalThis.fet
       try {
         const r = await call("GET", `/status${q}`);
         reached = true;
-        if (r.ok) { const { free, online, total } = r.data ?? {}; out = { ...(ok(free) ? { free } : {}), ...(ok(online) ? { online } : {}), ...(ok(total) ? { total } : {}) }; }
+        if (r.ok) { const { free, online, total } = r.data ?? {}; const agents = (Array.isArray(r.data?.agents) ? r.data.agents : []).filter((a) => typeof a?.engine_version === "string").map((a) => ({ name: a.name, ok: a.ok === true, paused: a.paused === true, engine_version: a.engine_version })); // R6: per-agent lane engines
+          const hosts = (Array.isArray(r.data?.agents) ? r.data.agents : []).filter((a) => typeof a?.name === "string").map((a) => ({ name: a.name, ok: a.ok === true, paused: a.paused === true, at_limit: a.host_mem_low === true || a.host_disk_low === true || a.disk_capped === true })); // #6267: per-host limits
+          out = { ...(ok(free) ? { free } : {}), ...(ok(online) ? { online } : {}), ...(ok(total) ? { total } : {}), ...(agents.length ? { agents } : {}), ...(hosts.length ? { hosts } : {}) }; }
       } catch (e) { out = {}; lastErr = e; }
       if (out.online === undefined || out.load_per_core === undefined) {
         // #4788: a router without /status liveness: online = agents answering and not paused, as bin/pool/router.mjs status() does.
@@ -254,13 +264,59 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
     }
     return b64 ? { CS_RELAY_PREFETCH_B64: b64 } : {};
   };
+  /** Appends the sandbox log chunk past the handle's cursor to the lane log. {ok, bytes}: ok=false when the pool could not answer. */
   const pullLogs = async (h) => {
-    if (!transport.logs) return;
+    if (!transport.logs) return { ok: false, bytes: 0 };
     try {
       const { text, cursor } = (await transport.logs(h.id, h.logCursor ?? 0)) ?? {};
+      if (text) h.logAt = now(); // #6245: lane log output is activity
       if (text) { const f = batch.logFile(h.issue); mkdirSync(dirname(f), { recursive: true }); appendFileSync(f, redact(text, [...known])); }
       if (cursor !== undefined) h.logCursor = cursor;
+      return { ok: true, bytes: text ? String(text).length : 0 };
+    } catch { return { ok: false, bytes: 0 }; /* the next poll retries */ }
+  };
+  /**
+   * #6245: the lane's current sub-phase and last event time, from the sandbox run log (read at most every STAGE_POLL_MS). The handle
+   * carries `stage` ({stage, round, reason, since, lastEventAt}); a change is written to the lane log. Never throws.
+   */
+  const STAGE_POLL_MS = 30000;
+  const pullStage = async (h) => {
+    if (typeof transport.runlog !== "function" || now() - (h.stageAt ?? 0) < STAGE_POLL_MS) return;
+    h.stageAt = now();
+    try {
+      const e = await transport.runlog(h.id);
+      const next = mergeStage(h.stage, latestStage(e?.runLog), h.logAt ?? null);
+      if (!next) return;
+      const changed = next.stage !== h.stage?.stage || next.round !== h.stage?.round || next.reason !== h.stage?.reason;
+      h.stage = next;
+      if (changed && next.stage) { const f = batch.logFile(h.issue); mkdirSync(dirname(f), { recursive: true }); appendFileSync(f, redact(`[stage] ${next.stage}${next.round ? ` round ${next.round}` : ""}${next.reason ? ` (${next.reason})` : ""}\n`, [...known])); }
     } catch { /* the next poll retries */ }
+  };
+  /** #6117: `<n>.runlog.jsonl` beside the lane log (`<n>.log`): the sandbox's own run log, so an env park stays triageable after teardown. */
+  const runLogFile = (issue) => { const f = batch.logFile(issue); return /\.log$/.test(f) ? f.replace(/\.log$/, ".runlog.jsonl") : `${f}.runlog.jsonl`; };
+  const keepRunLog = (h, runLog) => {
+    if (!runLog) return;
+    try { const f = runLogFile(h.issue); mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, redact(String(runLog), [...known])); } catch { /* evidence only */ }
+    mergeRemoteLog(env.FORGE_RUNS_DIR || join(homedir(), ".forge", "runs"), h.issue, runLog, { repo });
+  };
+  /**
+   * #6117: everything the sandbox still holds, copied to the dispatcher BEFORE it is destroyed: the rest of the lane log
+   * (chunks past the cursor, until drained), the run log, and (when the log could not be drained) the stderr tail.
+   * Runs on every terminal path (teardown is their one choke point) and never throws.
+   */
+  const collectEvidence = async (h) => {
+    try {
+      let drained = false;
+      for (let i = 0; i < 64; i++) { const r = await pullLogs(h); drained = r.ok; if (!r.ok || r.bytes === 0) break; }
+      if (typeof transport.runlog !== "function") return;
+      const e = await transport.runlog(h.id).catch(() => null);
+      if (!e) return;
+      keepRunLog(h, e.runLog);
+      if (!drained && e.tail) {
+        const f = batch.logFile(h.issue); mkdirSync(dirname(f), { recursive: true });
+        appendFileSync(f, redact(`\n[sandbox ${h.id}] last lines of its log (the live stream could not be drained before teardown):\n${e.tail}${e.tail.endsWith("\n") ? "" : "\n"}`, [...known]));
+      }
+    } catch { /* teardown goes on */ }
   };
   return {
     name,
@@ -281,6 +337,7 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
       const envSnap = settings.forgeYaml ? readEnvSnapshots(settings.forgeYaml) : null; // env.snapshots: off unless enabled
       const spec = {
         id, issue, batch: batch.id, image: settings.image ?? null,
+        ...(typeof settings.minLaneEngine === "string" && settings.minLaneEngine ? { min_lane_engine: settings.minLaneEngine } : {}), // R2: the router drops lower-engine agents (pool.engine_old deferral)
         priority: "borrow", // #5856: lanes run on leftover capacity; a pool with reservations throttles/drains them for reserved work
         repo: { slug: repo, url: repo ? `https://github.com/${repo}.git` : null, ref: li >= 0 ? args[li + 1] ?? null : null },
         ...(settings.laneTools?.length ? { lane_tools: settings.laneTools } : {}), // #5650: per-repo lane image
@@ -316,6 +373,7 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
       // #4672: a transport error is not an exit; it propagates and providerLanes retries it for execution.unreachable_window_min.
       s = await transport.status(h.id);
       await pullLogs(h);
+      if (s === "running") await pullStage(h);
       if (s === "running") serviceRelay(h).catch(() => {}); // #4778: in the background; never changes the status
       return s === "running" ? "running" : s === "gone" ? "gone" : "exited";
     },
@@ -324,7 +382,7 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
       if (r) { await pullLogs(h); await minutesOf(h); }
       if (!r) return null;
       const { runLog, ...rest } = r; // #5697: the lane's run log goes to the host run log, not into the result
-      if (runLog) mergeRemoteLog(env.FORGE_RUNS_DIR || join(homedir(), ".forge", "runs"), h.issue, runLog, { repo });
+      keepRunLog(h, runLog); // #6117: the host run log and `<n>.runlog.jsonl` beside the lane log
       return rest;
     },
     /** #5991: is the pool agent of this handle answering? Unknown (null) without transport support; transport errors propagate. */
@@ -351,6 +409,7 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
     /** #5241: why the last `stop(h)` returned false (null when it succeeded or never ran), so a cancel can report it. */
     stopReason: (h) => stopWhy.get(h?.id) ?? null,
     async teardown(h) {
+      await collectEvidence(h); // #6117: the run log and the log tail leave the sandbox before it is destroyed
       await minutesOf(h);
       try { return (await transport.destroy(h.id)) !== false; } catch { return false; }
     },

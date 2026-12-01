@@ -1177,6 +1177,7 @@ async function initFlow(c) {
       defaultBranch: draft.branches.default.value,
       stagingBranch: draft.branches.staging.value,
       sandboxes: draft.meta?.sandboxes, // #5450: commented verify.sandboxes proposal
+      ciTiers: draft.meta?.ciTiers, // #6373: commented ci.tiers proposal
     });
     atomicWriteFile(outputPath, content);
     ensureToolStateIgnored(c);
@@ -4021,7 +4022,7 @@ async function watch() {
 const SPLASH_COMMANDS = new Set(["run", "bootstrap", "run-issue", "orchestrate", "triage", "probe", "gc", "resume-stalled", "demo", "first-run", "doctor", "watch", "help", "--help", "-h"]);
 const KNOWN_COMMANDS = new Set([
   "install", "init", "enable", "disable", "status", "uninstall", "update",
-  "run", "bootstrap", "backend-check", "run-issue", "orchestrate", "milestone", "milestone-sync", "fix-close-reasons", "guards", "triage", "probe", "close", "acceptance", "interfaces", "docs", "review-staging", "release", "intake", "gc", "env", "sandbox", "resume-stalled", "demo", "first-run", "doctor", "auth", "watch", "issue-watch", "prod-watch", "selftest", "labels", "config", "stats", "limits", "decisions", "sched", "schedd", "pool", "check", "guide", "help", "--help", "-h",
+  "run", "bootstrap", "backend-check", "run-issue", "orchestrate", "milestone", "milestone-sync", "fix-close-reasons", "guards", "triage", "probe", "close", "acceptance", "interfaces", "docs", "review-staging", "release", "intake", "gc", "env", "sandbox", "resume-stalled", "demo", "first-run", "doctor", "auth", "watch", "issue-watch", "prod-watch", "selftest", "labels", "config", "stats", "scorecard", "limits", "decisions", "audits", "sched", "schedd", "pool", "check", "conformance", "guide", "help", "--help", "-h",
   "ci-step", "ci-hook", "tests",
   "version", "--version", "-v",
 ]);
@@ -4282,6 +4283,17 @@ switch (command) {
     }
     break;
   }
+  case "audits": {
+    // #6077: query FORGE:LANE_AUDIT comments
+    const { auditsFromCli } = await import("./engine-cli.mjs");
+    try {
+      await auditsFromCli(restArgs);
+    } catch (err) {
+      process.stderr.write(`${RED}${err.message}${RESET}\n`);
+      exitCode = 1;
+    }
+    break;
+  }
   case "decisions": {
     // #4695: anchored decisions of the local index
     const { decisionsFromCli } = await import("./engine-cli.mjs");
@@ -4295,9 +4307,26 @@ switch (command) {
   }
   case "check": {
     // #4364: the builder's in-session run of the engine's validate and pre-PR checks; local only
+    try {
+      if (restArgs[0] === "contract") { // the contract validator, run in the planning session
+        const { contractCheckFromCli } = await import("./lean/contract-check.mjs");
+        exitCode = contractCheckFromCli(restArgs.slice(1)).exitCode;
+        break;
+      }
+      const { checkFromCli } = await import("./engine-cli.mjs");
+      exitCode = (await checkFromCli(restArgs)).exitCode;
+    } catch (err) {
+      process.stderr.write(`${RED}${err.message}${RESET}\n`);
+      exitCode = err.exitCode ?? 1;
+    }
+    break;
+  }
+  case "conformance": {
+    // in-session conformance preflight: `forgedock conformance check` = `forgedock check` (validate + the engine's conformance findings)
     const { checkFromCli } = await import("./engine-cli.mjs");
     try {
-      exitCode = (await checkFromCli(restArgs)).exitCode;
+      if (restArgs[0] !== "check") throw Object.assign(new Error("usage: forgedock conformance check [--repo DIR] [--base REF] [--json]"), { exitCode: 2 });
+      exitCode = (await checkFromCli(restArgs.slice(1))).exitCode;
     } catch (err) {
       process.stderr.write(`${RED}${err.message}${RESET}\n`);
       exitCode = err.exitCode ?? 1;
@@ -4622,6 +4651,11 @@ switch (command) {
   case "stats": {
     const { runStats } = await import("./stats/index.mjs");
     exitCode = await runStats(restArgs);
+    break;
+  }
+  case "scorecard": {
+    const { runScorecard } = await import("./stats/scorecard.mjs");
+    exitCode = await runScorecard(restArgs);
     break;
   }
   case "watch":

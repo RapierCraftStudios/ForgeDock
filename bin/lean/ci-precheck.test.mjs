@@ -94,6 +94,30 @@ describe("#5820 selection", () => {
   });
 });
 
+describe("#6049 release-branch required checks", () => {
+  const plan = { ...PLAN, jobs: [...PLAN.jobs, job("fmt", "Format check", ["black --check ."]), job("wiring", "Suite wiring", ["bash scripts/check-test-wiring.sh"])] };
+  it("a release-only required formatter and a wiring job are selected with a release-branch why", () => {
+    const s = selectCiPrecheck({ plan, required: ["Lint"], releaseRequired: ["Format check", "Suite wiring"] });
+    assert.deepEqual(s.run.map((r) => [r.job, r.why]), [["gha:ci:lint", 'required check "Lint"'], ["gha:ci:fmt", 'required check "Format check" on release branch'], ["gha:ci:wiring", 'required check "Suite wiring" on release branch']]);
+    assert.deepEqual(s.parity, []);
+  });
+  it("a required release context with no job (or a heavy one) is a parity gap", () => {
+    const s = selectCiPrecheck({ plan, required: ["Lint"], releaseRequired: ["Format check", "Release signing", "E2E"] });
+    assert.deepEqual(s.parity.map((g) => g.context), ["Release signing", "E2E"]);
+    assert.match(s.parity[0].reason, /no CI job/);
+    assert.match(s.parity[1].reason, /heavy \(e2e\)/);
+  });
+  it("no gaps and an unchanged selection when releaseRequired is empty; ci_precheck exclude still applies", () => {
+    const a = selectCiPrecheck({ plan, required: ["Lint"] }), b = selectCiPrecheck({ plan, required: ["Lint"], releaseRequired: [] });
+    assert.deepEqual(b.run.map((r) => r.job), a.run.map((r) => r.job)); assert.deepEqual(b.parity, []);
+    const x = selectCiPrecheck({ plan, required: ["Lint"], releaseRequired: ["Format check"], cfg: parseCiPrecheckConfig({ ci_precheck_exclude: "gha:ci:fmt" }) });
+    assert.deepEqual(x.parity.map((g) => g.context), ["Format check"]);
+  });
+  it("classifier negatives: a deploy or docs job is not treated as wiring or formatting", () => {
+    assert.equal(classifyJob(job("deploy", "Deploy docs", ["bash deploy.sh"])).kind, "other");
+  });
+});
+
 describe("#5820 derive + outcome", () => {
   it("writes one plan file per job and returns bounded ci-local commands", async () => {
     const written = new Map();
@@ -107,6 +131,18 @@ describe("#5820 derive + outcome", () => {
     assert.equal(again.commands.length, 0); assert.match(again.skipped.at(-1).reason, /earlier round/);
   });
 
+
+  it("starts the plan build and the required-check lookups together; promises are accepted; a rejected lookup is null", async () => {
+    const order = []; let release;
+    const gate = new Promise((r) => { release = r; });
+    const required = (async () => { order.push("required:start"); await gate; order.push("required:done"); return ["Lint"]; })();
+    const releaseRequired = Promise.reject(new Error("gh down"));
+    releaseRequired.catch(() => {});
+    const d = deriveCiPrecheck({ buildPlan: async () => { order.push("plan:start"); release(); return PLAN; }, required, releaseRequired, releaseBranch: "main", cfg: parseCiPrecheckConfig(null), wt: "/wt", base: "b", lane: "l", writeFile: async () => {} });
+    const r = await d;
+    assert.deepEqual(order, ["required:start", "plan:start", "required:done"], "both lookups were in flight before either finished");
+    assert.ok(r.commands.length >= 1 && r.commands.every((c) => /Lint|lint/i.test(c.name)), "the resolved required list still selects the jobs");
+  });
   it("a planner failure (no yq) is one unrunnable entry, never a throw", async () => {
     const d = await deriveCiPrecheck({ buildPlan: async () => { throw new Error("yq not found (mikefarah yq v4 is required to read CI definitions)"); }, cfg: parseCiPrecheckConfig(null), wt: "/wt", base: "b", lane: "l", writeFile: async () => {} });
     assert.deepEqual(d.commands, []); assert.equal(d.source, "none");
@@ -145,5 +181,17 @@ describe("#5820 plan derivation from workflow YAML (ci-local planner)", { skip: 
     assert.deepEqual(s.run.map((r) => [r.job, r.steps]), [["gha:ci:lint", ["echo lint-ok"]], ["gha:ci:unit", ["echo unit-ok"]]]);
     assert.match(s.skipped.find((x) => x.job === "gha:ci:e2e").reason, /^heavy \(e2e\)/);
     assert.match(s.skipped.find((x) => /docs/.test(x.job)).reason, /path filter/);
+  });
+});
+
+describe("#6109 per-context attestation inputs", () => {
+  it("run jobs carry the required contexts they satisfy; laneGaps lists required contexts no local job proves", () => {
+    const s = selectCiPrecheck({ plan: PLAN, required: ["Lint", "Docker image", "Nowhere"] });
+    assert.deepEqual(s.run.find((r) => r.job === "gha:ci:lint").contexts, ["Lint"]);
+    assert.deepEqual(s.laneGaps.sort(), ["Docker image", "Nowhere"]);
+  });
+  it("a required context whose job is scoped out of this change is a gap (never attested)", () => {
+    const s = selectCiPrecheck({ plan: PLAN, required: ["Links"] });
+    assert.deepEqual(s.laneGaps, ["Links"]);
   });
 });

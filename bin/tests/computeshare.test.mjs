@@ -42,7 +42,7 @@ function agentFixture(opts = {}) {
   let t = 1_000_000;
   const docker = fakeDocker();
   const dir = tmpDir("cs-agent-");
-  const agent = createAgent({ name: "a1", listen: { host: "127.0.0.1", port: 7711 }, router_url: "http://router:7710", state_dir: dir, allow_cpus: 4, allow_mem_gb: 8, lease_ttl_s: 600, token: "agent-token", ...opts }, { docker, now: () => t, log: quiet, live: opts.live ?? (() => ({ ok: true })), vm: () => ({ cpus: 64, mem_gb: 256, swap_gb: 0 }) });
+  const agent = createAgent({ elastic_lanes: false, name: "a1", listen: { host: "127.0.0.1", port: 7711 }, router_url: "http://router:7710", state_dir: dir, allow_cpus: 4, allow_mem_gb: 8, lease_ttl_s: 600, token: "agent-token", ...opts }, { docker, now: () => t, log: quiet, live: opts.live ?? (() => ({ ok: true })), vm: () => ({ cpus: 64, mem_gb: 256, swap_gb: 0 }) });
   return { agent, docker, dir, advance: (ms) => { t += ms; } };
 }
 
@@ -86,13 +86,14 @@ test("exited container frees its reservation", async () => {
   assert.equal(agent.capacity().cpus_free, 4);
 });
 
-function routerFixture(agentsCaps) {
+function routerFixture(agentsCaps, repoExtra = {}) {
   let t = 5_000_000;
-  const calls = [];
+  const calls = [], bodies = [];
   const fetchFn = async (url, init) => {
     const u = new URL(url);
     const name = u.hostname;
     calls.push(`${init.method} ${name}${u.pathname}`);
+    if (typeof init.body === "string") bodies.push({ path: u.pathname, body: JSON.parse(init.body) });
     const cap = agentsCaps[name];
     let status = 200, body = {}, extra = {};
     if (u.pathname === "/capacity") body = cap;
@@ -104,9 +105,9 @@ function routerFixture(agentsCaps) {
   const dir = tmpDir("cs-router-");
   mkdirSync(join(dir, "cfg"));
   writeFileSync(join(dir, "cfg", "forge.yaml"), "project: {}\n");
-  const router = createRouter({ state_dir: dir, lane: { cpus: 2, mem_gb: 3 }, enroll_token: "enroll", forgedock_token: "fd", abandon_after_s: 1800, repos: { "o/r": { forge_yaml: join(dir, "cfg", "forge.yaml") } } }, { fetchFn, now: () => t, log: quiet });
+  const router = createRouter({ state_dir: dir, lane: { cpus: 2, mem_gb: 3 }, enroll_token: "enroll", forgedock_token: "fd", abandon_after_s: 1800, repos: { "o/r": { forge_yaml: join(dir, "cfg", "forge.yaml"), ...repoExtra } } }, { fetchFn, now: () => t, log: quiet });
   for (const name of Object.keys(agentsCaps)) router.store.data.agents[name] = { url: `http://${name}:7711`, token: "t" };
-  return { router, calls, advance: (ms) => { t += ms; } };
+  return { router, calls, bodies, advance: (ms) => { t += ms; } };
 }
 
 test("router places on the host with the most free CPU and injects forge.yaml", async () => {
@@ -134,12 +135,12 @@ test("router answers 503 with retry-after when no host fits", async () => {
   assert.ok(r.retryAfter > 0);
 });
 
-test("router passes an agent 503 (lane image building) back with its Retry-After, not a generic no-capacity 60s", async () => {
+test("router passes an agent 503 (lane image building) as lane_tools.building with a short retry when every host is building (#6265)", async () => {
   const { router } = routerFixture({ legion: { cpus_free: 8, mem_free_gb: 16, building: true } });
   const r = await router.launch(spec("p10"));
   assert.equal(r.status, 503);
   assert.equal(r.body.code, "lane_tools.building");
-  assert.equal(String(r.retryAfter), "300");
+  assert.equal(String(r.retryAfter), "30"); // #6265: every host building -> short retry, not the agent 300 s hint
 });
 
 test("router renews leases while polled and destroys abandoned sandboxes", async () => {
@@ -449,7 +450,7 @@ test("lane image version equals the dispatcher version (#4545)", async () => {
   const docker = { ...fakeDocker(), builds: [], async hasImage() { return false; }, async build(d, tag, args) { this.builds.push({ tag, args }); } };
   const agent = createAgent({ state_dir: dir, allow_cpus: 2, allow_mem_gb: 4, router_url: "http://x" }, { docker, log: quiet, vm: () => ({ cpus: 64, mem_gb: 256, swap_gb: 0 }) });
   await agent.ensureImage();
-  assert.deepEqual(docker.builds, [{ tag: `forgedock-lane:${pkg.version}`, args: { FORGEDOCK_VERSION: pkg.version } }]);
+  assert.deepEqual(docker.builds, [{ tag: `forgedock-lane:${pkg.version}`, args: { FORGEDOCK_VERSION: pkg.version, FORGEDOCK_RECIPE: versionOf().image } }]);
 });
 
 test("forgedock update upgrades pool agents only when a router is configured (#4545)", async () => {
@@ -461,10 +462,11 @@ test("forgedock update upgrades pool agents only when a router is configured (#4
   assert.equal(await upgradeAgentsAfterUpdate({ configPath, runPoolCli }), "skipped");
   assert.equal(calls.length, 0);
   writeFileSync(configPath, "{}");
-  assert.equal(await upgradeAgentsAfterUpdate({ configPath, runPoolCli }), "upgraded");
+  const ensureRouterFresh = async () => ({ ok: true });
+  assert.equal(await upgradeAgentsAfterUpdate({ configPath, runPoolCli, ensureRouterFresh }), "upgraded");
   assert.deepEqual(calls, [["upgrade", "--config", configPath]]);
   const warns = [];
-  assert.equal(await upgradeAgentsAfterUpdate({ configPath, runPoolCli: async () => { throw new Error("boom"); }, warn: (m) => warns.push(m) }), "failed");
+  assert.equal(await upgradeAgentsAfterUpdate({ configPath, runPoolCli: async () => { throw new Error("boom"); }, warn: (m) => warns.push(m), ensureRouterFresh }), "failed");
   assert.match(warns[0], /boom/);
 });
 
@@ -744,7 +746,10 @@ test("transport.stop through router and agent signals the lane; it exits interru
   mkdirSync(join(sb.dir, "result"), { recursive: true });
   writeFileSync(join(sb.dir, "result", "1.json"), JSON.stringify({ outcome: "deferred", reason: "run.interrupted", checkpoint: "kept" }));
   assert.equal(await transport.status("i1"), "exited");
-  assert.deepEqual(await transport.result("i1"), { outcome: "deferred", reason: "run.interrupted", checkpoint: "kept" });
+  const res = await transport.result("i1"); // #6091: the placed agent's lane engine is recorded on the result
+  assert.equal(typeof res.engineVersion, "string");
+  delete res.engineVersion;
+  assert.deepEqual(res, { outcome: "deferred", reason: "run.interrupted", checkpoint: "kept" });
   assert.ok(agent.store.data.sandboxes.i1, "stop keeps the sandbox (checkpoint) until the dispatcher destroys it");
   assert.equal(await transport.destroy("i1"), true);
 });
@@ -1065,7 +1070,7 @@ test("#5885 owner pause refuses launches with 503 until resume, survives a resta
   const refused = await agent.launch({ spec: spec("p1"), cpus: 1, mem_gb: 1 });
   assert.equal(refused.status, 503);
   // a restarted agent on the same state dir stays paused
-  const again = createAgent({ name: "a1", listen: { host: "127.0.0.1", port: 7711 }, state_dir: dir, allow_cpus: 4, allow_mem_gb: 8, token: "agent-token" }, { docker: fakeDocker(), log: quiet, live: () => ({ ok: true }), vm: () => ({ cpus: 64, mem_gb: 256, swap_gb: 0 }) });
+  const again = createAgent({ elastic_lanes: false, name: "a1", listen: { host: "127.0.0.1", port: 7711 }, state_dir: dir, allow_cpus: 4, allow_mem_gb: 8, token: "agent-token" }, { docker: fakeDocker(), log: quiet, live: () => ({ ok: true }), vm: () => ({ cpus: 64, mem_gb: 256, swap_gb: 0 }) });
   assert.equal(again.capacity().owner_paused, true);
   // an idle resize clears the resize pause (cfg.paused) but never the owner's
   if (!onWsl) { // an idle resize on WSL would rewrite the real .wslconfig
@@ -1103,6 +1108,27 @@ test("#5856 router places borrow on the host with free non-reserved capacity and
   assert.equal((await router.launch(spec("pb1", { priority: "borrow" }))).body.agent, "b");
   assert.equal((await router.launch(spec("pr1", { priority: "reserved", reservation: "marcode" }))).body.agent, "a");
   assert.equal((await router.launch(spec("pn1", { priority: "normal" }))).body.agent, "b");
+});
+
+test("#6063 router repos.<slug>.priority overrides the lane spec's class; invalid values are ignored", async () => {
+  const caps = () => ({
+    a: { cpus_free: 8, mem_free_gb: 16, cpus_free_unreserved: 0, mem_free_unreserved_gb: 0, reservations: [{ name: "marcode", cpus: 8, mem_gb: 16, cpus_free: 8, mem_free_gb: 16 }] },
+    b: { cpus_free: 6, mem_free_gb: 12, cpus_free_unreserved: 6, mem_free_unreserved_gb: 12 },
+  });
+  const reserved = routerFixture(caps(), { priority: "reserved", reservation: "marcode" });
+  assert.equal((await reserved.router.launch(spec("rp1", { priority: "borrow" }))).body.agent, "a");
+  const unset = routerFixture(caps());
+  assert.equal((await unset.router.launch(spec("rp2", { priority: "borrow" }))).body.agent, "b");
+  const bad = routerFixture(caps(), { priority: "urgent" });
+  assert.equal((await bad.router.launch(spec("rp3", { priority: "borrow" }))).body.agent, "b");
+});
+
+test("#6063 claim() posts the spec with the repo priority class", async () => {
+  const { router, bodies } = routerFixture({ a: { cpus_free: 8, mem_free_gb: 16 } }, { priority: "reserved", reservation: "marcode" });
+  await router.claim(spec("rc1", { priority: "borrow" }));
+  const posted = bodies.find((b) => b.path === "/warm/claim").body.spec;
+  assert.equal(posted.priority, "reserved");
+  assert.equal(posted.reservation, "marcode");
 });
 
 test("#5856 lanes launch with priority borrow", async () => {

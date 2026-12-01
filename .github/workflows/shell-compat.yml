@@ -65,6 +65,8 @@ jobs:
         run: |
           /bin/bash --version | head -1
           /bin/bash --version | head -1 | grep -q 'version 3\.2' || { echo "::error::/bin/bash is not 3.2"; exit 1; }
+          /bin/bash scripts/analytics-spec-fallback.test.sh
+          /bin/bash scripts/analytics-history.test.sh
           /bin/bash scripts/lint-dispatch-prompt.test.sh
           /bin/bash scripts/lint-build-validate-files.test.sh
           /bin/bash scripts/verify-phase-trail.test.sh

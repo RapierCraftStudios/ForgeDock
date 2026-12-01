@@ -4,6 +4,9 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { loadImageManifest, manifestProvides } from "./image-manifest.mjs";
+
+const IMAGE = loadImageManifest();
 
 /**
  * Per-repo lane images (#5650): forge.yaml `execution.lane_tools` lists the tools a repo's lanes need (`name` or
@@ -11,15 +14,24 @@ import { join } from "node:path";
  * place tool names appear. To add a tool, add an entry: `versioned` (accepts `@version`) and `steps(version)`, the
  * Dockerfile instructions (Debian/Ubuntu base, building as root) that install it.
  */
-const apt = (...pkgs) => `RUN apt-get update && apt-get install -y --no-install-recommends ${pkgs.join(" ")} && rm -rf /var/lib/apt/lists/*`;
+/** #6265: network discipline for every generated download: IPv4 first (a host without an IPv6 route hangs on the AAAA address), a connect timeout, retries. */
+export const APT_NET = "-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=5";
+export const CURL_NET = "curl -fsSL -4 --retry 6 --retry-all-errors --connect-timeout 20 --max-time 900";
+export const PIP_NET = "--retries 5 --timeout 30";
+export const NPM_NET = "--fetch-retries=5 --fetch-timeout=60000 --fetch-retry-maxtimeout=60000";
+/** Node resolves IPv4 first (npm, npx). */
+export const NODE_IPV4 = "NODE_OPTIONS=--dns-result-order=ipv4first";
+const apt = (...pkgs) => `RUN apt-get ${APT_NET} update && apt-get ${APT_NET} install -y --no-install-recommends ${pkgs.join(" ")} && rm -rf /var/lib/apt/lists/*`;
+/** @deprecated Fallback only (#6017, #6037): pool/image/manifest.json is the source of truth for tools the image ships. */
 export const RECIPES = {
   "postgresql-client": { versioned: true, steps: (v) => [apt(v ? `postgresql-client-${v}` : "postgresql-client")] },
   python: { versioned: true, steps: (v) => [apt(v ? `python${v} python${v}-venv` : "python3 python3-venv")] },
   xvfb: { versioned: false, steps: () => [apt("xvfb xauth")] }, // headless X for browser/GUI tests that call xvfb-run
   shellcheck: { versioned: false, steps: () => [apt("shellcheck")] }, // shell-script linter for validate commands
-  playwright: { versioned: true, steps: (v) => [`RUN npx --yes playwright${v ? `@${v}` : ""} install --with-deps chromium`] },
+  yaml: { versioned: false, steps: () => [apt("python3-yaml")] }, // PyYAML for validate commands that `import yaml` (#5749)
+  playwright: { versioned: true, steps: (v) => [`RUN ${NODE_IPV4} npm_config_fetch_retries=5 npm_config_fetch_timeout=60000 npx --yes playwright${v ? `@${v}` : ""} install --with-deps chromium`] },
   // Example of a release-tarball tool; the version is required.
-  promtool: { versioned: true, steps: (v) => [`RUN curl -fsSL https://github.com/prometheus/prometheus/releases/download/v${v ?? "2.54.1"}/prometheus-${v ?? "2.54.1"}.linux-amd64.tar.gz | tar -xz --strip-components=1 -C /usr/local/bin --wildcards '*/promtool'`] },
+  promtool: { versioned: true, steps: (v) => [`RUN ${CURL_NET} https://github.com/prometheus/prometheus/releases/download/v${v ?? "2.54.1"}/prometheus-${v ?? "2.54.1"}.linux-amd64.tar.gz | tar -xz --strip-components=1 -C /usr/local/bin --wildcards '*/promtool'`] },
 };
 
 const ENTRY_RE = /^([a-z0-9][a-z0-9.+_-]*)(?:@([A-Za-z0-9][A-Za-z0-9.+_-]*))?$/;
@@ -55,14 +67,20 @@ export function recipeFor(tool) {
 }
 
 /** True when `name` has a lane_tools recipe, directly or as a binary one provides (#5652, #5764). */
+/** @deprecated Fallback only; see pool/image/manifest.json (#6017). */
 export function hasRecipe(name) { return recipeFor(name) !== null; }
 
 /**
  * In-sandbox install commands (#5652) for one tool: the recipe's Dockerfile `RUN` steps as shell commands, `sudo` prefixed
- * when the sandbox user is not root. Empty for a tool with no recipe. Pure; the image build keeps using `steps`.
+ * when the sandbox user is not root. Empty for a tool with no recipe or one the image manifest provides (#6037).
+ * @deprecated Fallback only; pool/image/manifest.json replaces it (#6017).
+ * Pure; the image build keeps using `steps`.
  */
 export function installCommands(entry, { root = true } = {}) {
   const { name, version } = parseLaneTool(entry);
+  // the image covers the tool only when no version is pinned, or the manifest entry carries that same version (#6147)
+  const baked = (IMAGE?.tools ?? []).find((e) => e.name === name || e.binary === name);
+  if (manifestProvides(IMAGE, name) && (!version || String(baked?.version ?? "") === String(version))) return [];
   const recipe = recipeFor(name);
   if (!recipe) return [];
   const sh = (s) => s.replace(/^RUN\s+/, "");
@@ -74,24 +92,37 @@ export function installCommands(entry, { root = true } = {}) {
  * Generic install for a tool no recipe covers (2026-11-26 unclog): a missing Python module is pip-installed, a missing
  * Node package npm-installed into the worktree, a missing command apt-installed. Replaces adding one recipe per tool
  * (77 of 215 needs-human parks on open issues were "Remote sandbox lacks X"). `miss`: {kind, tool} from the validate
- * preflight. Returns [] for an unsafe name or a kind nothing can install (environment, forgedock-path).
+ * preflight. Returns [] for an image-manifest tool, an unsafe name or a kind nothing can install (environment, forgedock-path).
+ * @deprecated Fallback only; pool/image/manifest.json replaces it (#6017, #6037).
  */
 const PYPI = { yaml: "PyYAML", PIL: "Pillow", cv2: "opencv-python-headless", bs4: "beautifulsoup4", sklearn: "scikit-learn", dateutil: "python-dateutil", jwt: "PyJWT", dotenv: "python-dotenv", google: "protobuf", attr: "attrs", magic: "python-magic", Crypto: "pycryptodome", OpenSSL: "pyOpenSSL", serial: "pyserial", usb: "pyusb", zmq: "pyzmq", git: "GitPython", jose: "python-jose", multipart: "python-multipart" };
 const SAFE = /^@?[A-Za-z0-9][A-Za-z0-9._/+-]*$/;
+/** Debian/Ubuntu package stems where the import name differs (python3-<stem>). */
+const APT_PY = { PIL: "pil", cv2: "opencv", bs4: "bs4", sklearn: "sklearn", dateutil: "dateutil", jwt: "jwt", dotenv: "dotenv", serial: "serial", git: "git", magic: "magic" };
+/** Python modules a failed run's output reports missing (`No module named 'yaml'`, top-level name only). */
+export function missingPythonModules(output) {
+  return [...new Set([...String(output ?? "").matchAll(/No module named ['"]?([A-Za-z0-9_]+)/gi)].map((m) => m[1]))];
+}
 export function genericInstallCommands(miss, { root = true } = {}) {
   const tool = String(miss?.tool ?? "").trim();
-  if (!tool || !SAFE.test(tool) || tool.includes("..")) return [];
+  if (!tool || !SAFE.test(tool) || tool.includes("..") || (miss.kind === "command" && manifestProvides(IMAGE, tool))) return [];
   const su = (c) => (root ? c : `sudo sh -c ${JSON.stringify(c)}`);
   if (miss.kind === "python-module") {
-    const pkg = PYPI[tool.split(".")[0]] ?? tool.split(".")[0];
-    return [`python3 -m pip install --user --quiet ${pkg} || python3 -m pip install --user --quiet --break-system-packages ${pkg}`];
+    const mod = tool.split(".")[0], pkg = PYPI[mod] ?? mod;
+    // 2026-11-26: lane images may ship python3 without pip; the distro package (python3-<module>) is the fallback
+    const deb = `python3-${(APT_PY[mod] ?? mod).toLowerCase().replace(/_/g, "-")}`;
+    // #6138: install into the interpreter the validate runs, system-wide (no --user: `python3 -I` ignores user site-packages), then the distro package
+    const pip = `python3 -m pip install --quiet ${PIP_NET} --break-system-packages ${pkg} || python3 -m pip install --quiet ${PIP_NET} ${pkg}`;
+    const apt = `apt-get ${APT_NET} update -qq && apt-get ${APT_NET} install -y --no-install-recommends ${deb} && rm -rf /var/lib/apt/lists/*`;
+    return [root ? `${pip} || (${apt})` : `${su(pip)} || (${su(apt)})`];
   }
-  if (miss.kind === "node-module") return [`npm install --no-save --no-audit --no-fund ${tool}`];
-  if (miss.kind === "command" && !tool.includes("/")) return [su(`apt-get update -qq && apt-get install -y --no-install-recommends ${tool} && rm -rf /var/lib/apt/lists/*`)];
+  if (miss.kind === "node-module") return [`${NODE_IPV4} npm install --no-save --no-audit --no-fund ${NPM_NET} ${tool}`];
+  if (miss.kind === "command" && !tool.includes("/")) return [su(`apt-get ${APT_NET} update -qq && apt-get ${APT_NET} install -y --no-install-recommends ${tool} && rm -rf /var/lib/apt/lists/*`)];
   return [];
 }
 
 /**
+ * @deprecated Fallback only; see pool/image/manifest.json (#6017).
  * Installs `tools` in the running sandbox through the injected `run({command, timeoutMs})` -> {rc, stdout, stderr}.
  * Never throws: {ok:true} or {ok:false, tool, stderrTail}.
  */
@@ -133,55 +164,77 @@ export function laneToolsDockerfile(baseImage, tools) {
   return [`FROM ${baseImage}`, "USER root", ...steps, ""].join("\n");
 }
 
+/** #6265: the longest one build attempt may run (a hung download must fail loudly, not hold the image "building" for ever). */
+export const LANE_BUILD_TIMEOUT_MS = 20 * 60000;
+
 /** One in-flight build per tag (shared by every launch and the warm pool), and the last failure per tag. */
 const BUILDS = new Map();
 const FAILED = new Map();
-/** How long a failed build is reported instead of retried. */
+/** Longest a failed build is reported instead of retried; the window grows 1, 2, 5, 10 min with consecutive failures of a tag. */
 export const LANE_BUILD_RETRY_MS = 10 * 60000;
+const BACKOFF_MS = [60000, 120000, 300000, LANE_BUILD_RETRY_MS];
+/** Reporting window after the `count`-th consecutive failure of a tag. */
+export const laneBuildBackoffMs = (count) => BACKOFF_MS[Math.min(Math.max(count, 1), BACKOFF_MS.length) - 1];
 
 /**
  * The image a launch runs: `baseImage` when no tools; else the per-repo tag, reused when present, built from the base
- * otherwise. `docker.hasImage` and `docker.build(dir, tag, args)` are injected. Throws typed lane_tools.unknown_recipe
+ * otherwise. A published variant is pulled first when `docker.pullVariant(tag)` (optional) resolves true; `docker.withFallback(op)`
+ * (optional) wraps the build in the IPv4 fallback (#6187). `docker.hasImage` and `docker.build(dir, tag, args)` are injected. Throws typed lane_tools.unknown_recipe
  * (nothing built) or lane_tools.build_failed (build error or timeout, never a hang).
  */
-export async function resolveLaneImage({ tools = [], baseImage, docker, buildTimeoutMs = 45 * 60000 }) {
+export async function resolveLaneImage({ tools = [], baseImage, docker, buildTimeoutMs = LANE_BUILD_TIMEOUT_MS, sleep, log = null }) {
   if (!tools.length) return baseImage;
   checkRecipes(tools);
   const tag = laneToolsTag(baseImage, tools);
   if (await docker.hasImage?.(tag)) return tag;
-  if (!BUILDS.has(tag)) BUILDS.set(tag, buildLaneImage({ tag, baseImage, tools, docker, buildTimeoutMs }).finally(() => BUILDS.delete(tag)));
+  if (!BUILDS.has(tag)) BUILDS.set(tag, buildLaneImage({ tag, baseImage, tools, docker, buildTimeoutMs, log, ...(sleep ? { sleep, retryDelayMs: 0 } : {}) }).finally(() => BUILDS.delete(tag)));
   return BUILDS.get(tag); // concurrent callers share one build of a tag
 }
 
 /**
  * Non-blocking form for a launch (the router waits ~120 s, a build can take many minutes): {image} when the tag exists,
  * {building: true} after starting (or joining) a background build, {failed: message} for a build that failed in the last
- * LANE_BUILD_RETRY_MS. Throws typed lane_tools.unknown_recipe.
+ * window `laneBuildBackoffMs` of its consecutive failures. Throws typed lane_tools.unknown_recipe.
  */
-export async function laneImageNow({ tools = [], baseImage, docker, buildTimeoutMs = 45 * 60000, now = Date.now }) {
+export async function laneImageNow({ tools = [], baseImage, docker, buildTimeoutMs = LANE_BUILD_TIMEOUT_MS, now = Date.now, sleep, log = null }) {
   if (!tools.length) return { image: baseImage };
   checkRecipes(tools);
   const tag = laneToolsTag(baseImage, tools);
   if (await docker.hasImage?.(tag)) return { image: tag };
   const f = FAILED.get(tag);
-  if (f && now() - f.at < LANE_BUILD_RETRY_MS) return { failed: f.message };
+  if (f && now() - f.at < laneBuildBackoffMs(f.count)) return { failed: f.message };
   if (!BUILDS.has(tag)) {
-    FAILED.delete(tag);
-    const p = buildLaneImage({ tag, baseImage, tools, docker, buildTimeoutMs }).catch((e) => { FAILED.set(tag, { at: now(), message: e.message }); }).finally(() => BUILDS.delete(tag));
+    const p = buildLaneImage({ tag, baseImage, tools, docker, buildTimeoutMs, log, ...(sleep ? { sleep, retryDelayMs: 0 } : {}) })
+      .then(() => { FAILED.delete(tag); }, (e) => { FAILED.set(tag, { at: now(), message: e.message, count: (f?.count ?? 0) + 1 }); }) // a failure is never permanent: it expires on a growing backoff
+      .finally(() => BUILDS.delete(tag));
     BUILDS.set(tag, p);
   }
   return { building: true, tag };
 }
 
-async function buildLaneImage({ tag, baseImage, tools, docker, buildTimeoutMs }) {
+/** #6189: the last ~20 lines of a build error (the failing step's own output), bounded to `max` chars. */
+export function buildErrorTail(e, max = 1500) {
+  const t = String(e?.stderr || e?.message || e || "").trim().split("\n").slice(-20).join("\n");
+  return t.length <= max ? t : `…${t.slice(t.length - max + 1)}`;
+}
+
+async function buildLaneImage({ tag, baseImage, tools, docker, buildTimeoutMs, log = null, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), retryDelayMs = 15000 }) {
+  try { if (await docker.pullVariant?.(tag)) return tag; } catch { /* no published variant (or no route): build it */ }
   const dir = mkdtempSync(join(tmpdir(), "lane-tools-"));
   let timer;
   try {
     writeFileSync(join(dir, "Dockerfile"), laneToolsDockerfile(baseImage, tools));
-    const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`build timed out after ${buildTimeoutMs}ms`)), buildTimeoutMs); });
-    await Promise.race([docker.build(dir, tag, {}), timeout]);
+    const ctl = new AbortController();
+    const timeout = new Promise((_, rej) => { timer = setTimeout(() => { ctl.abort(); rej(new Error(`build timed out after ${buildTimeoutMs}ms`)); }, buildTimeoutMs); });
+    timeout.catch(() => {}); // the race may already be settled when it fires
+    const build = () => docker.build(dir, tag, {}, { signal: ctl.signal });
+    const attempt = () => Promise.race([docker.withFallback ? docker.withFallback(build) : build(), timeout]);
+    // #6189: one retry, a failed build is often transient; a timeout is final (the shared budget is spent and the build was aborted)
+    try { await attempt(); } catch (e) { if (ctl.signal.aborted) throw e; log?.warn?.(`lane image ${tag} build failed, retrying once: ${buildErrorTail(e, 300)}`); await sleep(retryDelayMs); await attempt(); }
+    log?.info?.(`lane image ${tag} built`);
   } catch (e) {
-    throw typed("lane_tools.build_failed", `lane_tools image ${tag} build failed: ${String(e.stderr || e.message).slice(0, 300)}`);
+    log?.error?.(`lane image ${tag} FAILED: ${buildErrorTail(e)}`);
+    throw typed("lane_tools.build_failed", `lane_tools image ${tag} build failed: ${buildErrorTail(e)}`);
   } finally { clearTimeout(timer); rmSync(dir, { recursive: true, force: true }); }
   return tag;
 }

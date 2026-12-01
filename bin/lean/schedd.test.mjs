@@ -582,7 +582,7 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
     } finally { await d.close(); }
   });
 
-  it("#5806: a hosted runner wedged in setup restarts the daemon once (decision logged); the same stall again alerts and never loops", async () => {
+  it("#5806: a hosted runner wedged in setup restarts the daemon (decision logged); the same stall again is healed again after the backoff, no alert (#6082)", async () => {
     const dir = tmpDir("schedd-stall-setup-"), root = join(dir, "batches"), id = "b20261121-000000-5806";
     const b = openBatch(root, id);
     b.writePlan({ daemon: true, repo: "o/r", created: new Date().toISOString() });
@@ -598,10 +598,9 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
       assert.ok(lines.some((l) => /FORGE:DECISION batch .+ stall-recovery: restart the hosting schedd/.test(l)), lines.join("\n"));
       assert.equal(JSON.parse(readFileSync(join(b.dir, "health.json"), "utf8")).stallRecovery.action, "restart-daemon");
       utimesSync(join(b.dir, "state.json"), old, old);
-      await until(() => readFileSync(join(b.dir, "health.json"), "utf8").includes("stalled again after auto-recovery"), 8000);
-      await new Promise((r) => setTimeout(r, 300));
-      assert.equal(restarts.length, 1, "recovered once, then alerted");
-      assert.match(readFileSync(join(b.dir, "batch.log"), "utf8"), /BATCH UNHEALTHY .*\(stuck in setup, 0\/2 issues read\).*probed: stalled again after auto-recovery/);
+      await until(() => restarts.length >= 2, 8000);
+      assert.equal(JSON.parse(readFileSync(join(b.dir, "health.json"), "utf8")).stallRecovery.count >= 2, true, "a second recovery is recorded");
+      assert.doesNotMatch(readFileSync(join(b.dir, "batch.log"), "utf8"), /BATCH UNHEALTHY/, "no operator alert while self-heal has attempts left");
     } finally { await d.close(); }
   });
 
@@ -641,6 +640,44 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
     } finally { await d.close(); }
   });
 
+  // #6197: an add that no resume consumed is retried by the watchdog once it is older than unrunStaleMs.
+  const staleAddRun = async ({ tag, staleMs, ageMs, cancel = false, waitMs }) => {
+    const dir = tmpDir(`schedd-stale-${tag}-`), root = join(dir, "batches"), id = `b20261031-000000-619${tag}`;
+    const calls = [];
+    const runBatch = async ({ argv, sink }) => {
+      calls.push(argv);
+      const b = openBatch(root, id);
+      if (argv[0] !== "--resume") {
+        b.writePlan({ daemon: true, repo: "o/r", created: new Date().toISOString() });
+        b.store.save({ v: 1, order: [1], results: { 1: { terminalReason: "merged" } }, running: {}, pending: [] });
+        b.writeReport({ done: true });
+        writeFileSync(join(b.dir, "add"), "[2]\n");
+        const old = new Date(Date.now() - ageMs);
+        utimesSync(join(b.dir, "add"), old, old);
+        if (cancel) b.requestCancel({ reason: "operator" });
+      }
+      sink.batch({ id, dir: b.dir });
+      return {};
+    };
+    const d = await startDaemon({ dir, root, runBatch, log: () => {}, resumeOnStart: false, stallCheckMs: 50, unrunStaleMs: staleMs });
+    try {
+      await request(await connectDaemon({ dir, spawnDaemon: null }), { op: "submit", argv: ["1"], cwd: dir, env: {} });
+      await new Promise((r) => setTimeout(r, waitMs));
+      return calls.length;
+    } finally { await d.close(); }
+  };
+  it("#6197: a reported batch whose add stayed unconsumed past the stale window is re-hosted again after the one-shot re-host", async () => {
+    const n = await staleAddRun({ tag: "1", staleMs: 300, ageMs: 10_000, waitMs: 1500 });
+    assert.ok(n >= 3, `initial + one-shot re-host + stale re-host; got ${n}`);
+    assert.ok(n <= 10, `rate limited, not a loop; got ${n}`);
+  });
+  it("#6197: an add younger than the stale window gets only the one-shot re-host", async () => {
+    assert.equal(await staleAddRun({ tag: "2", staleMs: 60_000, ageMs: 0, waitMs: 1000 }), 2);
+  });
+  it("#6197: a cancelled batch is never re-hosted for a stale add", async () => {
+    assert.equal(await staleAddRun({ tag: "3", staleMs: 300, ageMs: 10_000, cancel: true, waitMs: 1000 }), 1);
+  });
+
   it("#4917: a batch whose breaker tripped (not transport) is not re-hosted by the timer", async () => {
     const dir = tmpDir("schedd-rehost-brk-"), root = join(dir, "batches"), id = "b20261031-000000-4919";
     const calls = [];
@@ -657,6 +694,24 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
       await request(await connectDaemon({ dir, spawnDaemon: null }), { op: "submit", argv: ["1"], cwd: dir, env: {} });
       await new Promise((r) => setTimeout(r, 2000));
       assert.equal(calls.length, 1, "a tripped breaker holds the batch for an operator --resume");
+    } finally { await d.close(); }
+  });
+
+  it("#6042: a batch whose breaker is environmental is re-hosted by the timer", async () => {
+    const dir = tmpDir("schedd-rehost-env-"), root = join(dir, "batches"), id = "b20261031-000000-6042";
+    const calls = [];
+    const runBatch = async ({ argv, sink }) => {
+      calls.push(argv);
+      const b = openBatch(root, id);
+      if (argv[0] !== "--resume") { b.writePlan({ daemon: true, repo: "o/r" }); b.store.save({ v: 1, order: [1], results: {}, running: {}, pending: [1], notBefore: { 1: Date.now() + 300 }, breaker: { at: Date.now(), errors: 3, environmental: true } }); }
+      sink.batch({ id, dir: b.dir });
+      return {};
+    };
+    const d = await startDaemon({ dir, root, runBatch, log: () => {}, resumeOnStart: false });
+    try {
+      await request(await connectDaemon({ dir, spawnDaemon: null }), { op: "submit", argv: ["1"], cwd: dir, env: {} });
+      await until(() => calls.length >= 2, 8000);
+      assert.equal(calls[1][0], "--resume");
     } finally { await d.close(); }
   });
 
@@ -812,6 +867,32 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
     } finally { await d2?.close?.(); }
   });
 
+  it("#6282: an install that moves while remote lanes are live defers the re-exec, then hands over once none are live (or the defer window ends, with adoption)", async () => {
+    const dir = tmpDir("schedd-upgrade-defer-"), root = join(dir, "batches"), lines = [];
+    let version = "1.51.0", remote = 3, respawns = 0;
+    const d = await startDaemon({ dir, root, log: (m) => lines.push(m), resumeOnStart: false, lockCheckMs: 20, installedVersion: () => version, liveRemote: () => remote, upgradeDeferMs: 60_000,
+      runBatch: ({ sink, signal }) => { sink.batch({ id: "x", dir }); return new Promise((_, rej) => signal.addEventListener("abort", () => rej(Object.assign(new Error("stopped"), { code: "batch.stopped" })))); },
+      respawn: async () => { respawns++; } , probe: async () => true });
+    request(await connectDaemon({ dir, spawnDaemon: null }), { op: "submit", argv: ["x"], cwd: dir, env: {} }).catch(() => {});
+    await until(() => lines.some((l) => l.includes("listening")));
+    version = "1.52.0";
+    await until(() => lines.some((l) => l.includes("deferring the re-exec while 3 remote lane(s) are live")));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(respawns, 0, "no restart while remote lanes are live");
+    assert.equal(lines.filter((l) => l.includes("deferring")).length, 1, "the deferral is logged once per live count");
+    remote = 0;
+    await d.closed;
+    await until(() => respawns === 1);
+    assert.ok(lines.some((l) => l === "schedd: install moved v1.51.0 → v1.52.0; handing over"), lines.join("\n"));
+    // Past the defer window the handover goes ahead and says it relies on adoption.
+    const dir2 = tmpDir("schedd-upgrade-defer2-"), lines2 = []; let respawns2 = 0, reads = 0;
+    const d2 = await startDaemon({ dir: dir2, root: join(dir2, "batches"), log: (m) => lines2.push(m), resumeOnStart: false, lockCheckMs: 20, installedVersion: () => (reads++ ? "1.53.0" : "1.52.0"), liveRemote: () => 2, upgradeDeferMs: 1,
+      runBatch: async () => ({}), respawn: async () => { respawns2++; }, probe: async () => true });
+    await d2.closed;
+    await until(() => respawns2 === 1);
+    assert.ok(lines2.some((l) => /handing over with adoption of 2 live remote lane\(s\)/.test(l)), lines2.join("\n"));
+  });
+
   it("#5966: a handover under an active unit exits non-zero after close, and the hard bound fires when a batch stop hangs", async () => {
     for (const hang of [false, true]) {
       const dir = tmpDir("schedd-exit-"), root = join(dir, "batches"), lines = [], exits = [];
@@ -853,6 +934,44 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
     v2 = "1.52.0";
     await until(() => exits2.length > 0);
     assert.deepEqual(exits2, [1]);
+  });
+
+  it("#5983: unitless, the hard bound does not cut the successor waits short of the re-host; a hung close still exits", async () => {
+    const dir = tmpDir("schedd-bound-"), lines = [], exits = [];
+    let version = "1.51.0";
+    const d = await startDaemon({ dir, root: join(dir, "batches"), log: (m) => lines.push(m), resumeOnStart: false, lockCheckMs: 30, installedVersion: () => version, unit: () => null,
+      exit: (c) => exits.push(c), hardExitMs: 100, respawn: () => {}, probe: async () => false, successorMs: 150, successorPollMs: 10, runBatch: async () => ({}) });
+    version = "1.52.0";
+    await until(() => d.rehosted());
+    try {
+      assert.equal(d.rehosted().running, true, "re-hosted after waits longer than hardExitMs");
+      await new Promise((r) => setTimeout(r, 250));
+      assert.deepEqual(exits, [], "the hard timer did not fire");
+    } finally { await d.rehosted().close(); }
+    const dir2 = tmpDir("schedd-bound2-"), exits2 = [];
+    let v2 = "1.51.0";
+    await startDaemon({ dir: dir2, root: join(dir2, "batches"), log: () => {}, resumeOnStart: false, lockCheckMs: 30, installedVersion: () => v2, unit: () => null,
+      exit: (c) => exits2.push(c), hardExitMs: 150, stopMs: 400, respawn: () => {}, probe: async () => false, successorMs: 50, successorPollMs: 10,
+      runBatch: ({ sink }) => { sink.batch({ id: "x", dir: dir2 }); return new Promise(() => {}); } }).then(async (d3) => {
+      request(await connectDaemon({ dir: dir2, spawnDaemon: null }), { op: "submit", argv: ["x"], cwd: dir2, env: {} }).catch(() => {});
+      await until(() => d3.running);
+      v2 = "1.52.0";
+      await until(() => exits2.length > 0);
+      assert.deepEqual(exits2, [1]);
+      await until(() => d3.rehosted()); // the stop carries on after the bound fired; release what it re-hosts
+      await d3.rehosted().close();
+    });
+  });
+
+  it("#5983: unitless re-host that hangs still exits via the last-resort timer", async () => {
+    const dir = tmpDir("schedd-bound3-"), exits = [];
+    let version = "1.51.0";
+    await startDaemon({ dir, root: join(dir, "batches"), log: () => {}, resumeOnStart: false, lockCheckMs: 30, installedVersion: () => version, unit: () => null,
+      exit: (c) => exits.push(c), hardExitMs: 100, respawn: () => {}, probe: async () => false, successorMs: 30, successorPollMs: 10,
+      rehost: () => new Promise(() => {}), runBatch: async () => ({}) });
+    version = "1.52.0";
+    await until(() => exits.length > 0);
+    assert.deepEqual(exits, [1]);
   });
 
   it("#5984 handover: settled() outlives closed until the successor is spawned and probed (CLI exits only after it)", async () => {

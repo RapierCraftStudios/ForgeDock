@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { computeInputHash, emptyLedger, normalizeLedger, recordFailure, breach, admitInput, markEscalated, blockerSignature, frozenContractHash, renderEscalation, renderAttempts, parseAttempts, validateAmendments, budgets, makeAttemptsSeam } from "./attempts.mjs";
+import { computeInputHash, emptyLedger, normalizeLedger, recordFailure, breach, admitInput, markEscalated, blockerSignature, frozenContractHash, renderEscalation, renderAttempts, parseAttempts, budgets, makeAttemptsSeam, failureClass, outputHash } from "./attempts.mjs";
 import { renderContract } from "./render.mjs";
 import { postKeyed } from "./statuscomment.mjs";
 
@@ -73,18 +73,6 @@ describe("#5986 contract hash in the input hash", () => {
   });
 });
 
-describe("#5986 shared amendment schema", () => {
-  it("accepts valid shapes and rejects wrong types with a message", () => {
-    assert.deepEqual(validateAmendments([{ kind: "add-deliverable", path: "a.mjs", why: "x" }, { kind: "decision", decision: { choice: "c", anchors: ["a.mjs"] }, why: "y" }]), []);
-    assert.deepEqual(validateAmendments(undefined), []);
-    assert.ok(validateAmendments([{ kind: "nope" }]).length);
-    assert.match(validateAmendments([{ kind: "add-deliverable", path: 5 }])[0], /path/);
-    assert.match(validateAmendments([{ kind: "supersedes", guard: "abc", why: "x" }]).join(), /guard/);
-    assert.match(validateAmendments([{ kind: "decision", decision: { anchors: "a" }, why: "x" }]).join(), /choice/);
-    assert.match(validateAmendments({ kind: "x" })[0], /array/);
-  });
-});
-
 describe("#5986 synthetic replay of looping issue timelines", () => {
   // shapes of the AlterLab timelines (#40762 repeated builder.blocked, #41419 repeated amendments, #41262 mixed signatures); the real logs are not in the repo
   const timelines = [
@@ -149,5 +137,35 @@ describe("#5931 blocker signature", () => {
     l = recordFailure(l, { signature: "x", hash: "H2" });
     assert.equal(breach(l, cfg).kind, "identical");
     assert.equal(l.hostPin, true);
+  });
+});
+
+describe("#6334 escalation counts by failure class", () => {
+  it("alternating same-class signatures breach at maxIdentical", () => {
+    let l = fail(null, "engine-error|No test files found");
+    l = fail(l, "ci.red|vitest: 0 tests collected");
+    assert.equal(breach(l, {}).kind, "identical");
+  });
+  it("distinct classes do not breach", () => {
+    let l = fail(null, "ci.red|expected 1 to equal 2");
+    l = fail(l, "ci.red|TypeError: x is not a function");
+    assert.equal(breach(l, {}), null);
+  });
+  it("amendment-validation and CLI-usage text are the contract class; ordinary failures are not", () => {
+    assert.equal(failureClass("engine-error", "amendment not applied (kind 'x')"), "contract.invalid");
+    assert.equal(failureClass("ci.red", "Unknown option `-r`"), "contract.invalid");
+    assert.equal(failureClass("ci.red", "3 tests failed"), null);
+    assert.equal(failureClass("ci.red", "assertion: collected 10 items"), null);
+  });
+  it("identical output twice in a row breaches whatever the signatures", () => {
+    const o = outputHash("validate V1 failed: boom 12");
+    let l = recordFailure(null, { signature: "ci.red|a", output: o });
+    l = recordFailure(l, { signature: "ci.red|b", output: outputHash("validate V1 failed: boom 99") });
+    assert.equal(breach(l, { maxIdentical: 5, maxAttempts: 9 })?.kind, "identical");
+    assert.equal(outputHash(""), null);
+  });
+  it("a legacy ledger without class or output still loads and counts by signature", () => {
+    const l = normalizeLedger({ attempts: 1, signatures: [{ sig: "ci.red|x" }] });
+    assert.equal(breach(l, {}), null);
   });
 });

@@ -3,14 +3,14 @@
 // #5858: pool agent admission is clamped to the VM, sized from measured usage, and counts co-tenant containers.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync, mkdirSync } from "node:fs";
+import { writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createAgent } from "../pool/agent.mjs";
 import { tmpDir } from "./_tmp.mjs";
 
 function fakeDocker(others = {}) {
   return {
-    runs: [], others,
+    runs: [], others, async imageLabel() { return "1.72.0"; }, // #6235: a current lane image (remote heavy backend)
     async run(args) { this.runs.push(args); return "cid"; },
     async inspect() { return { running: true, exitCode: 0, startedAt: new Date().toISOString(), finishedAt: "" }; },
     async stats(label) { return Array.isArray(label) && label.length === 0 ? this.others : {}; },
@@ -26,7 +26,7 @@ function fixture({ vm = { cpus: 16, mem_gb: 11.7, swap_gb: 0 }, cfg = {}, histor
   if (history.length) { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "usage-history.jsonl"), history.map((r) => JSON.stringify(r)).join("\n") + "\n"); }
   const warns = [], docker = fakeDocker(others);
   const log = { info() {}, warn: (m) => warns.push(m), error() {} };
-  const agent = createAgent({ name: "a1", listen: { host: "127.0.0.1", port: 7711 }, router_url: "http://router:7710", state_dir: dir, allow_cpus: 16, allow_mem_gb: 28, lease_ttl_s: 600, token: "t", ...cfg }, { docker, now: () => 1_000_000, log, live: () => ({ ok: true }), vm: () => vm });
+  const agent = createAgent({ name: "a1", listen: { host: "127.0.0.1", port: 7711 }, router_url: "http://router:7710", state_dir: dir, allow_cpus: 16, allow_mem_gb: 28, lease_ttl_s: 600, token: "t", elastic_lanes: false, ...cfg }, { docker, now: () => 1_000_000, log, live: () => ({ ok: true }), vm: () => vm });
   return { agent, docker, warns };
 }
 async function admitted(agent, n, slice = { cpus: 1, mem_gb: 0.4 }) {
@@ -141,4 +141,31 @@ test("elastic_lanes admits where the worst-case projection refuses, and refuses 
   const r = await el.agent.launch({ spec: spec("l9"), cpus: 1, mem_gb: 0.4 });
   assert.equal(r.status, 503);
   assert.equal(r.body.code, "pool.projected_peak");
+});
+
+// #6204: elastic lanes are the default; admission charges the measured baseline (0.4 core / 0.3 GB), not the requested slice or the peak.
+test("#6204: elastic is the default and a lane is charged its measured base, not its request", async () => {
+  const history = Array.from({ length: 5 }, (_, i) => ({ id: `h${i}`, repo: "o/r", cpu_avg: 0.5, cpu_peak: 1, mem_peak_gb: 4 }));
+  const el = fixture({ cfg: { allow_mem_gb: 5, elastic_lanes: undefined }, history });
+  assert.equal((await admitted(el.agent, 3, { cpus: 2, mem_gb: 3 })).ok, 3, "3 lanes that asked for 2 cpu / 3 GB each fit in 5 GB on their 0.3 GB base");
+  const c = el.agent.capacity ? await el.agent.capacity() : null;
+  if (c) { assert.equal(c.elastic_lanes, true); assert.deepEqual(c.elastic_base, { cpus: 0.4, mem_gb: 0.3 }); }
+  const off = fixture({ cfg: { allow_mem_gb: 5, elastic_lanes: false }, history });
+  assert.equal((await admitted(off.agent, 3, { cpus: 2, mem_gb: 3 })).ok, 1, "elastic_lanes:false keeps worst-case accounting");
+});
+
+// #6244: a launch awaiting its image-label lookup has no sandbox record yet; the docker-dns repair must treat it as busy.
+const daemonDnsSet = () => { try { const c = JSON.parse(readFileSync("/etc/docker/daemon.json", "utf8") || "{}"); return Array.isArray(c.dns) && c.dns.length > 0; } catch { return false; } };
+test("#6244: the docker-dns idle probe is not reached while a launch is in flight", { skip: daemonDnsSet() && "daemon.json already pins dns: the repair returns before the idle probe" }, async () => {
+  let release, listed = 0;
+  const gate = new Promise((r) => { release = r; });
+  const docker = { ...fakeDocker(), async imageLabel() { await gate; return "1.72.0"; }, async hasImage() { return false; }, async pull() { throw new Error("lookup registry-1.docker.io on 127.0.0.53:53: server misbehaving"); },
+    async listRunning() { listed++; return ["other-container"]; } }; // never idle: the repair cannot restart the host's docker
+  const agent = createAgent({ name: "a1", listen: { host: "127.0.0.1", port: 7711 }, router_url: "http://router:7710", state_dir: tmpDir("cs-dns-"), allow_cpus: 16, allow_mem_gb: 28, lease_ttl_s: 600, token: "t" }, { docker, now: () => 1_000_000, log: { info() {}, warn() {}, error() {} } });
+  const launching = agent.launch({ spec: spec("l0"), cpus: 1, mem_gb: 0.4 });
+  await new Promise((r) => setImmediate(r));
+  await agent.prepullImages().catch(() => {}); // the pull fails on DNS and asks for the daemon repair
+  assert.equal(listed, 0, "the repair saw a launch in flight and did not even probe the daemon");
+  release();
+  await launching;
 });

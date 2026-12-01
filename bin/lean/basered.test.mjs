@@ -2,11 +2,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { classifyBaseRed, baseRedPaths, issueOf, attribute, runOnBase, reportBaseRed, probeBase, bypassesGuard, cachedBaseVerdict, recordBaseVerdict, clearBaseVerdicts, BASE_PROBE_TTL_MS } from "./basered.mjs";
+import { classifyBaseRed, baseRedPaths, issueOf, attribute, runOnBase, reportBaseRed, reportParityGaps, probeBase, bypassesGuard, cachedBaseVerdict, recordBaseVerdict, clearBaseVerdicts, BASE_PROBE_TTL_MS } from "./basered.mjs";
 
 const SHA = "13834f1c51".padEnd(40, "0");
 
 describe("base red (#5239)", () => {
+  it("classifyBaseRed treats a hostconfig open failure as environment", () => {
+    const out = "error: failed to open file `/x/run/hostconfig/uv.toml`: No such file or directory (os error 2)";
+    const r = classifyBaseRed({ failed: [{ command: "a" }, { command: "b" }], baseRuns: [{ command: "a", rc: 2, output: out }, { command: "b", rc: 1, output: "AssertionError" }] });
+    assert.deepEqual([r.env.length, r.baseRed.length], [1, 1]);
+  });
   it("classifyBaseRed: base red only when the base run itself failed", () => {
     const failed = [{ command: "a" }, { command: "b" }, { command: "c" }, { command: "d" }];
     const r = classifyBaseRed({ failed, baseRuns: [{ command: "a", rc: 1 }, { command: "b", rc: 0 }, { command: "c", rc: 124 }] });
@@ -70,7 +75,7 @@ describe("base red (#5239)", () => {
 
 describe("base red dedupe and env classification (#5945)", () => {
   const SHA12 = "a".repeat(12);
-  const fake = (issues) => { const log = []; const ghc = async (a) => { log.push(a); if (a[1] === "list") return JSON.stringify(issues.filter((i) => i.body)); if (a[1] === "create") { issues.push({ number: 90, state: "OPEN", createdAt: new Date().toISOString(), body: a[a.indexOf("--body") + 1] }); return "https://github.com/o/r/issues/90\n"; } return ""; }; return { log, ghc }; };
+  const fake = (issues) => { const log = []; const ghc = async (a) => { log.push(a); if (a[1] === "list") return JSON.stringify(issues.filter((i) => i.body)); if (a[1] === "create") { issues.push({ number: 90, state: "OPEN", author: { login: "forge-bot", is_bot: true }, createdAt: new Date().toISOString(), body: a[a.indexOf("--body") + 1] }); return "https://github.com/o/r/issues/90\n"; } return ""; }; return { log, ghc }; };
   const args = (ghc, extra = {}) => ({ ghc, repo: "o/r", base: "staging", att: null, baseSha: "a".repeat(40), laneIssue: 5, commands: ["g"], outputs: { g: "boom ENDTAIL" }, ...extra });
 
   it("two lanes with the same base+sha give one create then a comment; body holds the base output", async () => {
@@ -86,14 +91,14 @@ describe("base red dedupe and env classification (#5945)", () => {
   it("a closed match is reopened only when closed after the commit; within 24h it is commented, not duplicated", async () => {
     const key = `<!-- FORGE:BASE_RED_KEY staging@${SHA12} -->`;
     const old = new Date(Date.now() - 3 * 86400000).toISOString(), recent = new Date(Date.now() - 3600000).toISOString();
-    let f = fake([{ number: 7, state: "CLOSED", createdAt: old, closedAt: old, body: key }]);
+    let f = fake([{ number: 7, state: "CLOSED", author: { login: "forge-bot", is_bot: true }, createdAt: old, closedAt: old, body: key }]);
     await reportBaseRed(args(f.ghc, { commitDate: new Date(Date.now() - 86400000).toISOString() }));
     assert.ok(!f.log.some((a) => a[1] === "reopen"), "closed before the commit: not reopened");
     assert.ok(f.log.some((a) => a[1] === "create"), "older than a day: a new issue");
-    f = fake([{ number: 7, state: "CLOSED", createdAt: old, closedAt: recent, body: key }]);
+    f = fake([{ number: 7, state: "CLOSED", author: { login: "forge-bot", is_bot: true }, createdAt: old, closedAt: recent, body: key }]);
     assert.equal(await reportBaseRed(args(f.ghc, { commitDate: new Date(Date.now() - 86400000).toISOString() })), 7);
     assert.ok(f.log.some((a) => a[1] === "reopen"));
-    f = fake([{ number: 8, state: "CLOSED", createdAt: recent, closedAt: recent, body: key }]);
+    f = fake([{ number: 8, state: "CLOSED", author: { login: "forge-bot", is_bot: true }, createdAt: recent, closedAt: recent, body: key }]);
     assert.equal(await reportBaseRed(args(f.ghc)), 8, "rate limit: one issue per base+sha per day");
     assert.ok(!f.log.some((a) => a[1] === "create" || a[1] === "reopen"));
   });
@@ -133,7 +138,7 @@ describe("base probe cache (#5992)", () => {
     const m = mk(SHA);
     const a = await probeBase({ ...base, ...m, now: 1000 });
     const b = await probeBase({ ...base, ...m, now: 1000 + BASE_PROBE_TTL_MS - 1 });
-    assert.equal(m.calls.run, 1);
+    assert.equal(m.calls.run, 2, "a red probe is confirmed by one more run");
     assert.equal(a.red, true);
     assert.deepEqual(b, a);
     assert.equal(b.att.issue, 7);
@@ -144,7 +149,7 @@ describe("base probe cache (#5992)", () => {
     const m = mk(SHA);
     await probeBase({ ...base, ...m, now: 1000 });
     await probeBase({ ...base, ...m, now: 1000 + BASE_PROBE_TTL_MS });
-    assert.equal(m.calls.run, 2);
+    assert.equal(m.calls.run, 4);
   });
 
   it("miss when the base sha moves; a green base is cached as not red", async () => {
@@ -169,6 +174,31 @@ describe("base probe cache (#5992)", () => {
     env.runCommand = async () => ({ rc: 1, output: "ModuleNotFoundError: x" });
     assert.equal((await probeBase({ ...base, ...env, now: 7 })).red, false);
   });
+
+  it("probeBase confirms a red with a second run: a flaky first failure is not red, two failures are, outputs kept (#6327)", async () => {
+    clearBaseVerdicts();
+    const flaky = mk(SHA);
+    let n = 0;
+    flaky.runCommand = async () => { flaky.calls.run++; return n++ === 0 ? { rc: 1, output: "boom under load" } : { rc: 0, output: "ok" }; };
+    const v = await probeBase({ ...base, ...flaky, now: 1 });
+    assert.equal(flaky.calls.run, 2);
+    assert.equal(v.red, false);
+    clearBaseVerdicts();
+    const real = mk(SHA);
+    const r = await probeBase({ ...base, ...real, now: 2 });
+    assert.equal(real.calls.run, 2);
+    assert.equal(r.red, true);
+    assert.match(r.outputs.guard, /guard\.test/);
+  });
+
+  it("probeBase confirm waits while the host is overloaded, then re-runs (#6327)", async () => {
+    clearBaseVerdicts();
+    const m = mk(SHA);
+    let load = 2, slept = 0;
+    await probeBase({ ...base, ...m, now: 3, overloaded: () => load-- > 0, sleep: async () => { slept++; } });
+    assert.equal(slept, 2);
+    assert.equal(m.calls.run, 2);
+  });
 });
 
 describe("#5992: path-scoped guard bypass", () => {
@@ -182,5 +212,45 @@ describe("#5992: path-scoped guard bypass", () => {
     assert.equal(bypassesGuard({ laneFiles: ["a"], att: null }), false);
     assert.equal(bypassesGuard({ laneFiles: [], att }), false);
     assert.equal(bypassesGuard({ laneFiles: ["tests/directory.mjs"], att }), true);
+  });
+});
+
+// #6238: a fake issue tracker whose search ignores hidden markers (as GitHub's does): dedupe must not rely on it.
+const tracker = () => {
+  const issues = []; const log = [];
+  const ghc = async (a) => {
+    log.push(a);
+    if (a[1] === "list") return JSON.stringify(issues);
+    if (a[1] === "create") { issues.push({ number: issues.length + 1, state: "OPEN", closedAt: null, author: { login: "forge-bot", is_bot: true }, createdAt: new Date().toISOString(), body: a[a.indexOf("--body") + 1] }); return `https://github.com/o/r/issues/${issues.length}`; }
+    if (a[1] === "reopen") { issues.find((i) => i.number === Number(a[2])).state = "OPEN"; return ""; }
+    return "";
+  };
+  return { issues, log, ghc };
+};
+describe("#6238 engine-filed issue dedupe", () => {
+  it("a parity gap with a punctuated context name is filed once over repeated runs", async () => {
+    const t = tracker();
+    const gaps = [{ context: "CI / build (linux): e2e", reason: "no lane equivalent" }];
+    const first = await reportParityGaps({ ghc: t.ghc, repo: "o/r", release: "main", gaps });
+    const second = await reportParityGaps({ ghc: t.ghc, repo: "o/r", release: "main", gaps });
+    assert.deepEqual(first, [1]);
+    assert.deepEqual(second, []);
+    assert.equal(t.issues.length, 1);
+  });
+  it("a closed parity-gap issue is reopened, not refiled", async () => {
+    const t = tracker();
+    const gaps = [{ context: "CI", reason: "x" }];
+    await reportParityGaps({ ghc: t.ghc, repo: "o/r", release: "main", gaps });
+    t.issues[0].state = "CLOSED"; t.issues[0].closedAt = new Date().toISOString();
+    assert.deepEqual(await reportParityGaps({ ghc: t.ghc, repo: "o/r", release: "main", gaps }), []);
+    assert.equal(t.issues.length, 1);
+    assert.equal(t.issues[0].state, "OPEN");
+  });
+  it("base-red reported repeatedly for one base sha is one issue", async () => {
+    const t = tracker();
+    const a = { ghc: t.ghc, repo: "o/r", base: "main", att: null, laneIssue: 5, commands: ["npm test"], outputs: {}, baseSha: "abcdef1234567890" };
+    const x = await reportBaseRed(a), y = await reportBaseRed(a);
+    assert.equal(x, y);
+    assert.equal(t.issues.length, 1);
   });
 });

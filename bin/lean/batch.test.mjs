@@ -114,6 +114,39 @@ await orchestrateFromCli(["1", "2", "3", "--parallel", "2", "--repo", "o/r", "--
     assert.equal(other.saves.map((s) => s.breaker).find(Boolean)?.transport, undefined);
   });
 
+  it("breaker trip with pending issues keeps the batch open and dispatches after the cooldown (#6042)", async () => {
+    const run = async (detail, clearAt = null) => {
+      let t = 0; const launched = []; let req = null;
+      const rows = await orchestrate({ issues: [1, 2, 3, 4], parallel: 1, readBody: async () => "", now: () => t, maxDeferrals: 3, breaker: { errors: 3, window_min: 30 }, pollMs: 1000,
+        sleep: async (ms) => { t += ms; if (clearAt !== null && t >= clearAt) req = t; },
+        getClearBreaker: clearAt === null ? null : () => req, consumeClearBreaker: () => { req = null; },
+        store: { load: () => null, save: () => {} },
+        runOne: async (n) => { launched.push(n); t += 1000; return n <= 3 && launched.filter((x) => x === n).length === 1 && launched.length <= 3 ? { terminalReason: "engine-error", detail } : { terminalReason: "merged", pr: 5 }; } });
+      return { rows, launched };
+    };
+    const env = await run("VM restart: sandbox.lost");
+    assert.ok(env.launched.length > 3, "the environmental trip auto-clears after the cooldown and dispatch resumes");
+    const hosted = await run("boom", 60000);
+    assert.ok(hosted.launched.length > 3, "a hosted clear request resumes dispatch without a --resume");
+  });
+
+  it("a sandbox-gone burst from one pool agent (VM restart) does not trip the breaker (#6042, #5859)", async () => {
+    const updates = []; const seen = new Set();
+    const rows = await orchestrate({ issues: [1, 2, 3, 4, 5], parallel: 5, readBody: async () => "", maxDeferrals: 3, breaker: { errors: 3, window_min: 10 }, onUpdate: (r) => updates.push(r),
+      store: { load: () => null, save: () => {} },
+      runOne: async (n) => { if (!seen.has(n)) { seen.add(n); return { terminalReason: "engine-error", detail: `sandbox fake-${n} exited without a result`, lostWithoutResult: true, agent: "legion" }; } return { terminalReason: "merged", pr: 5 }; } });
+    assert.ok(!updates.some((u) => u.outcome === "breaker"), "the breaker never trips");
+    assert.ok(rows.filter((r) => r.outcome === "merged").length === 5);
+  });
+
+  it("a non-environmental breaker with no clear channel still ends the run with issues pending (#6042 P1)", async () => {
+    let t = 0; const launched = [];
+    await orchestrate({ issues: [1, 2, 3, 4], parallel: 1, readBody: async () => "", now: () => t, sleep: async (ms) => { t += ms; }, maxDeferrals: 3, breaker: { errors: 3, window_min: 30 },
+      store: { load: () => null, save: () => {} },
+      runOne: async (n) => { launched.push(n); t += 1000; return { terminalReason: "engine-error", detail: "boom" }; } });
+    assert.ok(!launched.includes(4));
+  });
+
   it("gh.unavailable deferrals (forge#4157) are requeued, never relaunched as engine-error, and never trip the breaker", async () => {
     const { now, sleep } = fakeClock();
     const updates = [];
@@ -273,9 +306,9 @@ await orchestrateFromCli(["1", "2", "3", "--parallel", "2", "--repo", "o/r", "--
     assert.equal(isLaneAlive(42, "lane", { kill: () => true, procDir: proc }), false);
     assert.deepEqual(stackedOnOf({ stacked: { 7: { dependency: 6, branch: "b", sha: "abcdef1" } } }, 7), { dependency: 6, branch: "b", sha: "abcdef1" }, "#5832: stackedOn read from batch state");
     assert.equal(stackedOnOf({}, 7), null);
-    assert.deepEqual(readOrchestration(root), { breaker: { errors: 3, window_min: 30 }, maxDeferrals: 3, transientRetries: 4, blockedLabel: "blocked", globalParallel: null, stacking: "off", recovery: { maxAttempts: 1, mechanicalMaxAttempts: 2 }, baseSync: { enabled: true, unionGlobs: [] }, mergeTrain: "off", mergeTrainBatch: 4, maxAttemptsPerIssue: 4, maxIdenticalSignature: 2 });
+    assert.deepEqual(readOrchestration(root), { breaker: { errors: 3, window_min: 30 }, maxDeferrals: 3, maxEngineFiled: 3, transientRetries: 4, blockedLabel: "blocked", globalParallel: null, stacking: "off", recovery: { maxAttempts: 1, mechanicalMaxAttempts: 2 }, baseSync: { enabled: true, unionGlobs: [] }, mergeTrain: "off", mergeTrainBatch: 4, maxAttemptsPerIssue: 4, maxIdenticalSignature: 2 });
     writeFileSync(join(root, "forge.yaml"), "orchestration:\n  breaker:\n    errors: 5\n    window_min: 10\n  max_deferrals: 2\n  global_parallel: 4\n  transient_retries: 2\n");
-    assert.deepEqual(readOrchestration(root), { breaker: { errors: 5, window_min: 10 }, maxDeferrals: 2, transientRetries: 2, blockedLabel: "blocked", globalParallel: 4, stacking: "off", recovery: { maxAttempts: 1, mechanicalMaxAttempts: 2 }, baseSync: { enabled: true, unionGlobs: [] }, mergeTrain: "off", mergeTrainBatch: 4, maxAttemptsPerIssue: 4, maxIdenticalSignature: 2 });
+    assert.deepEqual(readOrchestration(root), { breaker: { errors: 5, window_min: 10 }, maxDeferrals: 2, maxEngineFiled: 3, transientRetries: 2, blockedLabel: "blocked", globalParallel: 4, stacking: "off", recovery: { maxAttempts: 1, mechanicalMaxAttempts: 2 }, baseSync: { enabled: true, unionGlobs: [] }, mergeTrain: "off", mergeTrainBatch: 4, maxAttemptsPerIssue: 4, maxIdenticalSignature: 2 });
   });
 
   it("run-issue --result-file writes the lane result, also when the run throws", async () => {
@@ -1218,6 +1251,23 @@ describe("#4540: remote admissions are capped to the provider's free capacity", 
   });
 });
 
+describe("#6204: a capacity-gated refusal is a wait, not a deferral row", () => {
+  it("a sandbox.capacity bounce while the pool reports slots writes no deferred row and the issue still runs", async () => {
+    const c = { t: 1_000_000 };
+    const sleep = async (ms) => { await new Promise((r) => setImmediate(r)); c.t += ms; };
+    const updates = [], events = [];
+    let tries = 0, at = 0;
+    const rows = await orchestrate({ issues: [1], parallel: 1, now: () => c.t, sleep, pollMs: 1, readBody: async () => "", onUpdate: (r) => updates.push(r),
+      store: { log: (e) => events.push(e), save() {}, load: () => null },
+      remote: { max: 1, isRemote: () => true, capacity: () => ({ free: 1, online: 1, at: ++at }) },
+      runOne: async (n) => (++tries === 1 ? { terminalReason: "deferred", code: "sandbox.capacity", retryInSeconds: 60, detail: "sandbox launch: HTTP 503" } : { terminalReason: "merged", pr: 100 + n }) });
+    assert.deepEqual(rows.map((r) => r.outcome), ["merged"]);
+    assert.equal(updates.filter((r) => r.outcome === "deferred").length, 0, "no deferred row");
+    assert.equal(events.filter((e) => e.event === "capacity.wait").length, 1, "one wait event");
+    assert.equal(tries, 2);
+  });
+});
+
 describe("#4547: opt-in local fallback in mode remote when no pool agent is online", () => {
   const run = async (remoteExtra, online) => {
     const c = { t: 1_000_000 };
@@ -1757,7 +1807,7 @@ describe("#5161 transient engine-error retries", () => {
     const rows = await orchestrate({ issues: [1, 2], parallel: 1, readBody: async () => "", now, sleep, breaker: { errors: 2, window_min: 30 },
       store: { load: () => null, save: (st) => saves.push(st) }, runOne: async () => { throw new Error(CURL_502); } });
     assert.equal(saves.map((st) => st.breaker).find(Boolean)?.transport, true);
-    assert.ok(rows.some((r) => r.outcome === "held"));
+    assert.ok(!rows.some((r) => r.outcome === "held"), "#6042: a transport trip pauses admission and the batch stays open instead of ending held");
   });
 });
 
@@ -2166,6 +2216,18 @@ describe("#5992: base.red is a batch hold, not a per-issue capped deferral", () 
   it("base.red is uncapped; other codes still cap", () => {
     assert.deepEqual(deferPolicy({ code: "base.red", retryInSeconds: 900 }, { now: 0, deferrals: 99, maxDeferrals: 3 }), { delayMs: 900000, host: true });
     assert.deepEqual(deferPolicy({ code: "merge.transient", retryInSeconds: 60 }, { now: 0, deferrals: 3, maxDeferrals: 3 }), { capped: true });
+  });
+
+  it("base.red row carries the failing output tails and the hold lifts when a same-sha re-probe is green (#6327)", async () => {
+    const { now, sleep } = fakeClock();
+    const sha = "a".repeat(40), updates = [];
+    let probes = 0;
+    const baseProbe = async () => (++probes < 3 ? { red: true, sha, commands: ["guard"], outputs: { guard: "FAIL x.test.mjs" } } : { red: false, sha });
+    const rows = await orchestrate({ issues: [1, 2], parallel: 2, maxDeferrals: 3, now, readBody: async () => "", baseProbe, pollMs: 10, onUpdate: (u) => updates.push(u), sleep,
+      runOne: async (n) => ({ terminalReason: "merged", pr: 100 + n }) });
+    assert.ok(updates.some((u) => u.code === "base.red" && /FAIL x\.test/.test(u.outputs?.guard ?? "")));
+    assert.ok(updates.some((u) => /base\.red cleared/.test(u.detail ?? "")));
+    assert.ok(rows.every((r) => r.outcome === "merged"));
   });
 
   it("10 lanes + red base: 1 probe run, only the fixer launches, no 'gave up'; a sha move resumes admission in one pass", async () => {

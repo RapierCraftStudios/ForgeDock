@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseBuilderRouting, classifyPath, routeBuilder, shouldEscalate, provisionalRoute, floorRoute, ESCALATE_TRIGGERS, DEFAULT_MID_MODEL } from "./routing.mjs";
+import { inLargeAb, parseBuilderRouting, classifyPath, routeBuilder, shouldEscalate, provisionalRoute, floorRoute, ESCALATE_TRIGGERS, DEFAULT_MID_MODEL } from "./routing.mjs";
 
 const contract = (...paths) => ({ deliverables: paths.map((path, i) => ({ id: `D${i + 1}`, path, change: "x", requirements: ["R1"] })) });
 
 describe("parseBuilderRouting (#4394)", () => {
   it("defaults to on with the default mid model; unknown modes are on; invalid ids fall back", () => {
-    assert.deepEqual(parseBuilderRouting(), { mode: "on", midModel: DEFAULT_MID_MODEL });
+    assert.deepEqual(parseBuilderRouting(), { mode: "on", midModel: DEFAULT_MID_MODEL, tier: "auto", largeAb: 0 });
     assert.equal(DEFAULT_MID_MODEL, "claude-sonnet-5-5");
     assert.equal(parseBuilderRouting({ mode: "OFF" }).mode, "off");
     assert.equal(parseBuilderRouting({ mode: "shadow" }).mode, "on");
@@ -50,8 +50,7 @@ describe("routeBuilder (#4394)", () => {
     const lock = routeBuilder({ contract: contract("package.json", "package-lock.json") });
     assert.equal(lock.class, "small", "a lockfile change is code, not config");
   });
-  it("no deliverables is large; mode off keeps the top tier but still reports the class", () => {
-    assert.deepEqual([routeBuilder({ contract: { deliverables: [] } }).class, routeBuilder({}).tier], ["large", "top"]);
+  it("mode off keeps the top tier but still reports the class", () => {
     const off = routeBuilder({ contract: contract("docs/a.md"), cfg: { mode: "off" }, topModel: "opus" });
     assert.deepEqual([off.mode, off.class, off.tier, off.model], ["off", "docs-config-test", "top", "opus"]);
   });
@@ -116,5 +115,80 @@ describe("floorRoute (#5810)", () => {
   it("no provisional route (resumed past the contract): the contract route unchanged", () => {
     const base = routeBuilder({ contract: contract("docs/a.md"), topModel: top });
     assert.deepEqual(floorRoute(base, null, top), base);
+  });
+});
+
+describe("builder_model_tier pin (#6207)", () => {
+  const big = { deliverables: ["a.js", "b.js", "c.js", "d.js"].map((path) => ({ path })) };
+  const risk = { deliverables: [{ path: "src/auth/login.js" }] };
+  it("auto is the default routing; an unknown tier is auto", () => {
+    assert.equal(routeBuilder({ contract: big }).tier, "top");
+    assert.equal(parseBuilderRouting({ tier: "bogus" }).tier, "auto");
+  });
+  it("mid pins a large lane to mid but never a risk lane", () => {
+    assert.equal(routeBuilder({ contract: big, cfg: { tier: "mid" } }).tier, "mid");
+    assert.equal(routeBuilder({ contract: risk, cfg: { tier: "mid" } }).tier, "top");
+    assert.equal(provisionalRoute({ title: "x", namedFiles: ["a.js", "b.js", "c.js"], cfg: { tier: "mid" } }).tier, "mid");
+  });
+  it("top pins every lane to top", () => {
+    assert.equal(routeBuilder({ contract: { deliverables: [{ path: "docs/a.md" }] }, cfg: { tier: "top" } }).tier, "top");
+    assert.equal(provisionalRoute({ title: "x", namedFiles: ["docs/a.md"], cfg: { tier: "top" } }).tier, "top");
+  });
+});
+
+describe("unknown class: no deliverable paths yet", () => {
+  it("is unknown, never large; the tier comes from the issue signals", () => {
+    const a = routeBuilder({ contract: { deliverables: [] } }), b = routeBuilder({});
+    assert.deepEqual([a.class, a.tier, b.class, b.tier], ["unknown", "mid", "unknown", "mid"]);
+    assert.deepEqual([routeBuilder({ issue: { labels: ["size:L"] }, topModel: "opus" }).tier], ["top"]);
+    assert.equal(routeBuilder({ issue: { prior: true } }).tier, "top");
+    const r = routeBuilder({ issue: { title: "foo breaks billing totals" }, topModel: "opus" });
+    assert.deepEqual([r.class, r.tier, r.model], ["risk", "top", "opus"]);
+    assert.equal(routeBuilder({ issue: { namedFiles: ["src/auth/login.js"] } }).class, "risk");
+  });
+  it("a frozen contract with paths decides the class, whatever the issue said; the floor keeps risk", () => {
+    const pre = provisionalRoute({ title: "x" }); // unscoped, mid
+    const r = floorRoute(routeBuilder({ contract: contract("src/a.js", "src/b.js", "src/c.js"), issue: { title: "x" } }), pre);
+    assert.deepEqual([r.class, r.tier, r.change], ["large", "top", "upgrade"]);
+    const d = routeBuilder({ contract: contract("docs/a.md"), issue: { labels: ["size:L"] } });
+    assert.deepEqual([d.class, d.tier], ["docs-config-test", "mid"]);
+  });
+  it("mode off and pinned tiers still apply to unknown", () => {
+    assert.equal(routeBuilder({ cfg: { mode: "off" } }).tier, "top");
+    assert.equal(routeBuilder({ cfg: { tier: "top" } }).tier, "top");
+  });
+});
+
+describe("large_ab arm", () => {
+  const big = { deliverables: ["a.js", "b.js", "c.js", "d.js"].map((path) => ({ path })) };
+  const risk = { deliverables: [{ path: "src/auth/login.js" }, { path: "b.js" }, { path: "c.js" }, { path: "d.js" }] };
+  it("parses to 0..1; default and junk are off", () => {
+    assert.deepEqual([undefined, "", "x", -1, 0, 0.3, "0.5", 7].map((v) => parseBuilderRouting({ largeAb: v }).largeAb), [0, 0, 0, 0, 0, 0.3, 0.5, 1]);
+  });
+  it("off by default: no arm, large stays top", () => {
+    const r = routeBuilder({ contract: big, seed: "r#1" });
+    assert.deepEqual([r.tier, "arm" in r], ["top", false]);
+  });
+  it("is deterministic per seed, splits roughly by the share, and records the arm", () => {
+    const cfg = { largeAb: 0.5 };
+    const arm = (n) => routeBuilder({ contract: big, cfg, seed: `o/r#${n}`, topModel: "opus" });
+    for (let n = 1; n <= 50; n++) assert.deepEqual(arm(n), arm(n));
+    const rs = Array.from({ length: 400 }, (_, n) => arm(n));
+    const mid = rs.filter((r) => r.arm === "mid");
+    assert.ok(mid.length > 140 && mid.length < 260, `mid share ${mid.length}/400`);
+    assert.ok(mid.every((r) => r.tier === "mid" && r.model === DEFAULT_MID_MODEL && r.class === "large"));
+    assert.ok(rs.filter((r) => r.arm === "top").every((r) => r.tier === "top" && r.model === "opus"));
+    assert.equal(inLargeAb("x", 1), true); assert.equal(inLargeAb("x", 0), false); assert.equal(inLargeAb("", 1), false);
+  });
+  it("a share of 1 routes every large lane to mid", () => {
+    assert.equal(routeBuilder({ contract: big, cfg: { largeAb: 1 }, seed: "o/r#9" }).arm, "mid");
+  });
+  it("never touches risk, small, unknown, off, or pinned lanes", () => {
+    const cfg = { largeAb: 1 };
+    assert.deepEqual([routeBuilder({ contract: risk, cfg, seed: "s" }).tier, "arm" in routeBuilder({ contract: risk, cfg, seed: "s" })], ["top", false]);
+    assert.equal("arm" in routeBuilder({ contract: contract("src/a.js"), cfg, seed: "s" }), false);
+    assert.equal("arm" in routeBuilder({ cfg, seed: "s" }), false);
+    assert.equal(routeBuilder({ contract: big, cfg: { ...cfg, mode: "off" }, seed: "s" }).tier, "top");
+    assert.equal("arm" in routeBuilder({ contract: big, cfg: { ...cfg, tier: "top" }, seed: "s" }), false);
   });
 });

@@ -7,6 +7,7 @@
  * retries. With no command set every function here is a no-op. No model call. Effects go through `ctx.io`.
  */
 import { fileBlocker, tail } from "./release-rehearsal.mjs";
+import { classifyFailure } from "./release-flakes.mjs";
 import { fenced } from "./release-fence.mjs";
 
 export const PREFLIGHT_TIMEOUT_MS = 20 * 60_000;
@@ -60,6 +61,46 @@ export async function hostPreflightStep(ctx) {
   const head = String(await ctx.io.gh(["api", `repos/${ctx.repo}/commits/${ctx.staging}`, "--jq", ".sha"])).trim();
   const r = await runHostPreflight(ctx, { head });
   return !r.ok && r.blocking ? stopOf(r) : r;
+}
+
+const BAD = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
+
+/**
+ * Staging-health gate (#6013): before a snapshot is cut, every check-run of the staging head must be finished and green. Names ALL
+ * failed checks of the run (class: regression|runner via classifyFailure; a flake is a failure a rerun cleared, recorded by the
+ * round ledger) and pending ones (staging is behind). `config.allowRedStaging` proceeds with a recorded warning. No model call.
+ * Failed checks that the staging branch protection does not require are reported as `parityGap` (lane-check parity).
+ * @returns {{ok: true, head, warning?: string, failed?: object[]}|{refused: string, head, failed: object[], pending: string[]}}
+ */
+/** #6284: numeric semver `a < b` (never a string compare: 1.10.0 > 1.9.0). */
+const versionLt = (a, b) => { const x = String(a).split(/[.-]/).map(Number), y = String(b).split(/[.-]/).map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0); return false; };
+
+/** #6284: a release must not be cut while staging lags the published default-branch version (the next release PR would fail the version-regression check). Unreadable versions never refuse. */
+async function stagingVersionBehind({ io, repo, staging, def }) {
+  if (!def) return null;
+  const read = async (ref) => { try { const v = JSON.parse(Buffer.from(String(await io.gh(["api", `repos/${repo}/contents/package.json?ref=${ref}`, "--jq", ".content"])), "base64").toString()).version; return typeof v === "string" ? v : null; } catch { return null; } };
+  const [published, cur] = [await read(def), await read(staging)];
+  return published && cur && versionLt(cur, published) ? { published, staging: cur } : null;
+}
+
+export async function stagingHealthStep(ctx) {
+  const { io, repo, staging, config } = ctx;
+  const behind = await stagingVersionBehind(ctx);
+  if (behind) return { refused: `staging ${staging} is at ${behind.staging} but ${ctx.def} published ${behind.published}: merge the version-sync PR (chore/sync-version-${behind.published} into ${staging}) or open it with gh pr create --base ${staging} --head chore/sync-version-${behind.published}, then resume.`, head: null, failed: [], pending: [], versionBehind: behind };
+  const head = String(await io.gh(["api", `repos/${repo}/commits/${staging}`, "--jq", ".sha"])).trim();
+  const runs = await io.gh(["api", `repos/${repo}/commits/${head}/check-runs?per_page=100`, "--jq", "[.check_runs[]|{name,status,conclusion,text:((.output.title//\"\")+\" \"+(.output.summary//\"\"))}]"]).then((t) => { try { const v = json(t); return Array.isArray(v) ? v.filter((c) => c && typeof c.status === "string") : []; } catch { return []; } }, () => []);
+  const failed = (runs ?? []).filter((c) => c.status === "completed" && BAD.has(c.conclusion))
+    .map((c) => ({ name: c.name, conclusion: c.conclusion, cause: classifyFailure(c.text).class === "infra" ? "runner" : "regression" }))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const pending = (runs ?? []).filter((c) => c.status !== "completed").map((c) => c.name).sort();
+  if (!failed.length && !pending.length) return { ok: true, head };
+  // Lane-check parity (R3): a check red on staging that lane merges do not require is a gap the lane gate let through.
+  const req = await io.gh(["api", `repos/${repo}/branches/${staging}/protection/required_status_checks`, "--jq", "[.contexts[]?, .checks[]?.context]"]).then((t) => { try { const v = json(t); return Array.isArray(v) ? v : null; } catch { return null; } }, () => null);
+  const parityGap = req ? failed.map((f) => f.name).filter((n) => !req.includes(n)) : [];
+  const what = [failed.length ? `failed: ${failed.map((f) => `${f.name} (${f.cause})`).join(", ")}` : "", pending.length ? `pending: ${pending.join(", ")}` : ""].filter(Boolean).join("; ");
+  const gap = parityGap.length ? ` lane-check parity gap (not required for lane merges): ${parityGap.join(", ")}` : "";
+  if (config?.allowRedStaging) return { ok: true, head, failed, parityGap, warning: `staging ${staging}@${head} is not green (${what}); release.allow_red_staging is set` };
+  return { refused: `staging ${staging}@${head} is not green (${what}); fix every failure against ${staging} in one batch, then resume.${gap}`, head, failed, pending, parityGap };
 }
 
 /** Step after `fixes`: preflight on the final head, then mark the draft release PR ready so Actions CI runs once on it. */
