@@ -123,7 +123,8 @@ import { SPLIT_LABEL } from "./refactor.mjs";
 import { writeHeavyShims, sumWaits, isHeavyProcess } from "./heavy.mjs";
 import { priorityFromLabels } from "./sched.mjs";
 import { applyArmOverrides } from "../experiment.mjs";
-import { builderTierDecision, experimentDecision, terminalFields } from "./decision-log.mjs"; // #6421
+import { builderTierDecision, contextualDecision, experimentDecision, terminalFields } from "./decision-log.mjs"; // #6421
+import { contextOf, decideContextual, readOutcomes } from "./contextual.mjs"; // #6423
 import { parseExploreConfig, explorerAgents, explorePlanRule, exploreBuildRule } from "./explore.mjs";
 import { normaliseFacts, renderFactsRecord, FACTS_MARKER } from "./facts.mjs";
 import { readDecisionIndex, withDecisionRows, recordDecisions } from "./decisions.mjs";
@@ -408,7 +409,7 @@ export async function runCore(o) {
   const riskPaths = Array.isArray(o.reviewTrigger?.riskPaths) ? o.reviewTrigger.riskPaths : [];
   const enforceDomains = parseEnforceDomains(o.reviewTrigger?.enforceDomains ?? []); // #5099
   const verifierCfg = parseVerifierConfig(o.verifier ?? {});
-  const routingCfg = parseBuilderRouting({ ...(o.builderRouting ?? {}), tier: o.builderModelTier, largeAb: o.builderLargeAb, largeAbMin: o.builderLargeAbMin, largeAbMax: o.builderLargeAbMax, largeAbStart: o.builderLargeAbStart }); // #6207: engine.builder_model_tier
+  const routingCfg = parseBuilderRouting({ ...(o.builderRouting ?? {}), tier: o.builderModelTier, largeAb: o.builderLargeAb, largeAbMin: o.builderLargeAbMin, largeAbMax: o.builderLargeAbMax, largeAbStart: o.builderLargeAbStart, contextualMode: o.builderContextualMode, contextualFloor: o.builderContextualFloor, contextualMinSample: o.builderContextualMinSample, contextualHalfLifeDays: o.builderContextualHalfLifeDays }); // #6207: engine.builder_model_tier
   // #4394: the build's model tier, routed from the frozen contract; a failed validate round on the mid tier escalates once
   // #5810: before the contract, the pre-contract sessions run on a provisional route from the issue's own signals
   let route = null, escalated = false, preRoute = null;
@@ -443,6 +444,7 @@ export async function runCore(o) {
     try { return await fn(); } finally { const ms = Math.max(0, now() - s0); phaseLedger.addStep("sandbox_start", name, ms); ev({ event: "SANDBOX_STEP", step: name, ms }); }
   };
   const expTag = armed.tag; // #4629: same arm for the whole run; #5206: plus the applied overrides
+  let ctxKind; // #6423: issue kind of a contextual-router lane, carried on RUN_TERMINAL so later decisions can warm-start per context
   const decisionLog = []; // #6421: every DECISION_LOG of the lane, carried on RUN_TERMINAL and MERGE_LEDGER
   const emit = async (rec) => { try { await emitTelemetry?.({ ...rec, issue }); } catch { /* never fails a run */ } };
   if (expTag.arm && o.experiment) { try { const dec = experimentDecision(o.experiment, expTag.arm, o.issue); decisionLog.push(dec); ev(dec); await emit(dec); } catch { /* #6421 */ } }
@@ -820,7 +822,7 @@ export async function runCore(o) {
       ...(reproQ ? { repro_quality: reproQ } : {}), conformance_mode: conformance === "enforce" || riskEnforced ? "enforce" : "shadow", ...(shadowWould ? { shadow_would: shadowWould } : {}), ...(firstReview ? { first_review: firstReview } : {}), ...(adequacyTel ?? {}), ...(preflightSum ? { preflight_ran: preflightSum.preflight_ran, preflight_clean: preflightSum.preflight_clean } : {}), ...(precheckSum ? { precheck_preflight_ran: precheckSum.precheck_preflight_ran, precheck_preflight_clean: precheckSum.precheck_preflight_clean } : {}),
       ...(laneHead && reason !== "merged" ? { lane_branch: laneHead.pushedTo ?? "unpushed", lane_sha: laneHead.sha } : {}), context_pack: ctxCfg.mode, ...ctxAb, ...expTag, explore: exploreCfg.mode, wall_ms: now() - t0, ...(guardAddedMs ? { guard_added_ms: guardAddedMs } : {}), model_ms: modelMs, ...(usageUnknown ? { usage_unknown: true } : {}), light, ...(ctxLane ? { lane_type: ctxLane } : {}), ...(pitMatched != null ? { pitfalls_matched: pitMatched } : {}), ...(laneApiResumes ? { api_resumes: laneApiResumes } : {}), builder_sessions: sessionCosts.size, plan_sessions: planAttempts, split_plan: splitPlan === true, // #6207
       ...(tb.record() ? { turns: tb.record() } : {}),
-      ...(routingCfg.tier !== "auto" ? { builder_tier_setting: routingCfg.tier } : {}), ...(route ? { builder_tier: route.tier, builder_class: route.class, builder_escalated: escalated, builder_model: route.model ?? "default", ...(route.arm ? { builder_arm: route.arm } : {}) } : {}), ...terminalFields(decisionLog) }; // forge#4275: the on/off A/B groups runs by these; #4394: per-tier stats
+      ...(routingCfg.tier !== "auto" ? { builder_tier_setting: routingCfg.tier } : {}), ...(route ? { builder_tier: route.tier, builder_class: route.class, builder_escalated: escalated, builder_model: route.model ?? "default", ...(route.arm ? { builder_arm: route.arm } : {}), ...(ctxKind ? { builder_kind: ctxKind } : {}) } : {}), ...terminalFields(decisionLog) }; // forge#4275: the on/off A/B groups runs by these; #4394: per-tier stats
     Object.assign(term, overheadStats(null, term.wall_ms, term.model_ms)); // fixed_overhead_ms + model_share for the SLO
     const phases = phaseLedger.snapshot(); // #4908: run log gets the nested ledger, FORGE:TELEMETRY the flattened scalars
     const ghCalls = ghCallsEvent({ meter: ghMeter, budget: io.ghBudget, since: ghBudgetAtStart });
@@ -3107,8 +3109,24 @@ export async function runCore(o) {
           }
         } catch { abShare = routingCfg.largeAbAuto.start; }
       }
-      route = floorRoute(routeBuilder({ contract: frozen, riskPaths, cfg: { ...routingCfg, largeAb: abShare }, topModel: builderModel, issue: { title: iss.title, labels: iss.labels ?? [], namedFiles: namedPaths(iss.body ?? ""), prior: !!(resumed || salvagedRef || recover) }, seed: `${repo}#${issue}` }), preRoute, builderModel); // #4394; #5810: an issue risk signal floors it at top
-      try { const dec = builderTierDecision(route, abShare, `${repo}#${issue}`); decisionLog.push(dec); ev(dec); await emit(dec); } catch { /* #6421: the decision log never fails a lane */ }
+      const routeIssue = { title: iss.title, labels: iss.labels ?? [], namedFiles: namedPaths(iss.body ?? ""), prior: !!(resumed || salvagedRef || recover) };
+      let ctxDec = null; // #6423: the contextual router decides only for a large non-risk lane (the lanes the A/B covers); shadow logs it and keeps the current share
+      if (routingCfg.largeAbContextual && routingCfg.mode === "on" && routingCfg.tier === "auto") {
+        try {
+          const r0 = routeBuilder({ contract: frozen, riskPaths, cfg: { ...routingCfg, largeAb: 0 }, topModel: builderModel, issue: routeIssue, seed: `${repo}#${issue}` });
+          if (r0.class === "large") {
+            ctxDec = decideContextual({ outcomes: readOutcomes(dir, repo), context: contextOf({ repo, cls: r0.class, title: iss.title, labels: iss.labels }), seed: `${repo}#${issue}`, now: now(), cfg: routingCfg.largeAbContextual });
+            ctxKind = ctxDec.context.kind;
+            if (routingCfg.largeAbContextual.mode === "on") abShare = ctxDec.arms.mid;
+          }
+        } catch { ctxDec = null; /* the router never fails a lane: the current policy routes */ }
+      }
+      route = floorRoute(routeBuilder({ contract: frozen, riskPaths, cfg: { ...routingCfg, largeAb: abShare }, topModel: builderModel, issue: routeIssue, seed: `${repo}#${issue}` }), preRoute, builderModel); // #4394; #5810: an issue risk signal floors it at top
+      try {
+        const live = !!(ctxDec && routingCfg.largeAbContextual.mode === "on" && route.arm);
+        const dec = live ? contextualDecision(ctxDec, { live: true }) : builderTierDecision(route, abShare, `${repo}#${issue}`); decisionLog.push(dec); ev(dec); await emit(dec);
+        if (ctxDec && !live) { const sh = contextualDecision(ctxDec); decisionLog.push(sh); ev(sh); await emit(sh); }
+      } catch { /* #6421: the decision log never fails a lane */ }
       {
         const rec = { event: "BUILDER_ROUTE", mode: route.mode, class: route.class, tier: route.tier, model: route.model ?? "default", risk: route.risk, ...(route.arm ? { arm: route.arm, large_ab: abShare, ...(routingCfg.largeAbAuto ? { large_ab_auto: true } : {}) } : {}), ...(route.pre ? { pre_tier: route.pre.tier, pre_class: route.pre.class, change: route.change } : {}), ...(route.floor ? { floor: route.floor } : {}) };
         ev(rec); await emit(rec);
