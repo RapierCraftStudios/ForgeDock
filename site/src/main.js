@@ -136,6 +136,7 @@ const railLinks = [...document.querySelectorAll('.rail a')]
 const railbar = document.getElementById('railbar')
 const nav = document.querySelector('.nav')
 const veil = document.getElementById('veil')
+const veilR = document.getElementById('veilR')
 let geo = []
 function measure() {
   geo = sections.map((s) => ({ top: s.offsetTop, h: s.offsetHeight }))
@@ -166,7 +167,9 @@ function onScroll() {
   const max = document.documentElement.scrollHeight - window.innerHeight
   railbar.style.transform = `scaleY(${max > 0 ? y / max : 0})`
   nav.classList.toggle('solid', y > 40)
-  veil.classList.toggle('off', stage > 5.5)
+  const onRight = Math.abs(stage - 3) < 0.5
+  veil.classList.toggle('off', onRight || stage > 4.5)
+  veilR.classList.toggle('off', !onRight)
 }
 measure()
 onScroll()
@@ -356,8 +359,35 @@ if (typed) {
   }
 }
 
+// ---------- ignition switch: flip, light, copy, and fire the forge ----------
+document.querySelectorAll('[data-ignite]').forEach((b) => {
+  const state = b.querySelector('.ign-state')
+  let timer = 0
+  b.addEventListener('click', async () => {
+    b.classList.add('on')
+    scene?.ignite()
+    let ok = true
+    try {
+      await navigator.clipboard.writeText(b.dataset.copy)
+    } catch {
+      ok = false
+      const r = document.createRange()
+      r.selectNodeContents(b.querySelector('.ign-cmd'))
+      const sel = window.getSelection()
+      sel.removeAllRanges()
+      sel.addRange(r)
+    }
+    state.textContent = ok ? 'Ignited · copied to clipboard' : 'Ignited · command selected'
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      b.classList.remove('on')
+      state.textContent = 'Ignition · flip to copy'
+    }, 2600)
+  })
+})
+
 // ---------- copy buttons ----------
-document.querySelectorAll('[data-copy]').forEach((b) =>
+document.querySelectorAll('[data-copy]:not([data-ignite])').forEach((b) =>
   b.addEventListener('click', async () => {
     const hint = b.querySelector('.hint')
     try {
@@ -379,29 +409,3 @@ document.querySelectorAll('[data-copy]').forEach((b) =>
     }
   }),
 )
-
-// ---------- cursor ----------
-const cursor = document.getElementById('cursor')
-if (!reduced && window.matchMedia('(hover: hover)').matches) {
-  let x = -100
-  let y = -100
-  let cx = -100
-  let cy = -100
-  window.addEventListener(
-    'pointermove',
-    (e) => {
-      x = e.clientX
-      y = e.clientY
-      cursor.classList.add('on')
-    },
-    { passive: true },
-  )
-  document.addEventListener('pointerover', (e) => cursor.classList.toggle('big', !!e.target.closest('a, button')))
-  const loop = () => {
-    cx += (x - cx) * 0.2
-    cy += (y - cy) * 0.2
-    cursor.style.transform = `translate3d(${cx}px, ${cy}px, 0)`
-    requestAnimationFrame(loop)
-  }
-  loop()
-}

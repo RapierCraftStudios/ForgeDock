@@ -38,7 +38,7 @@ const VERT = /* glsl */ `
 #define VSPEED ${VORTEX.speed.toFixed(3)}
 #define VSPIN ${VORTEX.spin.toFixed(3)}
 #define VTILT ${VORTEX.tilt.toFixed(3)}
-uniform float uTime, uStage, uIntro, uSize, uPR, uMorph, uScan, uRot;
+uniform float uTime, uStage, uIntro, uSize, uPR, uMorph, uScan, uRot, uHeat;
 uniform vec2 uMouse;
 attribute vec3 aS1, aS2, aS3, aS4, aS5, aS6, aStart;
 attribute vec4 aRand;
@@ -93,6 +93,9 @@ void main(){
 
   // the mark: lit from the top-left like brushed steel
   c *= mix(1.0, 0.75 + 0.5 * smoothstep(-1.6, 1.6, s0.y - s0.x * 0.4), w0);
+  // ignition: the mark glows red-hot from the bottom up, then cools
+  float heatUp = uHeat * smoothstep(1.9, -1.9, s0.y - uHeat * 3.0);
+  c += vec3(1.0, 0.45, 0.12) * heatUp * 1.4 * w0 * (0.5 + aRand.z);
 
   // lanes: packet heads glow
   c += ember * 0.9 * step(0.975, fract(aRand.w * 17.0)) * w2;
@@ -127,14 +130,14 @@ void main(){
 }`
 
 const EMBER_VERT = /* glsl */ `
-uniform float uTime, uPR, uAmt, uSpread;
+uniform float uTime, uETime, uPR, uAmt, uSpread, uBoost;
 uniform vec2 uMouse;
 attribute vec4 aSeed;
 varying float vLife;
 varying float vFlick;
 void main(){
   float speed = 0.07 + aSeed.y * 0.09;
-  float life = fract(aSeed.w + uTime * speed);
+  float life = fract(aSeed.w + uETime * speed);
   vec3 p;
   p.x = (aSeed.x - 0.5) * uSpread;
   p.y = -1.75 + (aSeed.z - 0.5) * 0.9 + life * 4.8;
@@ -150,7 +153,7 @@ void main(){
   gl_Position = projectionMatrix * mv;
   vLife = life;
   vFlick = 0.55 + 0.45 * sin(uTime * (9.0 + aSeed.y * 14.0) + aSeed.x * 100.0);
-  gl_PointSize = (1.6 + aSeed.y * 4.2) * pow(1.0 - life, 0.7) * smoothstep(0.0, 0.18, life) * uPR * (7.0 / -mv.z) * (uAmt > 0.0 ? 1.0 : 0.0);
+  gl_PointSize = (1.6 + aSeed.y * 4.2) * (1.0 + uBoost * 0.8) * pow(1.0 - life, 0.7) * smoothstep(0.0, 0.18, life) * uPR * (7.0 / -mv.z) * (uAmt > 0.0 ? 1.0 : 0.0);
 }`
 const EMBER_FRAG = /* glsl */ `
 uniform float uAmt;
@@ -191,9 +194,9 @@ const FRAME_DESK = [
   [1.75, 0.05, 7.0],
   [2.05, -0.05, 7.8],
   [0.6, 0.0, 6.6],
-  [1.8, 0.0, 7.0],
+  [-2.45, 0.0, 7.2],
   [1.8, 0.0, 6.9],
-  [1.5, -0.35, 7.4],
+  [4.6, 0.55, 10.5],
   [0.0, 0.0, 8.2],
 ]
 const FRAME_MOB = [
@@ -249,6 +252,7 @@ export async function createScene(canvas, { reduced = false, onProgress = () => 
     uSize: { value: mobile ? 2.0 : 1.7 },
     uPR: { value: PR },
     uMorph: { value: 1.25 },
+    uHeat: { value: 0 },
     uScan: { value: 0 },
     uRot: { value: 0 },
     uMouse: { value: new THREE.Vector2(99, 99) },
@@ -261,7 +265,8 @@ export async function createScene(canvas, { reduced = false, onProgress = () => 
   eGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(M * 3), 3))
   eGeo.setAttribute('aSeed', new THREE.BufferAttribute(eSeed, 4))
   eGeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 50)
-  const EU = { uTime: U.uTime, uPR: U.uPR, uMouse: U.uMouse, uAmt: { value: 0 }, uSpread: { value: 3.4 } }
+  const EU = { uTime: U.uTime, uETime: { value: 0 }, uBoost: { value: 0 }, uPR: U.uPR, uMouse: U.uMouse, uAmt: { value: 0 }, uSpread: { value: 3.4 } }
+  let ignitedAt = -10
   const embers = new THREE.Points(eGeo, new THREE.ShaderMaterial({ uniforms: EU, vertexShader: EMBER_VERT, fragmentShader: EMBER_FRAG, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }))
 
   const mat = new THREE.ShaderMaterial({ uniforms: U, vertexShader: VERT, fragmentShader: FRAG, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })
@@ -360,7 +365,12 @@ export async function createScene(canvas, { reduced = false, onProgress = () => 
     U.uMouse.value.set(mouse.wx, mouse.wy)
     // embers: full on the mark, a faint drift elsewhere, wider once the mark is gone
     const heroW = Math.max(0, 1 - stage)
-    EU.uAmt.value = (0.22 + 0.78 * heroW) * Math.min(1, U.uIntro.value * 1.5)
+    const since = t - ignitedAt
+    const boost = since < 0 ? 0 : Math.max(0, 1 - since / 2.4) ** 2
+    EU.uBoost.value = boost
+    EU.uETime.value += dt * (1 + boost * 6)
+    U.uHeat.value = since < 0 ? 0 : Math.max(0, Math.sin(Math.min(1, since / 2.8) * Math.PI)) * heroW
+    EU.uAmt.value = (0.22 + 0.78 * heroW) * Math.min(1, U.uIntro.value * 1.5) + boost * 0.8
     EU.uSpread.value = 3.4 + (1 - heroW) * 7
     mouse.x += (mouse.tx - mouse.x) * 0.05
     mouse.y += (mouse.ty - mouse.y) * 0.05
@@ -410,5 +420,8 @@ export async function createScene(canvas, { reduced = false, onProgress = () => 
       cancelAnimationFrame(raf)
     },
     renderOnce: render,
+    ignite() {
+      ignitedAt = clock.elapsedTime
+    },
   }
 }
