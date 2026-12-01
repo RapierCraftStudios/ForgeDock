@@ -10570,6 +10570,8 @@ describe("#5821 contract correction through the API route", () => {
     assert.equal(r.terminalReason, "merged");
     assert.ok(seen.some((c) => c.role === "contract_correction"));
     assert.ok(seen.some((c) => c.role === "builder" && c.resume), "the builder resumed to correct the contract");
+  });
+});
 
 describe("#5749 freeze-time runnability: host-only commands, recipes, check tails", () => {
   const remote = { placement: { where: "remote", reason: "mode remote" } };
