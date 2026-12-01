@@ -21,3 +21,6 @@ Two timing assertions (queue-wait recording, "queued behind holder >= 500ms") fa
 
 ## Precheck failure: symbol-move.test.sh requires libcst (spec-markers job)
 `symbol-move.test.sh` runs with SYMBOL_MOVE_REQUIRE_LIBCST=1 and failed "libcst required but not available" (10 passed, 1 failed). `python3 -c "import libcst"` raises ModuleNotFoundError on this host. The branch does not touch symbol-move or any Python/script; every other step in the job passed. Host dependency gap, no code change; installing packages on the shared host is out of scope.
+
+## Stale-list follow-up
+The ten flagged tests do not enumerate bin/lean modules or ci-* siblings; recorded as not_members in result.json. No test edits.

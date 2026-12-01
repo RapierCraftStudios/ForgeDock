@@ -1,0 +1,12 @@
+CI_LOCAL_JOB: fail gha:check-commands:spec-markers | Spec marker / placeholder check | 66.7s | steps=2/2 wait=0.0s
+CI_LOCAL_FAIL: gha:check-commands:spec-markers | step: Check Skill-loaded specs for positional-arg placeholders ($0-$9) in fenced blocks | exit 1
+CI_LOCAL_FAIL_COMMAND: bash scripts/check-spec-bash.test.sh
+  | check-spec-bash.test.sh: passed=36 failed=0
+  | check-branch-ancestry tests: 12 passed, 0 failed
+  | check-blast-radius.test.sh: 33 passed, 0 failed
+  | FAIL: 4059: invocation 2 wait not recorded ('-1232')
+  | FAIL: 4059: invocation 3 queued behind the holder (wait 23ms, want >= 500)
+  | ci-local.test.sh: 325 passed, 2 failed
+CI_LOCAL_CHECK: job=gha:check-commands:spec-markers step=1 selector=unscoped selected= total= cache=miss duration_ms=646 widen=none wait_ms=1
+CI_LOCAL_CHECK: job=gha:check-commands:spec-markers step=2 selector=unscoped:complex-shell selected= total= cache=miss duration_ms=66089 widen=none wait_ms=1
+CI_LOCAL_RESULT: FAIL jobs_run=1 jobs_deferred=0 jobs_failed=1 jobs_degraded=0 jobs_skipped=0 checks=2 cache_hits=0 narrowed=0 widened=0 selected=0 total=0 duration_ms=66754 wait_ms=1 dedup=0

@@ -1,0 +1,84 @@
+{
+ "requirements": [
+  {
+   "id": "R1",
+   "quote": "Report each job's catch rate vs runner and queue minutes",
+   "disposition": "deliver",
+   "verify": "in_lane"
+  },
+  {
+   "id": "R2",
+   "quote": "propose cutting zero-catch jobs.",
+   "disposition": "deliver",
+   "verify": "in_lane"
+  }
+ ],
+ "deliverables": [
+  {
+   "id": "D1",
+   "path": "bin/lean/ci-audit.mjs",
+   "change": "New module: aggregate per-job runs, runner minutes, queue minutes, catches (flaky reruns excluded), catch rate; propose cut for zero-catch jobs with >= min-runs; format table; ciAuditFromCli with --repo --days --min-runs --json, injected gh/out/now",
+   "requirements": [
+    "R1",
+    "R2"
+   ]
+  },
+  {
+   "id": "D2",
+   "path": "bin/lean/ci-audit.test.mjs",
+   "change": "Unit tests with a fake gh: aggregation, queue/runner minutes, flaky exclusion, zero-catch proposal and min-runs threshold, JSON output, bad flag usage error",
+   "requirements": [
+    "R1",
+    "R2"
+   ]
+  },
+  {
+   "id": "D3",
+   "path": "bin/lean/ci-budget.mjs",
+   "change": "Dispatch `audit` in ciFromCli to ci-audit.mjs and extend CI_USAGE",
+   "requirements": [
+    "R1"
+   ]
+  },
+  {
+   "id": "D4",
+   "path": "bin/help-text.mjs",
+   "change": "Add `forgedock ci audit` line next to ci budget",
+   "requirements": [
+    "R1"
+   ]
+  },
+  {
+   "id": "D5",
+   "path": ".github/workflows/ci-audit-digest.yml",
+   "change": "Weekly schedule + workflow_dispatch running `node bin/forgedock.mjs ci audit --json`, writing the report to the step summary (permissions: actions read, contents read; no test job added)",
+   "requirements": [
+    "R1"
+   ]
+  }
+ ],
+ "preserve": [
+  {
+   "id": "P1",
+   "what": "forgedock ci preflight / runner-health / budget behaviour and usage handling in bin/lean/ci-budget.mjs"
+  },
+  {
+   "id": "P2",
+   "what": "help-text structure checked by bin/tests/help-text.test.mjs"
+  }
+ ],
+ "validate": [
+  {
+   "id": "V1",
+   "command": "node --test bin/lean/ci-audit.test.mjs bin/lean/ci-budget.test.mjs bin/tests/help-text.test.mjs"
+  }
+ ],
+ "decisions": [
+  {
+   "id": "K1",
+   "choice": "Scheduled digest as a GitHub workflow rather than a local systemd timer",
+   "justification": "Audit reads Actions run data via gh; a repo-hosted weekly workflow needs no host install (precedent: .github/workflows/*.yml); step summary only, no LLM",
+   "source": "precedent"
+  }
+ ]
+}
