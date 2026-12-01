@@ -572,6 +572,19 @@ describe("#5085: subject history and recall status", () => {
     assert.ok(!g.calls.some((c) => c.includes("search/issues")));
   });
 
+  it("#6338 a missing index is built once; success reports present, a failed or absent builder keeps the missing reason", async () => {
+    let built = 0, there = false;
+    const io = (buildIndex) => ({ ...fakes().io, exists: async (x) => x === "/wt/bin/recall.mjs" || (x === "/idx/knowledge.jsonl" && there), buildIndex });
+    const ok = await gather({ io: io(async () => { built++; there = true; return true; }) }, { sources: ["graph"], recallIndex: "/idx/knowledge.jsonl" });
+    assert.deepEqual(ok.recall, { present: true, reason: "" });
+    assert.equal(built, 1);
+    there = false;
+    for (const b of [async () => false, async () => { throw new Error("boom"); }, undefined]) {
+      const r = await gather({ io: io(b) }, { sources: ["graph"], recallIndex: "/idx/knowledge.jsonl" });
+      assert.deepEqual(r.recall, { present: false, reason: "index ~/.forge/index missing" });
+    }
+  });
+
   it("a missing bin/recall.mjs or index is reported in the FORGE:CONTEXT record", async () => {
     const absent = await gather(fakes(), { sources: ["graph"], recallIndex: "/idx/knowledge.jsonl" });
     assert.deepEqual(absent.recall, { present: false, reason: "bin/recall.mjs missing" });

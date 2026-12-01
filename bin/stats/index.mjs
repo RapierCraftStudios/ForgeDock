@@ -15,6 +15,7 @@ import { readLanes, readLocalLaneRuns, readLocalRuns, runsDir } from "./local-so
 import { parseForgeYaml } from "../forge-utils.mjs";
 import { renderCompact, renderJson, renderMarkdown } from "./render.mjs";
 import { buildCard, renderCardMarkdown, renderCardPng, renderCardSvg } from "./card.mjs";
+import { readAbState } from "../lean/abscale.mjs";
 import { edgeQuery, parseEdge, verdictMix, contextPackAb, renderContextAb, builderTierReport, renderTiers, exploreAb, renderExploreAb, laneProfileReport, renderLaneProfiles } from "./query.mjs";
 import { batchEfficiency, windowEfficiency, compareEfficiency, formatEfficiencyLines, formatCompareLines, parseWindows } from "./efficiency.mjs";
 import { releaseMetrics, renderReleaseMetrics, metricsComment, postMetrics, runReleaseLedger, parseLedgerConfig, ledgerSince } from "./release.mjs";
@@ -38,7 +39,9 @@ import { gitProbes } from "./compounding.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-export const HELP = `Usage: forgedock stats [--since <version|date>] [--repo <owner/repo>] [--json] [--refresh]
+export const HELP = `Usage: forgedock stats escapes [--days 14] [--repo <owner/repo>] [--json]   (lane PRs later fixed/reverted/reopened)
+       forgedock stats scorecard --weekly [--repo <owner/repo>] [--json]   (by week and engine version)
+       forgedock stats [--since <version|date>] [--repo <owner/repo>] [--json] [--refresh]
                       [--compact] [--no-local] [--no-cache] [--min-n N] [--release-times FILE]
        forgedock stats --experiment <id> [--require-met] [--min-n N] [--repo <owner/repo>] [--json]
        forgedock stats --by version [--post-metrics <pr>] [--min-n N] [--repo <owner/repo>] [--json]
@@ -469,7 +472,10 @@ export async function buildReport(opts, deps = {}) {
   }
   if (opts.tiers) { // forge#4394: run logs only
     const runs = (deps.localRuns ?? readLocalRuns(runsDir(env))).filter((r) => r.repo == null || r.repo === repo);
-    return { repo, sources: { local: { runs: runs.length } }, query: { tiers: builderTierReport(runs) } };
+    const tiers = builderTierReport(runs);
+    const dir = runsDir(env), st = readAbState(join(dir, "..", "ab-scale"), repo); // #6312: the live auto share and the metrics it was based on
+    if (st) tiers.auto_scale = st;
+    return { repo, sources: { local: { runs: runs.length } }, query: { tiers } };
   }
   if (opts.laneProfile) { // forge#4436: run logs only, every RUN_START slice
     const runs = (deps.localRuns ?? readLocalRuns(runsDir(env), { allSlices: true })).filter((r) => r.repo == null || r.repo === repo);
@@ -533,6 +539,8 @@ export async function buildReport(opts, deps = {}) {
 }
 
 export async function runStats(argv, deps = {}) {
+  if (argv[0] === "escapes") return (await import("./escapes.mjs")).runEscapes(argv.slice(1), deps); // #6203
+  if (argv[0] === "scorecard" && argv.includes("--weekly")) return (await import("./weekly.mjs")).runWeekly(argv.slice(1), deps); // #6203
   let opts;
   try { opts = parseArgs(argv); } catch (err) {
     process.stderr.write(`forgedock stats: ${err.message}\n\n${HELP}`);

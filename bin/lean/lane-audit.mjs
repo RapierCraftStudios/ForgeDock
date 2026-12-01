@@ -47,7 +47,7 @@ export function buildEvidence({ issue, reason, code = null, detail = "", comment
   const parkRows = bodies.filter((b) => ROW_RE.test(b)).map((b) => ({ marker: ROW_RE.exec(b)[1], text: tail(b, 600) }));
   const priorAttempts = bodies.map(parseAudit).filter((a) => a && a.issue === issue).length;
   const ev = { issue, reason, code, detail: String(detail ?? ""), parkRows, stderr: tail(stderr), runLogTail: tail(runLogTail), phases, priorAttempts, contractDecisions, trustedDecisions, stamp };
-  ev.text = [ev.detail, ...parkRows.map((r) => r.text), ev.stderr, ev.runLogTail].filter(Boolean).join("\n");
+  ev.text = [ev.detail, ev.stderr, ev.runLogTail].filter(Boolean).join("\n"); // #6336: the current terminal only; prior park rows stay in parkRows as history, never classified text
   return ev;
 }
 

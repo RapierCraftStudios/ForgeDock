@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { renderContract } from "./render.mjs";
 import { sandboxBudgetKey } from "./liveness.mjs";
-import { parseExecution, hostFallbackAllowed, SANDBOX_PROVIDERS, detectNeeds, hostCapabilityBlock, placementText, contractHostNeeds, placement, placeLane, validationWeight, hostHeadroom, scopedEnv, providerLanes, remoteHoldId, usageLimitInTail, isTransportError, isCloneFailure, isEgressTimeout, SANDBOX_EGRESS_TIMEOUT_CODE, containerProvider, providerByName, openExecutionBudget, poolCredential, remoteTransportFor, resolveDefaultExecution, repoIsPublic } from "./execution.mjs";
+import { parseExecution, hostFallbackAllowed, SANDBOX_PROVIDERS, detectNeeds, hostCapabilityBlock, placementText, contractHostNeeds, placement, placeLane, validationWeight, hostHeadroom, scopedEnv, providerLanes, remoteHoldId, usageLimitInTail, isTransportError, isCloneFailure, isEgressTimeout, SANDBOX_EGRESS_TIMEOUT_CODE, containerProvider, providerByName, openExecutionBudget, poolCredential, remoteTransportFor, resolveDefaultExecution, repoIsPublic, proseNeedsProdRead } from "./execution.mjs";
 import * as executionModule from "./execution.mjs";
 import { remoteProvider } from "./sandbox-remote.mjs";
 import { makeLedger, countLiveLanes } from "./ledger.mjs";
@@ -386,6 +386,57 @@ describe("#5204: a remote lane saved without its handle is reattached or reaped 
     assert.equal(await lanes.adopt(9, { remote: true }), null);
     assert.equal(await lanes.adopt(10, { remote: true }), null);
     assert.ok(!prov.calls.some((c) => c[0] === "teardown"));
+  });
+});
+
+describe("#6282: a dispatcher restart re-adopts every live remote sandbox by id", () => {
+  const N = 5;
+  const savedState = (ids) => ({ v: 1, engineVersion: "1.73.0", order: ids, deps: Object.fromEntries(ids.map((n) => [n, []])), lanes: {}, crossSeen: [], results: {},
+    running: Object.fromEntries(ids.map((n) => [n, { startedAt: 1, remote: true, handle: { provider: "fake", id: `fake-${n}`, issue: n, startedAt: 1 } }])), pending: [], notBefore: {}, requeues: {}, deferrals: {} });
+  it(`restart with ${N} live remote sandboxes: ${N} adopted, 0 interrupted, none torn down early, none relaunched`, async () => {
+    const ids = [1, 2, 3, 4, 5];
+    const root = tmpDir("exec-6282-");
+    for (const n of ids) makeLedger({ root, batch: "bt", lane: `sandbox-${n}`, owner: "orch_dead", issue: n, host: HOST, pid: 999999 }).register("sandbox", `fake-${n}`, { provider: "fake", handle: { provider: "fake", id: `fake-${n}`, issue: n, startedAt: 1 } });
+    const prov = fakeProvider();
+    for (const n of ids) prov.live.add(n);
+    let sleeps = 0;
+    const lanes = providerLanes({ provider: prov, laneArgs: () => [], ledgerFor: ledgerIn(root), pollMs: 1,
+      sleep: async () => { if (++sleeps >= 3) for (const n of ids) { prov.results[n] = { terminalReason: "merged", pr: 100 + n }; prov.live.delete(n); } } }); // the sandboxes finish while the new dispatcher polls
+    let state = savedState(ids);
+    const store = { load: () => state, save: (x) => { state = x; }, log: () => {} };
+    const updates = [], launched = [];
+    const rows = await orchestrate({ issues: [], parallel: 8, store, readBody: async () => "", remote: { max: 8, isRemote: () => true }, version: "1.73.1", onUpdate: (r) => updates.push(r),
+      adopt: lanes.adopt, runOne: async (n) => { launched.push(n); return { terminalReason: "merged" }; } });
+    assert.deepEqual(rows.map((r) => [r.issue, r.outcome, r.pr]).sort((a, b) => a[0] - b[0]), ids.map((n) => [n, "merged", 100 + n]));
+    assert.equal([...rows, ...updates].filter((r) => r?.code === "run.interrupted").length, 0, "0 interrupted");
+    assert.deepEqual(launched, [], "nothing relaunched: the sandboxes were adopted");
+  });
+  it("only a sandbox its agent reports gone is requeued; the live one is adopted", async () => {
+    const root = tmpDir("exec-6282-gone-");
+    for (const n of [1, 2]) makeLedger({ root, batch: "bt", lane: `sandbox-${n}`, owner: "orch_dead", issue: n, host: HOST, pid: 999999 }).register("sandbox", `fake-${n}`, { provider: "fake", handle: { provider: "fake", id: `fake-${n}`, issue: n, startedAt: 1 } });
+    const prov = fakeProvider();
+    prov.live.add(1); // #2 is gone on its agent
+    const lanes = providerLanes({ provider: prov, laneArgs: () => [], ledgerFor: ledgerIn(root), pollMs: 1, sleep: async () => { prov.results[1] = { terminalReason: "merged", pr: 11 }; prov.live.delete(1); } });
+    let state = savedState([1, 2]);
+    const updates = [], launched = [];
+    const rows = await orchestrate({ issues: [], parallel: 4, store: { load: () => state, save: (x) => { state = x; }, log: () => {} }, readBody: async () => "", remote: { max: 4, isRemote: () => true }, version: "1.73.1", onUpdate: (r) => updates.push(r),
+      adopt: lanes.adopt, runOne: async (n) => { launched.push(n); return { terminalReason: "merged", pr: 20 + n }; } });
+    assert.deepEqual(updates.filter((r) => r?.code === "run.interrupted").map((r) => r.issue), [2]);
+    assert.deepEqual(launched, [2]);
+    assert.deepEqual(rows.map((r) => [r.issue, r.pr]).sort((a, b) => a[0] - b[0]), [[1, 11], [2, 22]]);
+  });
+  it("a sandbox that reads as not running once (agent or docker hiccup) is not torn down: a later poll finds it running", async () => {
+    const root = tmpDir("exec-6282-blip-");
+    makeLedger({ root, batch: "bt", lane: "sandbox-7", owner: "orch_dead", issue: 7, host: HOST, pid: 999999 }).register("sandbox", "fake-7", { provider: "fake", handle: { provider: "fake", id: "fake-7", issue: 7, startedAt: 1 } });
+    const prov = fakeProvider();
+    let polls = 0;
+    prov.status = async (h) => { prov.calls.push(["status", h.issue]); return ++polls === 1 ? "exited" : "running"; }; // one bad reading, then the sandbox answers
+    const lanes = providerLanes({ provider: prov, laneArgs: () => [], ledgerFor: ledgerIn(root), pollMs: 1, sleep: async () => { if (polls >= 2) prov.results[7] = { terminalReason: "merged", pr: 5 }; } });
+    let live = 0;
+    const r = await lanes.adopt(7, { remote: true, handle: { provider: "fake", id: "fake-7", issue: 7, startedAt: 1 } }, { onLive: () => { live++; } });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(live, 1, "adopted as a live lane");
+    assert.ok(!prov.calls.some((c) => c[0] === "teardown" && polls < 2), "no teardown on the first bad reading");
   });
 });
 
@@ -1070,6 +1121,8 @@ describe("host capabilities in placement (#4542)", () => {
 
   it("#5725 T6: block-summary recovery and prod monitor signal unchanged", () => {
     assert.deepEqual(hostCapabilityBlock("this lane has no sops key", { hostCapabilities: ["sops"] }), ["sops"]);
+    assert.equal(proseNeedsProdRead("", [{ name: "investigate" }]), true);
+    assert.equal(proseNeedsProdRead("fix a typo", []), false);
     assert.deepEqual(placementNeeds({ body: "needs the prod monitor" }), ["prod_monitor"]);
     assert.deepEqual(placementNeeds({ body: "run ssh ovh-monitor obs-psql for counts" }), ["prod_monitor"]);
   });
@@ -1484,5 +1537,21 @@ describe("providerLanes: a fresh dispatch clears a stale suspend marker (#6124)"
     const r = await lanes.runOne(7, "staging");
     assert.equal(r.terminalReason, "merged");
     await r.postRun?.();
+  });
+});
+
+describe("remote provider: the sub-phase from the sandbox run log (#6245)", () => {
+  it("status() puts the newest LANE_STAGE and last event time on the handle and notes a change in the lane log", async () => {
+    const root = tmpDir("exec-stage-"), file = join(root, "7.log");
+    const run = [{ ts: "2026-11-28T10:00:00.000Z", event: "LANE_STAGE", stage: "plan" }, { ts: "2026-11-28T10:03:00.000Z", event: "LANE_STAGE", stage: "fix", round: 1, reason: "conformance.unimplemented R3" }].map((e) => JSON.stringify(e)).join("\n");
+    let polls = 0, t = 1_000_000;
+    const p = remoteProvider({ batch: { id: "b", logFile: () => file }, repo: "o/r", settings: {}, now: () => t, credentials: () => "", gitIdentity: () => ({}),
+      transport: { status: async () => "running", logs: async () => ({ text: "", cursor: 0 }), runlog: async () => { polls++; return { runLog: run, tail: "" }; } } });
+    const h = { id: "s1", issue: 7 };
+    assert.equal(await p.status(h), "running");
+    assert.equal(h.stage.stage, "fix"); assert.equal(h.stage.round, 1); assert.equal(h.stage.lastEventAt, Date.parse("2026-11-28T10:03:00.000Z"));
+    assert.match(readFileSync(file, "utf8"), /\[stage\] fix round 1 \(conformance\.unimplemented R3\)/);
+    await p.status(h); assert.equal(polls, 1, "the run log is read at most every 30 s");
+    t += 31000; await p.status(h); assert.equal(polls, 2);
   });
 });

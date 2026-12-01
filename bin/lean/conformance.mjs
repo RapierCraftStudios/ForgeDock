@@ -11,6 +11,7 @@ import { spawnSync } from "node:child_process";
 import { OUTCOME_CODES, ENV_VALIDATE_TIMEOUT } from "../engine/outcome-codes.mjs";
 import { noComments } from "./context.mjs";
 import { isDriftFailure } from "./validate-catalog.mjs";
+import { toolGapFailures } from "./envgap.mjs";
 import { seqNumber } from "./sequence.mjs";
 import { activationFailures } from "./activation.mjs";
 import * as nodeFs from "node:fs";
@@ -30,6 +31,11 @@ export const guidanceStance = (why) => {
 const isGuidance = (r) => GUIDANCE.includes(r?.disposition);
 /** Dispositions the engine files as a tracked follow-up issue before anything merges. */
 export const TRACKED = Object.freeze(["defer", "post-deploy"]);
+/** #6332: a deferred share above 1/DEFER_SHARE_DEN of the binding rows holds the issue open (partial). */
+const DEFER_SHARE_DEN = 3;
+const DEFER_SHARE_MIN = 2; // a single deferral never holds an issue open
+/** #6332: a deferral the builder authored (amendment) on a row an owner or the ops class did not route out of the lane: it cannot stand as a tracked follow-up for coverage. */
+export const builderOutcomeDeferral = (r) => r?.amended === true && TRACKED.includes(r.disposition) && r.class !== "ops" && !String(r.bucket ?? "").startsWith("owner:");
 /** forge#4165: where a plan decision's justification comes from; audits filter on lint|precedent. */
 export const DECISION_SOURCES = Object.freeze(["doc", "lint", "precedent", "spec"]);
 const REQ_STATUS = ["implemented", "partial", "missing", "deferred", "post-deploy", "not-applicable"];
@@ -507,6 +513,13 @@ export function mockedDeliverable(reason, deliverables) {
   }
   return null;
 }
+/** #6288: a no-repro row's reason, wherever the builder put it: `reason` (canonical), a common alias, or inline after "no-repro:". */
+export const isNoRepro = (repro) => /^no-repro(?=$|[\s:(])/i.test(String(repro ?? "").trim());
+export function noReproReason(t) {
+  for (const k of ["reason", "repro_reason", "no_repro_reason", "noReproReason"]) if (typeof t?.[k] === "string" && t[k].trim()) return t[k].trim();
+  const inline = /^no-repro\b\s*[:(\-–—]\s*(.+?)\)?\s*$/is.exec(String(t?.repro ?? "").trim());
+  return inline ? inline[1].trim() : "";
+}
 const TEST_PLAN_RULES = [["test_plan.mock", /level_reason mocks /], ["test_plan.echo", /proof restates a deliverable/], ["test_plan.proof", /test_plan proof /], ["test_plan.level", /test_plan level/], ["test_plan.repro", /test_plan (?:repro|no-repro)/], ["test_plan.command", /test_plan (?:needs the exact command|command)/], ["test_plan.row", /test_plan (?:needs a row|row |must be an array)/]];
 /** #5587: the rule id of a contract problem for `contract.invalid` telemetry: a test_plan rule, else "other". Pure. */
 export const contractRuleId = (problem) => TEST_PLAN_RULES.find(([, re]) => re.test(String(problem)))?.[0] ?? "other";
@@ -525,29 +538,30 @@ export const onlyTestPlanProblems = (problems) => (problems ?? []).length > 0 &&
 export function testPlanProblems(c, { required = false } = {}) {
   const plan = c?.test_plan, problems = [];
   if (plan == null) { if (!required) return problems; }
-  else if (!Array.isArray(plan)) return ["test_plan must be an array of rows"];
+  else if (!Array.isArray(plan)) return [`test_plan must be an array of rows: [{"requirement":"R1","proof":"","level":"${TEST_LEVELS.join("|")}","level_reason":"","repro":"<test id>|no-repro","reason":"<no-repro only>","command":"<exact command>"}]`];
   const rows = Array.isArray(plan) ? plan : [], dels = Array.isArray(c?.deliverables) ? c.deliverables : [];
-  if (required) for (const r of (Array.isArray(c?.requirements) ? c.requirements : []).filter((x) => x?.disposition === "deliver")) if (!rows.some((t) => t?.requirement === r.id)) problems.push(`${r.id}: test_plan needs a row for this bug requirement (proof, level, level_reason, repro or no-repro with reason, command)`);
+  if (required) for (const r of (Array.isArray(c?.requirements) ? c.requirements : []).filter((x) => x?.disposition === "deliver")) if (!rows.some((t) => t?.requirement === r.id)) problems.push(`${r.id}: test_plan needs a row for this bug requirement: add {"requirement":"${r.id}","proof":..., "level":"${TEST_LEVELS.join("|")}", "level_reason":..., "repro":"<test id>" or "no-repro" with "reason", "command":"<exact command>"}`);
   for (const t of rows) {
     const id = t?.requirement ?? "test_plan row";
-    if (!t || typeof t !== "object" || !t.requirement) { problems.push("test_plan row without a requirement id"); continue; }
-    if (blank(t.proof)) problems.push(`${id}: test_plan proof must name the root-cause observable that shows the cause is fixed`);
+    if (!t || typeof t !== "object" || !t.requirement) { problems.push(`test_plan row without a requirement id: set "requirement" on every test_plan row to the id of a deliver requirement, e.g. "R1"`); continue; }
+    if (blank(t.proof)) problems.push(`${id}: test_plan proof must be a non-empty string naming the root-cause observable that shows the cause is fixed (the wrong behaviour observed on base → the assertion that fails on base and passes on head)`);
     else {
       const echo = proofEchoDetail(t.proof, dels.filter((d) => (d?.requirements ?? []).includes(t.requirement)));
       if (echo && echo.ratio >= 0.7) problems.push(`${id}: test_plan proof restates a deliverable: ≥70% of the proof's words repeat deliverable ${echo.id} (${echo.pct}%); phrase it as the wrong behaviour observed on base (symptom observed today → assertion that fails on base and passes on head, e.g. \"www.reddit.com listing .json returns 403 today → assert the fetch returns 200 JSON\")`);
     }
     if (!TEST_LEVELS.includes(t.level)) problems.push(`${id}: test_plan level must be one of ${TEST_LEVELS.join("|")}`);
-    if (blank(t.level_reason)) problems.push(`${id}: test_plan level needs a level_reason (why the cheapest level that observes the cause)`);
+    if (blank(t.level_reason)) problems.push(`${id}: test_plan level needs a level_reason: a non-empty string saying why this is the cheapest level that observes the cause`);
     else {
       const mocked = mockedDeliverable(t.level_reason, dels.filter((d) => (d?.requirements ?? []).includes(t.requirement)));
       if (mocked) problems.push(`${id}: test_plan level_reason mocks \"${mocked.phrase}\", which is in deliverable ${mocked.id}; level_reason must not contain the words mock/stub/fake unless negated or aimed outside the deliverables; describe the real component exercised and where the I/O boundary is; allowed: a real instance of ${mocked.id}'s component, with stubs only at its I/O boundary (clock, network, browser factory) and, for DB code, a real database session`);
     }
     if (blank(t.repro)) problems.push(`${id}: test_plan repro must be a test id (red on base, green on head) or "no-repro" with a reason; a test id is a file path plus test name, e.g. \`tests/test_scrape.py::test_listing_returns_json\` or \`test/scrape.test.js#listing returns json\`, not a sentence`);
-    else if (/^no-repro$/i.test(String(t.repro).trim()) && blank(t.reason)) problems.push(`${id}: test_plan no-repro needs a reason the reviewer can reject`);
-    if (blank(t.command)) problems.push(`${id}: test_plan needs the exact command validate runs`);
+    else if (isNoRepro(t.repro) && blank(noReproReason(t))) problems.push(`${id}: test_plan no-repro needs a reason the reviewer can reject: set "reason" on this test_plan row (or write repro as "no-repro: <reason>"), naming the probe run and what it observed`);
+    if (blank(t.command)) problems.push(`${id}: test_plan needs the exact command validate runs: set "command" on this row to a non-empty shell command that runs its test, e.g. \`pytest tests/test_scrape.py::test_listing_returns_json\``);
     else {
       for (const p of tmpdirInputs(t.command)) problems.push(tmpInputProblem(id, p));
       if (vitestQuietFlag(t.command)) problems.push(`${id}: test_plan command: vitest 3 rejects -q/--quiet; use --reporter=dot`);
+      if (vitestRootFlag(t.command)) problems.push(`${id}: test_plan command: vitest 4 reads -r as --root (no tests found); use --reporter=<name>`);
       const syn = shellSyntaxError(t.command);
       if (syn) problems.push(`${id}: test_plan command is not valid shell (bash -n: ${syn})`);
     }
@@ -560,6 +574,7 @@ const DEV_WORK_RE = /^\W*(?:\w+\s+){0,2}?(?:find|fix|implement|develop|build|wri
 export function validateContract(c, issueText, { repro = false, pages = null, testPlan = false, readFile = null, baseFiles = null, reproRecipe = false } = {}) {
   const problems = [];
   if (!c || typeof c !== "object" || Array.isArray(c)) return { ok: false, problems: ["contract.json is missing or not a JSON object"] };
+  linkTestPlanDeliverables(c); // #6266: a test_plan row's test file is linked to its requirement before the checks run
   const reqs = Array.isArray(c.requirements) ? c.requirements : [];
   if (!reqs.length) problems.push("the contract lists no requirements");
   const ids = new Set();
@@ -612,6 +627,7 @@ export function validateContract(c, issueText, { repro = false, pages = null, te
     const pdm = projectDirPathMiss(v.command);
     if (pdm) problems.push(projectDirProblem(v.id, pdm));
     if (vitestQuietFlag(v.command)) problems.push(`${v.id}: vitest 3 rejects -q/--quiet (usage error before any test runs); use --reporter=dot`);
+    if (vitestRootFlag(v.command)) problems.push(`${v.id}: vitest 4 reads -r as --root (resolves a missing dir, "No test files found", exit 1); use --reporter=<name>`);
     const syn = shellSyntaxError(v.command);
     if (syn) problems.push(`${v.id}: the command is not valid shell (bash -n: ${syn}); keep notes out of the command`);
   }
@@ -627,6 +643,7 @@ export function validateContract(c, issueText, { repro = false, pages = null, te
       const pdr = projectDirPathMiss(t.command);
       if (pdr) problems.push(projectDirProblem("repro_test", pdr));
       if (vitestQuietFlag(t.command)) problems.push("repro_test: vitest 3 rejects -q/--quiet; use --reporter=dot");
+      if (vitestRootFlag(t.command)) problems.push("repro_test: vitest 4 reads -r as --root (no tests found); use --reporter=<name>");
       const syn = shellSyntaxError(t.command);
       if (syn) problems.push(`repro_test: the command is not valid shell (bash -n: ${syn})`);
     }
@@ -696,7 +713,19 @@ const isValidateRowGuard = (a, ids) => !blank(a.guard) && !GUARD_ID_RE.test(Stri
  * base tree; null skips the check); `supersedes` names the decision whose engine-authored preserve row it replaces and
  * drops that row; returns the records in `decisions`.
  */
-export function applyAmendments(frozen, amendments, issueText = null, { generatedPaths = [], baseFiles = null, addedPaths = [], defaultWhy = null } = {}) {
+/** #6334: an unrelated-ci-failure claim naming test ids (`tests`) is refused when any of them does not fail on the base (`baseFailing`, a Set); null when fine or not checkable. */
+export function unrelatedClaimProblem(a, baseFailing) {
+  const ids = Array.isArray(a?.tests) ? a.tests.map(String) : [];
+  if (!ids.length || !(baseFailing instanceof Set)) return null;
+  const passing = ids.filter((t) => !baseFailing.has(t));
+  return passing.length ? `unrelated-ci-failure names test(s) that pass on the base, so the branch breaks them: ${passing.join(", ")}` : null;
+}
+/** #6334: the claimed test ids (`ids`) that fail on the base: the command's base run exited non-zero and its output names the id. Null when the base run gave no verdict. */
+export function baseFailingIds(ids, baseRun) {
+  if (!baseRun || !Number.isInteger(baseRun.rc)) return null;
+  return new Set(baseRun.rc === 0 ? [] : (ids ?? []).map(String).filter((t) => String(baseRun.output ?? "").includes(t)));
+}
+export function applyAmendments(frozen, amendments, issueText = null, { generatedPaths = [], baseFiles = null, addedPaths = [], defaultWhy = null, baseFailing = null } = {}) {
   const c = structuredClone(frozen);
   c.deliverables = c.deliverables ?? [];
   for (const v of c.validate ?? []) if (v && typeof v === "object") delete v.substituted; // a frozen contract never carries a substitute (#6083: substitute-validate is gone)
@@ -720,7 +749,7 @@ export function applyAmendments(frozen, amendments, issueText = null, { generate
   }
   for (let { a, raw } of rows) {
     // an unrelated out-of-diff CI failure is not a contract change: informational, never a problem
-    if (a?.kind === UNRELATED_CI_KIND) { applied.push({ kind: a.kind, target: String(a.target ?? "unrelated check"), why: String(a.why ?? "").trim() || "unrelated to the diff" }); continue; }
+    if (a?.kind === UNRELATED_CI_KIND) { const bad = unrelatedClaimProblem(a, baseFailing); if (bad) { problems.push(bad); continue; } applied.push({ kind: a.kind, target: String(a.target ?? "unrelated check"), why: String(a.why ?? "").trim() || "unrelated to the diff" }); continue; }
     if (INFO_KINDS.includes(a?.kind)) { applied.push({ kind: a.kind, target: String(a.target ?? a.requirement ?? a.id ?? "note").slice(0, 60), why: String(a.why ?? a.text ?? a.note ?? "").trim() || "informational" }); continue; }
     const tag = JSON.stringify(raw ?? null).slice(0, 400);
     if (a && blank(a.why) && !blank(defaultWhy)) a = { ...a, why: String(defaultWhy) }; // the engine demanded the change: its reason is the why
@@ -832,6 +861,8 @@ const CMD_NOT_FOUND_RE = /([^\s:'"`]+): command not found/, SH_NOT_FOUND_RE = /(
 // no Playwright browser, no network for npm), never a failing assertion of the change
 const ENV_SIGNATURES = [
   [/Cannot connect to the Docker daemon|docker\.sock|error during connect|Is the docker daemon running/i, "Docker daemon"],
+  // #6196: no Docker where the step runs: a script's own "no ... image present locally", a failed pull, no docker binary, testcontainers without a daemon
+  [/\bno\b[^\n]{0,60}\bimage\b[^\n]{0,30}present locally|Unable to find image [^\n]*locally[\s\S]{0,300}?(?:pull access denied|failed to pull|error pulling|Error response from daemon|dial tcp|no such host)|\bdocker: (?:command )?not found|Could not find a valid Docker environment/i, "Docker daemon"],
   [/invalid mount config for type "bind"|bind source path does not exist|error while creating mount source path|mounts denied/i, "Docker bind-mount source"],
   [/Executable doesn't exist at|npx playwright install|browserType\.launch: Executable/i, "Playwright browser"],
   [/\bENOTFOUND\b|\bEAI_AGAIN\b|npm (?:ERR!|error) network|getaddrinfo (?:ENOTFOUND|EAI_AGAIN)/i, "network access for npm"],
@@ -931,7 +962,7 @@ export async function removedPathsOf(git, base) {
   }
   return gone;
 }
-const UNRUNNABLE_RE = /ERROR: file or directory not found|ERROR: not found:|no tests ran|collected 0 items|no tests found|could not find (?:the )?pyproject|poetry could not find|syntax error near|unexpected EOF while looking/i;
+const UNRUNNABLE_RE = /ERROR: file or directory not found|ERROR: not found:|no tests ran|collected 0 items|no tests found|no test files found|\b0 tests? collected|could not find (?:the )?pyproject|poetry could not find|syntax error near|unexpected EOF while looking/i;
 /** #4857: a failed rerun that died before any test ran (no tests selected, no project at the cwd, invalid shell): a defect of the frozen command. */
 export function unrunnableValidate({ rc, output } = {}, command = "") {
   // #5234: pytest's own exit 4 (usage error, path not found) and 5 (no tests collected) are never a test failure
@@ -952,9 +983,14 @@ const VITEST_QUIET_RE = /\bvitest\b[^&|;]*\s(?:-q|--quiet)(?=\s|$)/;
 export function vitestQuietFlag(command) {
   return VITEST_QUIET_RE.test(String(command ?? "")) ? "-q" : null;
 }
+const VITEST_ROOT_RE = /\bvitest\b[^&|;]*\s-r(?:=|\s+)(?:default|basic|dot|verbose|tap|tap-flat|json|junit|html|hanging-process|github-actions|agent)(?=\s|$)/;
+/** #6331: a vitest command passing `-r <reporter>`; in vitest 4 `-r` is `--root`, so the root resolves to a missing dir and no test runs. Returns "-r" or null (`-r web`, `--reporter=dot` are fine). */
+export function vitestRootFlag(command) {
+  return VITEST_ROOT_RE.test(String(command ?? "")) ? "-r" : null;
+}
 /** #4761: `-q`/`--quiet` on a vitest segment becomes `--reporter=dot`; other commands come back unchanged. */
 export function normalizeRunnerCommand(command) {
-  return String(command ?? "").split(/(&&|\|\||;|\|)/).map((seg) => (/\bvitest\b/.test(seg) ? seg.replace(/(\s)(?:-q|--quiet)(?=\s|$)/g, "$1--reporter=dot") : seg)).join("");
+  return String(command ?? "").split(/(&&|\|\||;|\|)/).map((seg) => (/\bvitest\b/.test(seg) ? seg.replace(/(\s)(?:-q|--quiet)(?=\s|$)/g, "$1--reporter=dot").replace(/(\s)-r(?:=|\s+)(default|basic|dot|verbose|tap|tap-flat|json|junit|html|hanging-process|github-actions|agent)(?=\s|$)/g, "$1--reporter=$2") : seg)).join("");
 }
 /** #4761: true when a failed command's {rc, output} is a runner CLI usage error (vitest `Unknown option`, jest `Unrecognized CLI Parameter`, pytest `unrecognized arguments`), not a test failure. */
 export function cliUsageError({ rc, output } = {}) {
@@ -1059,6 +1095,8 @@ export function interfaceDecisionFailures(contract, result, changedFiles) {
 }
 
 const tagText = (q) => String(q ?? "").replace(/`[^`\n]*`/g, (span, at, all) => (/[^\s.,;:)]/.test(all.slice(at + span.length).replace(/`[^`\n]*\[type:[^`\n]*`/g, "")) ? "" : span));
+/** #6115: a base run that failed with a real (non-timeout, non-missing-runner, non-env) signature. */
+const baseRunRed = (b) => !!b && Number.isInteger(b.rc) && b.rc !== 0 && b.rc !== 124 && b.rc !== 127 && !toolGapFailures([b]).length && !/ModuleNotFoundError|ImportError/.test(String(b.output ?? ""));
 const wantsE2e = (r) => /\[type:(?:e2e|manual)\]/i.test(tagText(r?.quote));
 /**
  * Deterministic checks before any reviewer tokens are spent: unauthorized files, failed or missing validation,
@@ -1075,8 +1113,8 @@ const wantsE2e = (r) => /\[type:(?:e2e|manual)\]/i.test(tagText(r?.quote));
  * `ciCovered` (#4527): the validate ids accepted only because the head is CI-verified (no local result, or a missing host
  * tool), for the trajectory; always an array.
  */
-export function precheck({ contract, result, changedFiles, ignore = [], ciVerified = false, repro = null, validateRuns = null, repoHas = () => false, frozen = null, baselineFailures = null, guardFailures = null, coupledFailures = null, relaxationFailures = null, routeFailures = null, pageFailures = null, docsPaths = null, prodParityFailures = null, seamFailures = null, newOffKeys = null, removedPaths = [], uiBrowser = null, outcomeEvidenceFailures = null }) {
-  const failures = [], superseded = [], ciCovered = [];
+export function precheck({ contract, result, changedFiles, ignore = [], ciVerified = false, repro = null, validateRuns = null, repoHas = () => false, frozen = null, baselineFailures = null, guardFailures = null, coupledFailures = null, relaxationFailures = null, routeFailures = null, pageFailures = null, docsPaths = null, prodParityFailures = null, seamFailures = null, newOffKeys = null, removedPaths = [], uiBrowser = null, outcomeEvidenceFailures = null, baseRuns = null }) {
+  const failures = [], superseded = [], ciCovered = [], baseRed = [];
   // #5754: a deliver [type:e2e]/[type:manual] row whose observable exists only in production (live stack, deploy, prod window) cannot be produced by the placement: fail fast with a typed code instead of spending builder resumes
   for (const r of contract.requirements ?? []) {
     if (r.disposition === "deliver" && wantsE2e(r) && !isOutOfBand(r) && r.verify !== "in_lane" && prodOnlyE2e(r.quote)) failures.push({ code: C.CONFORMANCE_E2E_UNVERIFIED, kind: "e2e_placement", detail: `${r.id} is a [type:e2e]/[type:manual] criterion observable only in production or on the live stack, which this lane cannot produce; mark ${r.id} post-deploy so it is transferred to the epic's acceptance instead of spending builder resumes (#5754)` });
@@ -1112,6 +1150,8 @@ export function precheck({ contract, result, changedFiles, ignore = [], ciVerifi
       const miss = rerun ? missingTool(rerun, { repoHas, command: v.command }) : null;
       // #5447: CI may not run this test, so a missing tool on the rerun is never covered by a CI-verified head
       if (miss) failures.push({ code: C.ENV_TOOL_MISSING, kind: "validate_env", tool: miss.tool, detail: `validate ${v.id} (\`${v.command}\`) could not run: the host is missing ${KIND_NAME[miss.kind]} '${miss.tool}' (environment, not the change)${outputTail(rerun.output)}` });
+      else if (v.regression && rerun && toolGapFailures([rerun]).length) failures.push({ code: C.ENV_TOOL_MISSING, kind: "validate_env", tool: "module", detail: `validate ${v.id} (\`${v.command}\`) could not run: a module or command is missing (environment, not the change)${outputTail(rerun.output)}` }); // #6115
+      else if (v.regression && baseRunRed(baseRuns?.[v.id])) baseRed.push({ id: v.id, command: v.command }); // #6115: also red on the unchanged base: recorded, not blocking
       else if (amendedOnly && isScopeCheck(v.command)) superseded.push({ id: v.id, files: amendedOnly });
       else if (rerun && isDriftFailure(rerun.output)) failures.push({ code: C.BASE_CONFLICT, kind: "validate_drift", detail: `validate ${v.id} (\`${v.command}\`) failed on a stale generated artifact (base drift, not the change): base-sync, regenerate the artifact (forge.yaml validate.regenerate) and rerun${outputTail(rerun.output)}` }); // #5653: a mechanical base-sync recovery, not unimplemented work
       else failures.push({ code: C.CONFORMANCE_UNIMPLEMENTED, kind: "validate_failed", output: rawTail(rerun?.output), detail: `validate ${v.id} (\`${v.command}\`) failed (exit ${engineRun ? rerun.rc : r.exit}${engineRun ? ", run by the engine: no recorded result" : ""})${outputTail(rerun?.output)}` });
@@ -1146,7 +1186,7 @@ export function precheck({ contract, result, changedFiles, ignore = [], ciVerifi
   failures.push(...(prodParityFailures ?? [])); // #5284: topology.prod_parity
   failures.push(...interfaceDecisionFailures(contract, result, changedFiles)); // #5338
   failures.push(...(seamFailures ?? [])); // #5338: a declared interface's provider and consumer no longer agree
-  return { ok: failures.length === 0, failures, superseded, ciCovered, equivalent: [] };
+  return { ok: failures.length === 0, failures, superseded, ciCovered, ...(baseRed.length ? { baseRed } : {}), equivalent: [] };
 }
 
 /**
@@ -1555,7 +1595,7 @@ export function decide(raw, ctx) {
   for (const c of rv.issue_coverage) if (c.misclassified === true) f.push({ code: C.CONFORMANCE_OMISSION, detail: `guidance row misclassified: "${c.quote}" is a symptom or success criterion, judge it as binding${c.note ? ` (${c.note})` : ""}` });
   else if (c.status !== "covered" && !guidanceCoverage(c, ctx.contract)) {
     const rows = named(c);
-    if (rows.length && rows.every((r) => r.disposition === "defer" || r.disposition === "post-deploy")) followUps.push({ quote: c.quote, ids: rows.map((r) => r.id) }); // #6051: a frozen defer/post-deploy row is a tracked follow-up, not an omission
+    if (rows.length && rows.every((r) => TRACKED.includes(r.disposition) && !builderOutcomeDeferral(r))) followUps.push({ quote: c.quote, ids: rows.map((r) => r.id) }); // #6051: a frozen defer/post-deploy row is a tracked follow-up, not an omission
     else if (c.status === "narrowed" && rows.some((r) => r.amendment?.text && citedDecision(r))) decisionBacked.push({ quote: c.quote, ids: rows.map((r) => r.id), decision: citedDecision(rows.find((r) => r.amendment?.text && citedDecision(r))).id }); // #6051: a narrowing the amendment backs with a frozen decision is weighed against it, not an omission; a missing row still is one
     else f.push({ code: C.CONFORMANCE_OMISSION, detail: `${notAccepted(amendedOf(c.contract_ids))}issue requirement ${c.status}: "${c.quote}"${c.note ? ` (${c.note})` : ""}` });
   }
@@ -1658,7 +1698,7 @@ export const isInvestigation = (title) => /^\s*investigate[(:]/i.test(String(tit
  * post-deploy requirement, or a deliver requirement whose review row is not implemented, closes "partial" instead; `open`
  * holds those requirements (the open question, carried forward). A null review (reviewer skipped) judges dispositions only.
  */
-export function closePlan(contract, { title = null, review = null, issueText = null, liveBlocks = [] } = {}) {
+export function closePlan(contract, { title = null, review = null, issueText = null, liveBlocks = [], wouldBlock = false } = {}) {
   const reqs = contract.requirements ?? [];
   const tracked = [...new Set(reqs.filter((r) => TRACKED.includes(r.disposition)).map((r) => r.tracked).filter(Boolean))];
   // #5339: an e2e/manual requirement that was not run in the lane is transferred to the epic, not met: the issue stays partial
@@ -1669,6 +1709,10 @@ export function closePlan(contract, { title = null, review = null, issueText = n
     return { reason: "partial", tracked, liveBlocked: true, blocks: liveBlocks, open: live, ...(transferred.length ? { transferred: true, transfer: transferred } : {}) };
   }
   if (transferred.length) return { reason: "partial", tracked, transferred: true, open: transferred };
+  // #6332: a change that defers more than a third of its binding requirements, or that the enforced gate would block, does not auto-close the issue
+  const binding = reqs.filter((r) => BINDING.includes(r.disposition)), deferred = binding.filter((r) => TRACKED.includes(r.disposition));
+  if (deferred.length >= DEFER_SHARE_MIN && deferred.length * DEFER_SHARE_DEN > binding.length) return { reason: "partial", tracked, held: "deferred-share", open: deferred };
+  if (wouldBlock) return { reason: "partial", tracked, held: "would-block", open: reqs.filter((r) => r.disposition === "deliver") };
   const rows = Array.isArray(review?.requirements) ? review.requirements : null;
   if (!isInvestigation(title)) {
     const unticked = unmetChecklist(reqs, rows, issueText);
@@ -1942,18 +1986,70 @@ export function blockingFailures(failures, { shadow = false, kinds = null, allow
  * builder's result, else CI). Requirements verified out of band are judged by their instrumentation and skipped.
  * @returns {{id: string, reason: string}[]}
  */
-export function unverifiedRequirements(contract, { runs = [], reruns = null, ciCovered = [] } = {}) {
+export function unverifiedRequirements(contract, { runs = [], reruns = null, ciCovered = [], readFile = null } = {}) {
   const out = [];
   for (const r of contract?.requirements ?? []) {
     if (r.disposition !== "deliver" || isOutOfBand(r)) continue;
-    const tests = evidenceTests(contract, r);
+    const tests = evidenceTests(contract, r, { readFile });
     if (!tests.length) { out.push({ id: r.id, reason: "no test deliverable linked to the requirement" }); continue; }
     if (!greenEvidence(contract, tests, { runs, reruns, ciCovered }).length) out.push({ id: r.id, reason: `no executed passing validate runs its test (${tests.join(", ")})` });
   }
   return out;
 }
 
-const evidenceTests = (contract, r) => (contract.deliverables ?? []).filter((d) => (d.requirements ?? []).includes(r.id) && isTestPath(d.path)).map((d) => String(d.path));
+/**
+ * #6266: the test a test_plan row names: the file paths in its repro id and command, and the bare test name (the last segment
+ * of `file::Class::name`, `file#name` or `Class.name`). A repro of "no-repro" names nothing.
+ */
+function planRowRefs(row) {
+  const repro = isNoRepro(row?.repro) ? "" : String(row?.repro ?? "").replace(/[`'"]/g, "").trim();
+  const toks = `${repro} ${row?.command ?? ""}`.split(/[\s,;]+/).map((t) => t.replace(/(?:::|#).*$/, "")).filter((t) => t && isTestPath(t));
+  const nm = repro.split(/\s+/)[0]?.split(/::|#/).filter(Boolean).pop() ?? "";
+  const name = /^[A-Za-z_][\w.$ -]{2,}$/.test(nm) && !isTestPath(nm) ? nm.split(".").pop() : "";
+  return { paths: [...new Set(toks)], name };
+}
+/**
+ * Test files proving requirement `r`: test deliverables that list it, plus (#6266) test deliverables a test_plan row for it
+ * resolves to: by the file path the row names, else by its test name appearing in a deliverable test file's content
+ * (`readFile(path)`; without it a name-only row resolves to nothing). Fails closed.
+ */
+export function evidenceTests(contract, r, { readFile = null } = {}) {
+  const tests = (contract.deliverables ?? []).filter((d) => isTestPath(d.path)).map((d) => String(d.path));
+  const out = new Set((contract.deliverables ?? []).filter((d) => (d.requirements ?? []).includes(r.id) && isTestPath(d.path)).map((d) => String(d.path)));
+  for (const row of Array.isArray(contract.test_plan) ? contract.test_plan : []) {
+    if (row?.requirement !== r.id) continue;
+    const { paths, name } = planRowRefs(row);
+    const has = (t) => { try { return String(readFile(t) ?? "").includes(name); } catch { return false; } }; // unreadable: no evidence
+    const byPath = tests.filter((t) => paths.some((p) => t === p || t.endsWith(`/${p}`) || p.endsWith(`/${t}`)));
+    if (byPath.length) { for (const t of byPath) if (!(name && readFile) || has(t)) out.add(t); continue; } // a named test must be in the file once files are readable
+    if (name && readFile) for (const t of tests) if (has(t)) out.add(t);
+  }
+  return [...out];
+}
+/**
+ * #6266 auto-link (mutates `c`): a deliver requirement whose test_plan row names a test file gets that file as a test
+ * deliverable linked to it: an existing deliverable for the path gains the requirement id, an absent one is added. A row that
+ * names only a test name has no file to add and is left to `evidenceTests`' content lookup. Idempotent; returns the links made.
+ * @returns {{requirement: string, path: string, added: boolean}[]}
+ */
+export function linkTestPlanDeliverables(c) {
+  const rows = Array.isArray(c?.test_plan) ? c.test_plan : [];
+  if (!rows.length || !Array.isArray(c?.requirements)) return [];
+  if (c.deliverables != null && !Array.isArray(c.deliverables)) return [];
+  const dels = c.deliverables ?? (c.deliverables = []), out = [];
+  for (const r of c.requirements) {
+    if (r?.disposition !== "deliver" || !r.id || isOutOfBand(r)) continue;
+    for (const row of rows) {
+      if (row?.requirement !== r.id) continue;
+      for (const path of planRowRefs(row).paths) {
+        const d = dels.find((x) => x && String(x.path) === path);
+        if (!d) { dels.push({ id: `D${dels.length + 1}`, path, change: `test for ${r.id} named by its test_plan row`, requirements: [r.id] }); out.push({ requirement: r.id, path, added: true }); }
+        else if (!(d.requirements ?? []).includes(r.id)) { d.requirements = [...(d.requirements ?? []), r.id]; out.push({ requirement: r.id, path, added: false }); }
+      }
+    }
+  }
+  return out;
+}
 /** The validate commands that name one of `tests` and ran green (the engine's rerun, else the builder's result, else CI). */
 function greenEvidence(contract, tests, { runs = [], reruns = null, ciCovered = [] } = {}) {
   const green = (v) => {
@@ -1977,7 +2073,7 @@ export function mutationTargets(contract, evidence = {}) {
   const out = [];
   for (const r of contract?.requirements ?? []) {
     if (r.disposition !== "deliver" || isOutOfBand(r)) continue;
-    const tests = evidenceTests(contract, r);
+    const tests = evidenceTests(contract, r, { readFile: evidence.readFile });
     const commands = tests.length ? greenEvidence(contract, tests, evidence).map((v) => ({ id: v.id, command: String(v.command) })) : [];
     if (commands.length) out.push({ id: r.id, commands });
   }

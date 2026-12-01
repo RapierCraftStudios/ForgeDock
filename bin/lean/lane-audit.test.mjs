@@ -95,3 +95,13 @@ describe("lane audit run", () => {
     assert.equal(compareAuditVersions("1.2.0", null), null);
   });
 });
+
+describe("lane audit current terminal only (#6336)", () => {
+  it("ignores prior park rows when classifying the current terminal", () => {
+    const prior = "<!-- FORGE:NEEDS_HUMAN -->\n## Needs human\ndesign.spec_required: no FORGE:DESIGN_SPEC";
+    const e = buildEvidence({ issue: 7, reason: "needs-human", detail: "something unrelated happened", comments: [prior], stamp: { engine_version: "1.2.0", attempt: 2 } });
+    assert.equal(e.parkRows.length, 1, "history is kept");
+    assert.doesNotMatch(e.text, /design\.spec_required/);
+    assert.notEqual(classifyAudit(e)?.signature, "design.spec_required");
+  });
+});
