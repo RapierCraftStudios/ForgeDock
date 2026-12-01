@@ -1,5 +1,0 @@
-.github/workflows/ci-audit-digest.yml
-bin/help-text.mjs
-bin/lean/ci-audit.mjs
-bin/lean/ci-audit.test.mjs
-bin/lean/ci-budget.mjs

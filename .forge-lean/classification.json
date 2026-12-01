@@ -1,1 +1,0 @@
-{"type":"feature","severity":"low","exists_in":"none","flag":"","exists_in_evidence":{"cite":"bin/lean/ci-budget.mjs:313","repro":{"command":"node bin/forgedock.mjs ci audit --json","red_on_live":"usage error: unknown ci subcommand","green_after":"prints per-job value report"}}}
