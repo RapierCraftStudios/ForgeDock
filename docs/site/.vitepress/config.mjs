@@ -1,6 +1,6 @@
 import { defineConfig } from 'vitepress'
 
-// Deploy base path. The site is served at the root of forgedock.io (Cloudflare
+// Deploy base path. The docs are served at the root of docs.forgedock.io (Cloudflare
 // Workers static assets, see wrangler.jsonc). SITE_HOSTNAME below derives from it
 // so the two can never drift apart. (Ref: forge#2141)
 const BASE_PATH = '/'
@@ -8,7 +8,7 @@ const BASE_PATH = '/'
 // Canonical origin for the deployed site. Shared by `sitemap.hostname`
 // and the per-page canonical/og:url logic in `transformHead` below so the two can never
 // drift apart (see FORGE:ARCHITECT — hostname drift was the #1 risk flagged for this file).
-const SITE_HOSTNAME = `https://forgedock.io${BASE_PATH}`
+const SITE_HOSTNAME = `https://docs.forgedock.io${BASE_PATH}`
 const SOCIAL_IMAGE = 'https://avatars.githubusercontent.com/in/4051319?s=400'
 
 export default defineConfig({
@@ -24,7 +24,6 @@ export default defineConfig({
     hostname: SITE_HOSTNAME,
   },
 
-  // The landing page is designed dark-first; the toggle still works.
   appearance: 'dark',
 
   head: [
@@ -107,8 +106,7 @@ export default defineConfig({
     siteTitle: 'ForgeDock',
 
     nav: [
-      { text: 'Docs', link: '/docs' },
-      { text: 'Quick Start', link: '/getting-started' },
+            { text: 'Quick Start', link: '/getting-started' },
       { text: 'Commands', link: '/command-reference' },
       { text: 'Annotations', link: '/annotations-explained' },
       {
@@ -121,7 +119,7 @@ export default defineConfig({
       {
         text: 'Get Started',
         items: [
-          { text: 'Overview', link: '/docs' },
+          { text: 'Overview', link: '/' },
           { text: 'Quick Start', link: '/getting-started' },
           { text: 'How It Works', link: '/how-it-works' },
           { text: 'Troubleshooting', link: '/troubleshooting' },

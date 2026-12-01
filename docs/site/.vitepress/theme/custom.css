@@ -20,17 +20,3 @@
   --vp-c-bg-soft: #12151c;
 }
 
-/* Landing page: full-bleed, no doc container padding. */
-.fd-landing-page .VPPage,
-.fd-landing-page .VPContent.is-home {
-  padding: 0 !important;
-}
-.dark .fd-landing-page .VPNavBar:not(.top),
-.dark .fd-landing-page .VPNavBar.top {
-  background: rgba(9, 11, 16, 0.72) !important;
-  backdrop-filter: blur(14px);
-}
-
-.fd-landing-page .VPLocalNav {
-  display: none;
-}

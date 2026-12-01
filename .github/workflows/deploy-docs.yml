@@ -2,7 +2,7 @@ name: Deploy Documentation Site
 
 on:
   push:
-    # Deploy only on main — forgedock.io has a single production endpoint.
+    # Deploy only on main — docs.forgedock.io has a single production endpoint.
     # Staging pushes must not overwrite the live site with WIP content.
     # Use workflow_dispatch below to manually validate docs from a staging build.
     branches: [main]
@@ -28,8 +28,8 @@ jobs:
     runs-on: ubuntu-latest
 
     environment:
-      name: forgedock.io
-      url: https://forgedock.io/
+      name: docs.forgedock.io
+      url: https://docs.forgedock.io/
 
     steps:
       - name: Checkout
@@ -47,7 +47,7 @@ jobs:
       - name: Build documentation site
         run: npm run docs:build
 
-      # Static assets Worker `forgedock-site` (wrangler.jsonc) on the forgedock.io zone.
+      # Static assets Worker `forgedock-docs` (wrangler.jsonc) on docs.forgedock.io.
       - name: Deploy to Cloudflare Workers
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

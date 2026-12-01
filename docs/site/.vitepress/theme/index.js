@@ -1,11 +1,5 @@
-// Extends the default VitePress theme with the forgedock.io landing page (index.md → <Landing />).
+// Default VitePress theme with the ForgeDock brand tokens.
 import DefaultTheme from 'vitepress/theme'
-import Landing from './Landing.vue'
 import './custom.css'
 
-export default {
-  extends: DefaultTheme,
-  enhanceApp({ app }) {
-    app.component('Landing', Landing)
-  },
-}
+export default DefaultTheme

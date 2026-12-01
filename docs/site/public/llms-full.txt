@@ -5,7 +5,7 @@
 > **Note on naming**: ForgeDock is unrelated to ForgeRock (the identity and access management company). Different products, different companies.
 >
 > Canonical source: https://github.com/RapierCraftStudios/ForgeDock
-> Live site: https://forgedock.io/
+> Live site: https://docs.forgedock.io/
 > Package: https://www.npmjs.com/package/forgedock
 
 =============================================================
@@ -376,5 +376,5 @@ Full normative text, including exact JSON/CLI schemas, worked examples, and the 
 END OF FILE
 =============================================================
 
-For the machine-readable index (link list only, no full text), see: https://forgedock.io/llms.txt
+For the machine-readable index (link list only, no full text), see: https://docs.forgedock.io/llms.txt
 Canonical repository: https://github.com/RapierCraftStudios/ForgeDock

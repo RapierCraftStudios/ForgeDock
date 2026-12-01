@@ -7,7 +7,7 @@ Status of reserved and blocked brand handles across platforms.
 | Domain | Status |
 |--------|--------|
 | `forgedock.dev` | **Not owned** — owner-confirmed 2026-07-05 as NOT controlled by RapierCraft Studios; live content is an unrelated third-party product. Retired from ForgeDock branding — do not use anywhere. |
-| `forgedock.io` | **Owned** — owner-confirmed 2026-07-05 as registered to RapierCraft Studios. Canonical ForgeDock domain. Zone on Cloudflare (2026-12-01); the docs site deploys there as the `forgedock-site` Worker (`wrangler.jsonc`, `.github/workflows/deploy-docs.yml`). |
+| `forgedock.io` | **Owned** — owner-confirmed 2026-07-05 as registered to RapierCraft Studios. Canonical ForgeDock domain. Zone on Cloudflare (2026-12-01); the marketing site is the `forgedock-site` Worker (`site/`, branch feat/site-webgl) and the docs deploy to docs.forgedock.io as the `forgedock-docs` Worker (`wrangler.jsonc`, `.github/workflows/deploy-docs.yml`). |
 
 > **Rule**: No public ForgeDock surface (npm homepage, repo description, plugin manifests, docs) may point at a domain until its live content is verified as controlled by RapierCraft Studios.
 
