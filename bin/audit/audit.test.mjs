@@ -6,8 +6,8 @@ import { classifyIssue, classifyPr, escapeCitation, rateCi, regime, auditReport 
 import { makeRegistry, normLogin } from "./registry.mjs";
 import { crawlWindowed } from "./collect.mjs";
 import { parseArgs, runAudit, checkWritable } from "./index.mjs";
-import { mkdtempSync, writeFileSync as wfs, readFileSync as rfs } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync as wfs, readFileSync as rfs } from "node:fs";
+import { tmpDir } from "../tests/_tmp.mjs";
 import { join as pjoin } from "node:path";
 
 const reg = makeRegistry();
@@ -168,7 +168,7 @@ describe("forgedock audit: review notes SYN-1..3", () => {
     assert.equal(r.overall.W, null); assert.equal(r.overall.W_unbounded, true); assert.equal(r.overall.W_eff_unbounded, true);
   });
   it("SEC-1/SPEC-1: the --out probe never truncates an existing report, so a failed crawl keeps it", async () => {
-    const dir = mkdtempSync(pjoin(tmpdir(), "forge-audit-")), f = pjoin(dir, "audit.json");
+    const dir = tmpDir("forge-audit-"), f = pjoin(dir, "audit.json");
     wfs(f, '{"previous":true}');
     checkWritable(f);
     assert.equal(rfs(f, "utf8"), '{"previous":true}');
