@@ -17,7 +17,6 @@ export const EVERYDAY_COMMANDS = [
   ["status", "Show ForgeDock state for this directory"],
   ["release", "Promote staging to your main branch as one reviewed release"],
   ["stats", "Cost, time and quality report from your GitHub history"],
-  ["audit", "Read-only audit of any repo: does the agent pipeline manufacture its own work?"],
   ["doctor", "Check the installation and fix what it can"],
   ["guide", "How the workflow fits together, in one screen"],
   ["uninstall", "Remove ForgeDock commands"],

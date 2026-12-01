@@ -6,6 +6,8 @@
 
 <p><strong>Run coding agents at scale, and know whether they are doing real work</strong></p>
 
+<p><em>An AI engineering team that ships to production.</em></p>
+
 <p>ForgeDock turns GitHub issues into merged pull requests with AI coding agents, one issue per lane, many lanes in parallel. Every step is recorded on GitHub, so you can audit what your agents did, what it cost and whether they started creating work for themselves.</p>
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-blue.svg" alt="License: AGPL-3.0" /></a>
