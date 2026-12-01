@@ -19,3 +19,6 @@ Cross-process races remain out of scope. No new env vars.
 
 ### Precheck failure (spec-markers)
 Only scripts/symbol-move.test.sh failed: python libcst is missing on this host and SYMBOL_MOVE_REQUIRE_LIBCST=1 makes the skip fatal. Unrelated to this diff (bin/ only); recorded as an environment amendment, no code change.
+
+## Precheck failure: ci-local.test.sh budget assertions
+3 budget-exhaustion assertions failed with negative `duration_ms` (host clock behaviour on this WSL2 machine). The branch changes no `scripts/` files, so no code change; recorded as an environment amendment in result.json.
