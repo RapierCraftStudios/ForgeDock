@@ -67,3 +67,33 @@ describe("#6238 waiter list", () => {
     assert.deepEqual(parseWaiters(t.issues[0].body), []);
   });
 });
+
+describe("#6261 concurrency", () => {
+  const slow = (t) => async (a) => { await new Promise((r) => setImmediate(r)); return t.ghc(a); };
+  it("#6261 concurrent releases keep every update", async () => {
+    const t = tracker();
+    t.issues.push({ number: 1, state: "OPEN", body: withWaiters(`x\n${KEY}`, [1, 2, 3]) });
+    const ghc = slow(t);
+    await Promise.all([1, 2].map((n) => updateWaiters({ ghc, repo: "o/r", number: 1, remove: [n] })));
+    assert.deepEqual(parseWaiters(t.issues[0].body), [3]);
+  });
+  it("#6261 read-back re-applies a clobbered write", async () => {
+    const t = tracker();
+    t.issues.push({ number: 1, state: "OPEN", body: withWaiters(`x\n${KEY}`, [1]) });
+    let clobbered = false;
+    const ghc = async (a) => {
+      const out = await t.ghc(a);
+      if (a[1] === "edit" && !clobbered) { clobbered = true; t.issues[0].body = withWaiters(t.issues[0].body, [1]); }
+      return out;
+    };
+    await updateWaiters({ ghc, repo: "o/r", number: 1, add: [2] });
+    assert.deepEqual(parseWaiters(t.issues[0].body), [1, 2]);
+  });
+  it("#6261 concurrent ensure files one issue", async () => {
+    const t = tracker();
+    const ghc = slow(t);
+    const nos = await Promise.all([1, 2, 3].map(() => ensureFiledIssue({ ghc, repo: "o/r", key: KEY, title: "t", body: `b\n${KEY}` })));
+    assert.deepEqual(nos, [1, 1, 1]);
+    assert.equal(t.issues.length, 1);
+  });
+});
