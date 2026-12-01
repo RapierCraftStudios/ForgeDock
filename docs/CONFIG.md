@@ -2039,13 +2039,36 @@ services:
 | `analytics.umami.url` | string | No | Base URL for Umami self-hosted analytics instance |
 | `analytics.umami.website_id` | string | No | Umami website UUID for metric queries |
 | `analytics.clarity.project_id` | string | No | Microsoft Clarity project identifier |
-| `analytics.history_file` | string (absolute path) | No | Path to the persistent audit history YAML file. Written after each `/analytics` run; provides trend baselines. Do not commit. |
+| `analytics.history_file` | string (absolute path) | Yes, for `/analytics` | Path to the persistent audit ledger YAML file, written after each `/analytics` run. `/analytics` stops and asks for the path when it is unset, or missing while sibling/backup history files exist. Do not commit. See the ledger schema below. |
 | `analytics.ga4.property_id` | string | No | Numeric Google Analytics 4 property ID (from GA4 Admin → Property Details) |
 | `analytics.ga4.service_account_key` | string (absolute path) | No | Path to a GA4 service account JSON key file. Grant the account Viewer access in GA4. Do not commit. |
 | `app_url` | string | No | Frontend app URL used by `qa-sweep` for page accessibility testing. Default: `http://localhost:3000` |
 | `api_url` | string | No | Base URL for the project's API. Used in health checks |
 | `server_ssh` | string | No | SSH target for production server health checks. Format: `user@host` (e.g., `ubuntu@203.0.113.42`). Used by `/autopilot` Phase 1 to run server-level checks over SSH. |
 | `ememo_path` | string | No | Absolute path on the production server to open eMemo files. Used by `/autopilot` to surface in-progress work notes. Only relevant if your team uses eMemo. |
+
+**`analytics.history_file` ledger schema** (read and written only by `scripts/analytics-history.py`; a bare list of audits is also accepted):
+
+```yaml
+audits:
+  - date: "2026-01-01"
+    metrics: { cf_5xx_7d: 120 }
+    issues_created:
+      - number: 123
+        title: "Reduce 5xx"
+        target_metric: cf_5xx_7d      # required
+        value_at_filing: 120          # required
+        check_after: "2026-02-01"     # required (date); graded after this date
+        better: down                  # optional: down (default) or up
+falsified_levers:                     # candidates matching `lever` or any `match` keyword are dropped
+  - lever: title-meta-rewrite
+    match: ["title/meta", "ctr rewrite"]
+    evidence: "https://github.com/org/repo/issues/1"
+metric_definitions:                   # pinned; a changed definition is flagged, never trended
+  visitors: "excludes bot traffic"
+```
+
+An issue counts as delivered only when its target metric is graded after `check_after`; otherwise it is reported "unverified" or "pending".
 
 **Commands that use this section**: `analytics`, `geo-audit`, `autopilot` (analytics snapshot, SSH health check)
 

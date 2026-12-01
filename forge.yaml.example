@@ -778,10 +778,10 @@ branches:
 #     clarity:
 #       project_id: "xxxxxxxxxx"
 #
-#     # Persistent audit history file (YAML list of past audit snapshots)
-#     # Written by /analytics after each run; read by Phase 0 for trend baselines
+#     # Persistent audit ledger (past audits, falsified levers, metric definitions) — REQUIRED by /analytics:
+#     # it stops and asks for the path when unset. Written after each run; schema in docs/CONFIG.md
 #     # Should be outside the repo — do not commit
-#     # history_file: "/home/youruser/analytics-history.yaml"
+#     history_file: "/home/youruser/analytics-history.yaml"
 #
 #     # Google Analytics 4
 #     ga4:
