@@ -40,6 +40,9 @@ The built-in registry is in `bin/audit/registry.mjs`: coding-agent accounts, AI 
 - **Review posted as plain comments is not counted** in the AI review footprint. Only GitHub reviews are counted, and ForgeDock's own reviewer posts comments.
 - **Labels drive the origin split.** A repository that files review findings without a label or a link reads as `requested`.
 - **The m interval treats self-filed issues as a Poisson count.** It is wide for small windows.
+- **GitHub limits are reported, never hidden.** A search window that still exceeds 1,000 results at the one-hour split floor, and PRs with more than 30 reviews or 40 commits, are counted in the report's `truncation` block and flagged with a warning line. Affected figures are lower bounds.
+- **Unbounded W is explicit.** At m ≥ 1, W is `null` in JSON with `W_unbounded: true` (and `W_eff_unbounded` for m_eff), so it can't be mistaken for missing data. The text report prints ∞.
+- **An unwritable `--out` path fails at once** (exit 2), before any GitHub call; the check never creates or truncates the file. If the final write fails anyway, the report is still printed and the exit code is 1.
 
 ## Background
 

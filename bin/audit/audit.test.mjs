@@ -5,7 +5,10 @@ import assert from "node:assert/strict";
 import { classifyIssue, classifyPr, escapeCitation, rateCi, regime, auditReport } from "./metrics.mjs";
 import { makeRegistry, normLogin } from "./registry.mjs";
 import { crawlWindowed } from "./collect.mjs";
-import { parseArgs, runAudit } from "./index.mjs";
+import { parseArgs, runAudit, checkWritable } from "./index.mjs";
+import { mkdtempSync, writeFileSync as wfs, readFileSync as rfs } from "node:fs";
+import { tmpdir } from "node:os";
+import { join as pjoin } from "node:path";
 
 const reg = makeRegistry();
 const D = (s) => `2026-${s}T12:00:00Z`;
@@ -122,5 +125,55 @@ describe("forgedock audit: CLI", () => {
   it("exit 2 when no repository can be resolved", async () => {
     const code = await runAudit([], { resolveRepo: () => null, log: () => {}, write: () => {} });
     assert.equal(code, 2);
+  });
+});
+
+describe("forgedock audit: review notes SYN-1..3", () => {
+  it("SYN-1: an unwritable --out fails before any GitHub call (exit 2)", async () => {
+    let calls = 0;
+    const gh = async () => { calls++; return "{}"; };
+    const code = await runAudit(["--repo", "o/r", "--since", "2026-01-01", "--until", "2026-01-31", "--out", "/nonexistent-dir-forge-audit/x.json"], { gh, log: () => {}, write: () => {} });
+    assert.equal(code, 2); assert.equal(calls, 0);
+  });
+  it("SYN-1: if the final --out write fails, the report is still printed and the exit code is 1", async () => {
+    let n = 0, out = "";
+    const writeFile = () => { n++; throw new Error("EIO"); };
+    const gh = async () => JSON.stringify({ data: { search: { issueCount: 0, pageInfo: { hasNextPage: false }, nodes: [] } } });
+    const code = await runAudit(["--repo", "o/r", "--since", "2026-01-01", "--until", "2026-01-31", "--out", "x.json", "--json"], { gh, writeFile, checkWritable: () => {}, log: () => {}, write: (t) => { out += t; } });
+    assert.equal(code, 1); assert.equal(JSON.parse(out).repo, "o/r");
+  });
+  it("SYN-2: a window still over the cap at the split floor is reported, not hidden", async () => {
+    const capped = [];
+    const gh = async () => JSON.stringify({ data: { search: { issueCount: 1500, pageInfo: { hasNextPage: false }, nodes: [{ number: 1 }] } } });
+    await crawlWindowed({ gh, base: "b", field: "created", from: 0, to: 30 * 60 * 1000, fields: "x", onCapped: (c) => capped.push(c) });
+    assert.equal(capped.length, 1); assert.equal(capped[0].total, 1500); assert.equal(capped[0].kept, 1000);
+  });
+  it("SYN-2: PRs with more reviews or commits than fetched are counted in the report's truncation block", async () => {
+    let out = "";
+    const gh = async (args) => {
+      const isPr = args.some((a) => a.includes("is:pr"));
+      const nodes = isPr ? [{ number: 1, title: "t", body: "", mergedAt: D("01-05"), headRefName: "x", author: { login: "a" },
+        reviews: { totalCount: 45, nodes: [] }, commits: { totalCount: 41, nodes: [] } }] : [];
+      return JSON.stringify({ data: { search: { issueCount: nodes.length, pageInfo: { hasNextPage: false }, nodes } } });
+    };
+    await runAudit(["--repo", "o/r", "--since", "2026-01-01", "--until", "2026-01-31", "--json"], { gh, log: () => {}, write: (t) => { out += t; } });
+    const t = JSON.parse(out).truncation;
+    assert.equal(t.prs_reviews_truncated, 1); assert.equal(t.prs_commits_truncated, 1); assert.deepEqual(t.capped_windows, []);
+  });
+  it("SYN-3: m >= 1 gives W null plus W_unbounded true, which survives JSON", () => {
+    const prs = [{ number: 1, mergedAt: D("01-10"), author: "a", title: "t" }];
+    const issues = [{ number: 2, createdAt: D("01-11"), labels: ["review-finding"], closedAt: D("01-12"), stateReason: "COMPLETED" },
+                    { number: 3, createdAt: D("01-11"), labels: ["review-finding"], closedAt: D("01-12"), stateReason: "COMPLETED" }];
+    const r = JSON.parse(JSON.stringify(auditReport({ repo: "o/r", since: D("01-01"), until: D("02-01"), prs, issues, registry: reg })));
+    assert.equal(r.overall.W, null); assert.equal(r.overall.W_unbounded, true); assert.equal(r.overall.W_eff_unbounded, true);
+  });
+  it("SEC-1/SPEC-1: the --out probe never truncates an existing report, so a failed crawl keeps it", async () => {
+    const dir = mkdtempSync(pjoin(tmpdir(), "forge-audit-")), f = pjoin(dir, "audit.json");
+    wfs(f, '{"previous":true}');
+    checkWritable(f);
+    assert.equal(rfs(f, "utf8"), '{"previous":true}');
+    const gh = async () => { throw new Error("rate limited"); };
+    const code = await runAudit(["--repo", "o/r", "--since", "2026-01-01", "--until", "2026-01-31", "--out", f], { gh, log: () => {}, write: () => {} });
+    assert.equal(code, 1); assert.equal(rfs(f, "utf8"), '{"previous":true}');
   });
 });
