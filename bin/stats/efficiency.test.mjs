@@ -103,6 +103,16 @@ describe("#4402 efficiencyMetrics", () => {
   it("counts retries by cause including lane reruns", () => {
     assert.deepEqual(m.retries, { total: 1, per_merge: 0.5, by_cause: { env: 1, engine: 0, code: 0, review: 0, unknown: 0 }, lane_reruns: 1 });
   });
+  it("#6425 efficiency counts BLOCK_ESCALATION actions and prints them only when present", () => {
+    const evs = [start("2026-10-02T00:00:00Z"), { event: "BLOCK_ESCALATION", kind: "env", from_tier: "mid", action: "end-env", reason: "r" },
+      { event: "BLOCK_ESCALATION", kind: "capability", from_tier: "mid", action: "escalate", reason: "r" }, att("implement", { trigger: "block_escalation" }), term("merged", "completed")];
+    const mm = efficiencyMetrics({ entries: [{ row: { issue: 9, outcome: "merged" }, settleAt: null }], logs: new Map([[9, evs]]), issues: null, repo: "o/r", now: NOW });
+    assert.deepEqual(mm.block_escalations, { "end-env": 1, escalate: 1 });
+    assert.equal(mm.retries.by_cause.code, 1, "block_escalation is a code retry");
+    assert.ok(formatEfficiencyLines(mm).includes("block escalations: end-env 1, escalate 1"));
+    assert.deepEqual(m.block_escalations, {});
+    assert.ok(!formatEfficiencyLines(m).some((l) => l.startsWith("block escalations")));
+  });
   it("lists no-action lanes: parked and promotion-blocked only", () => {
     assert.equal(m.no_action.lanes, 2);
     assert.deepEqual(Object.keys(m.no_action.by_kind).sort(), ["awaiting-promotion", "blocked-promotion"]);
