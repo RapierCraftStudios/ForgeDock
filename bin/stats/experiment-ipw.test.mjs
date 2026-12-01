@@ -3,6 +3,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { experimentReport, ipwMetrics } from "./experiment.mjs";
+import { runsFromRecords } from "./github-source.mjs";
 import { buildMergeLedger } from "./quality-ledger.mjs";
 
 // Easy issues merge 90%, hard 50%. The router sends easy issues to arm "a" 80% of the time, hard issues 20%: naive a looks better.
@@ -36,5 +37,10 @@ describe("IPW experiment metrics (#6421)", () => {
     const l = buildMergeLedger({ decisions: [{ decision: "builder_tier", arm: "mid", p: 0.3, extra: 1 }] });
     assert.deepEqual(l.decisions, [{ decision: "builder_tier", arm: "mid", p: 0.3 }]);
     assert.equal(buildMergeLedger({}).decisions, undefined);
+  });
+  it("#6442: runsFromRecords takes the propensity from the run_terminal experiment_p scalar", () => {
+    const [run] = runsFromRecords([{ event: "run_terminal", eid: "1", repo: "o/r", issue: 5, run: "x", ts: "2026-01-01T00:00:00Z", reason: "merged", experiment: "e", arm: "a", experiment_p: 0.8 }]);
+    assert.equal(run.p, 0.8);
+    assert.equal(ipwMetrics([{ ...run, reason: "merged", phases: {} }]).ipw_n, 1);
   });
 });
