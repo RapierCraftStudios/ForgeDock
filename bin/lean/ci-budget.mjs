@@ -247,6 +247,68 @@ export async function recordHostCheck({ cwd, head, ok, suites, gh = defaultGh, r
   } catch { /* a missing status never fails the check */ }
 }
 
+// ---- CI by attestation (#6109) ----------------------------------------------------------------------------------------
+/** forge.yaml `ci.attest_required`: the repo's opt-in for attested statuses to satisfy its required checks (default off). */
+export const parseAttestOptIn = (sec) => str(sec && typeof sec === "object" ? sec.attest_required : "").toLowerCase() === "true";
+
+/** {mode, optIn} for the forge.yaml in `cwd`; unreadable config is not opted in. */
+export function attestConfigSync({ cwd = process.cwd(), dir = cacheDir(), now = Date.now() } = {}) {
+  try {
+    const optIn = parseAttestOptIn(parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.ci);
+    return { mode: effectiveModeSync({ cwd, dir, now }), optIn };
+  } catch { return { mode: "remote", optIn: false }; }
+}
+
+/**
+ * Which of the lane base's REQUIRED checks may be satisfied by an attestation; every other one waits on real CI.
+ * Attested only when: ci.mode is local-attested AND the repo opted in (ci.attest_required), the context's job(s) all ran
+ * green here on this tree, and the #6049 parity report has no gap for it (`gaps`: required contexts no local job covers or
+ * an unrunnable job touches; `parity`: release-branch gaps). Only contexts in `required` are ever considered.
+ * @param {{mode:string, optIn:boolean, required:string[], rows:{job,name,contexts?:string[],status:string,steps?:string[]}[], gaps?:string[], parity?:{context:string}[]}} p
+ * @returns {{attest: {context, jobs:string[], steps:string[]}[], fallback: {context, reason}[]}}
+ */
+export function attestationDecision({ mode, optIn, required = [], rows = [], gaps = [], parity = [] }) {
+  const attest = [], fallback = [];
+  const bad = new Set([...gaps.map(str), ...parity.map((g) => str(g?.context))].filter(Boolean));
+  for (const context of [...new Set((required ?? []).map(str).filter(Boolean))]) {
+    if (mode !== "local-attested") { fallback.push({ context, reason: `ci.mode is ${mode}, not local-attested` }); continue; }
+    if (!optIn) { fallback.push({ context, reason: "repo has not opted in (ci.attest_required)" }); continue; }
+    if (bad.has(context)) { fallback.push({ context, reason: "parity gap: lane checks not proven equivalent to CI" }); continue; }
+    const mine = rows.filter((r) => (r.contexts ?? []).includes(context));
+    if (!mine.length) { fallback.push({ context, reason: "no local job ran for this check" }); continue; }
+    const notGreen = mine.find((r) => r.status !== "pass");
+    if (notGreen) { fallback.push({ context, reason: `job ${notGreen.name ?? notGreen.job} is ${notGreen.status}` }); continue; }
+    attest.push({ context, jobs: mine.map((r) => r.job), steps: mine.flatMap((r) => r.steps ?? []) });
+  }
+  return { attest, fallback };
+}
+
+/** Why an attestation may not stand on this head (null: it may): the checks must have run on the PR head, on a tree holding the current base tip. */
+export const attestStale = ({ checkedHead, head, baseContained }) =>
+  !checkedHead || checkedHead !== head ? "head moved after the precheck" : baseContained === false ? "base moved past the prechecked tree" : null;
+
+/** The verifiable status of one attested required check: which commands (digest), tool version, result, lane and tree. */
+export function attestStatusPayload({ context, jobs = [], steps = [], lane = "", issue = null, tree = "", versions = { node: process.version } }) {
+  const digest = createHash("sha256").update(steps.join("\n")).digest("hex").slice(0, 12);
+  const v = Object.entries(versions).map(([k, x]) => `${k} ${x}`).join(", ");
+  return {
+    state: "success", context,
+    description: `attested by ForgeDock (not run by Actions): ${jobs.join("+")} passed, cmds ${digest}, ${v}, lane ${lane}${issue ? ` #${issue}` : ""}, tree ${str(tree).slice(0, 8)}`.slice(0, 140),
+    record: { context, jobs, commands: steps, commands_sha256_12: digest, versions, result: "success", lane, issue, tree },
+  };
+}
+
+/** Posts one commit status per attested context on `head`. @returns {Promise<{posted:object[], failed:{context,error}[]}>} */
+export async function postAttestations({ gh = defaultGh, repo, head, items, lane = "", issue = null, tree = "", versions }) {
+  const posted = [], failed = [];
+  for (const it of items) {
+    const p = attestStatusPayload({ ...it, lane, issue, tree, ...(versions ? { versions } : {}) });
+    try { await gh(["api", `repos/${repo}/statuses/${head}`, "-f", `state=${p.state}`, "-f", `context=${p.context}`, "-f", `description=${p.description}`]); posted.push(p.record); }
+    catch (e) { failed.push({ context: it.context, error: str(e?.message ?? e).slice(0, 160) }); }
+  }
+  return { posted, failed };
+}
+
 const defaultGh = (args) => execFileSync("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
 
 // ---- alerts and digest -----------------------------------------------------------------------------------------------
