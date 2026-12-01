@@ -83,19 +83,23 @@ async function stagingVersionBehind({ io, repo, staging, def }) {
   return published && cur && versionLt(cur, published) ? { published, staging: cur } : null;
 }
 
+// io.gh is synchronous in the real CLI (ghRunner returns a string or throws) and async in tests; normalise
+// to a Promise so .then(ok, fail) handlers see both a value and a thrown error.
+const ghAsync = (io, args) => Promise.resolve().then(() => io.gh(args));
+
 export async function stagingHealthStep(ctx) {
   const { io, repo, staging, config } = ctx;
   const behind = await stagingVersionBehind(ctx);
   if (behind) return { refused: `staging ${staging} is at ${behind.staging} but ${ctx.def} published ${behind.published}: merge the version-sync PR (chore/sync-version-${behind.published} into ${staging}) or open it with gh pr create --base ${staging} --head chore/sync-version-${behind.published}, then resume.`, head: null, failed: [], pending: [], versionBehind: behind };
   const head = String(await io.gh(["api", `repos/${repo}/commits/${staging}`, "--jq", ".sha"])).trim();
-  const runs = await io.gh(["api", `repos/${repo}/commits/${head}/check-runs?per_page=100`, "--jq", "[.check_runs[]|{name,status,conclusion,text:((.output.title//\"\")+\" \"+(.output.summary//\"\"))}]"]).then((t) => { try { const v = json(t); return Array.isArray(v) ? v.filter((c) => c && typeof c.status === "string") : []; } catch { return []; } }, () => []);
+  const runs = await ghAsync(io, ["api", `repos/${repo}/commits/${head}/check-runs?per_page=100`, "--jq", "[.check_runs[]|{name,status,conclusion,text:((.output.title//\"\")+\" \"+(.output.summary//\"\"))}]"]).then((t) => { try { const v = json(t); return Array.isArray(v) ? v.filter((c) => c && typeof c.status === "string") : []; } catch { return []; } }, () => []);
   const failed = (runs ?? []).filter((c) => c.status === "completed" && BAD.has(c.conclusion))
     .map((c) => ({ name: c.name, conclusion: c.conclusion, cause: classifyFailure(c.text).class === "infra" ? "runner" : "regression" }))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const pending = (runs ?? []).filter((c) => c.status !== "completed").map((c) => c.name).sort();
   if (!failed.length && !pending.length) return { ok: true, head };
   // Lane-check parity (R3): a check red on staging that lane merges do not require is a gap the lane gate let through.
-  const req = await io.gh(["api", `repos/${repo}/branches/${staging}/protection/required_status_checks`, "--jq", "[.contexts[]?, .checks[]?.context]"]).then((t) => { try { const v = json(t); return Array.isArray(v) ? v : null; } catch { return null; } }, () => null);
+  const req = await ghAsync(io, ["api", `repos/${repo}/branches/${staging}/protection/required_status_checks`, "--jq", "[.contexts[]?, .checks[]?.context]"]).then((t) => { try { const v = json(t); return Array.isArray(v) ? v : null; } catch { return null; } }, () => null);
   const parityGap = req ? failed.map((f) => f.name).filter((n) => !req.includes(n)) : [];
   const what = [failed.length ? `failed: ${failed.map((f) => `${f.name} (${f.cause})`).join(", ")}` : "", pending.length ? `pending: ${pending.join(", ")}` : ""].filter(Boolean).join("; ");
   const gap = parityGap.length ? ` lane-check parity gap (not required for lane merges): ${parityGap.join(", ")}` : "";
