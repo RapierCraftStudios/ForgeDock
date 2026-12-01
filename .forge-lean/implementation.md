@@ -1,0 +1,23 @@
+forge-stamp: issue=6080 contract=eb6ef1ae238d
+### Approach
+Pure grouping/formatting helpers in lane-audit-query.mjs, reused by the census (R1) and the fail-soft batch report (R2). Audits are read from GitHub comments (trust-filtered); lean.mjs is untouched.
+### Changes
+- bin/lean/lane-audit-query.mjs: groupByVersion, formatAuditRollup
+- bin/lean/failure-census.mjs: censusAudits + "LANE_AUDIT by engine version" section (only with audits)
+- scripts/failure-census.mjs: fetch trusted LANE_AUDIT comments, pass audits to census and --json
+- bin/engine-cli.mjs: fail-soft audit roll-up of unhappy lanes in the batch report
+- devdocs/modules/lean.md, devdocs/decisions/6080-lane-audit-census-rollup.md: docs
+- bin/lean/failure-census.test.mjs, bin/lean/lane-audit-query.test.mjs: regression tests
+### Acceptance Criteria Status
+- R1: ✅ bin/lean/failure-census.mjs, bin/lean/lane-audit-query.mjs
+- R2: ✅ bin/lean/lane-audit-query.mjs, bin/engine-cli.mjs
+### Verification
+- V1 (census/query/lane-audit tests): exit 0; new tests fail without the helpers (they import them).
+- V3 (node --check): exit 0.
+- V2 (lean.test.mjs): exit 1. Only failure: test 33 "host-aware verification concurrency (#4182)" subtest 3 (expects FORGE_HOST_PARALLELISM "2", gets "1"). bin/lean/lean.mjs and lean.test.mjs are unchanged by this branch, so it is pre-existing / host-dependent, not caused by this change.
+### Notes
+No behavior change outside the census output and batch report; no new env vars.
+- CI precheck (spec-markers job): only failure is symbol-move.test.sh requiring libcst, absent on this host; unrelated to this branch. Recorded as an amendment. Also restored scripts/failure-census.mjs file mode to 644.
+
+## Precheck fix
+spec-markers precheck failed on a host-load timing assertion in scripts/ci-local.test.sh (4059); rerun passes 339/0. No code change needed; recorded as amendment.
