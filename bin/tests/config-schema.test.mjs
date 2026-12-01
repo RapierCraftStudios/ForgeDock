@@ -66,6 +66,17 @@ describe("ci.tests block (#5710)", () => {
   });
 });
 
+describe("ci.tiers block (#6373)", () => {
+  it("accepts the documented keys beside ci.tests and ci.budget", () => {
+    const t = BASE + "ci:\n  tiers:\n    pre_merge: [ci.yml]\n    post_merge:\n      - ci.yml\n    release: [publish.yml]\n    nightly: [e2e.yml]\n  tests:\n    selection: shadow\n";
+    assert.deepEqual(validateForgeYaml(t), []);
+  });
+  it("flags an unknown tier and a non-list value", () => {
+    assert.deepEqual(codes(BASE + "ci:\n  tiers:\n    premerge: [ci.yml]\n"), ["unknown-key:ci.tiers.premerge"]);
+    assert.deepEqual(codes(BASE + "ci:\n  tiers:\n    pre_merge: ci.yml\n"), ["wrong-type:ci.tiers.pre_merge"]);
+  });
+});
+
 describe("ci.budget block (#5760)", () => {
   it("accepts the four keys beside the #5278 ci keys", () => {
     assert.deepEqual(validateForgeYaml(BASE + "ci:\n  mode: auto\n  budget:\n    max_workflows: 12\n    max_ci_jobs: 40\n    monthly_minutes: 50000\n    shared_regression_job: regression\n"), []);
