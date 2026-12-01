@@ -55,6 +55,7 @@ import { prepareToolchain } from "./toolchain.mjs";
 import { toolStats } from "./toolstats.mjs";
 import { readTestMap, readTestMapAtRef, selectCommands, mergeChecks, factsPath, TEST_MAP_FILE } from "./testmap.mjs";
 import { deriveCiPrecheck, ciPrecheckOutcome, parseCiPrecheckConfig } from "./ci-precheck.mjs";
+import { attestConfigSync, attestationDecision, postAttestations } from "./ci-budget.mjs";
 import { runChecks, runWithTimeoutRetry, splitPrecheckResults, timedOutDetail, planPrecheck, worktreeFingerprint, selfCheckState, quietFailure, checkFailureTail, CHECK_PLAN_FILE, SELF_CHECK_FILE, CHECK_LOG_DIR } from "./precheck.mjs";
 import { makeGhMeter, ghCallsEvent } from "./gh-budget.mjs";
 import { retrying, ghCacheRetry, refreshAuthOnce, runRefreshScript, GH_AUTH_RE, GH_AUTH_RETRY_SECONDS, PUSH_TRANSIENT_RE, PUSH_PERMANENT_RE, GH_TRANSIENT_RE, MERGE_TRANSIENT_RE, MERGE_CONFLICT_RE } from "./retry.mjs";
@@ -3161,6 +3162,7 @@ export async function runCore(o) {
     const ciCfg = o.precheck?.ci ?? parseCiPrecheckConfig(null);
     let ciRequired, ciRelease, ciDerived = new Map(); // command -> {job, name, why, steps}
     const ciGaveUp = new Set(); // jobs found unrunnable in an earlier round: recorded once, not rerun
+    const ciAttest = { head: null, rows: [], gaps: [], parity: [] }; // #6109: what the last green precheck proved, per required context
     async function ciPrecheckPlan(round) {
       ciDerived = new Map();
       if (ciCfg.mode === "off" || isSplit || !io.ciLocalPlan || !io.fs?.write) return [];
@@ -3174,6 +3176,7 @@ export async function runCore(o) {
       const p = await deriveCiPrecheck({ buildPlan: io.ciLocalPlan, required: ciRequired, releaseRequired: useRelease ? ciRelease : null, releaseBranch: useRelease ? releaseBranch : "", cfg: ciCfg, wt, base, lane, files, perCommandMs: vcfg.precheckTimeoutSeconds * 1000, writeFile: (rel, text) => io.fs.write(`${wt}/${rel}`, text), skipJobs: ciGaveUp });
       { const ms = Math.max(0, now() - t0p); precheckPlanMs += ms; phaseLedger.addStep("precheck", "ci_plan", ms); } // the lead of the round, in the ledger's precheck steps
       for (const c of p.commands) ciDerived.set(c.command, c);
+      ciAttest.gaps = p.laneGaps ?? []; ciAttest.parity = p.parity ?? [];
       if (useRelease && p.parity?.length) {
         ev({ event: "CI_PRECHECK_PARITY", round, release: releaseBranch, gaps: p.parity });
         if (!round) { const issues = await reportParityGaps({ ghc, repo, release: releaseBranch, gaps: p.parity }); T.decisions.push(`Lane-check parity gap(s) vs ${releaseBranch}: ${p.parity.map((g) => g.context).join(", ")}${issues.length ? ` (filed ${issues.map((n) => `#${n}`).join(", ")})` : ""}`); }
@@ -3255,6 +3258,7 @@ export async function runCore(o) {
         if (ciDerived.size) {
           const ciDeferred = deferred.filter((c) => ciDerived.has(c)).map((c) => ({ job: ciDerived.get(c).job, name: ciDerived.get(c).name, status: "deferred-to-ci", reason: "precheck budget reached" }));
           const rows = [...ciRows.map(({ x, c, out }) => ({ job: c.job, name: c.name, status: out.status, rc: x.rc, ms: x.ms, ...(out.reason ? { reason: out.reason } : {}) })), ...ciDeferred];
+          ciAttest.rows = [...ciRows.map(({ c, out }) => ({ job: c.job, name: c.name, contexts: c.contexts ?? [], steps: c.steps, status: out.status })), ...ciDeferred.map((d) => ({ ...d, contexts: [...ciDerived.values()].find((c) => c.job === d.job)?.contexts ?? [] }))];
           ev({ event: "CI_PRECHECK_RESULT", round, green: rows.every((r) => r.status !== "fail"), results: rows });
           for (const r of rows.filter((y) => y.status === "unrunnable" || y.status === "deferred")) { ciGaveUp.add(r.job); T.anomalies.push(`CI precheck job ${r.name} ${r.status} locally (${r.reason}); left to CI`); }
         }
@@ -3268,6 +3272,7 @@ export async function runCore(o) {
         const timedNames = timedOut.length ? timedOutDetail(timedOut, picked.perCommandMs) : "";
         if (timedOut.length) T.anomalies.push(`deferred-to-ci: pre-PR check timed out (host load, not a code failure); left to CI: ${timedNames}`);
         if (!failed.length && timedOut.length && (vcfg.precheckBlock || guardFailing(timedOut))) return await needsHuman(`Environment error (not a check failure): pre-PR check command(s) timed out even after one longer retry, which is host load rather than a failing check; no builder resume was spent, the branch is pushed and nothing merged: ${timedNames}`, ENV_VALIDATE_TIMEOUT);
+        if (!failed.length && ciDerived.size) { try { ciAttest.head = String(await git(["rev-parse", "HEAD"])).trim(); } catch { ciAttest.head = null; } } // #6109
         if (!failed.length) { checkCommandsFailing = false; if (round) T.decisions.push(`Declared check commands pass after ${round} builder fix round(s)`); await gatePassed("precheck"); break; }
         const names = failed.map((f) => `\`${f.command}\` (exit ${f.rc})`).join(", ");
         // #5749/#6107: the park names each failing check and carries the last ~40 lines of its output, secrets redacted (run log too)
@@ -4434,6 +4439,29 @@ export async function runCore(o) {
     T.merge = [policyText, "waiting"];
     T.decisions.push(`merge_wait=${mergeWait}: ${policyText}`);
 
+    // ---- #6109 CI by attestation: required checks this lane proved green on the base-synced tree are attested, the rest wait on real CI ----
+    // Only with ci.mode local-attested AND ci.attest_required (the repo's opt-in), and never past a #6049 parity gap. The head must be the
+    // prechecked head and contain the current base tip; a later base sync or a moved base revokes (the full required set waits on CI).
+    const requiredAll = [...required], attested = new Set();
+    const revokeAttest = (why) => { if (!attested.size) return; ev({ event: "CI_ATTEST_REVOKED", pr, why, contexts: [...attested] }); T.decisions.push(`CI attestation revoked (${why}): ${[...attested].join(", ")} wait on remote CI`); attested.clear(); required = [...requiredAll]; };
+    const baseMovedPastHead = async () => { try { await git(["fetch", "origin", lane]); await git(["merge-base", "--is-ancestor", `origin/${lane}`, "HEAD"]); return false; } catch { return true; } };
+    if (mergeWait === "required" && requiredAll.length && ciAttest.head) {
+      const cfg = o.ciAttestConfig ?? attestConfigSync({ cwd: wt });
+      const dec = attestationDecision({ mode: cfg.mode, optIn: cfg.optIn, required: requiredAll, rows: ciAttest.rows, gaps: ciAttest.gaps, parity: ciAttest.parity });
+      if (dec.attest.length) {
+        const why = ciAttest.head !== localHead ? "head moved after the precheck" : await baseMovedPastHead() ? "base moved past the prechecked tree" : null;
+        if (why) { ev({ event: "CI_ATTEST_SKIPPED", pr, why }); T.decisions.push(`CI attestation skipped (${why}): ${dec.attest.map((a) => a.context).join(", ")} wait on remote CI`); }
+        else {
+          let tree = ""; try { tree = String(await git(["rev-parse", "HEAD^{tree}"])).trim(); } catch { /* recorded without a tree */ }
+          const r = await postAttestations({ gh: ghw, repo, head: localHead, items: dec.attest, lane, issue, tree });
+          for (const a of r.posted) attested.add(a.context);
+          required = requiredAll.filter((n) => !attested.has(n));
+          ev({ event: "CI_ATTESTED", pr, head: localHead, attested: r.posted, failed: r.failed, fallback: dec.fallback });
+          T.decisions.push(`CI by attestation: ${r.posted.map((a) => a.context).join(", ") || "none posted"} attested on ${localHead.slice(0, 12)}${required.length ? `; waiting on remote CI: ${required.join(", ")}` : ""}${r.failed.length ? `; status post failed: ${r.failed.map((f) => f.context).join(", ")}` : ""}`);
+        }
+      } else if (cfg.mode === "local-attested") { ev({ event: "CI_ATTEST_FALLBACK", pr, fallback: dec.fallback }); T.decisions.push(`CI attestation not used: ${dec.fallback.map((f) => `${f.context} (${f.reason})`).join("; ")}`); }
+    }
+
     // ---- base-sync (#4100): merge the lane into the branch when the PR conflicts; merge only, never rebase or force-push ----
     // #4386: the bound counts syncs against one base head; a sync overtaken by a new base head made progress.
     let syncs = 0, sameBaseSyncs = 0, lastSyncBase = null, mergeRetries = 0;
@@ -4585,7 +4613,7 @@ export async function runCore(o) {
         await gatePassed("review");
         rereview = `${rv.verdict}: ${rv.reason || "no concrete failure"}`;
       }
-      localHead = await gitOut(["rev-parse", "HEAD"]);
+      localHead = await gitOut(["rev-parse", "HEAD"]); revokeAttest("head moved by a sync or fix round");
       await reportVerify();
       syncRow.push(`${trigger}: ${clean ? "clean" : "conflicts"} (${baseSha})`);
       T.baseSync = [`${syncs} sync(s)`, syncRow.join("; ")];
@@ -4660,7 +4688,7 @@ export async function runCore(o) {
       if (rv.fail) { rv = await reviewFailFix(rv, "after a CI fix round"); if (rv.done) return rv.done; if (rv.env) return await envNeedsHuman(rv.env); }
       if (rv.fail) return await needsHuman(`Review FAIL after a CI fix round: ${rv.reason}`, OUTCOME_CODES.REVIEW_FAILED);
       await gitPush(["push", "origin", branch]); // plain push of the fix commit: never force
-      localHead = await gitOut(["rev-parse", "HEAD"]);
+      localHead = await gitOut(["rev-parse", "HEAD"]); revokeAttest("head moved by a sync or fix round");
       await reportVerify();
       return null;
     }
@@ -4802,7 +4830,7 @@ export async function runCore(o) {
           if (rv.fail) { rv = await reviewFailFix(rv, "after the stacked rebase"); if (rv.done) return rv.done; if (rv.env) return await envNeedsHuman(rv.env); }
           if (rv.unusable || rv.fail) return await needsHuman(`Review ${rv.fail ? "FAIL" : "unusable"} after rebasing onto the moved head of #${stackedState.dependency}: ${rv.reason ?? rv.unusable}`, rv.fail ? OUTCOME_CODES.REVIEW_FAILED : UNUSABLE_REVIEW_CODES[rv.unusable]);
           await gatePassed("review");
-          curSha = di.head; localHead = await gitOut(["rev-parse", "HEAD"]);
+          curSha = di.head; localHead = await gitOut(["rev-parse", "HEAD"]); revokeAttest("head moved by a sync or fix round");
           leaseState = { ...leaseState, stackedOn: { ...stackedState, sha: curSha }, prReady: { pr, branch, sha: localHead } }; try { await writeLease(leaseObj()); } catch { /* best effort */ }
           cascade("reverify", t1); continue;
         }
@@ -4953,6 +4981,10 @@ export async function runCore(o) {
         try { prBase = JSON.parse(String(await ghc(["pr", "view", String(pr), "-R", repo, "--json", "baseRefName"])) || "{}").baseRefName ?? ""; } catch { /* unknown base: refused below */ }
         const why = stackedBaseBlock({ prBase, lane, stackedBranch: stackedState.branch, dependencyMerged: await depMerged() });
         if (why) { T.merge = [policyText, "merge.stacked_base"]; T.decisions.push(`${why}; PR #${pr} not merged`); ev({ event: "MERGE_STACKED_BASE_REFUSED", pr, base: prBase, lane }); return await finish("deferred", `${why}; PR #${pr} stays open`, { pr, code: "merge.stacked_base" }); }
+      }
+      if (attested.size && await baseMovedPastHead()) { // #6109: a concurrent lane moved the base after the attestation: re-sync, re-verify on real CI
+        const rs = await baseSync("base moved after the CI attestation"); if (rs) return rs;
+        localHead = await gitOut(["rev-parse", "HEAD"]); revokeAttest("base moved after the attestation"); continue;
       }
       T.merge = [policyText, `merged at ${localHead.slice(0, 12)}`];
       laneGuard(resumed?.base ?? lane, "merge");

@@ -10,6 +10,7 @@ import { parseIntegration } from "./integration.mjs";
 import {
   parseCiPolicy, sumUsage, project, detectBudget, resolveCiMode, formatBudgetLine, coerceVerify, writeEffective, hitRates, remoteSuites,
   attestPayload, recordHostCheck, budgetAlerts, formatDigest, writeCiBlock, ciFromCli, budgetReportLine, effectiveModeSync, readParity,
+  parseAttestOptIn, attestationDecision, attestStatusPayload, postAttestations, attestConfigSync,
 } from "./ci-budget.mjs";
 
 const tmp = () => tmpDir("cib-");
@@ -164,4 +165,61 @@ test("budgetReportLine never throws and caches the effective mode for the next l
   assert.match(line, /auto -> local-first/);
   assert.equal(effectiveModeSync({ cwd, dir, now: NOW }), "local-first");
   assert.match(await budgetReportLine({ cwd, dir, repo: "Acme/x", gh: async () => { throw new Error("no gh"); }, now: NOW }), /^ci: auto \(remote\) \(usage unknown/);
+});
+
+// ---- CI by attestation (#6109) ----
+const row = (job, status = "pass", contexts = [job]) => ({ job, name: job, contexts, status, steps: [`run ${job}`] });
+const dec = (o = {}) => attestationDecision({ mode: "local-attested", optIn: true, required: ["lint", "test"], rows: [row("lint"), row("test")], ...o });
+
+test("attestationDecision: all green, opted in, local-attested -> every required context attested", () => {
+  const d = dec();
+  assert.deepEqual(d.attest.map((a) => a.context), ["lint", "test"]);
+  assert.deepEqual(d.fallback, []);
+});
+
+test("attestationDecision: never without the repo's opt-in or outside local-attested (negative)", () => {
+  assert.equal(dec({ optIn: false }).attest.length, 0);
+  assert.match(dec({ optIn: false }).fallback[0].reason, /opted in/);
+  for (const mode of ["remote", "local-first", "auto"]) assert.equal(dec({ mode }).attest.length, 0);
+  assert.equal(parseAttestOptIn({}), false); assert.equal(parseAttestOptIn(null), false); assert.equal(parseAttestOptIn({ attest_required: "true" }), true); assert.equal(parseAttestOptIn({ attest_required: "yes" }), false);
+});
+
+test("attestationDecision: a parity gap, a red, deferred or missing job falls back to remote CI per context", () => {
+  const d = dec({ required: ["lint", "test", "e2e", "build"], rows: [row("lint"), row("test", "fail"), row("e2e", "deferred-to-ci")], gaps: ["build"], parity: [{ context: "lint" }] });
+  assert.deepEqual(d.attest, []);
+  assert.deepEqual(Object.fromEntries(d.fallback.map((f) => [f.context, f.reason.split(" ")[0]])), { lint: "parity", test: "job", e2e: "job", build: "parity" });
+  const mixed = dec({ rows: [row("lint"), row("test", "unrunnable")] });
+  assert.deepEqual(mixed.attest.map((a) => a.context), ["lint"]);
+  assert.deepEqual(dec({ required: ["lint"], rows: [] }).fallback.map((f) => f.reason), ["no local job ran for this check"]);
+});
+
+test("attestationDecision: only the repo's own required contexts are considered; a context with two jobs needs both green", () => {
+  const d = dec({ required: ["test"], rows: [row("lint"), row("test", "pass", ["test"]), row("test:2", "fail", ["test"])] });
+  assert.equal(d.attest.length, 0);
+  assert.deepEqual(dec({ required: ["test"], rows: [row("lint"), row("test")] }).attest.map((a) => a.context), ["test"]);
+});
+
+test("attestStatusPayload: commands, versions, result, lane and tree are recorded", () => {
+  const p = attestStatusPayload({ context: "lint", jobs: ["lint"], steps: ["npm run lint"], lane: "staging", issue: 6109, tree: "abcdef0123456789", versions: { node: "v20.1.0" } });
+  assert.equal(p.state, "success"); assert.equal(p.context, "lint");
+  assert.ok(p.description.length <= 140);
+  assert.match(p.description, /attested by ForgeDock/); assert.match(p.description, /v20\.1\.0/); assert.match(p.description, /staging #6109/);
+  assert.deepEqual(p.record.commands, ["npm run lint"]); assert.equal(p.record.commands_sha256_12.length, 12); assert.equal(p.record.tree, "abcdef0123456789");
+});
+
+test("postAttestations: one status per context on the head; a failed post is reported, not thrown", async () => {
+  const calls = [];
+  const gh = async (a) => { calls.push(a.join(" ")); if (a.some((x) => x === "context=test")) throw new Error("HTTP 403"); return "{}"; };
+  const r = await postAttestations({ gh, repo: "o/r", head: "H1", items: [{ context: "lint", jobs: ["lint"], steps: ["x"] }, { context: "test", jobs: ["test"], steps: ["y"] }], lane: "staging", issue: 6109 });
+  assert.deepEqual(r.posted.map((x) => x.context), ["lint"]); assert.deepEqual(r.failed.map((x) => x.context), ["test"]);
+  assert.ok(calls.every((c) => c.startsWith("api repos/o/r/statuses/H1")));
+});
+
+test("attestConfigSync: default off; opt-in read from forge.yaml ci.attest_required", () => {
+  const dir = tmp(), cache = tmp();
+  assert.equal(attestConfigSync({ cwd: dir, dir: cache }).optIn, false);
+  writeFileSync(join(dir, "forge.yaml"), "ci:\n  mode: local-attested\n  attest_required: true\n");
+  assert.deepEqual(attestConfigSync({ cwd: dir, dir: cache }), { mode: "local-attested", optIn: true });
+  writeFileSync(join(dir, "forge.yaml"), "ci:\n  mode: local-attested\n");
+  assert.equal(attestConfigSync({ cwd: dir, dir: cache }).optIn, false);
 });
