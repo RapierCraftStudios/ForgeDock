@@ -24,7 +24,13 @@ export default defineConfig({
     hostname: SITE_HOSTNAME,
   },
 
+  // The landing page is designed dark-first; the toggle still works.
+  appearance: 'dark',
+
   head: [
+    ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
+    ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
+    ['link', { rel: 'stylesheet', href: 'https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700;12..96,800&family=JetBrains+Mono:wght@400;600&display=swap' }],
     ['link', { rel: 'icon', href: '/favicon.ico' }],
     ['meta', { name: 'theme-color', content: '#7C3AED' }],
     ['meta', { property: 'og:type', content: 'website' }],
@@ -101,6 +107,7 @@ export default defineConfig({
     siteTitle: 'ForgeDock',
 
     nav: [
+      { text: 'Docs', link: '/docs' },
       { text: 'Quick Start', link: '/getting-started' },
       { text: 'Commands', link: '/command-reference' },
       { text: 'Annotations', link: '/annotations-explained' },
@@ -114,6 +121,7 @@ export default defineConfig({
       {
         text: 'Get Started',
         items: [
+          { text: 'Overview', link: '/docs' },
           { text: 'Quick Start', link: '/getting-started' },
           { text: 'How It Works', link: '/how-it-works' },
           { text: 'Troubleshooting', link: '/troubleshooting' },
