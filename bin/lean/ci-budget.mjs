@@ -235,6 +235,7 @@ export const attestPayload = ({ ok, suites }) => ({
  * Called after the pre-PR host check record is written: appends a parity row (head, per-suite pass/fail) and, in
  * `local-attested`, posts the `forgedock/ci-local` commit status. Fail-soft: never throws.
  */
+const defaultGh = (args) => execFileSync("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
 export async function recordHostCheck({ cwd, head, ok, suites, gh = defaultGh, repo = null, dir = cacheDir(), mode = null, now = Date.now() }) {
   try {
     if (!head) return;
@@ -309,7 +310,6 @@ export async function postAttestations({ gh = defaultGh, repo, head, items, lane
   return { posted, failed };
 }
 
-const defaultGh = (args) => execFileSync("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
 
 // ---- alerts and digest -----------------------------------------------------------------------------------------------
 /** Alerts: projected overage and repos burning minutes that were not seen in the previous digest (e.g. a repo flipped private). */
