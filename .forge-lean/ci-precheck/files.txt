@@ -1,9 +1,0 @@
-bin/engine-cli.mjs
-bin/lean/intake.mjs
-bin/lean/intake.test.mjs
-bin/lean/issuewatch.mjs
-bin/lean/orchestrate.mjs
-bin/lean/parked.mjs
-bin/lean/parked.test.mjs
-bin/stats/weekly.mjs
-devdocs/modules/lean.md
