@@ -3217,6 +3217,13 @@ path is authorized (#5380).
 - **Review.** `docs` is a review domain (`pathDomains(files, {docs})`, `DOMAIN_CHECKS.docs`); never enforced by default.
 - **Milestone.** `forgedock docs gate --milestone T --repo o/r` (`milestoneDocsGate`): user-facing children (labelled a configured kind or `user-facing`) need a closed child labelled `docs`; `/milestone` plans that child and gates close. `/review-pr-staging` Phase 1G lists undocumented user-facing changes as blockers.
 
+## Entry 2026-12-01 — launch_surfaces: repo checkers for non-docs surfaces, advisory (#6280)
+
+- **Config.** forge.yaml `launch_surfaces: {mode, surfaces: {name: {paths, check}}}`; unset or no valid surface = off (`parseLaunchSurfaces`, `readEnvConfig` -> `launchSurfaces`).
+- **Lane.** After prod_parity, `launchSurfaceNotes` (`launchsurfaces.mjs`) runs each touched surface's `check` once with the touched files as arguments. A failure or rc 127 is an advisory decision line plus a `launch_surfaces` gate-ledger `block` row; never a failure. `mode: enforce` is read as advisory.
+- **Exit criterion.** Enforce only after at least 20 ledger evaluations with a fire rate neither near 0% nor above about 50% (NORTHSTAR non-negotiable 4).
+- **Dropped by the triage amendment.** Marketing-page decision artifact, auto-filed follow-up issues, contract rows per surface, state-change trigger, promotion evidence, periodic audit.
+
 ## Entry 2026-11-11 — page gate for public pages (#5428)
 
 - **Config.** forge.yaml `pages: {enabled, routes, icp_doc, require, sitemap, metadata_patterns, canonical_patterns, structured_data_patterns, forbid_patterns, lint}`; default on only for repos tracking `app/**/page.*` (`parsePagesConfig`, `readEnvConfig` -> `pagesConfig`).
