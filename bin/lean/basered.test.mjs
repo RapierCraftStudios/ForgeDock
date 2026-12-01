@@ -75,7 +75,7 @@ describe("base red (#5239)", () => {
 
 describe("base red dedupe and env classification (#5945)", () => {
   const SHA12 = "a".repeat(12);
-  const fake = (issues) => { const log = []; const ghc = async (a) => { log.push(a); if (a[1] === "list") return JSON.stringify(issues.filter((i) => i.body)); if (a[1] === "create") { issues.push({ number: 90, state: "OPEN", createdAt: new Date().toISOString(), body: a[a.indexOf("--body") + 1] }); return "https://github.com/o/r/issues/90\n"; } return ""; }; return { log, ghc }; };
+  const fake = (issues) => { const log = []; const ghc = async (a) => { log.push(a); if (a[1] === "list") return JSON.stringify(issues.filter((i) => i.body)); if (a[1] === "create") { issues.push({ number: 90, state: "OPEN", author: { login: "forge-bot", is_bot: true }, createdAt: new Date().toISOString(), body: a[a.indexOf("--body") + 1] }); return "https://github.com/o/r/issues/90\n"; } return ""; }; return { log, ghc }; };
   const args = (ghc, extra = {}) => ({ ghc, repo: "o/r", base: "staging", att: null, baseSha: "a".repeat(40), laneIssue: 5, commands: ["g"], outputs: { g: "boom ENDTAIL" }, ...extra });
 
   it("two lanes with the same base+sha give one create then a comment; body holds the base output", async () => {
@@ -91,14 +91,14 @@ describe("base red dedupe and env classification (#5945)", () => {
   it("a closed match is reopened only when closed after the commit; within 24h it is commented, not duplicated", async () => {
     const key = `<!-- FORGE:BASE_RED_KEY staging@${SHA12} -->`;
     const old = new Date(Date.now() - 3 * 86400000).toISOString(), recent = new Date(Date.now() - 3600000).toISOString();
-    let f = fake([{ number: 7, state: "CLOSED", createdAt: old, closedAt: old, body: key }]);
+    let f = fake([{ number: 7, state: "CLOSED", author: { login: "forge-bot", is_bot: true }, createdAt: old, closedAt: old, body: key }]);
     await reportBaseRed(args(f.ghc, { commitDate: new Date(Date.now() - 86400000).toISOString() }));
     assert.ok(!f.log.some((a) => a[1] === "reopen"), "closed before the commit: not reopened");
     assert.ok(f.log.some((a) => a[1] === "create"), "older than a day: a new issue");
-    f = fake([{ number: 7, state: "CLOSED", createdAt: old, closedAt: recent, body: key }]);
+    f = fake([{ number: 7, state: "CLOSED", author: { login: "forge-bot", is_bot: true }, createdAt: old, closedAt: recent, body: key }]);
     assert.equal(await reportBaseRed(args(f.ghc, { commitDate: new Date(Date.now() - 86400000).toISOString() })), 7);
     assert.ok(f.log.some((a) => a[1] === "reopen"));
-    f = fake([{ number: 8, state: "CLOSED", createdAt: recent, closedAt: recent, body: key }]);
+    f = fake([{ number: 8, state: "CLOSED", author: { login: "forge-bot", is_bot: true }, createdAt: recent, closedAt: recent, body: key }]);
     assert.equal(await reportBaseRed(args(f.ghc)), 8, "rate limit: one issue per base+sha per day");
     assert.ok(!f.log.some((a) => a[1] === "create" || a[1] === "reopen"));
   });
@@ -221,7 +221,7 @@ const tracker = () => {
   const ghc = async (a) => {
     log.push(a);
     if (a[1] === "list") return JSON.stringify(issues);
-    if (a[1] === "create") { issues.push({ number: issues.length + 1, state: "OPEN", closedAt: null, createdAt: new Date().toISOString(), body: a[a.indexOf("--body") + 1] }); return `https://github.com/o/r/issues/${issues.length}`; }
+    if (a[1] === "create") { issues.push({ number: issues.length + 1, state: "OPEN", closedAt: null, author: { login: "forge-bot", is_bot: true }, createdAt: new Date().toISOString(), body: a[a.indexOf("--body") + 1] }); return `https://github.com/o/r/issues/${issues.length}`; }
     if (a[1] === "reopen") { issues.find((i) => i.number === Number(a[2])).state = "OPEN"; return ""; }
     return "";
   };

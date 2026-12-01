@@ -8,7 +8,7 @@ import { runLaneAudit } from "./lane-audit.mjs";
 const ON = parseGapConfig({ orchestrate: { lane_audit: { file_gaps: "true" } } });
 const C = { signature: "gh-network-text", class: "env", owner: "engine", action: "retry", fixed_in_later: false, active: true };
 const fakeGh = () => { const issues = [], calls = []; return { issues, calls, gh: async (a) => { calls.push(a);
-  if (a[1] === "list") return JSON.stringify(issues.map((i) => ({ number: i.number, body: i.body })));
+  if (a[1] === "list") return JSON.stringify(issues.map((i) => ({ number: i.number, body: i.body, state: i.state ?? "OPEN", closedAt: i.closedAt, author: { login: "forge-bot", is_bot: true } })));
   if (a[1] === "create") { const i = { number: 90 + issues.length, body: a[a.indexOf("--body") + 1] }; issues.push(i); return `https://github.com/x/y/issues/${i.number}\n`; }
   if (a[1] === "edit") { issues.find((i) => String(i.number) === a[2]).body = a[a.indexOf("--body") + 1]; return ""; }
   return ""; } }; };
@@ -47,6 +47,16 @@ describe("#6078 gap audit", () => {
     assert.doesNotMatch(g.issues[0].body, /acme|secret-app|\/home/);
     assert.equal(redactGap("acme/secret-app /tmp/x/y", { repo: "acme/secret-app" }), "<repo> <path>");
     assert.equal(redactGap("version 1.2.0 ok", { repo: "a/b" }), "version 1.2.0 ok");
+  });
+  it("old closed gap issue is not reopened; a recent one is", async () => {
+    const g = fakeGh(); await run(g, 11);
+    g.issues[0].state = "CLOSED"; g.issues[0].closedAt = "2020-01-01T00:00:00Z";
+    assert.deepEqual(await run(g, 12), { issue: 91, count: 1, action: "create" });
+    assert.equal(g.calls.filter((a) => a[1] === "reopen").length, 0);
+    const h = fakeGh(); await run(h, 11);
+    h.issues[0].state = "CLOSED"; h.issues[0].closedAt = new Date().toISOString();
+    assert.deepEqual(await run(h, 12), { issue: 90, count: 2, action: "update" });
+    assert.equal(h.calls.filter((a) => a[1] === "reopen").length, 1);
   });
   it("returns null without throwing when gh fails", async () => {
     assert.equal(await run({ gh: async () => { throw new Error("boom"); } }, 1), null);
