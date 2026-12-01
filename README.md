@@ -4,51 +4,99 @@
 
 <h1>ForgeDock</h1>
 
-<p><strong>An AI engineering team that ships to production</strong></p>
+<p><strong>Run coding agents at scale, and know whether they are doing real work</strong></p>
 
-<p>From GitHub issues to reviewed, tested, merged changes, autonomously.</p>
-
-<p>ForgeDock runs AI coding agents through validation, implementation, review, CI and merge, one issue per lane, many lanes in parallel. Every step is recorded on GitHub, so runs survive crashes, later agents build on earlier ones, and you can audit everything.</p>
+<p>ForgeDock turns GitHub issues into merged pull requests with AI coding agents, one issue per lane, many lanes in parallel. Every step is recorded on GitHub, so you can audit what your agents did, what it cost and whether they started creating work for themselves.</p>
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-blue.svg" alt="License: AGPL-3.0" /></a>
 <a href="https://www.npmjs.com/package/forgedock"><img src="https://img.shields.io/npm/v/forgedock?color=cb3837&logo=npm" alt="npm" /></a>
 <a href="https://docs.anthropic.com/en/docs/claude-code"><img src="https://img.shields.io/badge/Built%20for-Claude%20Code-blueviolet" alt="Claude Code" /></a>
 <a href="https://github.com/RapierCraftStudios/ForgeDock/stargazers"><img src="https://img.shields.io/github/stars/RapierCraftStudios/ForgeDock?style=social" alt="GitHub Stars" /></a>
 
-<p>📖 <a href="https://docs.forgedock.io/">Documentation</a> · <a href="#try-it-in-30-seconds">Try it</a> · <a href="#the-evidence">Evidence</a> · <a href="#what-works-today">What works today</a></p>
+<p>📖 <a href="https://docs.forgedock.io/">Documentation</a> · <a href="#audit-any-repo-in-one-command">Audit a repo</a> · <a href="#try-it">Try it</a> · <a href="#what-we-learned-building-forgedock-with-forgedock">Evidence</a> · <a href="#what-works-today">What works today</a></p>
 
 </div>
 
 <div align="center">
 
-<img src="docs/demo.gif" alt="ForgeDock running several GitHub issues in parallel: lanes validate, build, review and merge, flipping workflow labels live" width="900" />
+<img src="docs/demo.gif" alt="ForgeDock running several GitHub issues in parallel: lanes build, check, review and merge, flipping workflow labels live" width="900" />
 
 </div>
 
-## What it does
+## The problem
 
-You file issues. ForgeDock turns each one into a merged pull request:
+Generating code is no longer the hard part. Running agents on a real codebase for months is. The failures that show up at scale are operational:
 
+- **Agents manufacture their own workload.** Review agents file findings, findings become issues, issues become more agent runs. Past a point the backlog grows faster than it drains.
+- **Review burns tokens without reliably catching what ships.** Generic "please review this" passes are expensive and easy to approve.
+- **Nobody can see what the system is actually accomplishing.** State lives in chat sessions and local logs.
+
+ForgeDock is built around those problems. GitHub is the single record that people and agents share. Facts are checked by scripts, and the model is used for judgement. Every run leaves evidence you can count.
+
+## Audit any repo in one command
+
+```bash
+npx forgedock audit --repo owner/name --since 2026-06-01
 ```
-issue → validate → plan (frozen contract) → implement → review → PR → CI → merge
+
+It is read-only and works on any GitHub repository, whether it uses Copilot coding agent, Devin, Claude, Cursor, review bots or no agents at all. ForgeDock does not need to be installed. It reports:
+
+- **m, the self-generation ratio:** issues your pipeline filed about its own output, per merged PR, with a 95% interval. If every change spawns *m* more on average, total work per intended change is 1 + m + m² + … = **1/(1−m)**. At *m* ≥ 1 the backlog grows without bound, so the audit says whether you are **subcritical, near-critical or supercritical**.
+- **Where new issues come from:** requested work, self-filed work, or production signals.
+- **The AI-review footprint**, and lower-bound **escape signals** (reverts, bug issues that name the PR that caused them).
+
+See [docs/AUDIT.md](docs/AUDIT.md) for definitions and limits.
+
+## What we learned building ForgeDock with ForgeDock
+
+ForgeDock is developed by its own lanes. Every number below comes from this repository's public history or its run telemetry, and you can recount the public ones with the commands shown.
+
+**1. The pipeline was creating its own work, and the audit shows it.** `forgedock audit` on this repository:
+
+| Month (2026) | Merged PRs | New issues | Self-filed | m (self-filed per merged PR) |
+|---|---|---|---|---|
+| June | 576 | 576 | 339 | 0.59 |
+| July | 758 | 1,001 | 544 | **0.72** |
+| October | 809 | 1,003 | 472 | 0.58 |
+| November | 735 | 685 | 152 | **0.21** |
+
+In July, nearly three of every four merged changes spawned another issue about the pipeline's own output. On 2026-10-13 the lane was cut down to one builder, deterministic checks and one review. A defect found in a PR's own diff is now fixed in that PR, never filed as a new issue. By November, m had fallen to 0.21.
+
+```bash
+npx forgedock audit --repo RapierCraftStudios/ForgeDock --since 2026-06-01 --until 2026-12-01
 ```
 
-- **One lane per issue, many in parallel.** `forgedock orchestrate` schedules a batch from the issues' `Depends on #N` lines, runs up to K lanes at once, and recovers the mechanical failures itself (CI red, merge conflicts, engine errors). It asks you only about product, spend, credentials and releases.
-- **Durable.** Each lane records its state on the issue and in a crash-safe run log. Kill it, restart it, or lose the session: it resumes from what GitHub says, and two lanes never own the same issue.
-- **Checked, not trusted.** Each change is held to a contract frozen before implementation. It must pass a separate review (which blocks on unimplemented requirements and regressions) and CI. On paths you mark as risky, the full contract-conformance gate also blocks. Before anything reaches your default branch, a staging review with a panel of domain reviewers (security, concurrency, auth, CLI, regression risk…) must post a gate marker.
-- **GitHub is the memory.** Findings, decisions and trajectories are written as structured comments that later lanes read. Nothing lives only in a chat window.
+**2. Fewer agent steps cost less.** Estimated cost per merged issue at list prices (Opus-class), from the lanes' run telemetry:
 
-ForgeDock orchestrates delivery. It does not replace the model: it runs on your Claude Code account and resells no compute.
+- **$6.84** in v1.9–1.19, the multi-phase pipeline with review panels;
+- **$1.99** since v1.62.
 
-## Try it in 30 seconds
+That is 3.4× lower. The ratio is the same at Sonnet-class prices.
 
-**Needs:** [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (subscription or `ANTHROPIC_API_KEY`) · [GitHub CLI](https://cli.github.com/) (authenticated) · Node.js ≥ 18.
+**3. Removing phases mattered more than adding them.** In a blind A/B before the redesign, plain Claude Code fixed issues at equal quality for about a tenth of the cost of the multi-phase pipeline ([release notes](docs/RELEASE-NOTES.md)). That result is why the default lane is now one builder plus checks.
+
+**4. Reverts are rare.** 3 of 2,892 merged PRs since June were reverted. That is a weak quality signal, because agents usually fix forward. So the audit also reports bug issues that cite the PR that caused them.
+
+| Since 2026-06-04 | |
+|---|---|
+| Pull requests merged | 2,892 |
+| Releases | 144 |
+
+```bash
+gh api -X GET search/issues -f q="repo:RapierCraftStudios/ForgeDock is:pr is:merged merged:2026-06-04..2026-11-30" --jq .total_count
+```
+
+These are observations from one project over time, not a controlled experiment. A write-up with the full method, confidence intervals and limitations is in preparation.
+
+## Try it
+
+**Needs:** [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (subscription or `ANTHROPIC_API_KEY`) · [GitHub CLI](https://cli.github.com/), authenticated · Node.js ≥ 18.
 
 ```bash
 npx forgedock demo     # creates a throwaway repo and runs the pipeline end to end
 ```
 
-To use it on your own repo:
+On your own repo:
 
 ```bash
 npm install -g forgedock      # the CLI and the durable engine
@@ -59,87 +107,51 @@ forgedock orchestrate 41 42 43 --parallel 3    # a batch, scheduled from its Dep
 
 Inside Claude Code the same flows are `/work-on 42` and `/orchestrate`. All install options (plugin marketplace, OpenCode, headless/CI) are in [Install](docs/site/install.md).
 
-## The evidence
-
-**ForgeDock is built with ForgeDock.** Every number below is from this repository's public history and you can recount it.
-
-| Last 30 days (2026-09-24 → 2026-10-23) | |
-|---|---|
-| Issues filed / closed | 800 / 784 |
-| Pull requests merged | 613 |
-| Issues that are the pipeline's own review findings | 396 (about half) |
-| Issue opened → merged and closed, median | 2 h 19 min (p25 55 min, p75 10 h; 475 issues) |
-| **Since 2026-06-04:** PRs merged / releases | 1,961 / 85 |
-
-```bash
-gh api -X GET search/issues -f q="repo:RapierCraftStudios/ForgeDock is:pr is:merged merged:2026-09-24..2026-10-23" --jq .total_count
-```
-
-**Runs you can open and read end to end:**
-
-- [#1230](https://github.com/RapierCraftStudios/ForgeDock/issues/1230): the staging review found dead code in a feature shipped three hours earlier, then review caught a bug in the fix itself. 30 minutes from issue to merge.
-- [#1172](https://github.com/RapierCraftStudios/ForgeDock/issues/1172): review found an `ANTHROPIC_API_KEY` exfiltration path in the headless runner; fixed in 18 minutes with regression tests. A later review found a bypass of that fix ([#1243](https://github.com/RapierCraftStudios/ForgeDock/issues/1243)).
-- [#952](https://github.com/RapierCraftStudios/ForgeDock/issues/952): the pipeline closed its own proposal as invalid, with receipts: the work had shipped weeks earlier. No code written.
-- [#4442](https://github.com/RapierCraftStudios/ForgeDock/issues/4442): a large feature split into six dependent sub-issues ([#4448](https://github.com/RapierCraftStudios/ForgeDock/issues/4448)–[#4453](https://github.com/RapierCraftStudios/ForgeDock/issues/4453)) that the batch runner built in dependency order.
-
-### What the gates caught
-
-The staging review runs before every release. The releases of 2026-10-22 and 2026-10-23 alone stopped these defects before they shipped. Each was found by a reviewer, filed, fixed by a lane and re-verified:
-
-| Caught | What would have shipped |
-|---|---|
-| [#4465](https://github.com/RapierCraftStudios/ForgeDock/issues/4465) (HIGH) | Merge-conflict resolution silently dropped a lane's edits to any file named like `404-page.tsx`, then skipped tests and re-review |
-| [#4468](https://github.com/RapierCraftStudios/ForgeDock/issues/4468) (HIGH) | The acceptance probe could run a command quoted inside a bot-authored issue on the operator's host |
-| [#4470](https://github.com/RapierCraftStudios/ForgeDock/issues/4470) | The open-findings release gate passed when every GitHub read failed |
-| [#4501](https://github.com/RapierCraftStudios/ForgeDock/pull/4501) (HIGH) | Issues reopened after a merge (e.g. by a failed production probe) were skipped forever |
-| [#4516](https://github.com/RapierCraftStudios/ForgeDock/pull/4516) | A dependency-parser fix turned prose like "see #99" into blocking edges |
-
-### What still goes wrong
-
-Lanes fail. What matters is how they fail. A lane that cannot finish ends with a typed outcome (`ci.red`, `base.conflict`, `budget.exceeded`, `needs-human`…). Mechanical ones are retried automatically, and the rest wait for a person with the evidence attached. Bugs are tracked in public, for example a lane whose checkpoint push was rejected ([#4505](https://github.com/RapierCraftStudios/ForgeDock/issues/4505)) and a dependency-line regex that backtracked on long whitespace ([#4517](https://github.com/RapierCraftStudios/ForgeDock/issues/4517)), both since fixed. Outcome codes are documented in [OUTCOME-CODES](docs/OUTCOME-CODES.md).
-
 ## How it works
 
-**A lane** takes one issue through a fixed sequence. The engine, not the model, decides the next step:
+**A lane** takes one issue to a merged PR. The engine, not the model, decides each next step:
 
-1. **Validate:** is the issue real and still open work? Already fixed or invalid issues are closed with evidence and no code.
-2. **Plan:** the builder proposes requirements, and the engine freezes them as a contract.
-3. **Implement:** one builder session in an isolated worktree, which checks itself with the repo's own commands.
-4. **Review:** a separate reviewer checks the diff against the contract and looks for regressions. Fix rounds run in a fresh, narrow session.
-5. **PR, CI, merge:** the lane waits for the required checks, syncs with the base branch if it moved, and merges. Deferred items become tracked follow-up issues instead of silent gaps.
+1. **Build.** One builder session in an isolated worktree writes the change, checks it with the repo's own commands, and records a structured result: root cause, approach, tests, risks.
+2. **Check.** Deterministic checks run before any model judgement: contract conformance, the repo's tests and lint, and the base branch's required CI. A validation comment with file-and-line evidence is posted without an extra model call.
+3. **Review.** One separate review looks for regressions and unmet requirements. Defects in the PR's own diff are fixed in the same PR, with at most one retry.
+4. **Merge.** The lane waits for the required checks, syncs with the base if it moved, and merges. If it can't finish, it ends with a typed outcome (`ci.red`, `base.conflict`, `needs-human`…) and the evidence attached.
 
-**A batch** (`forgedock orchestrate`) is a scheduler over lanes. It reads `Depends on #N` edges, keeps K lanes busy, shares slots across repos on the host, holds admissions when an account hits its usage limit, and survives restarts: lanes are detached processes and a daemon re-adopts them.
+**A batch** (`forgedock orchestrate`) schedules lanes from the issues' `Depends on #N` lines, keeps K lanes busy, recovers mechanical failures itself, and survives restarts. Lanes are detached processes that a daemon re-adopts.
 
-**A release** promotes staging to your default branch only after the staging review posts a `FORGE:GATE_PASS` marker that CI checks.
+**A release** promotes the staging branch to your default branch: CI must be green first, then a risk-tiered staging review posts a `FORGE:GATE_PASS` marker that CI checks.
 
-Deeper: [How it works](docs/site/how-it-works.md) · [GitHub is your agents' memory](docs/site/github-is-the-memory.md) · [FORGE annotation protocol](docs/spec/forge-protocol-v1.md) · [Architecture](docs/site/architecture.md)
+**GitHub is the record.** State, decisions and telemetry are structured comments and labels on issues and PRs. Any run can resume from GitHub alone, later lanes read what earlier ones learned, and `forgedock audit` and `forgedock stats` can measure everything after the fact.
+
+More: [How it works](docs/site/how-it-works.md) · [GitHub is your agents' memory](docs/site/github-is-the-memory.md) · [FORGE annotation protocol](docs/spec/forge-protocol-v1.md) · [Architecture](docs/site/architecture.md)
 
 ## What works today
 
 | | Status |
 |---|---|
-| Runtime | Claude Code (CLI or subscription). OpenCode is supported with [documented parity limits](docs/OPENCODE.md). |
+| Runtime | Built for Claude Code (CLI or subscription). OpenCode is supported with [documented parity limits](docs/OPENCODE.md). Other agents are not supported as lane runtimes yet. |
+| `forgedock audit` | Works on any GitHub repository and any agent. Read-only. |
 | Forge | GitHub only (issues, PRs, labels, Actions). |
 | Branching | Lanes merge into a staging branch (or `milestone/*`); a reviewed release promotes staging to the default branch. |
-| Runtime test gate | Runs your configured integration tests before a release; it reports SKIP until you configure `verification.integration_tests`. |
-| Light lane (one-session mode for small issues) | Ships in `shadow` mode: it records what it would do. The gaps found before enabling it ([#4502](https://github.com/RapierCraftStudios/ForgeDock/issues/4502)) are closed; `light.mode: on` is opt-in. |
+| Configuration | `forge.yaml` is generated for you, but the full surface is large ([CONFIG](docs/CONFIG.md)). Simplifying first-run setup is ongoing work. |
 | Human decisions | Product direction, spend, credentials, customer-facing actions and releases are always escalated, never decided by an agent. |
-| Cost | Runs on your Claude account. `forgedock stats --efficiency` reports $/merge, turns/merge and retries by cause. |
+| Cost | Runs on your Claude account and resells no compute. `forgedock stats --efficiency` reports $/merge, turns per merge and retries by cause. |
 
 ## Docs
 
 - [Getting started](docs/site/getting-started.md) · [Install](docs/site/install.md) · [Configuration](docs/CONFIG.md) · [Command reference](docs/site/command-reference.md)
-- [Troubleshooting & recovery](docs/site/troubleshooting.md) · [Outcome codes](docs/OUTCOME-CODES.md) · [Stats](docs/STATS.md)
-- [Start a new project](docs/site/start-a-new-project.md) · [Comparison with other approaches](docs/comparison.md) · [Release eval scorecards](docs/eval/README.md) · [Adversarial benchmark](docs/eval/adversarial-bench.md)
+- [Audit](docs/AUDIT.md) · [Stats](docs/STATS.md) · [Troubleshooting & recovery](docs/site/troubleshooting.md) · [Outcome codes](docs/OUTCOME-CODES.md)
+- [Start a new project](docs/site/start-a-new-project.md) · [Comparison with other approaches](docs/comparison.md) · [Release eval scorecards](docs/eval/README.md)
 
 ## FAQ
 
-**Does it create its own work?** Some issues are pipeline-found (review findings, follow-ups, production signals). `npx forgedock stats --origin` prints the split of requested vs pipeline-generated issues, how the pipeline-found ones closed, and their share of cost; see [Issue origin](docs/STATS.md#issue-origin---origin-forge5294).
+**Does ForgeDock create its own work?** It did, as the table above shows, and that is why the lane was redesigned. Measure it on any repository with `npx forgedock audit`. For ForgeDock lanes, `npx forgedock stats --origin` also splits issues by origin and reports their share of cost ([Issue origin](docs/STATS.md#issue-origin---origin-forge5294)).
+
+**Is review useless, then?** No. ForgeDock keeps one review per lane and a risk-tiered review at release. Everything a script can detect goes into deterministic checks, and review is kept for judgement a script can't make, phrased as specific questions about the change rather than a generic pass.
 
 ## For companies
 
-The core is AGPL-3.0 and stays that way. A [commercial license](COMMERCIAL-LICENSE.md) is available for proprietary use, and an org-wide fleet layer is in development with design partners. See [ForgeDock for companies](docs/site/for-companies.md) or write to [support@rapiercraftstudios.com](mailto:support@rapiercraftstudios.com).
+The core is AGPL-3.0 and stays that way. A [commercial license](COMMERCIAL-LICENSE.md) is available for proprietary use. See [ForgeDock for companies](docs/site/for-companies.md) or write to [support@rapiercraftstudios.com](mailto:support@rapiercraftstudios.com).
 
 **Contributing:** PRs welcome, with conventional commits (`fix(scope):`, `feat(scope):`). **License:** [AGPL-3.0](LICENSE).
 
-<sub>ForgeDock is unrelated to ForgeRock's identity platform. Using it? <a href="https://github.com/RapierCraftStudios/ForgeDock/stargazers">A star</a> is the whole marketing budget.</sub>
+<sub>ForgeDock is unrelated to ForgeRock's identity platform. Using it? <a href="https://github.com/RapierCraftStudios/ForgeDock/stargazers">A star</a> helps others find it.</sub>
