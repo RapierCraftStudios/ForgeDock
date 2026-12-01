@@ -132,3 +132,12 @@ describe("list-not-array warning (#5504)", () => {
     assert.ok(codes(BASE + "orchestration:\n  stacking: yes\n").length > 0);
   });
 });
+
+describe("ci.budget tier ceilings (#6377)", () => {
+  it("accepts per-tier ceilings and the auto-approve threshold", () => {
+    assert.deepEqual(validateForgeYaml(BASE + "ci:\n  budget:\n    pre_merge_minutes: 100\n    nightly_minutes: 500\n    auto_approve_minutes: 20\n"), []);
+  });
+  it("flags a non-number ceiling", () => {
+    assert.deepEqual(codes(BASE + "ci:\n  budget:\n    release_minutes: lots\n"), ["wrong-type:ci.budget.release_minutes"]);
+  });
+});

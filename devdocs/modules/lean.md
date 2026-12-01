@@ -3217,6 +3217,13 @@ path is authorized (#5380).
 - **Review.** `docs` is a review domain (`pathDomains(files, {docs})`, `DOMAIN_CHECKS.docs`); never enforced by default.
 - **Milestone.** `forgedock docs gate --milestone T --repo o/r` (`milestoneDocsGate`): user-facing children (labelled a configured kind or `user-facing`) need a closed child labelled `docs`; `/milestone` plans that child and gates close. `/review-pr-staging` Phase 1G lists undocumented user-facing changes as blockers.
 
+## Entry 2026-12-01 — launch_surfaces: repo checkers for non-docs surfaces, advisory (#6280)
+
+- **Config.** forge.yaml `launch_surfaces: {mode, surfaces: {name: {paths, check}}}`; unset or no valid surface = off (`parseLaunchSurfaces`, `readEnvConfig` -> `launchSurfaces`).
+- **Lane.** After prod_parity, `launchSurfaceNotes` (`launchsurfaces.mjs`) runs each touched surface's `check` once with the touched files as arguments. A failure or rc 127 is an advisory decision line plus a `launch_surfaces` gate-ledger `block` row; never a failure. `mode: enforce` is read as advisory.
+- **Exit criterion.** Enforce only after at least 20 ledger evaluations with a fire rate neither near 0% nor above about 50% (NORTHSTAR non-negotiable 4).
+- **Dropped by the triage amendment.** Marketing-page decision artifact, auto-filed follow-up issues, contract rows per surface, state-change trigger, promotion evidence, periodic audit.
+
 ## Entry 2026-11-11 — page gate for public pages (#5428)
 
 - **Config.** forge.yaml `pages: {enabled, routes, icp_doc, require, sitemap, metadata_patterns, canonical_patterns, structured_data_patterns, forbid_patterns, lint}`; default on only for repos tracking `app/**/page.*` (`parsePagesConfig`, `readEnvConfig` -> `pagesConfig`).
@@ -3840,6 +3847,10 @@ Lanes create files as 100644 and, with PR CI off for staging (#6150), only the r
 ## Entry 2026-11-30 — Sibling duplicate check before contract freeze (#6337)
 
 Two siblings of one epic (same scope, same `**Parent**`) were built and merged 17 minutes apart. `bin/lean/sibling-dup.mjs` (pure scoring + a gh seam, no model call, fails open) runs in `lean.mjs` just before the plan call of a fresh lane (not resumed, not frozen): it lists the epic's other children (`parentOf`, `context.mjs`) and the open / merged PRs built for them (`parseIssueLink`, `orphan-pr.mjs`), and flags a sibling whose named paths (Jaccard >= 0.8, also counting the PR's files) and issue text (>= 0.5) overlap, or, when the issue names no path, text overlap >= 0.85. `engine.sibling_dedupe` (`bin/engine-cli.mjs` `readSiblingDedupe`, `bin/config-schema.mjs`): `shadow` (default) logs `SIBLING_DUP` and a decision line only; `enforce` closes the issue "not planned" with "Superseded by merged sibling #N" and finishes `invalid` when the duplicate's PR is merged (an open sibling PR only logs); `off` skips the check. Exit criterion for shadow: a batch of sibling epics with zero false positives in `SIBLING_DUP` events, then promote to `enforce`. Capacity half of the issue: no change. #6204 / `capwait.mjs` already admit on the capacity sample without a deferred row (`capacity.wait` event); the 948 `sandbox.capacity` deferrals predate that or come from the uncovered paths, to be re-measured by the next `fd-introspect` run.
+
+## Entry 2026-12-01 — flaky quarantine: file and never block (#6375)
+
+`release-flakes.mjs` gains `quarantineFlakes` (one idempotent `flake` issue per repeated-flip target through `fileFlakeIssue`, skipped for unskippable classes, capped at `quarantineMax`, most flips first) and the pure `quarantineVerdict`. `quarantineReport` takes an optional `issues` list: when given, a target is non-blocking only while its flake issue is open (`no open flake issue: still blocking` otherwise). `testengine-recall.mjs` `flakesFromLedger` now also reads a recorded rerun (`tests recall record --rerun`, ledger field `rerun: true`) as a flip source, not only full runs. CLI `forgedock tests quarantine [--failed <test>]... [--repo o/r]` files the issues (repo from `--repo` or `GITHUB_REPOSITORY`; `gh` is injected) and prints blocking or non-blocking per failed test; exit 1 when any still blocks. `ci.tests.quarantine` now defaults to `non-blocking`, which is safe because of the open-issue gate; `report` and `off` keep their meaning. `tests select` and `tests recall status` report every quarantined target as blocking until `tests quarantine` has confirmed an issue. Unskippable classes (check name or path segment) never become non-blocking. `scripts/flaky-quarantine.sh` is unchanged.
 
 ## Entry 2026-12-01 — one `parked` state; freezes gate merge, not admission (#6205)
 

@@ -987,6 +987,13 @@ branches:
 #   #   paths: ["web/docs/**"]
 #   #   registries: ["web/public/llms.txt"]
 #   #   link_check: "bash scripts/check-docs-links.sh"
+#   # #6280 launch surfaces beyond docs (optional, default unset = off). Advisory only: when a diff touches a surface's
+#   # paths, its check (the repo's own checker) runs once with the touched files as arguments; a failure is a decision line, never a block.
+#   # launch_surfaces:
+#   #   mode: advisory
+#   #   surfaces:
+#   #     sdk:     {paths: ["api/routes/**"], check: "bash scripts/check-sdk-parity.sh"}
+#   #     ui:      {paths: ["web/app/dashboard/**"], check: "bash scripts/check-ui-parity.sh"}
 #   # #5079: "if file A changes, file B must change" (digest pins, manifests, runtime
 #   # closures, CI wiring). Block map {when glob: required glob[, glob]}; a key
 #   # prefixed `added:` fires only for files the lane adds. A miss is

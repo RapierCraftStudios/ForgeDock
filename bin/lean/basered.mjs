@@ -9,6 +9,7 @@
 import * as nodeFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { liveOverload } from "./hostload.mjs";
 import { ensureFiledIssueDetailed, findFiledIssues } from "./filed-issue.mjs";
 
 const TIMEOUT_RC = 124, MISSING_RC = 127;
@@ -163,6 +164,7 @@ async function fileBaseRed({ ghc, repo, att, body, title, key, commitDate }) {
 
 // #5992: one red-base verdict per (repo, base ref), valid for BASE_PROBE_TTL_MS and only while the base sha is unchanged.
 export const BASE_PROBE_TTL_MS = 10 * 60 * 1000;
+const CONFIRM_WAITS = 6, CONFIRM_WAIT_MS = 10_000; // #6327: wait up to a minute for an overloaded host before the confirming run
 const probeCache = new Map();
 const probeKey = (repo, base) => `${repo ?? ""}\u0000${base}`;
 
@@ -188,16 +190,26 @@ export function clearBaseVerdicts() { probeCache.clear(); }
  * returned as is, otherwise `commands` run once on the base (runOnBase) and the verdict, with its attribution, is cached.
  * Never throws; null when the sha or the base run gives no evidence (a timeout or env failure is not a red base).
  */
-export async function probeBase({ repo, base, commands = [], readSha, git, runCommand, cwd, env, timeoutMs, now = Date.now(), ttlMs = BASE_PROBE_TTL_MS, fs = nodeFs } = {}) {
+export async function probeBase({ repo, base, commands = [], readSha, git, runCommand, cwd, env, timeoutMs, now = Date.now(), ttlMs = BASE_PROBE_TTL_MS, fs = nodeFs, overloaded = () => liveOverload()().overloaded, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   try {
     if (!commands.length) return null;
     const sha = String((await readSha()) ?? "").trim();
     if (!sha) return null;
     const hit = cachedBaseVerdict({ repo, base, sha, now, ttlMs });
     if (hit) return hit;
-    const baseRuns = await runOnBase({ commands, git, runCommand, mergeBase: sha, cwd, env, timeoutMs, fs });
-    const { baseRed } = classifyBaseRed({ failed: commands.map((command) => ({ command })), baseRuns });
+    let baseRuns = await runOnBase({ commands, git, runCommand, mergeBase: sha, cwd, env, timeoutMs, fs });
+    let { baseRed } = classifyBaseRed({ failed: commands.map((command) => ({ command })), baseRuns });
     if (!baseRuns.length) return null;
+    // #6327: one failing run (often a load flake) is not a red base: re-run only the red commands, after the host calms down, and keep red only when they fail again.
+    if (baseRed.length) {
+      try { if (overloaded && sleep) for (let i = 0; i < CONFIRM_WAITS && overloaded(); i++) await sleep(CONFIRM_WAIT_MS); } catch { /* confirm now */ }
+      const redCmds = baseRed.map((f) => f.command);
+      const again = await runOnBase({ commands: redCmds, git, runCommand, mergeBase: sha, cwd, env, timeoutMs, fs });
+      if (!again.length) return null; // no confirming tree: no verdict rather than a guess
+      const second = classifyBaseRed({ failed: redCmds.map((command) => ({ command })), baseRuns: again }).baseRed.map((f) => f.command);
+      baseRed = baseRed.filter((f) => second.includes(f.command));
+      baseRuns = [...baseRuns.filter((b) => !redCmds.includes(b.command)), ...again];
+    }
     const cmds = baseRed.map((f) => f.command);
     const att = cmds.length ? await attribute({ failed: baseRuns.filter((b) => cmds.includes(b.command)), git, base: sha }) : null;
     const outputs = Object.fromEntries(baseRuns.filter((b) => cmds.includes(b.command)).map((b) => [b.command, b.output]));
