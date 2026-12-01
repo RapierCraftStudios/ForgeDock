@@ -26,10 +26,38 @@ const indentOf = (l) => l.match(/^ */)[0].length;
 const blank = (l) => /^\s*(#.*)?$/.test(l);
 const keyOf = (l) => l.match(/^\s*["']?([A-Za-z_][\w-]*)["']?\s*:(?:\s+(.*))?$/);
 
-/** forge.yaml `ci` section (flat) -> {maxWorkflows, maxCiJobs, monthlyMinutes, sharedJob}; junk is null. */
+export const TIER_NAMES = Object.freeze(["pre_merge", "post_merge", "release", "nightly"]);
+const names = (v) => (Array.isArray(v) ? v : typeof v === "string" ? v.replace(/^\[|\]$/g, "").split(",") : []).map((x) => String(x).trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+
+/** forge.yaml `ci` section (flat) -> {maxWorkflows, maxCiJobs, monthlyMinutes, sharedJob, tierMinutes:{tier: ceiling}, autoApproveMinutes, tiers:{tier: [workflow file]}}; junk is null. */
 export function parseCiBudget(sec) {
   const s = sec && typeof sec === "object" ? sec : {};
-  return { maxWorkflows: posInt(s.max_workflows), maxCiJobs: posInt(s.max_ci_jobs), monthlyMinutes: posInt(s.monthly_minutes), sharedJob: str(s.shared_regression_job) };
+  const tierMinutes = {};
+  const tiers = {};
+  for (const t of TIER_NAMES) {
+    const c = posInt(s[`${t}_minutes`]);
+    if (c != null) tierMinutes[t] = c;
+    tiers[t] = names(s[t]);
+  }
+  return { maxWorkflows: posInt(s.max_workflows), maxCiJobs: posInt(s.max_ci_jobs), monthlyMinutes: posInt(s.monthly_minutes), sharedJob: str(s.shared_regression_job), tierMinutes, autoApproveMinutes: posInt(s.auto_approve_minutes), tiers };
+}
+
+/**
+ * Mechanical budget verdict (#6377), 0 LLM calls. `tiers` is {tier: {head, delta}} annotated minutes/month; `net` the all-tier delta.
+ * A tier over its ceiling is approved when the change does not grow CI (tier or net delta <= 0: offset by cuts) or grows the tier by at most
+ * `autoApproveMinutes`; otherwise denied. No ceilings configured: null (no verdict).
+ */
+export function ciBudgetDecision({ tiers = {}, net = 0, cfg = null } = {}) {
+  const caps = cfg?.tierMinutes ?? {};
+  const over = [];
+  for (const [t, cap] of Object.entries(caps)) {
+    const { head = 0, delta = 0 } = tiers[t] ?? {};
+    if (head <= cap || delta <= 0 || net <= 0) continue;
+    if (cfg.autoApproveMinutes != null && delta <= cfg.autoApproveMinutes) continue;
+    over.push(`${t} ${head}/${cap} min (+${delta})`);
+  }
+  if (!Object.keys(caps).length) return null;
+  return over.length ? { status: "denied", reason: `over ceiling without offset: ${over.join(", ")}` } : { status: "approved", reason: "within ceilings, offset by cuts, or under the auto-approve threshold" };
 }
 
 /** `# FORGE:CI_BUDGET trigger=<scope> minutes=<N>[/month] why=<text>` -> {trigger, minutes, why, missing:[...]}, or null when no marker. */
@@ -115,12 +143,16 @@ export function singleTestFileSteps(addedLines) {
 }
 
 /** Net CI change between two workflow maps: {workflows, jobs, minutes, line}. */
-export function netCiChange({ base = {}, head = {}, cfg = null } = {}) {
+export function netCiChange({ base: base_ = {}, head: head_ = {}, cfg = null } = {}) {
   const wf = (m) => Object.entries(m ?? {}).filter(([p]) => WORKFLOW_RE.test(p)).map(([, t]) => scanWorkflow(t));
-  const [b, h] = [wf(base), wf(head)];
+  const [b, h] = [wf(base_), wf(head_)];
   const mins = (s) => s.reduce((n, x) => n + x.annotations.reduce((k, a) => k + (a.minutes ?? 0), 0), 0);
   const jobs = (s) => s.reduce((n, x) => n + x.jobs.length, 0);
   const r = { workflows: h.length - b.length, jobs: jobs(h) - jobs(b), minutes: mins(h) - mins(b) };
+  const tierSum = (m, files) => Object.entries(m ?? {}).filter(([p]) => WORKFLOW_RE.test(p) && files.includes(p.split("/").pop())).reduce((n, [, t]) => n + mins([scanWorkflow(t)]), 0);
+  const tiers = {};
+  for (const t of Object.keys(cfg?.tierMinutes ?? {})) { const f = cfg.tiers?.[t] ?? []; const head = tierSum(head_, f); tiers[t] = { head, delta: head - tierSum(base_, f) }; }
+  r.budget = ciBudgetDecision({ tiers, net: r.minutes, cfg });
   const sg = (n) => (n >= 0 ? `+${n}` : String(n));
   return { ...r, line: `CI_NET: workflows ${sg(r.workflows)}, jobs ${sg(r.jobs)}, est. minutes/month ${sg(r.minutes)}${cfg?.monthlyMinutes ? ` of ${cfg.monthlyMinutes} budget` : ""}` };
 }
@@ -142,7 +174,9 @@ export async function ciGateCli(argv, { print = (s) => process.stdout.write(s + 
     const git = async (a) => execFileSync("git", a, { cwd, encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] });
     let cfg = null;
     try { cfg = parseCiBudget(parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.ci); } catch { /* no forge.yaml */ }
-    print(netCiChange({ base: await workflowsAt(git, arg("--base")), head: await workflowsAt(git, arg("--head")), cfg }).line);
+    const net = netCiChange({ base: await workflowsAt(git, arg("--base")), head: await workflowsAt(git, arg("--head")), cfg });
+    print(net.line);
+    if (net.budget) print(`CI_BUDGET: ${net.budget.status} (${net.budget.reason})`);
   } catch (e) {
     print(`CI_NET: unknown (${String(e?.stderr || e?.message || e).split("\n")[0].trim()})`);
   }

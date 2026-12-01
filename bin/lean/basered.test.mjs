@@ -133,7 +133,7 @@ describe("base probe cache (#5992)", () => {
     const m = mk(SHA);
     const a = await probeBase({ ...base, ...m, now: 1000 });
     const b = await probeBase({ ...base, ...m, now: 1000 + BASE_PROBE_TTL_MS - 1 });
-    assert.equal(m.calls.run, 1);
+    assert.equal(m.calls.run, 2, "a red probe is confirmed by one more run");
     assert.equal(a.red, true);
     assert.deepEqual(b, a);
     assert.equal(b.att.issue, 7);
@@ -144,7 +144,7 @@ describe("base probe cache (#5992)", () => {
     const m = mk(SHA);
     await probeBase({ ...base, ...m, now: 1000 });
     await probeBase({ ...base, ...m, now: 1000 + BASE_PROBE_TTL_MS });
-    assert.equal(m.calls.run, 2);
+    assert.equal(m.calls.run, 4);
   });
 
   it("miss when the base sha moves; a green base is cached as not red", async () => {
@@ -168,6 +168,31 @@ describe("base probe cache (#5992)", () => {
     const env = mk(SHA);
     env.runCommand = async () => ({ rc: 1, output: "ModuleNotFoundError: x" });
     assert.equal((await probeBase({ ...base, ...env, now: 7 })).red, false);
+  });
+
+  it("probeBase confirms a red with a second run: a flaky first failure is not red, two failures are, outputs kept (#6327)", async () => {
+    clearBaseVerdicts();
+    const flaky = mk(SHA);
+    let n = 0;
+    flaky.runCommand = async () => { flaky.calls.run++; return n++ === 0 ? { rc: 1, output: "boom under load" } : { rc: 0, output: "ok" }; };
+    const v = await probeBase({ ...base, ...flaky, now: 1 });
+    assert.equal(flaky.calls.run, 2);
+    assert.equal(v.red, false);
+    clearBaseVerdicts();
+    const real = mk(SHA);
+    const r = await probeBase({ ...base, ...real, now: 2 });
+    assert.equal(real.calls.run, 2);
+    assert.equal(r.red, true);
+    assert.match(r.outputs.guard, /guard\.test/);
+  });
+
+  it("probeBase confirm waits while the host is overloaded, then re-runs (#6327)", async () => {
+    clearBaseVerdicts();
+    const m = mk(SHA);
+    let load = 2, slept = 0;
+    await probeBase({ ...base, ...m, now: 3, overloaded: () => load-- > 0, sleep: async () => { slept++; } });
+    assert.equal(slept, 2);
+    assert.equal(m.calls.run, 2);
   });
 });
 
