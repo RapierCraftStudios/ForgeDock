@@ -1521,6 +1521,12 @@ branches:
 #   mode: auto                 # remote | local-first | local-attested | auto
 #   monthly_minutes: 40000     # default: the plan's included minutes
 #   reserve_pct: 10
+#   # Tier contract (#6373): workflow files per tier; `forgedock init` proposes it from .github/workflows triggers
+#   tiers:
+#     pre_merge: [ci.yml]      # pull requests
+#     post_merge: [ci.yml]     # pushes to the staging/default branch
+#     release: [publish.yml]   # release or tag triggers
+#     nightly: [e2e.yml]       # schedules
 
 # Test sandboxes (#5450): services a lane's validate commands need, created only when a frozen
 # validate entry declares `env: ["postgres"]`. One line per entry; see docs/CONFIG.md `verify.sandboxes`.

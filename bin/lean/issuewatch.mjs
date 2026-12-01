@@ -765,7 +765,7 @@ async function githubIntake({ io, repo, cwd, state }) {
     await setIntake({ io: { api }, repo, paused: false, by: "issue-watch", tracker: cfg.tracker ?? null, now: io.now() });
     return null;
   }
-  return g.paused ? g : null;
+  return g.paused && g.admission !== false ? g : null; // #6205: a release freeze gates the merge, lanes keep building
 }
 
 const flag = (argv, f) => { const i = argv.indexOf(f); return i >= 0 ? argv[i + 1] : null; };
