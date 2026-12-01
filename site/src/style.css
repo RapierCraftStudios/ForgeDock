@@ -124,6 +124,49 @@ code {
   }
 }
 
+.tags {
+  position: fixed;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+}
+.tag {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px 5px 8px;
+  margin: -13px 0 0 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: rgba(14, 13, 11, 0.72);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  font: 400 11.5px/1 var(--mono);
+  color: var(--ink-2);
+  white-space: nowrap;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+.tag i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ember);
+  box-shadow: 0 0 8px var(--ember);
+}
+.tag b {
+  font-weight: 500;
+  color: var(--ink);
+}
+@media (max-width: 760px) {
+  .tag span {
+    display: none;
+  }
+}
+
 /* ---------- loader ---------- */
 .loader {
   position: fixed;

@@ -47,13 +47,54 @@ function setProgress(p) {
   ldbar.style.transform = `scaleX(${p})`
 }
 
+// ---------- vortex labels: real issues riding the intake spiral ----------
+const TAGS = [
+  [6351, 'Route needs-human by cause'],
+  [6350, 'Detect sibling issues'],
+  [6348, 'Route host-only lanes'],
+  [6345, 'Design decisions bind the contract'],
+  [6342, 'Normalise failure signatures'],
+  [6340, '0 tests is contract.invalid'],
+  [6330, 'Legacy ids keep 200k window'],
+  [6363, 'Park futile fix rounds'],
+  [6361, 'Plan + contract in one session'],
+]
+const tagLayer = document.getElementById('tags')
+const tagEls = TAGS.map(([n, t]) => {
+  const el = document.createElement('div')
+  el.className = 'tag'
+  el.innerHTML = `<i></i><b>#${n}</b><span>${t}</span>`
+  tagLayer.append(el)
+  return el
+})
+const maxTags = window.innerWidth < 760 ? 4 : TAGS.length
+function onFrame({ labels }) {
+  if (!labels) {
+    if (tagLayer.dataset.on) {
+      tagEls.forEach((el) => (el.style.opacity = 0))
+      delete tagLayer.dataset.on
+    }
+    return
+  }
+  tagLayer.dataset.on = '1'
+  labels.forEach((l, i) => {
+    const el = tagEls[i]
+    if (i >= maxTags) return (el.style.opacity = 0)
+    // on phones the copy sits in the lower half: keep labels out of it
+    const W = window.innerWidth
+    const keep = W < 760 ? Math.min(1, Math.max(0, (window.innerHeight * 0.4 - l.y) / 60)) : Math.min(1, Math.max(0, (W - 300 - l.x) / 80))
+    el.style.opacity = (l.a * keep).toFixed(3)
+    el.style.transform = `translate3d(${l.x.toFixed(1)}px, ${l.y.toFixed(1)}px, 0)`
+  })
+}
+
 // ---------- scene ----------
 const canvas = document.getElementById('gl')
 let scene = null
 const t0 = performance.now()
 const fontsReady = document.fonts ? document.fonts.ready.catch(() => {}) : Promise.resolve()
 try {
-  scene = await createScene(canvas, { reduced, onProgress: (p) => setProgress(p * 0.9) })
+  scene = await createScene(canvas, { reduced, onProgress: (p) => setProgress(p * 0.9), onFrame })
 } catch (e) {
   console.warn('WebGL unavailable', e)
   root.classList.add('no-gl')

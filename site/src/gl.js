@@ -5,7 +5,7 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js'
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js'
-import { logoShape, issuesShape, lanesShape, latticeShape, sphereShape, mergeShape, dockShape, startShape } from './shapes.js'
+import { logoShape, vortexShape, lanesShape, gridShape, sphereShape, mergeShape, dockShape, startShape, VORTEX, VORTEX_CLUSTERS } from './shapes.js'
 
 const NOISE = /* glsl */ `
 vec3 mod289(vec3 x){return x-floor(x*(1.0/289.0))*289.0;}
@@ -33,6 +33,11 @@ float snoise(vec3 v){
 }`
 
 const VERT = /* glsl */ `
+#define VR ${VORTEX.R.toFixed(3)}
+#define VRMIN ${VORTEX.rMin.toFixed(3)}
+#define VSPEED ${VORTEX.speed.toFixed(3)}
+#define VSPIN ${VORTEX.spin.toFixed(3)}
+#define VTILT ${VORTEX.tilt.toFixed(3)}
 uniform float uTime, uStage, uIntro, uSize, uPR, uMorph, uScan, uRot;
 uniform vec2 uMouse;
 attribute vec3 aS1, aS2, aS3, aS4, aS5, aS6, aStart;
@@ -47,8 +52,14 @@ void main(){
   // lanes flow left to right, each stream at its own speed
   float sp = 0.35 + 0.5 * fract(s2.y * 3.7 + 0.3);
   s2.x = mod(s2.x + uTime * sp + 6.0, 12.0) - 6.0;
-  s1.xz = rot(sin(uTime * 0.2) * 0.12) * s1.xz;
-  s3.xz = rot(uRot) * s3.xz; s3.yz = rot(uRot * 0.4) * s3.yz;
+  // intake vortex: aS1 holds polar params; everything spirals inward and wraps at the rim
+  float vr = VRMIN + mod(s1.x - VRMIN - uTime * VSPEED, VR - VRMIN);
+  float vth = s1.y + uTime * VSPIN + 1.25 / (vr + 0.3);
+  s1 = vec3(cos(vth) * vr, s1.z - 0.9 * exp(-vr * 1.6), sin(vth) * vr);
+  s1.yz = rot(VTILT) * s1.yz;
+  float vfade = smoothstep(VR, VR - 0.45, vr) * smoothstep(VRMIN, VRMIN + 0.3, vr);
+  // frozen contract: slow, precise, isometric
+  s3.xz = rot(uRot * 0.3 + 0.785) * s3.xz; s3.yz = rot(0.6) * s3.yz;
   s4.xz = rot(uRot * 0.6) * s4.xz;
   s6.xy = rot(uRot * 0.25) * s6.xy;
   float w0 = wt(0.), w1 = wt(1.), w2 = wt(2.), w3 = wt(3.), w4 = wt(4.), w5 = wt(5.), w6 = wt(6.);
@@ -59,17 +70,15 @@ void main(){
   float trans = sin(3.14159265 * f);
   vec3 q = p * 0.45 + vec3(0.0, 0.0, uTime * 0.12);
   vec3 n = vec3(snoise(q), snoise(q + vec3(17.1, 3.2, 9.7)), snoise(q + vec3(5.3, 11.8, 2.1)));
-  p += n * (0.035 + trans * uMorph * (0.5 + aRand.x));
+  // the mark and the frozen contract stay still; turbulence only while morphing
+  float calm = (1.0 - 0.9 * w0) * (1.0 - 0.97 * w3);
+  p += n * (0.035 * calm + trans * uMorph * (0.5 + aRand.x));
 
   // intro: fly in from a wide cloud, staggered
   float it = clamp(uIntro * 1.5 - aRand.y * 0.5, 0.0, 1.0);
   it = 1.0 - pow(1.0 - it, 3.0);
   p = mix(aStart, p, it);
 
-  // the cursor pushes the mark's particles aside
-  vec2 d = p.xy - uMouse;
-  float md = length(d);
-  p.xy += (d / (md + 1e-4)) * smoothstep(1.0, 0.0, md) * 0.45 * w0;
 
   vec4 mv = modelViewMatrix * vec4(p, 1.0);
   gl_Position = projectionMatrix * mv;
@@ -100,11 +109,11 @@ void main(){
   float pulse = smoothstep(0.94, 1.0, sin(s5.x * 1.6 - uTime * 2.2));
   c += ember * pulse * 1.3 * w5;
 
-  // contract: nodes burn a little hotter
-  c += ember * 0.35 * step(0.84, aRand.x) * w3;
+  // contract: cold steel, a few hot nodes
+  c = mix(c, mix(c * vec3(0.92, 0.96, 1.05), ember * 1.4, step(0.965, aRand.x)), w3);
 
   vColor = c;
-  vAlpha = mix(0.16 + 0.3 * aRand.z, 0.95, hot) * (0.25 + 0.75 * it);
+  vAlpha = mix(0.16 + 0.3 * aRand.z, 0.95, hot) * (0.25 + 0.75 * it) * mix(1.0, vfade, w1);
 }`
 
 const FRAG = /* glsl */ `
@@ -115,6 +124,46 @@ void main(){
   float a = smoothstep(0.5, 0.05, d) * vAlpha;
   if (a < 0.01) discard;
   gl_FragColor = vec4(vColor, a);
+}`
+
+const EMBER_VERT = /* glsl */ `
+uniform float uTime, uPR, uAmt, uSpread;
+uniform vec2 uMouse;
+attribute vec4 aSeed;
+varying float vLife;
+varying float vFlick;
+void main(){
+  float speed = 0.07 + aSeed.y * 0.09;
+  float life = fract(aSeed.w + uTime * speed);
+  vec3 p;
+  p.x = (aSeed.x - 0.5) * uSpread;
+  p.y = -1.75 + (aSeed.z - 0.5) * 0.9 + life * 4.8;
+  p.z = (aSeed.z - 0.5) * 1.6;
+  p.x += sin(uTime * (0.8 + aSeed.y) + aSeed.z * 30.0 + life * 5.0) * 0.32 * life;
+  p.z += cos(uTime * 0.7 + aSeed.x * 20.0) * 0.2 * life;
+  // the cursor stirs the embers
+  vec2 d = p.xy - uMouse;
+  float md = length(d);
+  p.xy += (d / (md + 1e-4)) * smoothstep(1.3, 0.0, md) * 0.7;
+  p.x += smoothstep(1.3, 0.0, md) * sin(uTime * 3.0 + aSeed.x * 40.0) * 0.15;
+  vec4 mv = modelViewMatrix * vec4(p, 1.0);
+  gl_Position = projectionMatrix * mv;
+  vLife = life;
+  vFlick = 0.55 + 0.45 * sin(uTime * (9.0 + aSeed.y * 14.0) + aSeed.x * 100.0);
+  gl_PointSize = (1.6 + aSeed.y * 4.2) * pow(1.0 - life, 0.7) * smoothstep(0.0, 0.18, life) * uPR * (7.0 / -mv.z) * (uAmt > 0.0 ? 1.0 : 0.0);
+}`
+const EMBER_FRAG = /* glsl */ `
+uniform float uAmt;
+varying float vLife;
+varying float vFlick;
+void main(){
+  float d = length(gl_PointCoord - 0.5);
+  float a = smoothstep(0.5, 0.0, d);
+  vec3 hot = vec3(1.0, 0.92, 0.72), mid = vec3(1.0, 0.45, 0.12), cold = vec3(0.55, 0.08, 0.02);
+  vec3 col = vLife < 0.35 ? mix(hot, mid, vLife / 0.35) : mix(mid, cold, (vLife - 0.35) / 0.65);
+  float alpha = a * vFlick * smoothstep(0.0, 0.15, vLife) * (1.0 - smoothstep(0.75, 1.0, vLife)) * uAmt;
+  if (alpha < 0.01) discard;
+  gl_FragColor = vec4(col * 1.6, alpha);
 }`
 
 const FINAL = {
@@ -140,7 +189,7 @@ const FINAL = {
 // Per-stage framing: where the formation sits (x, y) and how far the camera is.
 const FRAME_DESK = [
   [1.75, 0.05, 7.0],
-  [1.55, 0.0, 7.2],
+  [2.05, -0.05, 7.8],
   [0.6, 0.0, 6.6],
   [1.8, 0.0, 7.0],
   [1.8, 0.0, 6.9],
@@ -157,7 +206,7 @@ const FRAME_MOB = [
   [0, 0.0, 11.5],
 ]
 
-export async function createScene(canvas, { reduced = false, onProgress = () => {} } = {}) {
+export async function createScene(canvas, { reduced = false, onProgress = () => {}, onFrame = () => {} } = {}) {
   const mobile = window.innerWidth < 760
   const N = mobile ? 26000 : 64000
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, alpha: false, powerPreference: 'high-performance' })
@@ -177,7 +226,7 @@ export async function createScene(canvas, { reduced = false, onProgress = () => 
   })
   onProgress(0.2)
   const shapes = [logoShape(img, N)]
-  const gens = [issuesShape, lanesShape, latticeShape, sphereShape, mergeShape, dockShape]
+  const gens = [vortexShape, lanesShape, gridShape, sphereShape, mergeShape, dockShape]
   for (let k = 0; k < gens.length; k++) {
     shapes.push(gens[k](N))
     onProgress(0.2 + ((k + 1) / gens.length) * 0.7)
@@ -204,10 +253,22 @@ export async function createScene(canvas, { reduced = false, onProgress = () => 
     uRot: { value: 0 },
     uMouse: { value: new THREE.Vector2(99, 99) },
   }
+  // embers: their own small particle system above the field
+  const M = mobile ? 900 : 2600
+  const eSeed = new Float32Array(M * 4)
+  for (let i = 0; i < eSeed.length; i++) eSeed[i] = Math.random()
+  const eGeo = new THREE.BufferGeometry()
+  eGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(M * 3), 3))
+  eGeo.setAttribute('aSeed', new THREE.BufferAttribute(eSeed, 4))
+  eGeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 50)
+  const EU = { uTime: U.uTime, uPR: U.uPR, uMouse: U.uMouse, uAmt: { value: 0 }, uSpread: { value: 3.4 } }
+  const embers = new THREE.Points(eGeo, new THREE.ShaderMaterial({ uniforms: EU, vertexShader: EMBER_VERT, fragmentShader: EMBER_FRAG, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }))
+
   const mat = new THREE.ShaderMaterial({ uniforms: U, vertexShader: VERT, fragmentShader: FRAG, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })
   const points = new THREE.Points(geo, mat)
   const group = new THREE.Group()
   group.add(points)
+  group.add(embers)
   scene.add(group)
 
   const composer = new EffectComposer(renderer)
@@ -244,6 +305,27 @@ export async function createScene(canvas, { reduced = false, onProgress = () => 
     return [a[0] + (b[0] - a[0]) * e, a[1] + (b[1] - a[1]) * e, a[2] + (b[2] - a[2]) * e]
   }
 
+  // screen positions of the vortex clusters (mirrors the shader's spiral)
+  const tmp = new THREE.Vector3()
+  function vortexLabels(t) {
+    const w1 = Math.max(0, 1 - Math.abs(stage - 1))
+    if (w1 <= 0.01) return null
+    const { R, rMin, speed, spin, tilt } = VORTEX
+    const ct = Math.cos(tilt)
+    const st = Math.sin(tilt)
+    return VORTEX_CLUSTERS.map((c) => {
+      const span = R - rMin
+      const vr = rMin + ((((c.r0 - rMin - t * speed) % span) + span) % span)
+      const th = c.th0 + t * spin + 1.25 / (vr + 0.3)
+      const x = Math.cos(th) * vr
+      const y0 = -0.9 * Math.exp(-vr * 1.6)
+      const z0 = Math.sin(th) * vr
+      tmp.set(x, ct * y0 + st * z0, -st * y0 + ct * z0).applyMatrix4(group.matrixWorld).project(camera)
+      const fade = Math.min(1, Math.max(0, (R - vr) / 0.45)) * Math.min(1, Math.max(0, (vr - rMin - 0.35) / 0.4))
+      return { x: (tmp.x * 0.5 + 0.5) * window.innerWidth, y: (-tmp.y * 0.5 + 0.5) * window.innerHeight, a: fade * w1 * w1 }
+    })
+  }
+
   function resize() {
     const w = window.innerWidth
     const h = window.innerHeight
@@ -276,6 +358,10 @@ export async function createScene(canvas, { reduced = false, onProgress = () => 
     U.uRot.value = reduced ? 0.4 : t * 0.16
     U.uScan.value = 2.1 - ((t * 0.75) % 4.6)
     U.uMouse.value.set(mouse.wx, mouse.wy)
+    // embers: full on the mark, a faint drift elsewhere, wider once the mark is gone
+    const heroW = Math.max(0, 1 - stage)
+    EU.uAmt.value = (0.22 + 0.78 * heroW) * Math.min(1, U.uIntro.value * 1.5)
+    EU.uSpread.value = 3.4 + (1 - heroW) * 7
     mouse.x += (mouse.tx - mouse.x) * 0.05
     mouse.y += (mouse.ty - mouse.y) * 0.05
     const [fx, fy, fz] = frameFor(stage)
@@ -296,6 +382,8 @@ export async function createScene(canvas, { reduced = false, onProgress = () => 
         resize()
       }
     }
+    group.updateMatrixWorld()
+    onFrame({ stage, labels: vortexLabels(reduced ? 3 : t) })
     if (lowQ) renderer.render(scene, camera)
     else composer.render()
     if (running) raf = requestAnimationFrame(render)
