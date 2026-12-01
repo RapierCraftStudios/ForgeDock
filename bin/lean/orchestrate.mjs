@@ -137,6 +137,7 @@ import { detectGateDeadlock, formatGateDeadlock } from "./gatewatch.mjs";
 import { recoveryEvidence } from "./render.mjs";
 import { renderAlerts } from "../stats/render.mjs";
 import { formatParkedLine, postDeployOnly } from "./prefilter.mjs";
+import { formatNorthstarLine } from "./northstar.mjs"; // #6368
 import { laneSize, SIZES } from "./budget.mjs";
 import { requeueKey, REQUEUABLE } from "./batch.mjs";
 import { makeCapWait } from "./capwait.mjs";
@@ -1570,6 +1571,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       else if (gone) r = { terminalReason: gone.outcome, ...(gone.outcome === "deferred" && gone.code ? { code: gone.code } : {}), pr: Number.isInteger(gone.pr) ? gone.pr : null, cost_usd: 0, detail: `skipped at dispatch: ${gone.detail ?? gone.outcome}` };
       // #4389: a parked post-deploy follow-up starts no lane; it ends awaiting-promotion|awaiting-precondition, re-checked next batch.
       else if (pf?.parked && pf.kind === "design-spec-required") r = { terminalReason: "needs-human", code: OUTCOME_CODES.DESIGN_SPEC_REQUIRED, cost_usd: 0, detail: `pre-filter (#6285): ${pf.detail}; run /design on #${n}, a FORGE:DESIGN_SPEC comment or the spec label lifts the hold` }; // no builder spent
+      else if (pf?.parked && pf.kind === "northstar-review") r = { terminalReason: "needs-human", code: OUTCOME_CODES.NORTHSTAR_REVIEW, cost_usd: 0, detail: `${pf.detail}; label northstar:approved (or rescope the issue) releases it`, ...(pf.northstar ? { northstar: pf.northstar } : {}) }; // #6368: no builder spent; asked once in the escalation list
       else if (pf?.parked) r = { terminalReason: pf.kind, cost_usd: 0, detail: `pre-filter: ${pf.detail}` };
       else {
         try {
@@ -2608,9 +2610,13 @@ export function formatOutcomeLists(rows) {
   if (parked) out.push(parked);
   const fu = formatFollowupsLine(rows); // #5078: follow-ups appended, not "issues filed"
   if (fu) out.push(fu);
+  const nsLine = formatNorthstarLine(rows); // #6368: verdict counts of the North Star gate
+  if (nsLine) out.push(nsLine);
   const decided = (rows ?? []).filter((r) => r?.decided); // #4766: settled by the decision engine, listed not hidden
   if (decided.length) out.push(["decided (north-star engine, veto with the forge:decision-veto label):", ...decided.map((r) => `- #${r.issue}: ${one(r.decided.choice)}${r.decided.shadow ? " (shadow)" : ""}`)].join("\n"));
-  if (esc.length) out.push(["escalations (human decisions, asked once):", ...esc.map((r) => `- #${r.issue} (${r.code}): ${one(r.detail)}`)].join("\n"));
+  // #6368: a North Star escalation carries the proposed NORTHSTAR wording (the owner answers once; no PR is drafted)
+  const escText = (r) => (r.code === "northstar.review" && r.prefilter?.northstar?.proposal ? `${one(r.detail).replace(/; proposed wording:.*$/, "")}; proposed North Star wording: ${String(r.prefilter.northstar.proposal).replace(/\s+/g, " ").slice(0, 600)}` : one(r.detail));
+  if (esc.length) out.push(["escalations (human decisions, asked once):", ...esc.map((r) => `- #${r.issue} (${r.code}): ${escText(r)}`)].join("\n"));
   return out;
 }
 

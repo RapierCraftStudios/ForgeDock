@@ -1433,6 +1433,19 @@ forgedock release deploy --resume <release id> --sha <sha>   # same, deploying a
 
 To turn it off, set `enabled: false` or remove the block. A release already started by the engine must be finished (or rolled back) with the engine on.
 
+## `northstar` (OPTIONAL)
+
+North Star alignment gate (#6368), part of the pre-filter (`forgedock triage`, `orchestrate` admission). A repo without a `NORTHSTAR.md` (or `northstar.path`) has no gate. Verdicts: `aligned`, `amend`, `off-direction`, `challenges-northstar`, each citing the clause.
+
+Deterministic first. No model call is made for: an issue the pre-filter closes as already fixed; engine-filed, `host-task` and `external-prerequisite` issues (labels or markers); `epic`/`tracking` issues; or an issue whose body cites NORTHSTAR clause numbers (placed `aligned`). Only the remaining issues get one small-model call.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `northstar.gate` | `shadow`\|`enforce`\|`off` | `shadow` | `shadow` logs a `northstar.verdict` event and a FORGE:DECISION note, never holds. `enforce`: `amend` posts the rescope and proceeds; `off-direction` is labelled `northstar:review` and never dispatched; `challenges-northstar` is held and goes to the batch's owner question list with the proposed NORTHSTAR wording in the escalation text (no PR is ever drafted). `northstar:approved` releases a held issue. |
+| `northstar.path` | string | `NORTHSTAR.md` | Repo-relative path of the North Star. |
+
+Shadow exit criterion. Ship in `shadow`; move to `enforce` only when the scorecard (`forgedock scorecard`) shows at least 20 hold-class verdicts (`off-direction` + `challenges-northstar`) and a false-hold rate of at most 10%, where a false hold is a hold-class issue the owner later approves (it merged). The scorecard prints `shadow exit: met | not met | insufficient (k/20)`. Shadow is a calibration period, not a permanent state.
+
 ## `post_deploy` (OPTIONAL)
 
 Deferred follow-ups whose items are all post-deploy checks are parked (`awaiting-promotion`, no lane) until the parent's fix is on `branches.default`. Keys: `precondition_cmd` (exit 0 ready, 1 parked) and `min_age` (soak window, e.g. `24h`).

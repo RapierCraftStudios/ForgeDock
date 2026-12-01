@@ -78,8 +78,32 @@ function verdict(m, cur, prev) {
   return (d < 0) === m.lowerBetter ? "improved" : "regressed";
 }
 
+/** #6368 shadow exit criterion: leave shadow (to enforce) once at least MIN_VERDICTS hold-class verdicts exist and the false-hold rate is at most MAX. */
+export const NORTHSTAR_EXIT = Object.freeze({ maxFalseHoldRate: 0.1, minVerdicts: 20 });
+/**
+ * #6368: North Star gate verdict counts (one entry per judged issue, latest wins). Hold-class verdicts (off-direction,
+ * challenges-northstar) are what enforce would hold, so they count in shadow too; a false hold is a hold-class issue the owner
+ * later approved (it merged). `exit` is "met" | "not met" | "insufficient (k/N)" against NORTHSTAR_EXIT. Verdicts placed
+ * deterministically (labels, cited clauses) leave no comment and are not counted here. Null when nothing was judged.
+ */
+export function northstarSummary(entries = [], records = []) {
+  const byIssue = new Map();
+  for (const e of entries ?? []) if (e && Number.isInteger(e.issue) && typeof e.verdict === "string") byIssue.set(e.issue, e);
+  if (!byIssue.size) return null;
+  const all = [...byIssue.values()];
+  const counts = { aligned: 0, amend: 0, "off-direction": 0, "challenges-northstar": 0 };
+  for (const e of all) if (e.verdict in counts) counts[e.verdict]++;
+  const holdClass = all.filter((e) => e.verdict === "off-direction" || e.verdict === "challenges-northstar");
+  const held = all.filter((e) => e.held === true);
+  const mergedIssues = new Set((records ?? []).filter((r) => r?.reason === "merged").map((r) => r.issue));
+  const falseHolds = holdClass.filter((e) => mergedIssues.has(e.issue)).length;
+  const rate = holdClass.length ? falseHolds / holdClass.length : null;
+  const exit = holdClass.length < NORTHSTAR_EXIT.minVerdicts ? `insufficient (${holdClass.length}/${NORTHSTAR_EXIT.minVerdicts})` : rate <= NORTHSTAR_EXIT.maxFalseHoldRate ? "met" : "not met";
+  return { n: all.length, counts, shares: Object.fromEntries(Object.entries(counts).map(([k, v]) => [k, v / all.length])), held: held.length, holdClass: holdClass.length, falseHolds, falseHoldRate: rate, exit };
+}
+
 /** Never throws: a malformed input yields an all-null scorecard. */
-export function buildScorecard({ records = [], batchRows = [], laneAudits = [], release, prev = null, minN = DEFAULT_MIN_N } = {}) {
+export function buildScorecard({ records = [], batchRows = [], laneAudits = [], northstar = [], release, prev = null, minN = DEFAULT_MIN_N } = {}) {
   try {
     const known = [...new Set((records ?? []).map((r) => r?.version).filter((v) => v && v !== UNKNOWN))].sort(compareVersions);
     const prevVersion = prev ?? (known.includes(release) ? known[known.indexOf(release) - 1] ?? null : null);
@@ -88,7 +112,7 @@ export function buildScorecard({ records = [], batchRows = [], laneAudits = [], 
     const before = prevVersion ? scorecardValues(src, prevVersion, minN) : null;
     const verdicts = Object.fromEntries(SCORECARD_METRICS.map((m) => [m.key, before ? verdict(m, values[m.key], before[m.key]) : null]));
     const regressions = SCORECARD_METRICS.filter((m) => verdicts[m.key] === "regressed").map((m) => m.key);
-    return { release, against: prevVersion, minN, values, previous: before, verdicts, regressions };
+    return { release, against: prevVersion, minN, values, previous: before, verdicts, regressions, northstar: northstarSummary(northstar, records) };
   } catch {
     const values = Object.fromEntries(SCORECARD_METRICS.map((m) => [m.key, null]));
     return { release, against: null, minN, values, previous: null, verdicts: Object.fromEntries(SCORECARD_METRICS.map((m) => [m.key, null])), regressions: [] };
@@ -102,7 +126,8 @@ export function renderScorecard(sc) {
   const head = ["metric", sc.release, sc.against ?? "previous", "verdict"];
   const rows = SCORECARD_METRICS.map((m) => [m.label, fmt(m, sc.values[m.key]), sc.previous ? fmt(m, sc.previous[m.key]) : "n/a", sc.verdicts[m.key] ?? "n/a"]);
   const reg = sc.regressions.length ? `Regressions vs ${sc.against}: ${SCORECARD_METRICS.filter((m) => sc.regressions.includes(m.key)).map((m) => m.label).join(", ")}` : `Regressions: none${sc.against ? ` vs ${sc.against}` : ""}`;
-  return [`Release scorecard ${sc.release} (min n ${sc.minN}; n/a when the source is absent or below it)`, line(head), line(head.map(() => "---")), ...rows.map(line), "", reg].join("\n");
+  const ns = sc.northstar ? `\nNorth Star gate: ${sc.northstar.n} judged; ${Object.entries(sc.northstar.counts).map(([k, v]) => `${k} ${v} (${Math.round((sc.northstar.shares[k] ?? 0) * 100)}%)`).join(", ")}; hold-class ${sc.northstar.holdClass}, held ${sc.northstar.held}, false-hold rate ${sc.northstar.falseHoldRate == null ? "n/a" : `${Math.round(sc.northstar.falseHoldRate * 100)}%`}; shadow exit ${sc.northstar.exit}` : "";
+  return [`Release scorecard ${sc.release} (min n ${sc.minN}; n/a when the source is absent or below it)`, line(head), line(head.map(() => "---")), ...rows.map(line), "", reg + ns].join("\n");
 }
 
 /** The FORGE:SCORECARD section: marker, table and snapshot as fenced JSON. */
@@ -141,6 +166,7 @@ export function batchRowsFromDisk(repo, root = batchRoot()) {
 }
 
 export const LANE_AUDIT_RE = /^<!-- FORGE:LANE_AUDIT v1 -->/;
+export const NORTHSTAR_VERDICT_RE = /^<!-- FORGE:NORTHSTAR_VERDICT v1 -->/; // #6368
 export const FAILURE_CENSUS_RE = /^<!-- FORGE:FAILURE_CENSUS v1 -->/;
 
 /**
@@ -149,10 +175,10 @@ export const FAILURE_CENSUS_RE = /^<!-- FORGE:FAILURE_CENSUS v1 -->/;
  * `{issue, release?, class?, reverted?}` (a census `class` counts as a needs-human audit when no LANE_AUDIT covers the issue).
  */
 export function parseRegisterComments(comments, env = process.env) {
-  const out = { laneAudits: [], census: [] };
+  const out = { laneAudits: [], census: [], northstar: [] };
   for (const c of comments ?? []) {
     const body = String(c?.body ?? "");
-    const kind = LANE_AUDIT_RE.test(body) ? "laneAudits" : FAILURE_CENSUS_RE.test(body) ? "census" : null;
+    const kind = LANE_AUDIT_RE.test(body) ? "laneAudits" : FAILURE_CENSUS_RE.test(body) ? "census" : NORTHSTAR_VERDICT_RE.test(body) ? "northstar" : null;
     if (!kind || !isTrusted(c, env)) continue;
     const block = /```json\n([\s\S]*?)(?:\n```|$)/.exec(body);
     if (!block) continue;
@@ -172,7 +198,7 @@ export async function gatherScorecard({ repo, release, minN = DEFAULT_MIN_N }, d
   try { reg = deps.register ?? parseRegisterComments(parsePages(await (deps.gh ?? defaultGh)(["api", "--paginate", `repos/${repo}/issues/comments`]))); } catch { /* no register comments: those metrics stay n/a */ }
   const reverted = new Set(reg.census.filter((e) => e.reverted === true).map((e) => e.issue)), tracked = new Set(reg.census.filter((e) => typeof e.reverted === "boolean").map((e) => e.issue));
   const runs = model.runs.map((r) => (tracked.has(r.issue) ? { ...r, reverted: reverted.has(r.issue) } : r));
-  return buildScorecard({ records: runs, laneAudits: [...(deps.laneAudits ?? []), ...reg.laneAudits], batchRows: deps.batchRows ?? (() => { try { return batchRowsFromDisk(repo); } catch { return []; } })(), release, minN });
+  return buildScorecard({ records: runs, laneAudits: [...(deps.laneAudits ?? []), ...reg.laneAudits], northstar: reg.northstar ?? [], batchRows: deps.batchRows ?? (() => { try { return batchRowsFromDisk(repo); } catch { return []; } })(), release, minN });
 }
 
 export async function runScorecard(argv, deps = {}) {
