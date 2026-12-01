@@ -103,6 +103,8 @@ const gapCause = (prev) => {
   const o = prev.outcome, c = prev.code ?? "";
   if (c === "sandbox.capacity" || c === "host.busy" || c === "sandbox.disk_pressure" || c === "sandbox.mem_pressure" || o === "host-overloaded" || o === "gh-rate-held") return "capacity";
   if (c === "sandbox.unreachable" || c === "sandbox.transient") return "host_offline";
+  if (prev.parked?.reason === "dependency") return "dependency"; // #6205: typed park first, legacy outcome mapping below
+  if (prev.parked) return "hold";
   if (o === "held" || /^dependency-/.test(o) || c === "dependency.open") return "dependency";
   if (o === "needs-human" || o === "requeued" || o === "hold" || o === "hold-expired" || o === "readmitted") return "hold";
   return "other";
