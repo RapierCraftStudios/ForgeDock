@@ -9,7 +9,8 @@
  * W = 1/(1-m), where new issues come from, the AI-review footprint, and lower-bound escape signals, overall and per month.
  * Works without ForgeDock installed in the target repo. Only GitHub reads; nothing is written to GitHub.
  */
-import { writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { defaultGh, isValidRepo } from "../stats/github-source.mjs";
 import { resolveRepo } from "../stats/index.mjs";
 import { collect } from "./collect.mjs";
@@ -77,6 +78,13 @@ export function renderText(r) {
   return L.join("\n");
 }
 
+/** Throws unless `path` can be written: the file itself when it exists, else its directory. Never creates or truncates. */
+export function checkWritable(path) {
+  const p = resolve(path);
+  if (existsSync(p)) accessSync(p, constants.W_OK);
+  else accessSync(dirname(p), constants.W_OK);
+}
+
 export async function runAudit(argv, deps = {}) {
   let o;
   try { o = parseArgs(argv); } catch (err) { process.stderr.write(`forgedock audit: ${err.message}\n${HELP}\n`); return 2; }
@@ -90,8 +98,9 @@ export async function runAudit(argv, deps = {}) {
   const log = deps.log ?? ((t) => process.stderr.write(`${t}\n`));
   const fsw = deps.writeFile ?? writeFileSync;
   // Fail before the crawl, not after it: an unwritable --out path must not cost a full GitHub crawl (review note SYN-1).
+  // Probe without writing: an existing report must survive a crawl that later fails (review note SEC-1/SPEC-1 on #6440).
   if (o.out) {
-    try { fsw(o.out, ""); } catch (err) { process.stderr.write(`forgedock audit: cannot write --out ${o.out}: ${err.message}\n`); return 2; }
+    try { (deps.checkWritable ?? checkWritable)(o.out); } catch (err) { process.stderr.write(`forgedock audit: cannot write --out ${o.out}: ${err.message}\n`); return 2; }
   }
   let data;
   try {
