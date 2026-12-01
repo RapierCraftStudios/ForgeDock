@@ -19,3 +19,4 @@ Make a failed staging back-sync visible on the publish run, and stop a release f
 Resume past the cut skips cached steps, so the guard does not block a post-merge resume.
 ### Precheck note
 spec-markers step failed only in symbol-move.test.sh: 'libcst required but not available' (host lacks python libcst). Unrelated to #6284 (no diff in scripts/symbol-move*); recorded as an environment amendment.
+- Precheck "Spec marker / placeholder check": the only failure is `scripts/symbol-move.test.sh` ("libcst required ... but not available"). The host python lacks libcst and the check sets SYMBOL_MOVE_REQUIRE_LIBCST=1. This is a toolchain/environment problem, unrelated to this change (no file under scripts/symbol-move* changed); every other test in that chain passed.
