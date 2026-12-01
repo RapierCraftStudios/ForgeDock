@@ -5,11 +5,11 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
-import { parseNorthstarConfig, readNorthstar, parseNorthstarVerdict, applyNorthstarEdit, northstarAdmission, formatNorthstarLine, NORTHSTAR_LABEL, NORTHSTAR_MARKER } from "./northstar.mjs";
+import { parseNorthstarConfig, readNorthstar, parseNorthstarVerdict, deterministicPlacement, northstarAdmission, formatNorthstarLine, NORTHSTAR_LABEL, NORTHSTAR_MARKER } from "./northstar.mjs";
 import { prefilterIssue } from "./prefilter.mjs";
 import { formatOutcomeLists } from "./orchestrate.mjs";
 import { classifyNeedsHuman, OUTCOME_CODES } from "../engine/outcome-codes.mjs";
-import { buildScorecard, renderScorecard, parseRegisterComments } from "../stats/scorecard.mjs";
+import { northstarSummary, buildScorecard, renderScorecard, parseRegisterComments } from "../stats/scorecard.mjs";
 
 const NS = "# North Star\n\n## Non-negotiables\n1. Deterministic first. Facts come from scripts.\n2. No operator-specific features.\n";
 const fence = (o) => "```json\n" + JSON.stringify(o) + "\n```";
@@ -18,7 +18,7 @@ const FIXTURES = {
   10: { issue: { title: "Cache the graph", body: "Cache the dependency graph." }, reply: { verdict: "aligned", clause: "", summary: "serves cost" } },
   11: { issue: { title: "Rescope the retry loop", body: "Add retries and an agent that votes." }, reply: { verdict: "amend", clause: "Deterministic first", summary: "drop the agent", rescope: "Add retries only, decided by a script." } },
   12: { issue: { title: "Add my-desk shortcut", body: "A flag for my personal desk setup." }, reply: { verdict: "off-direction", clause: "No operator-specific features", summary: "personal setup" } },
-  13: { issue: { title: "Let the LLM own state", body: "State should live in the model memory." }, reply: { verdict: "challenges-northstar", clause: "Deterministic first. Facts come from scripts.", summary: "argues for model-owned state", edit: { old: "Deterministic first.", new: "Model-first." } } },
+  13: { issue: { title: "Let the LLM own state", body: "State should live in the model memory." }, reply: { verdict: "challenges-northstar", clause: "Deterministic first. Facts come from scripts.", summary: "argues for model-owned state", proposal: "1. Model-first. State may live in the model." } },
 };
 
 function world(over = {}) {
@@ -65,9 +65,6 @@ describe("north star config and source", () => {
     assert.equal(parseNorthstarVerdict(fence({ verdict: "off-direction", summary: "x" })), null);
     assert.equal(parseNorthstarVerdict(fence({ verdict: "aligned" })).verdict, "aligned");
     assert.equal(parseNorthstarVerdict("nope"), null);
-    assert.equal(applyNorthstarEdit(NS, { old: "Deterministic first.", new: "X." }).includes("X. Facts"), true);
-    assert.equal(applyNorthstarEdit(NS, { old: "absent", new: "X" }), null);
-    assert.equal(applyNorthstarEdit("a a", { old: "a", new: "b" }), null);
   });
 });
 
@@ -103,14 +100,14 @@ describe("north star gate: every verdict, shadow vs enforce", () => {
     assert.match(w.comments[0][1], /No operator-specific features/);
     assert.equal(w.prs.length, 0);
   });
-  it("enforce: challenges-northstar drafts a PR off the default branch, never commits to it, and is held", async () => {
+  it("enforce: challenges-northstar is held with the proposed wording, and no PR or default-branch write is made", async () => {
     const w = world();
     const r = await run(w, 13, "enforce");
-    assert.equal(r.parked, true); assert.match(r.detail, /pull\/9/);
-    assert.deepEqual(w.prs, ["main<-northstar/issue-13"]);
-    assert.deepEqual(w.puts, ["branch=northstar/issue-13"]);
-    assert.ok(!w.puts.includes("branch=main"));
-    assert.match(w.comments[0][1], /pull\/9/);
+    assert.equal(r.parked, true); assert.equal(r.kind, "northstar-review");
+    assert.match(r.detail, /proposed wording: 1\. Model-first/);
+    assert.equal(w.prs.length, 0); assert.equal(w.puts.length, 0); assert.equal(w.creates.length, 0);
+    assert.match(w.comments[0][1], /Proposed North Star wording/);
+    assert.deepEqual(w.labels, [[13, NORTHSTAR_LABEL]]);
   });
   it("a recorded verdict is reused (no second model call), an owner-approved issue proceeds, a held label stays held", async () => {
     const w = world();
@@ -139,6 +136,35 @@ describe("north star gate: every verdict, shadow vs enforce", () => {
   });
 });
 
+describe("north star: deterministic first", () => {
+  const cases = [
+    ["host-task label", { labels: [{ name: "host-task" }] }],
+    ["external-prerequisite label", { labels: [{ name: "external-prerequisite" }] }],
+    ["engine-filed marker", { body: "<!-- FORGE:ENVSIG x --> off-direction text" }],
+    ["epic label", { labels: [{ name: "epic" }] }],
+    ["cites NORTHSTAR clause numbers", { body: "Serves NORTHSTAR non-negotiable 2 (cut waste)." }],
+  ];
+  for (const [name, over] of cases) {
+    it(`${name}: placed without a model call, even when it reads off-direction`, async () => {
+      const w = world({ 12: over });
+      const r = await run(w, 12, "enforce");
+      assert.equal(w.runner.length, 0);
+      assert.equal(r.parked, undefined); assert.equal(r.northstar.source, "deterministic"); assert.equal(r.northstar.verdict, "aligned");
+    });
+  }
+  it("an unplaceable issue is judged by the model, and an already-fixed one is closed before the gate", async () => {
+    assert.equal(deterministicPlacement({ title: "x", body: "plain" }), null);
+    const w = world();
+    await run(w, 12, "shadow");
+    assert.deepEqual(w.runner, ["northstar"]);
+    const w2 = world();
+    w2.io.runner = async (o) => { w2.runner.push(o.role); return { text: fence({ verdict: "ALREADY-FIXED", summary: "done", evidence: ["a.js:1"] }) }; };
+    w2.io.gh = ((g) => async (a) => (a.slice(0, 2).join(" ") === "search prs" ? JSON.stringify([{ number: 5, title: "Fixes #12", body: "", url: "u" }]) : a.slice(0, 2).join(" ") === "issue close" ? "" : g(a)))(w2.io.gh);
+    const r = await run(w2, 12, "enforce");
+    assert.equal(r.closed, true); assert.deepEqual(w2.runner, ["prefilter"]);
+  });
+});
+
 describe("north star in the batch: escalation and scorecard", () => {
   it("a held row is a human escalation and the verdict counts are one report line", () => {
     assert.equal(classifyNeedsHuman({ outcome: "needs-human", code: OUTCOME_CODES.NORTHSTAR_REVIEW }), "human");
@@ -148,6 +174,8 @@ describe("north star in the batch: escalation and scorecard", () => {
     ];
     const lists = formatOutcomeLists(rows).join("\n");
     assert.match(lists, /escalations[\s\S]*#12 \(northstar\.review\)/);
+    const ch = formatOutcomeLists([{ issue: 13, outcome: "needs-human", code: "northstar.review", detail: "North Star (challenges-northstar): x", prefilter: { northstar: { verdict: "challenges-northstar", gate: "enforce", held: true, proposal: "1. Model-first." } } }]).join("\n");
+    assert.match(ch, /#13 \(northstar\.review\).*proposed North Star wording: 1\. Model-first\./);
     assert.match(formatNorthstarLine(rows), /north star \(enforce\): 1 aligned, 0 amend, 1 off-direction, 0 challenges-northstar; 1 held/);
     assert.equal(formatNorthstarLine([{ issue: 1 }]), "");
   });
@@ -160,5 +188,11 @@ describe("north star in the batch: escalation and scorecard", () => {
     assert.equal(sc.northstar.held, 2); assert.equal(sc.northstar.falseHoldRate, 0.5);
     assert.match(renderScorecard(sc), /North Star gate: 3 judged/);
     assert.equal(buildScorecard({ release: "v1" }).northstar, null);
+    assert.match(sc.northstar.exit, /^insufficient \(2\/20\)/);
+    // exit criterion: >= 20 hold-class verdicts and a false-hold rate of at most 10%
+    const many = (n) => Array.from({ length: n }, (_, i) => ({ issue: 100 + i, verdict: "off-direction", held: false }));
+    const rec = (k) => Array.from({ length: k }, (_, i) => ({ version: "v1", finished: true, reason: "merged", issue: 100 + i }));
+    assert.equal(northstarSummary(many(20), rec(2)).exit, "met");
+    assert.equal(northstarSummary(many(20), rec(3)).exit, "not met");
   });
 });

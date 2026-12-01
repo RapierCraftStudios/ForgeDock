@@ -1435,14 +1435,16 @@ To turn it off, set `enabled: false` or remove the block. A release already star
 
 ## `northstar` (OPTIONAL)
 
-North Star alignment gate (#6368), part of the pre-filter (`forgedock triage`, `orchestrate` admission). One small-model call per issue against the repo's own `NORTHSTAR.md`; a repo without one has no gate. Verdicts: `aligned`, `amend`, `off-direction`, `challenges-northstar`, each citing the clause.
+North Star alignment gate (#6368), part of the pre-filter (`forgedock triage`, `orchestrate` admission). A repo without a `NORTHSTAR.md` (or `northstar.path`) has no gate. Verdicts: `aligned`, `amend`, `off-direction`, `challenges-northstar`, each citing the clause.
+
+Deterministic first. No model call is made for: an issue the pre-filter closes as already fixed; engine-filed, `host-task` and `external-prerequisite` issues (labels or markers); `epic`/`tracking` issues; or an issue whose body cites NORTHSTAR clause numbers (placed `aligned`). Only the remaining issues get one small-model call.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `northstar.gate` | `shadow`\|`enforce`\|`off` | `shadow` | `shadow` logs a `northstar.verdict` event and a FORGE:DECISION note, never holds. `enforce`: `amend` posts the rescope and proceeds; `off-direction` is labelled `northstar:review` and never dispatched; `challenges-northstar` drafts a NORTHSTAR.md change as a PR (never on the default branch) and is held. Held issues are in the batch escalation list; `northstar:approved` releases one. |
+| `northstar.gate` | `shadow`\|`enforce`\|`off` | `shadow` | `shadow` logs a `northstar.verdict` event and a FORGE:DECISION note, never holds. `enforce`: `amend` posts the rescope and proceeds; `off-direction` is labelled `northstar:review` and never dispatched; `challenges-northstar` is held and goes to the batch's owner question list with the proposed NORTHSTAR wording in the escalation text (no PR is ever drafted). `northstar:approved` releases a held issue. |
 | `northstar.path` | string | `NORTHSTAR.md` | Repo-relative path of the North Star. |
 
-Verdict counts and the false-hold rate (held issues that later merged) appear on `forgedock scorecard`.
+Shadow exit criterion. Ship in `shadow`; move to `enforce` only when the scorecard (`forgedock scorecard`) shows at least 20 hold-class verdicts (`off-direction` + `challenges-northstar`) and a false-hold rate of at most 10%, where a false hold is a hold-class issue the owner later approves (it merged). The scorecard prints `shadow exit: met | not met | insufficient (k/20)`. Shadow is a calibration period, not a permanent state.
 
 ## `post_deploy` (OPTIONAL)
 

@@ -78,9 +78,13 @@ function verdict(m, cur, prev) {
   return (d < 0) === m.lowerBetter ? "improved" : "regressed";
 }
 
+/** #6368 shadow exit criterion: leave shadow (to enforce) once at least MIN_VERDICTS hold-class verdicts exist and the false-hold rate is at most MAX. */
+export const NORTHSTAR_EXIT = Object.freeze({ maxFalseHoldRate: 0.1, minVerdicts: 20 });
 /**
- * #6368: North Star gate verdict counts (one entry per judged issue, latest wins) and the false-hold rate: held issues
- * (off-direction / challenges-northstar, enforce) whose issue later merged. Null when nothing was judged.
+ * #6368: North Star gate verdict counts (one entry per judged issue, latest wins). Hold-class verdicts (off-direction,
+ * challenges-northstar) are what enforce would hold, so they count in shadow too; a false hold is a hold-class issue the owner
+ * later approved (it merged). `exit` is "met" | "not met" | "insufficient (k/N)" against NORTHSTAR_EXIT. Verdicts placed
+ * deterministically (labels, cited clauses) leave no comment and are not counted here. Null when nothing was judged.
  */
 export function northstarSummary(entries = [], records = []) {
   const byIssue = new Map();
@@ -89,10 +93,13 @@ export function northstarSummary(entries = [], records = []) {
   const all = [...byIssue.values()];
   const counts = { aligned: 0, amend: 0, "off-direction": 0, "challenges-northstar": 0 };
   for (const e of all) if (e.verdict in counts) counts[e.verdict]++;
+  const holdClass = all.filter((e) => e.verdict === "off-direction" || e.verdict === "challenges-northstar");
   const held = all.filter((e) => e.held === true);
   const mergedIssues = new Set((records ?? []).filter((r) => r?.reason === "merged").map((r) => r.issue));
-  const falseHolds = held.filter((e) => mergedIssues.has(e.issue)).length;
-  return { n: all.length, counts, shares: Object.fromEntries(Object.entries(counts).map(([k, v]) => [k, v / all.length])), held: held.length, falseHolds, falseHoldRate: held.length ? falseHolds / held.length : null };
+  const falseHolds = holdClass.filter((e) => mergedIssues.has(e.issue)).length;
+  const rate = holdClass.length ? falseHolds / holdClass.length : null;
+  const exit = holdClass.length < NORTHSTAR_EXIT.minVerdicts ? `insufficient (${holdClass.length}/${NORTHSTAR_EXIT.minVerdicts})` : rate <= NORTHSTAR_EXIT.maxFalseHoldRate ? "met" : "not met";
+  return { n: all.length, counts, shares: Object.fromEntries(Object.entries(counts).map(([k, v]) => [k, v / all.length])), held: held.length, holdClass: holdClass.length, falseHolds, falseHoldRate: rate, exit };
 }
 
 /** Never throws: a malformed input yields an all-null scorecard. */
@@ -119,7 +126,7 @@ export function renderScorecard(sc) {
   const head = ["metric", sc.release, sc.against ?? "previous", "verdict"];
   const rows = SCORECARD_METRICS.map((m) => [m.label, fmt(m, sc.values[m.key]), sc.previous ? fmt(m, sc.previous[m.key]) : "n/a", sc.verdicts[m.key] ?? "n/a"]);
   const reg = sc.regressions.length ? `Regressions vs ${sc.against}: ${SCORECARD_METRICS.filter((m) => sc.regressions.includes(m.key)).map((m) => m.label).join(", ")}` : `Regressions: none${sc.against ? ` vs ${sc.against}` : ""}`;
-  const ns = sc.northstar ? `\nNorth Star gate: ${sc.northstar.n} judged; ${Object.entries(sc.northstar.counts).map(([k, v]) => `${k} ${v} (${Math.round((sc.northstar.shares[k] ?? 0) * 100)}%)`).join(", ")}; held ${sc.northstar.held}, false-hold rate ${sc.northstar.falseHoldRate == null ? "n/a" : `${Math.round(sc.northstar.falseHoldRate * 100)}%`}` : "";
+  const ns = sc.northstar ? `\nNorth Star gate: ${sc.northstar.n} judged; ${Object.entries(sc.northstar.counts).map(([k, v]) => `${k} ${v} (${Math.round((sc.northstar.shares[k] ?? 0) * 100)}%)`).join(", ")}; hold-class ${sc.northstar.holdClass}, held ${sc.northstar.held}, false-hold rate ${sc.northstar.falseHoldRate == null ? "n/a" : `${Math.round(sc.northstar.falseHoldRate * 100)}%`}; shadow exit ${sc.northstar.exit}` : "";
   return [`Release scorecard ${sc.release} (min n ${sc.minN}; n/a when the source is absent or below it)`, line(head), line(head.map(() => "---")), ...rows.map(line), "", reg + ns].join("\n");
 }
 
