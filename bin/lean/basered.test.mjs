@@ -7,6 +7,11 @@ import { classifyBaseRed, baseRedPaths, issueOf, attribute, runOnBase, reportBas
 const SHA = "13834f1c51".padEnd(40, "0");
 
 describe("base red (#5239)", () => {
+  it("classifyBaseRed treats a hostconfig open failure as environment", () => {
+    const out = "error: failed to open file `/x/run/hostconfig/uv.toml`: No such file or directory (os error 2)";
+    const r = classifyBaseRed({ failed: [{ command: "a" }, { command: "b" }], baseRuns: [{ command: "a", rc: 2, output: out }, { command: "b", rc: 1, output: "AssertionError" }] });
+    assert.deepEqual([r.env.length, r.baseRed.length], [1, 1]);
+  });
   it("classifyBaseRed: base red only when the base run itself failed", () => {
     const failed = [{ command: "a" }, { command: "b" }, { command: "c" }, { command: "d" }];
     const r = classifyBaseRed({ failed, baseRuns: [{ command: "a", rc: 1 }, { command: "b", rc: 0 }, { command: "c", rc: 124 }] });
