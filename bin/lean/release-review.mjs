@@ -17,6 +17,7 @@ import { runHostPreflight } from "./release-preflight.mjs";
 import { lowerPriority } from "./hostload.mjs";
 import { reviewStagingJson, reviewStagingIo, CI_EXCLUDED_CHECKS } from "../review-staging.mjs";
 import { pickFixes, recut, revertLast } from "./release-snapshot.mjs";
+import { planFiling, overflowNotes, trailingSelfFiling, DEFAULT_NONBLOCKING_BUDGET } from "./release-subcritical.mjs";
 import { parseFixConfig, collectFindings, blockingOf, compileBrief, roundsAt, recordRound, secondPush, secondPushOf, holdForOwner, jobsToRerun, inputHash, deferredOf } from "./release-fixloop.mjs";
 import { laneEnv } from "./release-credentials.mjs";
 import { ciGreenWait, addTiming, blockSetOf } from "./release-cigreen.mjs";
@@ -179,7 +180,7 @@ async function reviewRound({ seam, pr, def, delta }) {
 }
 
 /** The whole review of PR `pr`: rounds until one finalizes at its own head. @returns the step result or `{blocked}`. */
-async function runReview({ seam, pr, def, delta = null, green = null, blockSet = DEFAULT_BLOCK, maxDelta = 0 }) {
+async function runReview({ seam, pr, def, delta = null, green = null, blockSet = DEFAULT_BLOCK, maxDelta = 0, filing = null }) {
   let st = null;
   for (let pass = 0; ; pass++) {
     const r = await reviewRound({ seam, pr, def, delta });
@@ -192,16 +193,30 @@ async function runReview({ seam, pr, def, delta = null, green = null, blockSet =
     if (green) { const g = await green(); if (g?.blocked) return g; } // a head move goes back through ci-green before the delta review
   }
   const filed = [], blocking = [];
-  for (const item of st.toFile ?? []) {
+  // #6443 (NORTHSTAR rule 1): blocking findings always file; non-blocking ones get a per-release budget, and none file while the repo's
+  // trailing m is at or over the critical point. Overflow is listed as a PR note (never dropped). No `filing` = file everything (as before).
+  const items = st.toFile ?? [];
+  const blockingItem = (i) => isBlocking(i, st, blockSet);
+  let plan = { file: items, overflow: [] }, guard = null;
+  if (filing) {
+    if (filing.guard && items.some((i) => !blockingItem(i))) {
+      try { guard = await filing.guard(); } catch (e) { guard = { error: String(e?.message ?? e).split("\n")[0] }; }
+    }
+    plan = planFiling({ items, isBlocking: blockingItem, budget: filing.budget, halted: Boolean(guard?.halt) });
+  }
+  for (const item of plan.file) {
     const n = await seam.fileIssue({ item, pr, head: st.head });
     if (!n) return blocked(`could not file the finding "${item.title ?? item.id}"`);
     filed.push(n);
-    if (isBlocking(item, st, blockSet)) blocking.push(n);
+    if (blockingItem(item)) blocking.push(n);
+    // charged per filed issue (review SPEC-3 on #6444): a later filing failure or a crash mid-pass never forgets what was already filed
+    if (plan.charged?.has(item)) filing?.onFiled?.(1);
   }
-  if ((st.notes ?? []).length) await seam.addNotes(pr, st.notes);
+  const capNotes = overflowNotes(plan.overflow, { halted: Boolean(guard?.halt), guard, budget: filing?.configured ?? filing?.budget });
+  if ((st.notes ?? []).length || capNotes.length) await seam.addNotes(pr, [...(st.notes ?? []), ...capNotes]);
   const sum = await seam.summary({ pr, filed });
   if (!sum.data) return blocked(`the gate summary was not posted (exit ${sum.code}): ${(sum.lines ?? []).slice(-1).join("").slice(0, 200)}`);
-  return { pr, head: st.head, verdict: sum.data.verdict, marker: sum.data.marker, ciFailing: sum.data.ciFailing, ciCancelOnly: Boolean(sum.data.ciCancelOnly), ciPendingOnly: Boolean(sum.data.ciPendingOnly), filed, blocking, items: (st.toFile ?? []).map((i) => ({ ...i, blocking: isBlocking(i, st, blockSet), filed: true })), guards: st.guards ?? [], delta: st.delta?.from ?? null };
+  return { pr, head: st.head, verdict: sum.data.verdict, marker: sum.data.marker, ciFailing: sum.data.ciFailing, ciCancelOnly: Boolean(sum.data.ciCancelOnly), ciPendingOnly: Boolean(sum.data.ciPendingOnly), filed, blocking, items: plan.file.map((i) => ({ ...i, blocking: blockingItem(i), filed: true })), notFiled: plan.overflow.length, selfFiling: guard, guards: st.guards ?? [], delta: st.delta?.from ?? null };
 }
 
 /**
@@ -210,13 +225,28 @@ async function runReview({ seam, pr, def, delta = null, green = null, blockSet =
  * off) restores the #5212 delta passes. @returns {{pr, head, verdict, marker, filed, blocking}|{blocked: true, reason: string}}
  */
 export const seamOf = (ctx) => ctx.io.review ?? (ctx.seam ??= realSeam(ctx));
+/**
+ * #6443: the release self-filing bounds: the budget (release.max_filed_nonblocking, default 1) is per RELEASE, so every review pass of
+ * this release (default, legacy delta, second round) shares it through `state.selfFilingUsed`; the m guard is on unless
+ * `self_filing_guard: off` or the seam has no measurement.
+ */
+export function filingOf(ctx, seam) {
+  const config = ctx?.config;
+  const configured = Number.isInteger(config?.maxFiledNonBlocking) ? config.maxFiledNonBlocking : DEFAULT_NONBLOCKING_BUDGET;
+  const used = Number(ctx?.state?.selfFilingUsed ?? 0) || 0;
+  const guard = config?.selfFilingGuard === false || typeof seam?.selfFiling !== "function" ? null : () => seam.selfFiling();
+  const onFiled = (n) => { if (!n || !ctx?.state) return; ctx.state.selfFilingUsed = (Number(ctx.state.selfFilingUsed ?? 0) || 0) + n; ctx.save?.(); };
+  return { budget: Math.max(0, configured - used), configured, guard, onFiled };
+}
 export async function reviewStep(ctx) {
   const pr = ctx.state?.steps?.["release-pr"]?.result?.pr;
   if (!pr) return blocked("no release PR recorded by the release-pr step");
   const g = await ciGreenWait(ctx, pr); // cheap when already green; covers a head that moved since the ci-green step (a resume)
   if (g.blocked) return g;
   const legacy = Boolean(ctx.config?.reviewFixes);
-  return timedReview(ctx, () => runReview({ seam: seamOf(ctx), pr, def: ctx.def, green: () => ciGreenWait(ctx, pr), blockSet: blockSetOf(ctx.config), maxDelta: legacy ? MAX_DELTA_PASSES : 0 }));
+  const seam = seamOf(ctx);
+  const filing = filingOf(ctx, seam);
+  return timedReview(ctx, () => runReview({ seam, pr, def: ctx.def, green: () => ciGreenWait(ctx, pr), blockSet: blockSetOf(ctx.config), maxDelta: legacy ? MAX_DELTA_PASSES : 0, filing }));
 }
 /** Review minutes and passes of this release go to `state.timing` (read by release status and the ledger). */
 async function timedReview(ctx, fn) {
@@ -259,7 +289,7 @@ async function secondRound(ctx, seam, r, cfg) {
   const head = await seam.headOf(r.pr);
   recordRound(ctx.state, { from: r.head, to: head, kind: "revert", failedBefore: rec.ci.map((j) => j.name) });
   ctx.save();
-  const next = await runReview({ seam, pr: r.pr, def: ctx.def, delta: r.head, maxDelta: MAX_DELTA_PASSES });
+  const next = await runReview({ seam, pr: r.pr, def: ctx.def, delta: r.head, maxDelta: MAX_DELTA_PASSES, filing: filingOf(ctx, seam) });
   if (next.blocked) return next;
   ctx.state.steps.review = { ...ctx.state.steps.review, result: next };
   ctx.save();
@@ -400,7 +430,7 @@ async function legacyFixStep(ctx) {
     // The fix moved the head: ci-green first (it never starts a second fix), then ONE delta review limited to what the fix touched.
     const g = await ciGreenWait(ctx, r.pr, { noFix: true });
     if (g.blocked || g.red) return g.blocked ? g : blocked(`required checks of #${r.pr} are still red after the fix round (${g.failing.join(", ")})`);
-    const next = await timedReview(ctx, () => runReview({ seam, pr: r.pr, def: ctx.def, delta: r.head, green: () => ciGreenWait(ctx, r.pr, { noFix: true }), blockSet: blockSetOf(ctx.config), maxDelta: MAX_DELTA_PASSES }));
+    const next = await timedReview(ctx, () => runReview({ seam, pr: r.pr, def: ctx.def, delta: r.head, green: () => ciGreenWait(ctx, r.pr, { noFix: true }), blockSet: blockSetOf(ctx.config), maxDelta: MAX_DELTA_PASSES, filing: filingOf(ctx, seam) }));
     if (next.blocked) return next;
     if (next.head && next.head !== head) { recordRound(ctx.state, { from: r.head, to: next.head, failedBefore: rec.ci.map((j) => j.name) }); ctx.save(); } // the reviewed head is the one the budget is keyed on
     r = next;
@@ -530,6 +560,9 @@ export function realSeam({ repo, def, env = process.env, laneStrip = [], cwd = p
         } catch { return null; }
       } finally { rmSync(dir, { recursive: true, force: true }); }
     },
+    // #6443: the repo's trailing-28d self-generation ratio (read-only GraphQL via the audit code) for the release m halt
+    // per-call timeout (review SPEC-2 on #6444); the whole measurement is also deadline-bounded in trailingSelfFiling
+    selfFiling: () => trailingSelfFiling({ gh: async (args) => execFileSync("gh", args, { encoding: "utf8", maxBuffer: 64 << 20, env, timeout: 60_000 }), repo }),
     addNotes: async (pr, notes) => {
       const body = JSON.parse(gh(["pr", "view", String(pr), "-R", repo, "--json", "body"])).body ?? "";
       const list = notes.map((n) => (n.startsWith("-") ? n : `- ${n}`)).join("\n");
