@@ -2654,6 +2654,7 @@ export async function runCore(o) {
       return dups;
     }
     if (planOnly && (adoptPr || isSplit)) return finish("deferred", `plan lane: ${adoptPr ? "an adopted PR" : "a refactor:split"} has nothing to plan ahead`, { code: "plan.unsupported" }); // #5831
+    let ciRequired, ciRelease; // required-check lookups, one read per branch: shared by the check-plan write and ciPrecheckPlan
     if (adoptPr) {
       // ---- 3''. #5469 adopt: the PR's diff is the change; no plan and no builder session, a location-only contract for the renderers ----
       { const f = await gateSetup(); if (f) return f; }
@@ -3081,7 +3082,12 @@ export async function runCore(o) {
       let ciIn = null; // the required-check inputs of the CI-derived precheck jobs, so `forgedock check precheck` derives the same set (ciPrecheckPlan below)
       try {
         const cfg0 = o.precheck?.ci ?? parseCiPrecheckConfig(null), rb = String(defaults.find(Boolean) ?? "");
-        if (cfg0.mode !== "off" && !isSplit && io.requiredChecks) ciIn = { cfg: cfg0, lane, required: (await Promise.resolve().then(() => io.requiredChecks(lane)).catch(() => null)) ?? null, ...(rb && rb !== lane ? { releaseBranch: rb, releaseRequired: (await Promise.resolve().then(() => io.requiredChecks(rb)).catch(() => [])) ?? [] } : {}) };
+        if (cfg0.mode !== "off" && !isSplit && io.ciLocalPlan && io.requiredChecks) { // same gate as ciPrecheckPlan: no ci-local planner, no required-check reads
+          ciRequired = Promise.resolve().then(() => io.requiredChecks(lane)).then((v) => v ?? null, () => null);
+          const useRb = Boolean(rb) && rb !== lane;
+          if (useRb) ciRelease = Promise.resolve().then(() => io.requiredChecks(rb)).then((v) => v ?? [], () => []);
+          ciIn = { cfg: cfg0, lane, required: await ciRequired, ...(useRb ? { releaseBranch: rb, releaseRequired: await ciRelease } : {}) };
+        }
       } catch { /* the CLI falls back to forge.yaml and the conservative job set */ }
       if (io.fs.write) { try { await io.fs.write(`${wt}/${CHECK_PLAN_FILE}`, `${JSON.stringify({ v: 1, base, mode: vcfg.mode, learned: learnedCommands, ...(ciIn ? { ci: ciIn } : {}), invariants: vcfg.invariants ?? [], maxMinutes: Number(o.precheck?.maxMinutes) > 0 ? Number(o.precheck.maxMinutes) : null, precheckTotalSeconds: vcfg.precheckTotalSeconds, precheckTimeoutSeconds: vcfg.precheckTimeoutSeconds })}\n`); } catch { /* the CLI falls back to forge.yaml */ } }
       let abShare = routingCfg.largeAb; // #6312: `auto` resolves the repo's live share once per recompute window (never per lane); the share used rides on BUILDER_ROUTE
@@ -3220,7 +3226,7 @@ export async function runCore(o) {
     // #4331: a learned command the map covers runs only when its globs match a changed file; unmapped ones always run (#4315)
     // #5820: the PR's required CI jobs (scripts/ci-local plan, heavy jobs CI-only) join the round as derived commands
     const ciCfg = o.precheck?.ci ?? parseCiPrecheckConfig(null);
-    let ciRequired, ciRelease, ciDerived = new Map(); // command -> {job, name, why, steps}
+    let ciDerived = new Map(); // command -> {job, name, why, steps}
     const ciGaveUp = new Set(); // jobs found unrunnable in an earlier round: recorded once, not rerun
     const ciAttest = { head: null, rows: [], gaps: [], parity: [] }; // #6109: what the last green precheck proved, per required context
     async function ciPrecheckPlan(round) {
