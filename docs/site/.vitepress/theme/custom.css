@@ -30,3 +30,7 @@
   background: rgba(9, 11, 16, 0.72) !important;
   backdrop-filter: blur(14px);
 }
+
+.fd-landing-page .VPLocalNav {
+  display: none;
+}
