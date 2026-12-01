@@ -138,6 +138,15 @@ describe("staging-health gate (#6013)", () => {
     { name: "lint", status: "completed", conclusion: "success", text: "" },
   ];
 
+  it("#6284: staging version behind main refuses the cut naming the sync branch; equal or unreadable proceeds", async () => {
+    const pkg = (v) => Buffer.from(JSON.stringify({ version: v })).toString("base64");
+    const io = (stagingV) => ({ ...fakeIo(), gh: async (a) => (a[1].includes("contents/package.json") ? (a[1].endsWith("ref=main") ? pkg("1.10.0") : pkg(stagingV)) : a[1].includes("/check-runs") ? "[]" : `${HEAD}\n`) });
+    const ctx = (v) => ({ ...ctxOf(io(v)), def: "main" });
+    const r = await stagingHealthStep(ctx("1.9.0"));
+    assert.match(r.refused, /chore\/sync-version-1\.10\.0/);
+    assert.equal((await stagingHealthStep(ctx("1.10.0"))).ok, true);
+    assert.equal((await stagingHealthStep({ ...ctxOf(checks([])), def: "main" })).ok, true);
+  });
   it("refuses a red head naming every failed check with its cause", async () => {
     const r = await stagingHealthStep(ctxOf(checks(red)));
     assert.match(r.refused, /black \(regression\)/);
