@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /** Core work-on: the real effects behind runCore's injected `io`. Argv only, no shell. */
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { readFileSync, appendFileSync, mkdirSync, mkdtempSync, statSync, existsSync, rmSync, writeFileSync, renameSync, readdirSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { readFileSync, chmodSync, appendFileSync, mkdirSync, mkdtempSync, statSync, existsSync, rmSync, writeFileSync, renameSync, readdirSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir, hostname, freemem, loadavg, cpus, tmpdir } from "node:os";
 import { promises as fsp } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
@@ -15,7 +15,7 @@ import { OUTCOME_CODES } from "../engine/outcome-codes.mjs";
 import { makeProjector } from "../engine/projector.mjs";
 import { makeLedger, countLiveLanes, ledgerRoot } from "./ledger.mjs";
 import { makeDepCache } from "./depcache.mjs";
-import { makeHeavyIo } from "./heavy.mjs";
+import { makeHeavyIo, HEAVY_DEFER_CODE, HEAVY_DEFER_MARKER } from "./heavy.mjs";
 import { diskLow, ADMISSION_DEFAULTS } from "./admission.mjs";
 import { writeAtomic } from "./batch.mjs";
 import { schedDir } from "./sched.mjs";
@@ -25,8 +25,10 @@ import { enumeratingTests, missingEntries } from "./enumerating.mjs";
 import { resolveBaseConflicts } from "./conflictres.mjs";
 import { seqNumber, sequenceCollisions, snapshotLane, verifyRenumber, renumberLane, resolveSequenceConflicts, generatorProblems, journalOrderProblems } from "./sequence.mjs";
 import { duplicateExports } from "./postmerge.mjs";
+import { execBitFindings, applyExecBits } from "./execbit.mjs";
 import { englishCopies } from "./i18n.mjs";
 import { scopedChecks } from "./checks.mjs";
+import { makeBudgetedGh, makeRateState } from "./gh-budget.mjs";
 import { makeSequenceLeaseIo } from "./seqlease.mjs";
 import { reserveForBuild } from "./seqreserve.mjs";
 import { parseVersioned } from "./seqversioned.mjs";
@@ -495,6 +497,7 @@ export function runCheckCommand({ command, cwd, timeoutMs = 300000, env = null, 
     child.on("close", (code) => {
       clearTimeout(timer);
       const tail = out.slice(-CHECK_OUTPUT_CAP);
+      if (!timedOut && code === HEAVY_DEFER_CODE && tail.includes(HEAVY_DEFER_MARKER) && / deferred, /.test(tail)) { finish({ rc: 124, output: `${tail}\n(heavy gate unavailable: infra, not a code failure)` }); return; } // #6242
       finish(timedOut ? { rc: 124, output: `${tail}\n(timed out after ${Math.round(timeoutMs / 1000)}s)` } : { rc: Number.isInteger(code) ? code : 1, output: tail });
     });
   });
@@ -526,10 +529,24 @@ export function makeGhCache({ root = null, tmp = tmpdir() } = {}) {
   };
 }
 
+/** #6233: classify a `claude auth status` result. Only the documented logged-out signal is `ok:false`; everything else that is not success is unknown. */
+export function classifyAuthStatus({ error = null, status = null, out = "" } = {}) {
+  if (error || status === null) return { ok: null, warning: `claude auth status did not run (${String(error?.code ?? error?.message ?? "timeout or signal").slice(0, 80)})` };
+  const text = String(out ?? "");
+  if (/"loggedIn"\s*:\s*false/i.test(text) || (status === 1 && /\bnot logged in\b/i.test(text))) return { ok: false };
+  if (status === 0) return { ok: true };
+  return { ok: null, warning: `claude auth status exited ${status} without the logged-out signal; treated as unknown, not as a login failure: ${text.trim().split("\n")[0].slice(0, 120)}` };
+}
+
 export function makeLeanIo({ repo, subagentModel = readSubagentModel() }) {
   const base = makeIo();
   const seqLeaseIo = makeSequenceLeaseIo(); // #5340: one instance: sequence leases, surface leases and declarations
-  const run = (bin) => async (args, opts = {}) => execCapped(bin, args, { cwd: opts.cwd, timeout: 120000, ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}) });
+  const rawRun = (bin) => async (args, opts = {}) => execCapped(bin, args, { cwd: opts.cwd, timeout: 120000, ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}) });
+  // GitHub API budget: conditional-REST reads, memoised reads, and a hold-and-retry on rate-limit exhaustion (FORGEDOCK_GH_BUDGET=off disables).
+  const budgetOn = !/^(off|0|false)$/i.test(process.env.FORGEDOCK_GH_BUDGET ?? "");
+  const ghRate = budgetOn ? makeRateState({ gh: rawRun("gh") }) : null;
+  const ghBudget = budgetOn ? makeBudgetedGh(rawRun("gh"), { rate: ghRate }) : rawRun("gh");
+  const run = (bin) => (bin === "gh" ? ghBudget : rawRun(bin));
   /** #5235: paths the other open PRs on `lane` carry (gh only, no fetch); [] on any failure. */
   const openPrFiles = async (cwd, lane) => {
     try {
@@ -540,9 +557,22 @@ export function makeLeanIo({ repo, subagentModel = readSubagentModel() }) {
   };
   return {
     ghCache: (root) => makeGhCache({ root }),
-    gh: run("gh"), git: run("git"), docker: run("docker"), killGroup: async (pid, marker) => killLedgerPid(pid, marker), ledger: (opts) => makeLedger(opts), runTmp: makeRunTmp(), host: makeHostProbe(), heavy: guardHeavyDisk(makeHeavyIo({ host: makeHostProbe() }), { host: makeHostProbe(), minFreeGb: async () => (await import("../gc.mjs")).readHygiene(process.cwd()).min_free_gb, gc: async () => { const g = await import("../gc.mjs"); return g.runOwnedGc({ probes: g.makeGcProbes({ cwd: process.cwd() }), hygiene: g.readHygiene(process.cwd()), budgetMs: 60000 }); } }), projector: makeProjector({ gh: base.gh }, { repo }), runner: makeLeanRunner({ subagentModel }), waitCiGreen: base.waitCiGreen,
+    gh: run("gh"), ghBudget: budgetOn ? ghBudget : null, ghRate: ghRate ? { admission: () => ghRate.admission() } : null, git: run("git"), docker: run("docker"), killGroup: async (pid, marker) => killLedgerPid(pid, marker), ledger: (opts) => makeLedger(opts), runTmp: makeRunTmp(), host: makeHostProbe(), heavy: guardHeavyDisk(makeHeavyIo({ host: makeHostProbe() }), { host: makeHostProbe(), minFreeGb: async () => (await import("../gc.mjs")).readHygiene(process.cwd()).min_free_gb, gc: async () => { const g = await import("../gc.mjs"); return g.runOwnedGc({ probes: g.makeGcProbes({ cwd: process.cwd() }), hygiene: g.readHygiene(process.cwd()), budgetMs: 60000 }); } }), projector: makeProjector({ gh: base.gh }, { repo }), runner: makeLeanRunner({ subagentModel }), waitCiGreen: base.waitCiGreen,
     /** Shared dependency cache (#4220): the repo's own package manager, argv only, bounded by the cache's timeout. */
     deps: makeDepCache({ exec: async (cmd, args, { cwd, env, timeoutMs } = {}) => String((await pexec(cmd, args, { cwd, env: { ...process.env, ...(env ?? {}) }, timeout: timeoutMs ?? 0, maxBuffer: 100 * 1024 * 1024 })).stdout) }),
+    /**
+     * #6206/#6233: the cheap login probe (`claude auth status`, no model call) the admit probe runs before any builder session. It runs with the
+     * lane's own env (`env`: CLAUDE_CONFIG_DIR, API-key vars), so a pinned-profile or API-key lane is probed as itself. `ok` false only for the
+     * documented logged-out signal (exit 1 with "Not logged in" or loggedIn:false); any other non-zero exit, a missing binary or a timeout is unknown
+     * (`ok` null, `warning` set): the caller fails open and records the warning.
+     */
+    async claudeAuthProbe({ env = null } = {}) {
+      const { spawnSync } = await import("node:child_process");
+      const r = spawnSync("claude", ["auth", "status"], { timeout: 15000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...(env ?? {}) } });
+      return classifyAuthStatus({ error: r.error, status: r.status, out: `${r.stdout ?? ""}\n${r.stderr ?? ""}` });
+    },
+    /** #6206: the admit probe's own read of the required checks (a separate seam, so the precheck's and the merge policy's reads are unchanged). */
+    async baseRequiredChecks(lane) { return requiredChecksFor({ gh: run("gh"), repo, lane }); },
     /** Names of the checks the base branch requires: classic protection plus rulesets (#4158). [] when neither has any. */
     async requiredChecks(lane) { return requiredChecksFor({ gh: run("gh"), repo, lane }); },
     /**
@@ -559,6 +589,17 @@ export function makeLeanIo({ repo, subagentModel = readSubagentModel() }) {
         const why = /CI_LOCAL_RESULT: DEGRADED reason=(.*)/.exec(String(e?.stdout ?? ""))?.[1] ?? String(e?.stderr || e?.message || e).split("\n")[0];
         throw new Error(why);
       }
+    },
+    /**
+     * The engine's own run of `forgedock conformance check` on a lane whose builder never ran it: same code path as the CLI, not recorded
+     * as a builder run. Resolves {ok, text, failures}; text is the exact table the builder would have seen.
+     */
+    async conformancePreflight({ wt, base }) {
+      const { checkFromCli } = await import("../engine-cli.mjs");
+      const lines = [];
+      const r = await checkFromCli(["--repo", wt, "--base", base], { out: (l) => lines.push(String(l)), appendFile: async () => {} });
+      const failures = [...(r.review ?? []), ...(r.conformance ?? []), ...(r.validate ?? []).filter((x) => !x.status && x.rc !== 0).map((x) => ({ code: "conformance.unimplemented", detail: `validate ${x.id} failed (exit ${x.rc})` }))];
+      return { ok: r.ok === true, text: lines.join("\n"), failures };
     },
     /** [{name, state: success|failure|pending, url, head}] for the PR's checks; `head` is the PR head the rollup belongs to (#4240). */
     async checkStates(pr) {
@@ -645,11 +686,12 @@ export function makeLeanIo({ repo, subagentModel = readSubagentModel() }) {
      * per-parent issue, and an engineering item is rejected (exit 2, #5207). items: [{key, why, class?}]; the key is the
      * item's identity (column 5, column 1 is `-`). milestone / defaultMilestone: the parent's and forge.yaml followups.default_milestone; lane: the release lane of the post-deploy rollup (#4724).
      * batchId: the external aggregate's batch (FORGE_BATCH_ID); rollupLabel: forge.yaml followups.rollup_issue_label (FORGE_ROLLUP_LABEL) (#5078).
+     * ownerTracker / postdeployRollup: forge.yaml orchestrate.owner_tracker / postdeploy_rollup (FORGE_OWNER_TRACKER / FORGE_POSTDEPLOY_ROLLUP, #6339): declared destinations, appended to and never replaced by per-batch issues.
      * Returns {key: issueNumber}; throws on exit 2/3/4.
      */
-    async fileFollowups({ parent, items, milestone = null, defaultMilestone = null, lane = null, batchId = null, rollupLabel = null }) {
+    async fileFollowups({ parent, items, milestone = null, defaultMilestone = null, lane = null, batchId = null, rollupLabel = null, ownerTracker = null, postdeployRollup = null }) {
       const tsv = items.map((i) => `-\t${i.why}\t\t${i.class ?? ""}\t${i.key}`).join("\n") + "\n";
-      const env = { ...process.env, ...(milestone ? { FORGE_FOLLOWUP_MILESTONE: String(milestone) } : {}), ...(defaultMilestone ? { FORGE_FOLLOWUPS_DEFAULT_MILESTONE: String(defaultMilestone) } : {}), ...(lane ? { FORGE_RELEASE_LANE: String(lane) } : {}), ...(batchId ? { FORGE_BATCH_ID: String(batchId) } : {}), ...(rollupLabel ? { FORGE_ROLLUP_LABEL: String(rollupLabel) } : {}) }; // #4724: the post-deploy rollup is one per release lane
+      const env = { ...process.env, ...(milestone ? { FORGE_FOLLOWUP_MILESTONE: String(milestone) } : {}), ...(defaultMilestone ? { FORGE_FOLLOWUPS_DEFAULT_MILESTONE: String(defaultMilestone) } : {}), ...(lane ? { FORGE_RELEASE_LANE: String(lane) } : {}), ...(batchId ? { FORGE_BATCH_ID: String(batchId) } : {}), ...(rollupLabel ? { FORGE_ROLLUP_LABEL: String(rollupLabel) } : {}), ...(ownerTracker ? { FORGE_OWNER_TRACKER: String(ownerTracker) } : {}), ...(postdeployRollup ? { FORGE_POSTDEPLOY_ROLLUP: String(postdeployRollup) } : {}) }; // #4724: the post-deploy rollup is one per release lane
       const out = await runWithInput("bash", [script("file-deferred-followups.sh"), "--parent", String(parent), "--repo", repo], tsv, 180000, env);
       return followupMap(out, items);
     },
@@ -725,6 +767,9 @@ export function makeLeanIo({ repo, subagentModel = readSubagentModel() }) {
     /** #4406: the lane's scoped checks after a base merge (bin/lean/checks.mjs; [] on failure), and same-app duplicate exports (bin/lean/postmerge.mjs). */
     postMergeChecks: async ({ cwd, base }) => { try { return scopedChecks({ repo: cwd, base }); } catch { return []; } },
     duplicateExports: ({ cwd, base }) => duplicateExports({ git: (a) => run("git")(a, { cwd }), cwd, base }),
+    /** #6239: files the lane adds or modifies at 100644 that need +x (bin/lean/execbit.mjs), and the mechanical fix; [] on failure. */
+    execBits: ({ cwd, base }) => execBitFindings({ git: (a) => run("git")(a, { cwd }), base, readFile: async (p) => readFileSync(join(cwd, p), "utf8"), listFiles: async () => String(await run("git")(["ls-files"], { cwd })).split("\n").filter(Boolean) }).catch(() => []),
+    execBitsFix: ({ cwd, findings }) => applyExecBits({ git: (a) => run("git")(a, { cwd }), findings, chmod: async (p) => chmodSync(join(cwd, p), 0o755) }),
     /** #4596: keys added to a non-en locale catalog as English copies (bin/lean/i18n.mjs). */
     englishCopies: ({ cwd, base }) => englishCopies({ git: (a) => run("git")(a, { cwd }), base }),
     /**

@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { toolMisses } from "./toolplace.mjs";
-import { BINDING, GUIDANCE, guidanceStance, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, portableForgedockPaths, resolvingIo, testPlanProblems, proofEchoesDeliverable, outputTail, isEnvValidateFailure, removedPathsOf, shellSyntaxError, unrunnableValidate, describesUnrunnableCommand, vitestQuietFlag, normalizeRunnerCommand, cliUsageError, validateContract, applyAmendments, precheck, reproFailures, reproQualityFailures, isBugIssue, parseReview, checkCompleteness, decide, closePlan, isInvestigation, formatShadowSummary, followupItems, inIssue, snapQuote, snapQuotes, isTestPath, normalizeEvidencePath, mergeReviewRows, reviewSkeleton, missingIds, resolveEvidencePath, movingBaseDiff, scopeText, evidencePathLine, evidencePathOnly, reaskable, matchCriterion, criterionLines, fillEngineRows, explainFailures, resolveForgedockPaths, missingTool, repoTracks, tmpdirInputs, isScopeCheck, isPureScopeCheck, dropScopeValidates, tagOutOfBand, outOfBandRequirements, isOutOfBand, followupMap, renderPendingFollowups, VERIFY_MODES, OUT_OF_BAND_RE, FOLLOWUP_CLASSES, followupClass, inLaneDeferral, pendingTracking, BUCKETS, bucketKind, bucketProblems, bucketTally, isE2eCommand, e2eVerified, applyValidateRecipes, deferChecklessPostDeploy, reproEnvMiss, ORCHESTRATOR_BUCKET, ownerRoute, weakenedE2eDecisions, guessedUvEnv, envProvisioningCommand, assertionFailure, projectDirPathMiss, rewriteProjectDirCommand, convertDelivered, mockedDeliverable, proofEchoDetail, contractRuleCounts, onlyTestPlanProblems } from "./conformance.mjs";
+import { BINDING, builderOutcomeDeferral, GUIDANCE, guidanceStance, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, portableForgedockPaths, resolvingIo, testPlanProblems, proofEchoesDeliverable, outputTail, isEnvValidateFailure, removedPathsOf, shellSyntaxError, unrunnableValidate, describesUnrunnableCommand, baseFailingIds, unrelatedClaimProblem, vitestQuietFlag, vitestRootFlag, normalizeRunnerCommand, cliUsageError, validateContract, applyAmendments, precheck, reproFailures, reproQualityFailures, isBugIssue, parseReview, checkCompleteness, decide, closePlan, isInvestigation, formatShadowSummary, followupItems, inIssue, snapQuote, snapQuotes, isTestPath, normalizeEvidencePath, mergeReviewRows, reviewSkeleton, missingIds, resolveEvidencePath, movingBaseDiff, scopeText, evidencePathLine, evidencePathOnly, reaskable, matchCriterion, criterionLines, fillEngineRows, explainFailures, resolveForgedockPaths, missingTool, repoTracks, tmpdirInputs, isScopeCheck, isPureScopeCheck, dropScopeValidates, tagOutOfBand, outOfBandRequirements, isOutOfBand, followupMap, renderPendingFollowups, VERIFY_MODES, OUT_OF_BAND_RE, FOLLOWUP_CLASSES, followupClass, inLaneDeferral, pendingTracking, BUCKETS, bucketKind, bucketProblems, bucketTally, isE2eCommand, e2eVerified, applyValidateRecipes, deferChecklessPostDeploy, reproEnvMiss, ORCHESTRATOR_BUCKET, ownerRoute, weakenedE2eDecisions, guessedUvEnv, envProvisioningCommand, assertionFailure, projectDirPathMiss, rewriteProjectDirCommand, convertDelivered, mockedDeliverable, proofEchoDetail, contractRuleCounts, onlyTestPlanProblems } from "./conformance.mjs";
 
 const ISSUE = "## Requirements\n1. The scrape route must release the spend reservation on 429.\n2. The search route must release the spend reservation on 429.\n\n- [ ] Billing pricing is unchanged.";
 const Q1 = "The scrape route must release the spend reservation on 429.";
@@ -209,6 +209,18 @@ describe("precheck (deterministic, no reviewer)", () => {
     const ci = precheck({ contract: CG, result: rs, changedFiles: files, ciVerified: true });
     assert.deepEqual(ci.ciCovered, ["G1"]);
   });
+  it("#6115 a regression row also red on base is not validate_failed; a missing module is env; pass on base stays blocking", () => {
+    const CG = { ...C, validate: [{ id: "V1", command: "node --test a.test.mjs" }, { id: "G1", command: "node --test b.test.mjs", regression: true }] };
+    const rs = { requirements: [{ id: "R1", status: "implemented" }, { id: "R2", status: "implemented" }], validation: [{ id: "V1", exit: 0 }] };
+    const run = (validateRuns, baseRuns) => precheck({ contract: CG, result: rs, changedFiles: files, validateRuns, baseRuns });
+    const red = { G1: { rc: 1, output: "AssertionError: boom" } };
+    const both = run(red, { G1: { rc: 1, output: "AssertionError: boom" } });
+    assert.deepEqual(both.failures.map((f) => f.kind), []); assert.equal(both.baseRed.length, 1);
+    assert.deepEqual(run(red, { G1: { rc: 0, output: "" } }).failures.map((f) => f.kind), ["validate_failed"]);
+    assert.deepEqual(run(red, {}).failures.map((f) => f.kind), ["validate_failed"]);
+    const env = run({ G1: { rc: 1, output: "ModuleNotFoundError: No module named 'yaml'" } }, { G1: { rc: 1, output: "x" } }).failures;
+    assert.deepEqual(env.map((f) => [f.kind, f.code]), [["validate_env", "env.tool_missing"]]);
+  });
   it("#4527 a CI-verified head lists the validate ids it accepted without a local result; a ran-and-failed validate still fails", () => {
     const C2 = { ...C, validate: [{ id: "V1", command: "node --test a.test.mjs" }, { id: "V2", command: "tsc" }, { id: "V3", command: "lint" }] };
     const pc = precheck({ contract: C2, result: { ...res, validation: [{ id: "V2", ci: true }, { id: "V3", exit: 0 }] }, changedFiles: files, ciVerified: true });
@@ -226,6 +238,18 @@ describe("precheck (deterministic, no reviewer)", () => {
   it("#5750 GUIDANCE and BINDING partition the freezable dispositions; guidanceStance reads the planned stance from a why", () => {
     assert.deepEqual([...GUIDANCE], ["guidance"]); assert.deepEqual([...BINDING], ["deliver", "defer", "post-deploy"]);
     assert.equal(guidanceStance("adapt: the helper already exists"), "adapt"); assert.equal(guidanceStance("follow"), null); assert.equal(guidanceStance(""), null);
+  });
+  it("#6332 builderOutcomeDeferral: only a builder-amended defer/post-deploy row outside ops and owner buckets", () => {
+    assert.equal(builderOutcomeDeferral({ amended: true, disposition: "defer" }), true);
+    assert.equal(builderOutcomeDeferral({ amended: true, disposition: "defer", class: "ops" }), false);
+    assert.equal(builderOutcomeDeferral({ amended: true, disposition: "post-deploy", bucket: "owner:x" }), false);
+    assert.equal(builderOutcomeDeferral({ disposition: "defer" }), false);
+  });
+  it("#6334 unrelatedClaimProblem refuses claimed test ids that pass on the base; unchecked claims pass", () => {
+    assert.match(unrelatedClaimProblem({ tests: ["a", "b"] }, new Set(["a"])), /\bb\b/);
+    assert.equal(unrelatedClaimProblem({ tests: ["a"] }, new Set(["a"])), null);
+    assert.equal(unrelatedClaimProblem({ tests: ["a"] }, null), null);
+    assert.equal(unrelatedClaimProblem({}, new Set()), null);
   });
   it("#5446 reproQualityFailures: a mutation survivor fails only when enforced; patch_echo and behavioural never do", () => {
     assert.equal(reproQualityFailures({ quality: "mutation_survivor", enforce: true })[0].kind, "repro_mutation_survivor");
@@ -1180,7 +1204,7 @@ describe("implied docs-freshness deliverable", () => {
   const base = ["src/scrape.js"], after = [...base, "src/search.js", "docs/guide.md", "src/extra.js"];
 });
 
-import { normalizeKindModes, blockingFailures, unverifiedRequirements, KIND_MODES } from "./conformance.mjs";
+import { normalizeKindModes, blockingFailures, unverifiedRequirements, linkTestPlanDeliverables, KIND_MODES } from "./conformance.mjs";
 
 describe("per-kind modes and requirement evidence", () => {
   const f = (code) => ({ code });
@@ -1215,6 +1239,37 @@ describe("per-kind modes and requirement evidence", () => {
     assert.deepEqual(u({ runs: [{ id: "V1", exit: 1 }], reruns: { V1: { rc: 0 }, V2: { rc: 0 } } }), ["R3"]);
     assert.deepEqual(u({ runs: [], ciCovered: ["V1", "V2"] }), ["R3"]);
     assert.deepEqual(u({ runs: [{ id: "V1", exit: 0 }, { id: "V2", exit: 0 }], reruns: { V2: { rc: 1 } } }), ["R2", "R3"]);
+  });
+  it("#6266 a test_plan row links a requirement to a deliverable test (pytest id and node:test name), fail closed otherwise", () => {
+    const mk = (row, dels) => ({
+      requirements: [{ id: "R1", disposition: "deliver" }],
+      deliverables: dels,
+      test_plan: [{ requirement: "R1", level: "integration", command: row.command, repro: row.repro }],
+      validate: [{ id: "V1", command: row.command }],
+    });
+    const run = { runs: [{ id: "V1", exit: 0 }] };
+    const files = { "tests/test_promoter.py": "class PromoterTest:\n    def test_registry_stderr_noise(self): pass\n", "test/a.test.js": "test('registry stderr noise', () => {})" };
+    const readFile = (f) => files[f] ?? "";
+    const py = mk({ repro: "tests/test_promoter.py::PromoterTest::test_registry_stderr_noise", command: "pytest tests/test_promoter.py" }, [{ id: "D1", path: "src/p.py", requirements: ["R1"] }, { id: "D2", path: "tests/test_promoter.py", requirements: [] }]);
+    assert.deepEqual(unverifiedRequirements(py, run), []);
+    assert.deepEqual(linkTestPlanDeliverables(py), [{ requirement: "R1", path: "tests/test_promoter.py", added: false }]);
+    assert.deepEqual(py.deliverables[1].requirements, ["R1"]);
+    // name only: resolved by content, needs readFile
+    const nameOnly = mk({ repro: "PromoterTest.test_registry_stderr_noise", command: "pytest tests" }, [{ id: "D2", path: "tests/test_promoter.py", requirements: [] }]);
+    nameOnly.validate = [{ id: "V1", command: "pytest tests/test_promoter.py" }];
+    assert.equal(unverifiedRequirements(nameOnly, run).length, 1);
+    assert.deepEqual(unverifiedRequirements(nameOnly, { ...run, readFile }), []);
+    const node = mk({ repro: "test/a.test.js#registry stderr noise", command: "node --test test/a.test.js" }, [{ id: "D2", path: "test/a.test.js", requirements: [] }]);
+    assert.deepEqual(unverifiedRequirements(node, run), []);
+    // a row naming a test absent from every deliverable stays test_missing and is a contract defect
+    const absent = mk({ repro: "tests/test_other.py::test_x", command: "pytest tests/test_other.py" }, [{ id: "D2", path: "tests/test_promoter.py", requirements: [] }]);
+    assert.deepEqual(unverifiedRequirements(absent, { ...run, readFile }).map((x) => x.id), ["R1"]);
+    assert.deepEqual(linkTestPlanDeliverables(absent).map((l) => [l.path, l.added]), [["tests/test_other.py", true]]); // contract validation adds the file, so the lane is told to write it
+    assert.deepEqual(linkTestPlanDeliverables(absent), []);
+    const ghost = mk({ repro: "NoSuchTest.test_ghost", command: "pytest tests/test_promoter.py" }, [{ id: "D2", path: "tests/test_promoter.py", requirements: [] }]);
+    assert.deepEqual(unverifiedRequirements(ghost, { ...run, readFile }).map((x) => x.id), ["R1"]);
+    // the same test not green: still unverified
+    assert.deepEqual(unverifiedRequirements(py, { runs: [{ id: "V1", exit: 1 }] }).map((x) => x.id), ["R1"]);
   });
   it("formatShadowSummary adds per-kind shares only when rows carry kinds", () => {
     const rows = [{ conformance: { mode: "shadow", would: "nonconforming", kinds: ["a.b"] } }, { conformance: { mode: "shadow", would: "conforms", kinds: [] } }];
@@ -1642,6 +1697,11 @@ describe("test plan frozen with the contract (#5445)", () => {
     assert.match(bug(K([row("R1", { repro: "" }), row("R2")])), /R1: test_plan repro must be a test id/);
     assert.match(bug(K([row("R1", { repro: "no-repro" }), row("R2")])), /R1: test_plan no-repro needs a reason/);
     assert.equal(bug(K([row("R1", { repro: "no-repro", reason: "spec-only change" }), row("R2")])), "");
+    // #6288: the reason is accepted from an alias field or inline, and the message names the field to set
+    assert.equal(bug(K([row("R1", { repro: "no-repro", repro_reason: "spec-only change" }), row("R2")])), "");
+    assert.equal(bug(K([row("R1", { repro: "no-repro: config-only, probed with bash -n and observed rc 0" }), row("R2")])), "");
+    assert.equal(bug(K([row("R1", { repro: "no-repro (docs-only change)" }), row("R2")])), "");
+    assert.match(bug(K([row("R1", { repro: "no-repro:" }), row("R2")])), /set "reason" on this test_plan row/);
   });
   it("a proof that echoes a deliverable is rejected; one about the 403 is accepted", () => {
     assert.match(bug(K([row("R1", { proof: "the listing .json URL is rewritten to old.reddit.com" }), row("R2")])), /R1: test_plan proof restates a deliverable: ≥70% of the proof's words repeat deliverable D1 \(\d+%\); phrase it as the wrong behaviour observed on base/);
@@ -2162,5 +2222,66 @@ describe("#6051 frozen defer/post-deploy rows are follow-ups, not omissions", ()
     const d = decide(rv, { ...ctx, contract: kk, issueText: `${ISSUE}\n${Q4}\n${Q5}` });
     assert.equal(d.state, "conforms", JSON.stringify(d.failures));
     assert.ok(!codes(d).includes("conformance.omission"));
+  });
+});
+
+describe("#6334 zero-test and amendment classification", () => {
+  it("unrunnableValidate recognises vitest no test files and 0 tests collected, not a real failure", () => {
+    assert.equal(unrunnableValidate({ rc: 1, output: "No test files found, exiting with code 1" }, "npx vitest run x"), true);
+    assert.equal(unrunnableValidate({ rc: 1, output: "0 tests collected" }, "npm t"), true);
+    assert.equal(unrunnableValidate({ rc: 1, output: "FAIL 3 tests failed, 10 tests collected" }, "npm t"), false);
+  });
+  it("an unrelated-ci-failure claim naming ids that pass on base is refused", () => {
+    const f = { requirements: [], deliverables: [], validate: [] };
+    const am = [{ kind: "unrelated-ci-failure", target: "ci", why: "flaky", tests: ["a", "b"] }];
+    assert.equal(applyAmendments(f, am, null, { baseFailing: new Set(["a", "b"]) }).problems.length, 0);
+    assert.equal(applyAmendments(f, am, null, { baseFailing: new Set(["a"]) }).problems.length, 1);
+    assert.equal(applyAmendments(f, am).problems.length, 0, "no base data: not checkable");
+  });
+  it("amendment examples from the writer schema validate", async () => {
+    const { AMENDMENT_EXAMPLES, AMENDMENT_ERROR_RE } = await import("./amendment-schema.mjs");
+    assert.ok(AMENDMENT_EXAMPLES.length >= 8);
+    assert.match("amendment without why: {}", AMENDMENT_ERROR_RE);
+    assert.doesNotMatch("3 tests failed", AMENDMENT_ERROR_RE);
+  });
+});
+
+describe("#6334 base failing ids", () => {
+  it("only ids named in a failing base run fail on base; no verdict is null", () => {
+    assert.deepEqual([...baseFailingIds(["a", "b"], { rc: 1, output: "FAIL a" })], ["a"]);
+    assert.equal(baseFailingIds(["a"], { rc: 0, output: "a ok" }).size, 0);
+    assert.equal(baseFailingIds(["a"], undefined), null);
+  });
+});
+
+describe("#6331 vitest no test files found is a contract defect", () => {
+  const out = "No test files found, exiting with code 1";
+  const cmd = "cd web && npx vitest run a.test.ts --maxWorkers=2 -r dot";
+  it("6331 vitest no test files found is a contract defect: unrunnable, not a code failure", () => {
+    assert.equal(unrunnableValidate({ rc: 1, output: out }, cmd), true);
+    assert.equal(unrunnableValidate({ rc: 1, output: "FAIL a.test.ts > x\nAssertionError" }, cmd), false);
+    assert.equal(unrunnableValidate({ rc: 0, output: out }, cmd), false);
+  });
+  it("6331 lint flags -r <reporter> and leaves legitimate forms", () => {
+    assert.equal(vitestRootFlag(cmd), "-r");
+    assert.equal(vitestRootFlag("vitest run a -r=dot"), "-r");
+    assert.equal(vitestRootFlag("vitest run a -r web"), null);
+    assert.equal(vitestRootFlag("vitest run a --reporter=dot"), null);
+    assert.equal(vitestRootFlag("pytest -r dot"), null);
+    assert.equal(vitestRootFlag("vitest run a --root dot"), null);
+  });
+  it("6331 normalizeRunnerCommand rewrites -r dot", () => {
+    assert.equal(normalizeRunnerCommand("vitest run a -r dot && pytest -r dot"), "vitest run a --reporter=dot && pytest -r dot");
+  });
+  it("6331 validateContract rejects -r dot in a validate command", () => {
+    const c = { ...C, validate: [{ id: "V1", command: cmd }] };
+    const r = validateContract(c, ISSUE);
+    assert.ok((r.problems ?? []).some((p) => /-r as --root/.test(p)));
+  });
+  it("6331 precheck types the rerun as contract.invalid_command", () => {
+    const c = { ...C, validate: [{ id: "V1", command: cmd }] };
+    const pc = precheck({ contract: c, result: { ...good, validation: [{ id: "V1", exit: 1 }] }, changedFiles: files, validateRuns: { V1: { rc: 1, output: out } } });
+    assert.ok(codes(pc).includes("contract.invalid_command"));
+    assert.ok(!pc.failures.some((x) => x.kind === "validate_failed"));
   });
 });

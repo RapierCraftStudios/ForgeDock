@@ -195,9 +195,9 @@ describe("#5755 one env issue per signature", () => {
     assert.equal(calls.some((c) => c.n === 3), false);
   });
 
-  it("env.validate_timeout and env.capability_remote are held on an env issue, not needs-human", async () => {
+  it("env.validate_timeout and env.capability_docker are held on an env issue, not needs-human", async () => {
     const e = seam();
-    const { byIssue } = await harness({ script: { 1: [timeout()], 2: [{ terminalReason: "needs-human", code: "env.capability_remote", detail: "capability sops is host-only" }] }, envHold: null, extra: { envIssue: e } });
+    const { byIssue } = await harness({ script: { 1: [timeout()], 2: [{ terminalReason: "needs-human", code: "env.capability_docker", detail: "capability sops is host-only" }] }, envHold: null, extra: { envIssue: e } });
     assert.equal(byIssue[1].outcome, "held");
     assert.equal(byIssue[2].outcome, "held");
   });
@@ -384,6 +384,58 @@ describe("#5988: breaker scoped by signature and agent", () => {
   });
 });
 
+describe("#6238 env issue lifecycle", () => {
+  // a stateful in-memory env issue seam over makeEnvIssue's real gh protocol
+  const live = async () => {
+    const { makeEnvIssue } = await import("../engine-cli.mjs");
+    const issues = [], comments = [];
+    const gh = async (a) => {
+      const n = Number(a[2]);
+      if (a[0] === "label") return "";
+      if (a[1] === "list") return JSON.stringify(issues);
+      if (a[1] === "create") { issues.push({ number: 900 + issues.length, state: "OPEN", closedAt: null, body: a[a.indexOf("--body") + 1] }); return `https://x/issues/${899 + issues.length}`; }
+      if (a[1] === "view") { const i = issues.find((x) => x.number === n); return JSON.stringify({ state: i.state, body: i.body, comments: [] }); }
+      if (a[1] === "edit" && a.includes("--body")) { issues.find((x) => x.number === n).body = a[a.indexOf("--body") + 1]; return ""; }
+      if (a[1] === "close") { const c = issues.find((x) => x.number === n); c.state = "CLOSED"; c.closedAt = new Date().toISOString(); return ""; }
+      if (a[1] === "reopen") { issues.find((x) => x.number === n).state = "OPEN"; return ""; }
+      if (a[1] === "comment") comments.push(a[a.indexOf("--body") + 1]);
+      return "";
+    };
+    return { issues, comments, seam: makeEnvIssue({ gh, repo: "o/r" }) };
+  };
+  it("the same signature across attempts and a second waiter is one issue", async () => {
+    const { issues, seam } = await live();
+    const a = { sig: "env.capability_remote|sops", code: "env.capability_remote", evidence: "x" };
+    const n1 = await seam.ensure({ ...a, issues: [1] });
+    const n2 = await seam.ensure({ ...a, issues: [1] });
+    const n3 = await seam.ensure({ ...a, issues: [1, 2] });
+    assert.equal(new Set([n1, n2, n3]).size, 1);
+    assert.equal(issues.length, 1);
+    assert.match(issues[0].body, /FORGE:WAITERS 1,2 -->/);
+  });
+  it("closes the env issue with a note when its last waiter is released, and never orphans it", async () => {
+    const { issues, comments, seam } = await live();
+    const a = { sig: "env.capability_remote|sops", code: "env.capability_remote", evidence: "x" };
+    const no = await seam.ensure({ ...a, issues: [1, 2] });
+    assert.equal(await seam.release({ number: no, issue: 1 }), false);
+    assert.equal(issues[0].state, "OPEN");
+    assert.equal(await seam.release({ number: no, issue: 2 }), true);
+    assert.equal(issues[0].state, "CLOSED");
+    assert.match(comments.at(-1), /No issue waits/);
+    await seam.ensure({ ...a, issues: [3] }); // the defect recurs: the same issue reopens
+    assert.equal(issues.length, 1);
+    assert.equal(issues[0].state, "OPEN");
+  });
+  it("orchestrate releases a held waiter from the env issue when it is delivered", async () => {
+    const released = [];
+    const e = { ensure: async () => 900, isClosed: async () => false, release: async (a) => { released.push(a); } };
+    let held = false;
+    await harness({ script: { 1: [miss("html2text")], 2: [miss("html2text")] }, envHold: null, onRow: (r) => { if (r.outcome === "held") held = true; },
+      extra: { envIssue: e, dispatchCheck: async () => (held ? { outcome: "merged", final: true, pr: 5 } : null) } });
+    assert.ok(released.some((r) => r.number === 900));
+  });
+});
+
 describe("#6196 env.capability_docker", () => {
   const dock = (more = {}) => ({ terminalReason: "needs-human", code: "env.capability_docker", detail: "Environment error: a validate command needs a Docker daemon or image this sandbox lacks", placement: { where: "remote" }, ...more });
   const rem = (hostFallback) => ({ max: 2, isRemote: () => true, place: () => ({ where: "remote", reason: "test" }), admit: () => ({ ok: true }), onBudget: "stop", costPerMinute: 0, ...(hostFallback === undefined ? {} : { hostFallback }) });
@@ -395,5 +447,18 @@ describe("#6196 env.capability_docker", () => {
   it("records the CI-defer decision and does not re-place on the host when host fallback is off", async () => {
     const r = await harness({ script: { 3: [dock()] }, extra: { remote: rem(false) }, envHold: null });
     assert.ok(r.decisions.some((d) => d.issue === 3 && /no host re-placement for env\.capability_docker.*deferred to CI/.test(d.what)));
+  });
+});
+
+describe("#6302 capability signature dedups env issues", () => {
+  // #6333 superseded the filing half: env.capability_remote is a host-only capability, so it never files an env issue (the lane is re-placed on the host);
+  // the prose-independent capability key (#6302) stays for the engine-filed recursion guard and any env issue filed before the change.
+  it("capability_remote failures with different prose file no env issue (#6333): the host has the capability, so the lane is re-placed there", async () => {
+    const calls = [];
+    const e = { ensure: async (a) => { calls.push(a); return 900; }, isClosed: async () => false };
+    const cap = (d) => ({ terminalReason: "needs-human", code: "env.capability_remote", detail: d });
+    const r = await harness({ script: { 1: [cap("needs sops -d .secrets/a.enc.yaml, blocked (credentials): run 11")], 2: [cap("Builder stuck: sops --decrypt .secrets/b.enc.yaml unavailable here")] }, envHold: null, extra: { envIssue: e } });
+    assert.equal(calls.length, 0, "no env issue for a host-only capability");
+    assert.ok(r.calls.filter((c) => c.n === 1).length >= 2 && r.calls.filter((c) => c.n === 2).length >= 2, "each lane is relaunched (on the host) instead of held");
   });
 });

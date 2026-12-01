@@ -299,5 +299,33 @@ OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/eng.tsv" 2>"$T/eng.err"); RC=
 unset FORGE_BATCH_ID
 check "engineering/backlog: rejected (rc 2), no issue, no BACKLOG_BATCH" "[ $RC -eq 2 ] && [ ! -s '$GH_LOG' ] && [ \$(grep -c 'engineering deferral: build it in-lane (#5207)' '$T/eng.err') -eq 2 ] && ! grep -rq BACKLOG_BATCH '$T'/created.*.body 2>/dev/null"
 
+# #6339: declared repo-level destinations (FORGE_OWNER_TRACKER / FORGE_POSTDEPLOY_ROLLUP): append, never create a per-batch tracker
+reset; export FORGE_BATCH_ID=bA FORGE_OWNER_TRACKER=41812
+agg_json 41812 open OWNER "owner tracker"; echo "owner tracker" > "$ISSUE_BODY"
+printf -- '-\texternal: [bucket:owner] buy the domain (spend)\t\t\tR1: register the domain\n-\thost: [bucket:host] capture the page on the host\t\t\tR2: browser capture\n' > "$T/ot.tsv"
+OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/ot.tsv"); RC=$?
+check "owner tracker: external and host items append to it, no issue created" "[ $RC -eq 0 ] && ! grep -q '^issue create' '$GH_LOG' && [ \$(grep -c '^issue edit 41812' '$GH_LOG') -eq 2 ] && grep -q 'browser capture' '$ISSUE_BODY.edited' && grep -q '^### #10\$' '$ISSUE_BODY.edited'"
+cp "$ISSUE_BODY.edited" "$ISSUE_BODY"; rm -f "$ISSUE_BODY.edited"; : > "$GH_LOG"; export FORGE_BATCH_ID=bB
+printf -- '-\texternal: again\t\t\tR9: Browser capture!\n' > "$T/ot2.tsv"
+OUT=$(bash "$S" --parent 11 --repo o/r --items "$T/ot2.tsv"); RC=$?
+check "owner tracker: a second batch id reuses it and the duplicate text is not repeated" "[ $RC -eq 0 ] && ! grep -q '^issue create' '$GH_LOG' && [ ! -f '$ISSUE_BODY.edited' ]"
+reset; export FORGE_BATCH_ID=bA FORGE_OWNER_TRACKER=#41812
+agg_json 41812 closed OWNER "owner tracker"
+OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/ot.tsv" 2>/dev/null); RC=$?
+check "owner tracker: a closed declared tracker fails the lookup (rc 3), nothing created" "[ $RC -eq 3 ] && ! grep -q '^issue create' '$GH_LOG' && echo \"$OUT\" | grep -q 'DEFERRED_LOOKUP=FAILED'"
+reset
+OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/ot.tsv" 2>/dev/null); RC=$?
+check "owner tracker: a missing declared tracker fails the lookup (rc 3), nothing created" "[ $RC -eq 3 ] && ! grep -q '^issue create' '$GH_LOG'"
+unset FORGE_OWNER_TRACKER
+reset; export FORGE_POSTDEPLOY_ROLLUP=39554
+agg_json 39554 open OWNER "rollup"; echo "rollup" > "$ISSUE_BODY"
+printf -- '-\tpost-deploy: [check:x] verify after deploy\t\t\tR3: verify the page\n' > "$T/pd.tsv"
+OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/pd.tsv"); RC=$?
+check "postdeploy_rollup: post-deploy item appends to the declared rollup, no issue created" "[ $RC -eq 0 ] && ! grep -q '^issue create' '$GH_LOG' && grep -q 'verify the page' '$ISSUE_BODY.edited'"
+unset FORGE_POSTDEPLOY_ROLLUP FORGE_BATCH_ID
+reset
+OUT=$(FORGE_BATCH_ID=bC bash "$S" --parent 10 --repo o/r --items "$T/ot.tsv"); RC=$?
+check "unset keys: per-batch aggregates are still created (unchanged)" "[ $RC -eq 0 ] && [ \$(grep -c '^issue create' '$GH_LOG') -eq 2 ]"
+
 echo "passed=$PASS failed=$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -27,6 +27,7 @@ export const EVENT_TYPES = {
   "probe.failed": ["detail", "fix"],
   "regression.detected": ["subject", "metric", "detail"],
   "experiment.verdict": ["experiment", "verdict", "detail"],
+  "northstar.verdict": ["verdict", "gate", "clause", "held"],
   "watch.dead": ["watch", "repo", "reason", "age_s"],
 };
 

@@ -70,6 +70,58 @@ export function designGate({ files = [], cfg = null, comments = [], labels = [],
 /** Builder prompt note for a routed lane; "" otherwise. */
 export const designGateNote = (g) => (g?.route ? `\n\nDesign gate: ${g.reason}. Do not build a user-visible page straight from a functional spec; ${g.blocked ? "stop with a block asking for /design (design.gate: blocking)" : "reference a /design spec in the contract and in implementation.md's Visual Check"}.` : "");
 
+// ---- #6335: a later FORGE:DESIGN_SPEC / FORGE:DECISION binds the contract, and the spec's route list binds the diff ----
+const BIND_MAX = 4000;
+const asText = (c) => String(c?.body ?? "").trim();
+export const isDesignSpecComment = (c) => /^<!-- FORGE:DESIGN_SPEC\b/.test(asText(c)) && designSpecApproved([c]);
+const isDecisionComment = (c) => /^<!-- FORGE:DECISION\b/.test(asText(c)) && !/^##\s*Decision: recovery pass/m.test(asText(c));
+const lastContractAt = (list) => list.map((c) => asText(c).startsWith("<!-- FORGE:CONTRACT")).lastIndexOf(true);
+
+/**
+ * The binding note for a builder: the newest approved FORGE:DESIGN_SPEC and the FORGE:DECISION comments (`comments` must already be
+ * trusted). `afterContract` keeps only those posted after the last FORGE:CONTRACT comment (a resume of a frozen contract); a fresh
+ * plan takes them all. A later decision outranks the issue text; "" when there are none.
+ */
+export function bindingNote(comments = [], { afterContract = false } = {}) {
+  const list = Array.isArray(comments) ? comments : [];
+  const recent = afterContract ? list.slice(lastContractAt(list) + 1) : list;
+  const specs = recent.filter(isDesignSpecComment).slice(-1), decs = recent.filter(isDecisionComment);
+  const kept = [];
+  let n = 0;
+  for (const c of [...decs, ...specs].reverse()) { const t = asText(c); if (n + t.length > BIND_MAX && kept.length) break; kept.unshift(t.slice(0, BIND_MAX)); n += t.length; }
+  return kept.length ? `\n\nBinding decisions posted ${afterContract ? "after the contract froze" : "on the issue"} (trusted; the approved design spec and owner decisions override the issue text where they conflict, and the contract and the diff must follow the spec's route list${afterContract ? ", and the frozen contract still applies" : ""}):\n${kept.join("\n---\n")}` : "";
+}
+
+const ROUTE_RE = /(?:^|[\s`'"(\[,])(\/[A-Za-z0-9][\w\-/[\]]*)/g;
+const DEFERRED_RE = /\b(?:defer(?:red|s)?|reject(?:ed|s)?|not (?:build|ship|create|add)|out of scope|do not|don't|won't|no new|skip(?:ped)?)\b/i;
+/** {routes, deferred} URL paths named by the newest approved FORGE:DESIGN_SPEC: a line saying defer/reject/do not lists deferred routes, the others chosen ones. */
+export function specRoutes(comments = []) {
+  const spec = (Array.isArray(comments) ? comments : []).filter(isDesignSpecComment).slice(-1)[0];
+  const routes = new Set(), deferred = new Set();
+  for (const line of asText(spec).split("\n")) {
+    const bad = DEFERRED_RE.test(line);
+    for (const m of line.matchAll(ROUTE_RE)) (bad ? deferred : routes).add(m[1].replace(/\/+$/, "") || "/");
+  }
+  for (const r of deferred) routes.delete(r);
+  return { routes, deferred };
+}
+
+/** Precheck rows (conformance.unimplemented) for pages the approved spec defers or does not list; [] without design.routes or a spec route list. `added`: only these are judged (null: all). */
+export function specRouteRows({ files = [], cfg = null, comments = [], added = null } = {}) {
+  if (!designOn(cfg)) return [];
+  const { routes, deferred } = specRoutes(comments);
+  if (!routes.size && !deferred.size) return [];
+  const isNew = Array.isArray(added) ? new Set(added.map(norm)) : null;
+  const rows = [];
+  for (const f of designPages(files, cfg)) {
+    if (isNew && !isNew.has(f)) continue;
+    const r = routeOf(f);
+    const why = deferred.has(r) ? "the approved FORGE:DESIGN_SPEC defers it" : routes.size && !routes.has(r) ? `it is not in the approved FORGE:DESIGN_SPEC route list (${[...routes].slice(0, 5).join(", ")})` : "";
+    if (why) rows.push({ code: OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED, kind: "design_route_contradicts_spec", detail: `${f} builds route ${r} but ${why}: build what the spec chose` });
+  }
+  return rows;
+}
+
 // ---- deterministic render-critique floor ----
 const BOX = /\b(?:rounded|shadow|card|panel|tile)\b|\bborder\b(?!-[tblrxy]\b)|\brounded-/i;
 const BOX_TAGS = "div|section|article|aside|li|Card|CardContent|Box|Panel|Tile";

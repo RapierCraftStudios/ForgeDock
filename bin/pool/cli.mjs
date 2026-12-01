@@ -297,7 +297,8 @@ export async function runPoolCli(argv, deps = {}) {
       const agentsNow = async () => (await call(base, "GET", "/agents", { token: cfg.forgedock_token })).data?.agents ?? [];
       const list = await agentsNow();
       for (const a of list.filter((x) => !only || x.name === only)) {
-        // The pool host is shared: upgrading restarts the agent under live sandboxes, so refuse unless asked (--wait drains, --now forces).
+        // #6290: every host, shared or not: upgrading restarts the agent under live sandboxes, so refuse unless asked (--wait drains, --now forces).
+        // An unreported count is posted as is: the router and the agent re-check it (upgradeGate) and refuse when they cannot tell.
         let active = a.active;
         if (Number(active) > 0 && wait && !now) {
           const deadline = clock() + timeoutS * 1000;
@@ -307,11 +308,21 @@ export async function runPoolCli(argv, deps = {}) {
             active = (await agentsNow()).find((x) => x.name === a.name)?.active;
           }
         } else if (Number(active) > 0 && !now) {
-          throw new Error(`${a.name}: ${active} active sandbox(es) on this shared host; not upgraded. Use --wait to wait for idle, or --now to force.`);
+          throw new Error(`${a.name}: ${active} active sandbox(es); not upgraded. Use --wait to wait for idle, or --now to force.`);
         }
-        const r = await call(base, "POST", `/agents/${encodeURIComponent(a.name)}/upgrade`, { body: now ? { force: true } : undefined, token: cfg.forgedock_token, timeoutMs: 30000 });
+        const r = await call(base, "POST", `/agents/${encodeURIComponent(a.name)}/upgrade`, { body: now ? { force: true } : wait ? { wait: true } : undefined, token: cfg.forgedock_token, timeoutMs: 30000 });
         if (r.status === 409) throw new Error(`${a.name}: ${r.data?.active ?? "some"} active sandbox(es); not upgraded (HTTP 409)`);
         console.log(`${a.name}: HTTP ${r.status} ${JSON.stringify(r.data)}`);
+        if (r.data?.pending && wait) { // #6290: the agent stopped admitting and restarts itself once its sandboxes finish: wait for that, as above
+          const deadline = clock() + timeoutS * 1000;
+          let left = r.data.draining;
+          while (Number(left) > 0) {
+            if (clock() >= deadline) throw new Error(`${a.name}: still ${left} active sandbox(es) after ${timeoutS}s; the upgrade stays pending on the agent (no new lanes are admitted)`);
+            await sleep(deps.pollMs ?? 10000);
+            left = (await agentsNow()).find((x) => x.name === a.name)?.active;
+          }
+          console.log(`${a.name}: idle, upgrade started`);
+        }
       }
       // R5: name the agents still on an older engine once the pushes are done (an agent restarts asynchronously, so this can lag briefly).
       const behind = deps.leftBehind ? await deps.leftBehind(base, cfg) : deps.call ? [] : await (async () => { // a custom `call` seam is a fixture without /status

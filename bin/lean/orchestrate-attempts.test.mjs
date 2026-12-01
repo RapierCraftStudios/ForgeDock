@@ -80,3 +80,15 @@ describe("#5986 attempts ledger in the batch runner", () => {
     assert.equal((await run(memStore(), null, async () => MERGED)).rows[0].outcome, "merged");
   });
 });
+
+describe("#6334 contract-class failures are recorded", () => {
+  it("contract-class failures with different wording escalate after two lanes", async () => {
+    const store = memStore(), a = seam({ v: "H1" });
+    const details = ["No test files found, exiting with code 1", "pytest: collected 0 items"];
+    let i = 0;
+    const r = await run(store, a, async () => ({ terminalReason: "needs-human", code: "ci.red", detail: details[i++ % 2] }));
+    assert.equal(r.rows[0].outcome, "needs-human");
+    const ledger = store.peek();
+    assert.ok(JSON.stringify(ledger).includes("contract.invalid"), JSON.stringify(ledger).slice(0, 300));
+  });
+});

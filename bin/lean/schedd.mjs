@@ -42,6 +42,8 @@
  * socket released), then `respawn()`: a fresh daemon from the new install when no systemd unit runs it (`Restart=always`
  * restarts an active unit). The new daemon resumes every batch; each lane it cannot adopt is requeued with an
  * `interrupted: upgrade vX→vY` row (orchestrate.mjs).
+ * #6282: while a hosted batch has remote (pool) lanes live, the handover is deferred (logged, re-checked every tick) for at most
+ * `upgradeDeferMs` (6 h); after that it hands over and the new daemon re-adopts each sandbox by id (the log line says `with adoption`).
  * `runBatch({argv, cwd, env, sink, keepBreaker, signal})` is injected (engine-cli `runBatch`); `sink` gets `batch(b)`, `row(r)`, `line(text)`.
  */
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
@@ -63,6 +65,7 @@ import { batchRoot, listBatches, openBatch, SECRET_ENV } from "./batch.mjs";
 import { killTrackedChildren } from "./effects.mjs";
 import { applySetExecution } from "./live-execution.mjs";
 import { liveOverload } from "./hostload.mjs";
+import { laneStageLines, quietMinOf } from "./stage.mjs"; // #6245
 
 /** #5938: epoch ms of the newest lane log of a running issue (a lane heartbeat), or null. */
 /** #6197: an add/requeue unconsumed this long (ms) re-hosts or flags its batch. */
@@ -99,6 +102,7 @@ export const ORPHAN_AGE_MS = 7 * 24 * 3600 * 1000; // #5469: an unhosted batch i
 export const IDLE_MS = 10 * 60 * 1000;
 export const STOP_MS = 10 * 1000;
 export const HARD_EXIT_MS = 30 * 1000; // #5966: a self-initiated stop exits by then even if close() hangs
+export const UPGRADE_DEFER_MS = 6 * 3600 * 1000; // #6282: how long a version change waits for the batches' remote lanes to end before it hands over with adoption
 export const SUCCESSOR_MS = 10 * 1000; // #5966: how long a handover waits for the successor to listen
 export const LOCK_CHECK_MS = 5 * 1000;
 export const ADMIT_MS = 120 * 1000; // #4775: how long one add/requeue/attach/resume waits for its batch to start before answering an error
@@ -229,7 +233,8 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
   lockCheckMs = LOCK_CHECK_MS, admitMs = Number(process.env.FORGEDOCK_SCHEDD_ADMIT_MS) || ADMIT_MS, lagMs = LAG_MS, stallCheckMs = Number(process.env.FORGEDOCK_SCHEDD_STALL_CHECK_MS) || 60_000, stallMin = Number(process.env.FORGEDOCK_SCHEDD_STALL_MIN) || DEFAULT_STALL_MIN, unrunStaleMs = UNRUN_STALE_MS, due = null, dueMs = Number(process.env.FORGEDOCK_SCHEDD_DUE_MS) || DUE_MS, preflight = null,
   abandonMs = (Number(process.env.FORGEDOCK_SCHEDD_ABANDON_DAYS) > 0 ? Number(process.env.FORGEDOCK_SCHEDD_ABANDON_DAYS) * 24 * 3600 * 1000 : ABANDON_AGE_MS), killChildren = killTrackedChildren,
   hostLoad = liveOverload(), installedVersion = readInstalledVersion, respawn = undefined, probeEnv = (env) => probeBatchEnv(env), restartForStall = undefined,
-  exit = null, hardExitMs = HARD_EXIT_MS, unit = unitState, probe = undefined, successorMs = SUCCESSOR_MS, successorPollMs = 200, rehost = undefined, sloGh = undefined, introspect = undefined } = {}) {
+  exit = null, hardExitMs = HARD_EXIT_MS, unit = unitState, probe = undefined, successorMs = SUCCESSOR_MS, successorPollMs = 200, rehost = undefined, sloGh = undefined, introspect = undefined,
+  liveRemote = undefined, upgradeDeferMs = Number(process.env.FORGEDOCK_SCHEDD_UPGRADE_DEFER_MS) || UPGRADE_DEFER_MS } = {}) {
   const startOpts = arguments[0] ?? {};
   const p = scheddPaths(dir);
   // #5204: default handover target: a new daemon from the (new) install unless systemd restarts the unit itself
@@ -346,14 +351,15 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
     for (const id of [...ids].sort()) {
       await yieldLoop();
       const isHosted = hosted.has(id) || starting.has(id);
-      let last = null, pending = [], pend = [], split = null, alive = null;
+      let last = null, pending = [], pend = [], split = null, alive = null, stages = [];
       try {
         const b = openBatch(root, id); last = b.lastProgressMs(); pending = b.unrunAdds(); pend = b.pendingIssues();
         const st = b.store.peek(); split = runningSplit(st, b.readParallel());
         alive = lanesAlive(b, st); // #5938: lane output is a heartbeat
+        stages = laneStageLines(st, { now, quietMin: quietMinOf() }); // #6245
       } catch { /* a half-written batch */ }
       if (!isHosted && !pending.length) continue;
-      out.push({ id, running: isHosted, lastProgressAt: last === null ? null : new Date(last).toISOString(), lastProgressAgeSec: last === null ? null : Math.max(0, Math.round((now - last) / 1000)), ...(split ? { lanes: { running: split.running, k: split.k, local: split.local, remote: split.remote } } : {}), lanesAliveAgeSec: alive === null ? null : Math.max(0, Math.round((now - alive) / 1000)), pendingAdds: pending, pending: pend });
+      out.push({ id, running: isHosted, lastProgressAt: last === null ? null : new Date(last).toISOString(), lastProgressAgeSec: last === null ? null : Math.max(0, Math.round((now - last) / 1000)), ...(split ? { lanes: { running: split.running, k: split.k, local: split.local, remote: split.remote } } : {}), lanesAliveAgeSec: alive === null ? null : Math.max(0, Math.round((now - alive) / 1000)), pendingAdds: pending, pending: pend, ...(stages.length ? { stages } : {}) });
     }
     return out;
   };
@@ -590,12 +596,29 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
   // #5204: the version this daemon runs; an install that moves under it hands over on the next tick.
   const versionOf = () => { try { return installedVersion?.() ?? null; } catch { return null; } };
   const loadedVersion = versionOf();
+  let movedAt = null, deferLogged = -1;
+  // #6282: remote (pool) lanes live in the hosted batches' saved state (`running[n].remote`); unreadable state counts as none (fail-open to the old handover).
+  const remoteLaneCount = () => {
+    try {
+      if (liveRemote) return Number(liveRemote()) || 0;
+      let n = 0;
+      for (const id of [...hosted.keys(), ...starting.keys()]) { try { n += runningSplit(openBatch(root, id).store.peek(), null).remote; } catch { /* a half-written batch */ } }
+      return n;
+    } catch { return 0; }
+  };
   // #4503: a daemon whose lock or socket was taken stops (its batches stay resumable) instead of running unreachable.
   lockTimer = setInterval(() => {
     if (closing) return;
     const now = loadedVersion ? versionOf() : null;
     if (now && now !== loadedVersion) {
-      log(`schedd: install moved v${loadedVersion} → v${now}; handing over`);
+      // #6282: a re-exec is safe for remote lanes only through adoption; until then it waits for the live ones to end (bounded), and says which it did.
+      const live = remoteLaneCount();
+      movedAt ??= Date.now();
+      if (live > 0 && Date.now() - movedAt < upgradeDeferMs) {
+        if (deferLogged !== live) { deferLogged = live; log(`schedd: install moved v${loadedVersion} → v${now}; deferring the re-exec while ${live} remote lane(s) are live (re-checked every tick, at most ${Math.round(upgradeDeferMs / 60000)} min)`); }
+        return;
+      }
+      log(`schedd: install moved v${loadedVersion} → v${now}; handing over${live > 0 ? ` with adoption of ${live} live remote lane(s) (defer window over)` : ""}`);
       selfStop();
       return;
     }
