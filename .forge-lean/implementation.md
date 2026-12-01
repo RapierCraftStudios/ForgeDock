@@ -29,3 +29,6 @@ spec-markers precheck failed only at scripts/symbol-move.test.sh (libcst require
 
 ### Precheck rerun
 spec-markers failed again only at symbol-move.test.sh (libcst missing on host; python3 has no libcst, cannot install here). Unrelated to this branch; kept as environment-precheck-failure amendment. Also restored scripts/failure-census.mjs mode to 644 (base mode).
+
+### Precheck note
+spec-markers precheck failed only at scripts/symbol-move.test.sh (SYMBOL_MOVE_REQUIRE_LIBCST=1, host python has no libcst; every other step passed). Branch does not touch symbol-move; environment failure, recorded as an amendment, not worked around.
