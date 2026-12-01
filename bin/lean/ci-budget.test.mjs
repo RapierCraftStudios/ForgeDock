@@ -10,7 +10,7 @@ import { parseIntegration } from "./integration.mjs";
 import {
   parseCiPolicy, sumUsage, project, detectBudget, resolveCiMode, formatBudgetLine, coerceVerify, writeEffective, hitRates, remoteSuites,
   attestPayload, recordHostCheck, budgetAlerts, formatDigest, writeCiBlock, ciFromCli, budgetReportLine, effectiveModeSync, readParity,
-  parseAttestOptIn, attestationDecision, attestStatusPayload, postAttestations, attestConfigSync,
+  parseAttestOptIn, attestationDecision, attestStatusPayload, postAttestations, attestStale, attestConfigSync,
 } from "./ci-budget.mjs";
 
 const tmp = () => tmpDir("cib-");
@@ -222,4 +222,18 @@ test("attestConfigSync: default off; opt-in read from forge.yaml ci.attest_requi
   assert.deepEqual(attestConfigSync({ cwd: dir, dir: cache }), { mode: "local-attested", optIn: true });
   writeFileSync(join(dir, "forge.yaml"), "ci:\n  mode: local-attested\n");
   assert.equal(attestConfigSync({ cwd: dir, dir: cache }).optIn, false);
+});
+
+test("attestStale (merged tree): attested only on the prechecked head that holds the current base tip", () => {
+  assert.equal(attestStale({ checkedHead: "a", head: "a", baseContained: true }), null);
+  assert.match(attestStale({ checkedHead: "a", head: "b", baseContained: true }), /head moved/);
+  assert.match(attestStale({ checkedHead: "a", head: "a", baseContained: false }), /base moved/);
+  assert.match(attestStale({ checkedHead: null, head: "a", baseContained: true }), /head moved/);
+});
+
+test("release CI always runs the full suite: no release path reads an attestation", () => {
+  for (const f of ["release.mjs", "release-cigreen.mjs", "release-promote.mjs", "release-preflight.mjs"]) {
+    const src = readFileSync(new URL(`./${f}`, import.meta.url), "utf8");
+    assert.doesNotMatch(src, /attestationDecision|postAttestations|attestConfigSync|attest_required/, f);
+  }
 });

@@ -55,7 +55,7 @@ import { prepareToolchain } from "./toolchain.mjs";
 import { toolStats } from "./toolstats.mjs";
 import { readTestMap, readTestMapAtRef, selectCommands, mergeChecks, factsPath, TEST_MAP_FILE } from "./testmap.mjs";
 import { deriveCiPrecheck, ciPrecheckOutcome, parseCiPrecheckConfig } from "./ci-precheck.mjs";
-import { attestConfigSync, attestationDecision, postAttestations } from "./ci-budget.mjs";
+import { attestConfigSync, attestationDecision, attestStale, postAttestations } from "./ci-budget.mjs";
 import { runChecks, runWithTimeoutRetry, splitPrecheckResults, timedOutDetail, planPrecheck, worktreeFingerprint, selfCheckState, quietFailure, checkFailureTail, CHECK_PLAN_FILE, SELF_CHECK_FILE, CHECK_LOG_DIR } from "./precheck.mjs";
 import { makeGhMeter, ghCallsEvent } from "./gh-budget.mjs";
 import { retrying, ghCacheRetry, refreshAuthOnce, runRefreshScript, GH_AUTH_RE, GH_AUTH_RETRY_SECONDS, PUSH_TRANSIENT_RE, PUSH_PERMANENT_RE, GH_TRANSIENT_RE, MERGE_TRANSIENT_RE, MERGE_CONFLICT_RE } from "./retry.mjs";
@@ -4449,7 +4449,7 @@ export async function runCore(o) {
       const cfg = o.ciAttestConfig ?? attestConfigSync({ cwd: wt });
       const dec = attestationDecision({ mode: cfg.mode, optIn: cfg.optIn, required: requiredAll, rows: ciAttest.rows, gaps: ciAttest.gaps, parity: ciAttest.parity });
       if (dec.attest.length) {
-        const why = ciAttest.head !== localHead ? "head moved after the precheck" : await baseMovedPastHead() ? "base moved past the prechecked tree" : null;
+        const why = attestStale({ checkedHead: ciAttest.head, head: localHead, baseContained: ciAttest.head === localHead ? !(await baseMovedPastHead()) : true });
         if (why) { ev({ event: "CI_ATTEST_SKIPPED", pr, why }); T.decisions.push(`CI attestation skipped (${why}): ${dec.attest.map((a) => a.context).join(", ")} wait on remote CI`); }
         else {
           let tree = ""; try { tree = String(await git(["rev-parse", "HEAD^{tree}"])).trim(); } catch { /* recorded without a tree */ }

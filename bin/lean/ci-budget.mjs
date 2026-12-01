@@ -283,6 +283,10 @@ export function attestationDecision({ mode, optIn, required = [], rows = [], gap
   return { attest, fallback };
 }
 
+/** Why an attestation may not stand on this head (null: it may): the checks must have run on the PR head, on a tree holding the current base tip. */
+export const attestStale = ({ checkedHead, head, baseContained }) =>
+  !checkedHead || checkedHead !== head ? "head moved after the precheck" : baseContained === false ? "base moved past the prechecked tree" : null;
+
 /** The verifiable status of one attested required check: which commands (digest), tool version, result, lane and tree. */
 export function attestStatusPayload({ context, jobs = [], steps = [], lane = "", issue = null, tree = "", versions = { node: process.version } }) {
   const digest = createHash("sha256").update(steps.join("\n")).digest("hex").slice(0, 12);
