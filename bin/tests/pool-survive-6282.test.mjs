@@ -128,6 +128,24 @@ test("#6290: --wait stops admitting, keeps the running sandbox, and restarts onl
   assert.equal(agent.capacity().pending_upgrade, undefined);
 });
 
+test("#6329: a pending upgrade waits for a launch still in flight, not just recorded sandboxes", async () => {
+  const { agent, docker } = agentFixture();
+  assert.equal((await agent.launch({ spec: spec("p1"), cpus: 1, mem_gb: 1 })).status, 201);
+  let release; const gate = new Promise((r) => { release = r; });
+  docker.hasImage = async () => { await gate; return true; }; // the next launch is admitted but still resolving its image, not yet a recorded sandbox
+  const inflight = agent.launch({ spec: { ...spec("p2"), project_deps: { hash: "h", lockfiles: ["package-lock.json"] } }, cpus: 1, mem_gb: 1 });
+  await new Promise((r) => setImmediate(r));
+  assert.equal((await request(agent.handle, "POST", "/admin/update", "t", { wait: true })).status, 202);
+  await agent.destroy("p1", "test");
+  assert.equal(agent.capacity().active, 0);
+  await agent.reap();
+  assert.equal(agent.capacity().upgrading, "idle", "a launch is in flight: no restart yet");
+  release(); await inflight;
+  await agent.destroy("p2", "test");
+  await agent.reap();
+  assert.notEqual(agent.capacity().upgrading, "idle", "settled and idle: the upgrade starts");
+});
+
 // ---- lane side: cs-cred and cs-relay ride out a brief 7711 outage ----
 const POSIX = process.platform === "win32" ? "scripts are bash" : false;
 function stubCurl(failures, rc = 7) {

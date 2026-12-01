@@ -4,7 +4,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { classifyGh, makeGhMeter, makeBudgetedGh, makeRateState, ghCallsEvent } from "./gh-budget.mjs";
+import { homedir } from "node:os";
+import { writeFileSync, symlinkSync, readFileSync, existsSync, utimesSync } from "node:fs";
+import { classifyGh, makeGhMeter, makeBudgetedGh, makeRateState, defaultRateFile, ghCallsEvent } from "./gh-budget.mjs";
 import { orchestrate } from "./orchestrate.mjs";
 import { tmpDir } from "../tests/_tmp.mjs";
 
@@ -212,5 +214,67 @@ describe("close-failed retries with backoff", () => {
       decide: () => {}, onUpdate: (r) => rows.push(r) });
     assert.equal(tries, 6);
     assert.match(rows.filter((r) => r.outcome === "close-failed").at(-1).detail, /gave up after 6 attempts/);
+  });
+});
+
+describe("#6329 review findings", () => {
+  const IV6 = (f) => ["issue", "view", "7", "--json", f, "-R", "o/r"];
+  it("6329 issue ETag primed before read: a change between the read and the prime is not served stale", async () => {
+    const g = fakeGithub();
+    const gh = async (a, o) => {
+      const out = await g.gh(a, o);
+      if (a[0] === "issue" && a[1] === "view" && !g.db.changed) { g.db.changed = true; g.db.issue.comments.push({ id: "c9" }); g.db.issue.v++; } // lands right after the GraphQL read
+      return out;
+    };
+    const budget = makeBudgetedGh(gh);
+    assert.equal(JSON.parse(await budget(IV6("comments,state"))).comments.length, 1);
+    assert.equal(JSON.parse(await budget(IV6("comments,state"))).comments.length, 2, "the next read sees the change");
+  });
+  it("6329 write during an in-flight read: the old answer is not cached", async () => {
+    const g = fakeGithub();
+    let release; const gate = new Promise((r) => { release = r; }); let held = false;
+    const gh = async (a, o) => {
+      const out = await g.gh(a, o);
+      if (a[0] === "issue" && a[1] === "view" && !held) { held = true; await gate; }
+      return out;
+    };
+    const budget = makeBudgetedGh(gh);
+    const first = budget(IV6("comments,state"));
+    await new Promise((r) => setTimeout(r, 10));
+    await budget(["issue", "comment", "7", "-R", "o/r"]); // a write drops the caches while the read is in flight
+    release(); await first;
+    assert.equal(JSON.parse(await budget(IV6("comments,state"))).comments.length, 2);
+  });
+  const rf = () => join(tmpDir("gh-rate6329-"), "rate.json");
+  it("6329 rate file default is under ~/.forge, not the tmpdir", () => {
+    assert.equal(defaultRateFile({}), join(homedir(), ".forge", "gh-rate.json"));
+    assert.equal(defaultRateFile({ FORGEDOCK_GH_RATE_FILE: "/x/y.json" }), "/x/y.json");
+  });
+  it("6329 rate file symlink: a symlinked file is neither read nor written through", { skip: process.platform === "win32" }, () => {
+    const dir = tmpDir("gh-rate6329-link-"), target = join(dir, "target.json"), file = join(dir, "rate.json");
+    writeFileSync(target, JSON.stringify({ heldUntil: 9e15, graphql: { remaining: 0, limit: 10000, reset: 9e9 } }));
+    symlinkSync(target, file);
+    const rate = makeRateState({ file, now: () => 1_000_000 });
+    assert.deepEqual(rate.read(), {}, "not read through the link");
+    rate.note({ resource: "graphql", remaining: 5, limit: 10000, reset: 2000 });
+    assert.equal(JSON.parse(readFileSync(target, "utf8")).graphql.remaining, 0, "target untouched");
+  });
+  it("6329 rate file lock: a stale lock is broken, the merge persists and the lock is released", () => {
+    const file = rf(); writeFileSync(`${file}.lock`, "");
+    const old = new Date(Date.now() - 60_000); utimesSync(`${file}.lock`, old, old);
+    const rate = makeRateState({ file });
+    rate.note({ resource: "graphql", remaining: 7, limit: 10, reset: 1 });
+    rate.note({ resource: "core", remaining: 8, limit: 10, reset: 1 });
+    const s = rate.read(); assert.deepEqual([s.graphql.remaining, s.core.remaining], [7, 8]);
+    assert.equal(existsSync(`${file}.lock`), false);
+  });
+  it("6329 heldUntil is clamped: an absurd hold does not freeze admission", () => {
+    const t = 1_000_000_000_000, file = rf();
+    const rate = makeRateState({ file, now: () => t });
+    rate.note({ heldUntil: t + 10 * 86_400_000 });
+    assert.ok(rate.read().heldUntil <= t + 70 * 60_000);
+    writeFileSync(file, JSON.stringify({ heldUntil: t + 10 * 86_400_000 })); // a planted value
+    assert.equal(rate.admission().held, false);
+    assert.equal(rate.waitMs("graphql"), 0);
   });
 });
