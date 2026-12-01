@@ -43,11 +43,68 @@ export async function strayPaths(git, paths) {
   return [...plain, ...nexts];
 }
 
-/** After `git add -A`: unstage deny-listed paths so a checkpoint never commits them. Returns true when something else is staged. */
-export async function unstageToolState(git) {
+/**
+ * #6273: generated artifacts that never belong on a lane branch, whether or not the repo ignores them. `__pycache__`, `*.pyc`,
+ * `node_modules`, `.pytest_cache` and `*.class` always; `target/` only beside a Cargo.toml; `dist/` and `build/` only when the base
+ * tracks nothing under them (a tracked one is the repo's own choice).
+ */
+const ALWAYS_DIRS = new Set(["__pycache__", "node_modules", ".pytest_cache"]);
+const ALWAYS_FILE = /\.(pyc|class)$/;
+const CONDITIONAL_DIRS = new Set(["target", "dist", "build"]);
+
+/** For one path: "always" for an unconditional artifact, else the conditional dir prefix ("a/dist/"), else null. */
+function artifactKind(path) {
+  const p = String(path ?? "").replace(/^\.\//, ""), segs = p.split("/");
+  if (ALWAYS_FILE.test(segs[segs.length - 1]) || segs.slice(0, -1).some((s) => ALWAYS_DIRS.has(s))) return "always";
+  const i = segs.slice(0, -1).findIndex((s) => CONDITIONAL_DIRS.has(s));
+  return i < 0 ? null : segs.slice(0, i + 1).join("/") + "/";
+}
+
+const CHECK_IGNORE_CHUNK = 200;
+/** The subset of `paths` the repo's ignore rules match (`--no-index`: tracked or staged copies count). Never throws. */
+async function ignoredPaths(git, paths) {
+  const out = [];
+  for (let i = 0; i < paths.length; i += CHECK_IGNORE_CHUNK) {
+    try { out.push(...String(await git(["-c", "core.quotepath=off", "check-ignore", "--no-index", "--", ...paths.slice(i, i + CHECK_IGNORE_CHUNK)])).split("\n").filter(Boolean)); } catch { /* exit 1: none ignored */ }
+  }
+  return out;
+}
+
+/**
+ * #6273: among `added` (paths new against `ref`), the generated artifacts: `denied` (built-in list) and `ignored` (the repo's own
+ * ignore rules match). `keep`: contract deliverables, never stripped.
+ */
+export async function strayArtifacts(git, ref, added, keep = []) {
+  const cands = added.filter((p) => !keep.includes(p) && !isToolState(p));
+  const denied = [], rest = [];
+  const memo = new Map();
+  for (const p of cands) {
+    const k = artifactKind(p);
+    if (k === "always") { denied.push(p); continue; }
+    if (k) {
+      if (!memo.has(k)) {
+        const dir = k.slice(0, -1), name = base(dir);
+        const tracked = zlist(await git(["ls-tree", "-r", "--name-only", "-z", ref, "--", k]).catch(() => "")).length > 0;
+        const parent = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/") + 1) : "";
+        const cargo = name === "target" && (await quiet(git, ["cat-file", "-e", `${ref}:${parent}Cargo.toml`]) || await quiet(git, ["cat-file", "-e", `HEAD:${parent}Cargo.toml`]));
+        memo.set(k, !tracked && (name !== "target" || cargo));
+      }
+      if (memo.get(k)) { denied.push(p); continue; }
+    }
+    rest.push(p);
+  }
+  return { denied, ignored: await ignoredPaths(git, rest) };
+}
+
+/** After `git add -A`: unstage deny-listed paths and generated artifacts so a checkpoint never commits them. Returns true when something else is staged. */
+export async function unstageToolState(git, { keep = [], ev = () => {} } = {}) {
   const staged = zlist(await git(["diff", "--cached", "--name-only", "-z"]));
-  const stray = await strayPaths(git, staged);
+  const added = zlist(await git(["diff", "--cached", "--diff-filter=A", "--name-only", "-z"]));
+  const arts = await strayArtifacts(git, "HEAD", added, keep).catch(() => ({ denied: [], ignored: [] }));
+  const stray = [...new Set([...await strayPaths(git, staged), ...arts.denied, ...arts.ignored])];
   if (stray.length) await git(["reset", "-q", "--", ...stray]);
+  const n = arts.denied.length + arts.ignored.length;
+  if (n) ev({ event: "ARTIFACTS_STRIPPED", count: n, denied: arts.denied.length, ignored: arts.ignored.length, sample: [...arts.denied, ...arts.ignored].slice(0, 20), at: "checkpoint" });
   return stray.length ? (await git(["diff", "--cached", "--name-only"])).trim() !== "" : staged.length > 0;
 }
 
@@ -74,11 +131,18 @@ export async function strayGenerated(git, ref, added, keep = []) {
 export async function untrackToolState({ git, base: ref, ev = () => {}, keep = [] }) {
   try {
     const added = zlist(await git(["diff", "--diff-filter=A", "--name-only", "-z", `${ref}...HEAD`]));
-    const stray = [...await strayPaths(git, added), ...await strayGenerated(git, ref, added, keep)];
+    const tool = [...await strayPaths(git, added), ...await strayGenerated(git, ref, added, keep)];
+    const arts = await strayArtifacts(git, ref, added.filter((p) => !tool.includes(p)), keep);
+    const artifacts = [...new Set([...arts.denied, ...arts.ignored])];
+    const stray = [...tool, ...artifacts];
     if (!stray.length) return [];
     await git(["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--", ...stray]);
     await git(["commit", "--no-verify", "-m", "chore: untrack lane tool state (#4590)", "-m", stray.slice(0, 20).join("\n")]);
-    ev({ event: "TOOLSTATE_UNTRACKED", files: stray.slice(0, 20), count: stray.length });
+    if (tool.length) ev({ event: "TOOLSTATE_UNTRACKED", files: tool.slice(0, 20), count: tool.length });
+    if (artifacts.length) { // #6273: why the repo's ignore did not keep these out: no .gitignore, a user-level excludesFile, or a force-add
+      const excludesFile = String(await git(["config", "--get", "core.excludesFile"]).catch(() => "")).trim() || null;
+      ev({ event: "ARTIFACTS_STRIPPED", count: artifacts.length, denied: arts.denied.length, ignored: arts.ignored.length, sample: artifacts.slice(0, 20), excludesFile, hasGitignore: await quiet(git, ["cat-file", "-e", "HEAD:.gitignore"]) });
+    }
     return stray;
   } catch (e) {
     ev({ event: "TOOLSTATE_UNTRACK_FAILED", error: String(e?.message ?? e).slice(0, 200) });
