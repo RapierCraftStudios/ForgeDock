@@ -75,11 +75,19 @@
           <p class="idx rv-fade"><b>01</b> / Issues</p>
           <h2 class="rv">Every issue is a <em>work order.</em></h2>
           <p class="lede rv-fade">You write the issue. ForgeDock checks it against the repo before anyone writes code. Already fixed, duplicated or invalid issues are closed with the evidence attached.</p>
-          <ul class="facts rv-fade">
-            <li><span>input</span>a GitHub issue, in plain words</li>
-            <li><span>first step</span>validate: is this real and still open work?</li>
-            <li><span>example</span><a href="https://github.com/RapierCraftStudios/ForgeDock/issues/952">#952</a> closed as already shipped, no code</li>
-          </ul>
+          <a class="ticket rv-fade" href="https://github.com/RapierCraftStudios/ForgeDock/issues/952" aria-label="Intake ticket for issue 952: closed as invalid in 35 minutes, no code written">
+            <div class="tk-head"><span>FORGEDOCK · INTAKE</span><span>No. 000952</span></div>
+            <p class="tk-title">feat: Publish FORGE Annotation Protocol as a formal specification</p>
+            <dl class="tk-lines">
+              <dt>opened</dt><dd>2026-06-22 03:52</dd>
+              <dt>step</dt><dd>validate</dd>
+              <dt>finding</dt><dd>already shipped weeks earlier</dd>
+              <dt>code written</dt><dd>0 lines</dd>
+              <dt>closed</dt><dd>04:27 · 35 min</dd>
+            </dl>
+            <div class="tk-stamp">INVALID</div>
+            <div class="tk-foot"><i class="barcode" data-code="952"></i><span>#952</span></div>
+          </a>
         </div>
       </section>
 
@@ -89,9 +97,12 @@
           <p class="idx rv-fade"><b>02</b> / Lanes</p>
           <h2 class="rv">One lane per issue. <em>Many at once.</em></h2>
           <p class="lede rv-fade"><code>forgedock orchestrate</code> reads each issue's <code>Depends on #N</code> lines, keeps K lanes busy and recovers red CI, merge conflicts and engine errors on its own. It only asks you about product, spend, credentials and releases.</p>
-          <div class="board rv-fade" id="board" role="img" aria-label="Five lanes moving issues through validate, plan, build, review, CI and merge">
-            <div class="board-bar"><i></i><i></i><i></i><span>orchestrate --parallel 5</span><em><b class="live"></b><span id="mergedN">0</span> merged</em></div>
-            <div class="board-rows" id="rows"></div>
+          <div class="plate schem rv-fade" role="img" aria-label="Five lanes: ingots travel through validate, plan, build, review and CI stations, then drop onto the main line">
+            <div class="plate-strip"><span>FD-ORCH · K=5</span><span class="live-ct"><b class="live"></b><span id="mergedN">0</span> merged</span></div>
+            <div class="schem-body" id="schem">
+              <div class="schem-heads"><span>validate</span><span>plan</span><span>build</span><span>review</span><span>ci</span></div>
+              <div class="schem-main"><span>main</span></div>
+            </div>
           </div>
         </div>
       </section>
@@ -102,15 +113,23 @@
           <p class="idx rv-fade"><b>03</b> / Contract</p>
           <h2 class="rv">Frozen before a line <em>is written.</em></h2>
           <p class="lede rv-fade">The builder proposes requirements and the engine freezes them as a contract. Then one builder session works in an isolated worktree, checking itself with your repo's own commands.</p>
-          <div class="comment rv-fade">
-            <div class="comment-head"><img src="/mark.png" alt="" /><b>forgedock</b> on <a href="https://github.com/RapierCraftStudios/ForgeDock/issues/5913">#5913</a><span>FORGE:CONTRACT</span></div>
-            <dl>
-              <dt>frozen</dt><dd><code>b1f6d1e6c78f</code> <span class="st st-ok">locked</span></dd>
-              <dt>R1</dt><dd>The phase-trail preflight recognises the lean-lane trail</dd>
-              <dt>R2</dt><dd><code>--owner-requested</code> lands a reviewed PR with every other gate intact</dd>
-              <dt>P1</dt><dd>Classic phase-trail requirements stay unchanged</dd>
-              <dt>V1</dt><dd><code>bash scripts/verify-phase-trail.test.sh</code></dd>
-            </dl>
+          <div class="plate spec rv-fade">
+            <div class="plate-strip"><span>BUILDER CONTRACT · <a href="https://github.com/RapierCraftStudios/ForgeDock/issues/5913">#5913</a></span><span>REV b1f6d1e6c78f</span></div>
+            <ol class="spec-lines">
+              <li><b>R1</b><span>Phase-trail preflight recognises the lean-lane trail</span><i>deliver</i></li>
+              <li><b>R2</b><span><code>--owner-requested</code> lands a reviewed PR, every other gate intact</span><i>deliver</i></li>
+              <li><b>R3</b><span>A lane that fixes its own base-red is not deferred on it</span><i>deliver</i></li>
+              <li><b>P1</b><span>Classic phase-trail requirements stay unchanged</span><i>preserve</i></li>
+              <li><b>V1</b><span><code>bash scripts/verify-phase-trail.test.sh</code></span><i>validate</i></li>
+            </ol>
+            <svg class="seal" viewBox="0 0 160 160" aria-label="Seal: frozen, hash b1f6d1e6c78f">
+              <defs><path id="sealRing" d="M80,80 m-58,0 a58,58 0 1,1 116,0 a58,58 0 1,1 -116,0" /></defs>
+              <circle cx="80" cy="80" r="76" class="seal-rim" />
+              <circle cx="80" cy="80" r="70" class="seal-inner" />
+              <g class="seal-spin"><text><textPath href="#sealRing">FROZEN · b1f6d1e6c78f · FROZEN · b1f6d1e6c78f ·</textPath></text></g>
+              <circle cx="80" cy="80" r="40" class="seal-core" />
+              <image href="/mark.png" x="58" y="58" width="44" height="44" />
+            </svg>
           </div>
         </div>
       </section>
@@ -121,10 +140,10 @@
           <p class="idx rv-fade"><b>04</b> / Review</p>
           <h2 class="rv">Checked, <em>not trusted.</em></h2>
           <p class="lede rv-fade">A separate reviewer reads the diff against the contract and hunts regressions. Fix rounds run in a fresh, narrow session. Before a release, a panel of domain reviewers has to post a gate marker.</p>
-          <ul class="caught rv-fade">
-            <li><a href="https://github.com/RapierCraftStudios/ForgeDock/issues/4465"><span class="st st-fail">HIGH</span><b>#4465</b>Conflict resolution silently dropped a lane's edits, then skipped tests</a></li>
-            <li><a href="https://github.com/RapierCraftStudios/ForgeDock/issues/4468"><span class="st st-fail">HIGH</span><b>#4468</b>The acceptance probe could run a command quoted in a bot-authored issue</a></li>
-            <li><a href="https://github.com/RapierCraftStudios/ForgeDock/issues/4470"><span class="st st-warn">MED</span><b>#4470</b>The findings gate passed when every GitHub read failed</a></li>
+          <ul class="tags-qc rv-fade">
+            <li style="--r:-2.2deg"><a href="https://github.com/RapierCraftStudios/ForgeDock/issues/4465"><b class="qc-no">#4465</b><span class="qc-what">Conflict resolution silently dropped a lane's edits, then skipped tests</span><span class="qc-time">filed 07:42 · fixed 07:58</span><em class="qc-stamp hi">HIGH</em></a></li>
+            <li style="--r:1.4deg"><a href="https://github.com/RapierCraftStudios/ForgeDock/issues/4468"><b class="qc-no">#4468</b><span class="qc-what">The acceptance probe could run a command quoted in a bot-authored issue</span><span class="qc-time">filed 07:43 · fixed 08:08</span><em class="qc-stamp hi">HIGH</em></a></li>
+            <li style="--r:-0.8deg"><a href="https://github.com/RapierCraftStudios/ForgeDock/issues/4470"><b class="qc-no">#4470</b><span class="qc-what">The findings gate passed when every GitHub read failed</span><span class="qc-time">filed 07:43 · fixed 08:02</span><em class="qc-stamp med">MED</em></a></li>
           </ul>
           <p class="note rv-fade">All caught before release, fixed by a lane, re-verified.</p>
         </div>
@@ -136,11 +155,11 @@
           <p class="idx rv-fade"><b>05</b> / Merge</p>
           <h2 class="rv">Merged, <em>with receipts.</em></h2>
           <p class="lede rv-fade">Required checks, a base sync if main moved, then merge. Findings, decisions and trajectories stay on GitHub as structured comments that later lanes read. ForgeDock is built with ForgeDock, and every number below can be recounted from the public repo.</p>
-          <div class="stats rv-fade">
-            <div><b data-count="735">0</b><span>PRs merged in November 2026</span></div>
-            <div><b data-count="2893">0</b><span>PRs merged in total</span></div>
-            <div><b data-count="151">0</b><span>releases shipped</span></div>
-            <div><b>2<small>h</small> 19<small>m</small></b><span>median issue → merged, Oct 2026</span></div>
+          <div class="gauges rv-fade">
+            <div class="gauge" style="--v:0.74"><b data-count="735">0</b><i class="ruler"><i class="needle"></i></i><span>PRs merged · Nov 2026</span></div>
+            <div class="gauge" style="--v:0.97"><b data-count="2893">0</b><i class="ruler"><i class="needle"></i></i><span>PRs merged · all time</span></div>
+            <div class="gauge" style="--v:0.5"><b data-count="151">0</b><i class="ruler"><i class="needle"></i></i><span>releases shipped</span></div>
+            <div class="gauge" style="--v:0.16"><b>2<small>h</small>19<small>m</small></b><i class="ruler"><i class="needle"></i></i><span>median issue → merged</span></div>
           </div>
         </div>
       </section>
@@ -150,14 +169,9 @@
         <div class="col col-center">
           <p class="idx rv-fade"><b>06</b> / Start</p>
           <h2 class="rv big">Point it at <em>a repo.</em></h2>
-          <div class="term rv-fade">
-            <div class="board-bar"><i></i><i></i><i></i><span>~/your-repo</span></div>
-<pre><span class="c"># the CLI and the durable engine</span>
-<span class="p">$</span> npm install -g forgedock
-<span class="c"># checks gh + Claude Code, writes forge.yaml</span>
-<span class="p">$</span> forgedock
-<span class="c"># one issue, start to merge</span>
-<span class="p">$</span> forgedock run-issue 42</pre>
+          <div class="plate console rv-fade">
+            <div class="plate-strip"><span>~/your-repo</span><span>TTY · 01</span></div>
+            <pre id="typed" data-lines='[["c","# the CLI and the durable engine"],["p","npm install -g forgedock"],["c","# checks gh + Claude Code, writes forge.yaml"],["p","forgedock"],["c","# one issue, start to merge"],["p","forgedock run-issue 42"],["o","✓ validate ✓ plan ✓ build ✓ review ✓ ci → merged"]]'></pre>
           </div>
           <div class="cta cta-center rv-fade">
             <button class="btn btn-primary" type="button" data-copy="npx forgedock demo">Try the demo: npx forgedock demo</button>

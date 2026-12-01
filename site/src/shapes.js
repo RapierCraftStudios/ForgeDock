@@ -165,7 +165,7 @@ export function mergeShape(N) {
   const out = new Float32Array(N * 3)
   const branches = []
   for (let k = 0; k < 6; k++) {
-    const xs = -4.6 + k * 1.45 + rnd(-0.2, 0.2)
+    const xs = -3.4 + k * 1.3 + rnd(-0.15, 0.15)
     branches.push({ xs, xe: xs + rnd(1.2, 2.1), a: (k % 2 ? -1 : 1) * rnd(0.55, 1.05), z: rnd(-0.4, 0.4) })
   }
   const S = 0.78
@@ -175,7 +175,7 @@ export function mergeShape(N) {
     let y
     let z = 0
     if (t < 0.34) {
-      x = rnd(-6, 6)
+      x = rnd(-3.9, 6.5)
       y = gauss() * 0.014
       z = gauss() * 0.014
     } else if (t < 0.86) {
