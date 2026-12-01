@@ -40,3 +40,13 @@ describe("parked state (#6205)", () => {
     assert.equal(parkedFromSuspend("kept for adopt").reason, "kept-for-adopt");
   });
 });
+
+describe("R5: parked rides on FORGE:STATE (#6205)", () => {
+  it("the typed park survives the FORGE:STATE codec round trip", async () => {
+    const { upsertStateBlock, parseState } = await import("../engine/state.mjs");
+    const body = upsertStateBlock("issue body", { v: 1, issue: 1, suspend: { reason: "held", batch: "b", at: "t" }, parked: parkedFromSuspend("held", "t") });
+    const got = parseState(body);
+    assert.equal(got.parked.reason, "operator-hold");
+    assert.ok(got.parked.auto_clear);
+  });
+});
