@@ -32,13 +32,31 @@ export function compare(rows, cutoff) {
   const t = Date.parse(cutoff);
   const before = summarizeApiRoute(rows.filter((r) => Date.parse(r.ts) < t)), after = summarizeApiRoute(rows.filter((r) => Date.parse(r.ts) >= t));
   const gain = before.cost_usd_per_issue > 0 ? 1 - after.cost_usd_per_issue / before.cost_usd_per_issue : null;
-  return { before, after, cost_gain: gain, meets_target: gain == null ? null : gain >= COST_GAIN_TARGET[0] };
+  return { before, after, cost_gain: gain, meets_target: gain == null ? null : gain >= COST_GAIN_TARGET[0], per_role: perRole(rows, t) };
+}
+
+/** Cost per attempt by role before/after `t` (ms): the per-role delta the scorecard reports. */
+function perRole(rows, t) {
+  const out = {};
+  for (const r of rows) {
+    const role = r.role ?? r.phase;
+    if (!role || !(r.event === "phase_attempt" || r.event === "PHASE_ATTEMPT_USAGE")) continue;
+    const e = (out[role] ??= { before: { n: 0, cost: 0 }, after: { n: 0, cost: 0 } });
+    const side = Date.parse(r.ts) < t ? e.before : e.after;
+    side.n += 1; side.cost += num(r.cost_usd_delta ?? r.cost_usd);
+  }
+  for (const e of Object.values(out)) {
+    const b = e.before.n ? e.before.cost / e.before.n : null, a = e.after.n ? e.after.cost / e.after.n : null;
+    e.cost_per_attempt_before = b; e.cost_per_attempt_after = a; e.delta = b != null && a != null ? a - b : null;
+  }
+  return out;
 }
 
 export function formatApiReport(c) {
   const line = (n, s) => `${n}: ${s.issues} issues, ${s.fresh_cli_sessions} fresh CLI sessions (${s.fresh_cli_sessions_per_issue.toFixed(2)}/issue), ${s.api_calls} API calls, cache-write share ${(s.cache_write_share * 100).toFixed(0)}%, $${s.cost_usd_per_issue.toFixed(2)}/issue`;
   const gain = c.cost_gain == null ? "n/a" : `${(c.cost_gain * 100).toFixed(0)}% (target ${COST_GAIN_TARGET[0] * 100}-${COST_GAIN_TARGET[1] * 100}%)`;
-  return `${line("before", c.before)}\n${line("after", c.after)}\ncost gain per issue: ${gain}`;
+  const roles = Object.entries(c.per_role ?? {}).map(([k, e]) => `\n  ${k}: ${e.delta == null ? "n/a" : `${e.delta >= 0 ? "+" : "-"}$${Math.abs(e.delta).toFixed(2)}/attempt`}`).join("");
+  return `${line("before", c.before)}\n${line("after", c.after)}\ncost gain per issue: ${gain}${roles ? `\ncost delta per role:${roles}` : ""}`;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

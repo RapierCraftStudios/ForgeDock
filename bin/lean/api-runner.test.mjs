@@ -70,6 +70,15 @@ describe("#5821 api report and parity", () => {
     assert.equal(summarizeApiRoute([]).issues, 0);
     writeFileSync(join(tmpDir("rep-"), "x"), "");
   });
+  it("report: per-role cost delta per attempt", () => {
+    const rr = [
+      { ts: "2026-01-01T00:00:00Z", issue: 1, event: "phase_attempt", role: "reviewer", cost_usd_delta: "1.0" },
+      { ts: "2026-03-01T00:00:00Z", issue: 2, event: "phase_attempt", role: "reviewer", route: "api", cost_usd_delta: "0.25" },
+    ];
+    const c = compare(rr, "2026-02-01T00:00:00Z");
+    assert.equal(c.per_role.reviewer.delta, -0.75);
+    assert.match(formatApiReport(c), /reviewer: -\$0\.75\/attempt/);
+  });
   it("parity: compares blocking findings of two replies", async () => {
     const t = (...ids) => JSON.stringify({ rows: ids.map((id) => ({ id, status: "fail" })) });
     assert.equal(compareFindings(t("R1"), t("R1")).match, true);
