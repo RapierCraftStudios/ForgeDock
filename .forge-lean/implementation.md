@@ -33,3 +33,6 @@ The R5 repro test in effects-cap.test.mjs now asserts the API result passes thro
 - api-report.mjs now prints cost delta per role (North Star amendment); test added in api-runner.test.mjs; documented in devdocs/modules/lean.md; decision file devdocs/decisions/5821-lean-api-route-opt-in.md.
 - R5b/R9 recorded as `defer` amendments (contract disposition) instead of amend-requirement, clearing conformance.unverified.
 - V1 pass (10 tests), V2/V3 passed earlier and cover unchanged code; conformance check PASS.
+
+## Precheck failure (spec-markers)
+symbol-move.test.sh needs python libcst (SYMBOL_MOVE_REQUIRE_LIBCST=1), absent on this host. Branch does not touch scripts/; recorded as an environment amendment in result.json, no code change.

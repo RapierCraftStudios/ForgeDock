@@ -112,6 +112,11 @@
    "kind": "add-deliverable",
    "path": "devdocs/decisions/5821-lean-api-route-opt-in.md",
    "why": "devdocs freshness requires a decision file for the behaviour change; records the opt-in North Star amendment"
+  },
+  {
+   "kind": "environment",
+   "check": "gha:check-commands:spec-markers",
+   "why": "scripts/symbol-move.test.sh fails only because this host has no python with libcst (CI sets SYMBOL_MOVE_REQUIRE_LIBCST=1; all other suites in the step passed). The branch touches no file under scripts/ or symbol-move, so the failure is unrelated to #5821 and passes on CI where libcst is installed."
   }
  ],
  "not_members": [
