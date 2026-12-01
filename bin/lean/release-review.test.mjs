@@ -12,7 +12,7 @@ const manifest = (head, delta = null) => ({ pr: 7, headSha: head, bundle: [1, 2]
 const fin = (extra = {}) => ({ code: 0, data: { head: H1, toFile: [], notes: [], ...extra }, lines: [] });
 
 /** Seam fake: `heads` is what headOf answers in turn; `fins` what finalize answers in turn. */
-function fakeSeam({ heads = [H1], fins = [fin()], summary, lanes = [], jobs = [], gatePlan = { clusters: 1, skill: "forgedock:test-gate" }, maxParallel = 2 } = {}) {
+function fakeSeam({ heads = [H1], fins = [fin()], summary, lanes = [], jobs = [], gatePlan = { clusters: 1, skill: "forgedock:test-gate" }, maxParallel = 2, selfFilingResult = { m: 0.1, hi: 0.2, halt: false } } = {}) {
   const log = [], agents = [], gateSaved = [], agentCalls = [];
   let h = 0, f = 0, l = 0, n = 100;
   return {
@@ -35,6 +35,7 @@ function fakeSeam({ heads = [H1], fins = [fin()], summary, lanes = [], jobs = []
     fileFixIssue: async () => { log.push(["fix-issue"]); return n++; },
     issueMerged: async () => false,
     addNotes: async (pr, notes) => log.push(["notes", notes]),
+    selfFiling: async () => selfFilingResult,
     runLane: async (a) => { log.push(["lane", a.issue, a.lane]); return lanes[l++] ?? { terminalReason: "merged" }; },
   };
 }
@@ -212,11 +213,12 @@ describe("fixStep", () => {
     assert.equal((brief.match(/ci:lint/g) ?? []).length, 1);
   });
 
-  it("only CONFIRMED CRITICAL/HIGH blocks; MEDIUM, LOW and unconfirmed findings are filed and never trigger a fix or head move (#6164)", async () => {
+  it("only CONFIRMED CRITICAL/HIGH blocks; MEDIUM, LOW and unconfirmed findings never trigger a fix or head move (#6164); non-blocking ones file within the release budget (#6443)", async () => {
     const s = fakeSeam({ fins: [fin({ toFile: [{ id: "m", title: "med", severity: "MEDIUM" }, { id: "l", title: "unconfirmed", severity: "HIGH" }, { id: "c", title: "real", severity: "HIGH" }], confirmedIds: ["m", "c"] })] });
     const r = await reviewStep(ctx(s));
-    assert.equal(s.log.filter((e) => e[0] === "file").length, 3, "all are filed for the next release");
-    assert.deepEqual(r.blocking, [102], "only the confirmed HIGH blocks");
+    assert.deepEqual(s.log.filter((e) => e[0] === "file").map((e) => e[1]), ["unconfirmed", "real"], "the blocker plus the highest-severity non-blocking finding (default budget 1; review SEC-1 on #6444)");
+    assert.ok(s.log.find((e) => e[0] === "notes")?.[1].some((n) => /not filed: over the release self-filing budget.*med/.test(n)), "the overflow is listed as a note");
+    assert.deepEqual(r.blocking, [101], "only the confirmed HIGH blocks");
     const s2 = fakeSeam({ fins: [fin({ toFile: [{ id: "m", title: "med", severity: "MEDIUM" }], confirmedIds: ["m"] })], summary: { code: 0, data: { verdict: "APPROVE FOR DEPLOY", marker: "FORGE:GATE_PASS", ciFailing: 0 }, lines: [] } });
     const r2 = await reviewStep(ctx(s2));
     assert.deepEqual(r2.blocking, []);
@@ -757,5 +759,83 @@ describe("default flow (v1.0 contract, dcfb86bf): one review pass, nothing found
     const gh = []; c.io.gh = async (a) => { gh.push(a); return "{}"; };
     await reviewStep(c);
     assert.ok(!gh.some((a) => a[0] === "workflow" || a[1] === "ready"));
+  });
+});
+
+describe("#6443 release self-filing budget and m halt (NORTHSTAR rule 1)", () => {
+  const four = () => fin({ toFile: [{ id: "b", title: "blocker", severity: "HIGH" }, { id: "n1", title: "nb1", severity: "MEDIUM" }, { id: "n2", title: "nb2", severity: "MEDIUM" }, { id: "n3", title: "nb3", severity: "LOW" }], confirmedIds: ["b", "n1", "n2", "n3"] });
+  const filedTitles = (s) => s.log.filter((e) => e[0] === "file").map((e) => e[1]);
+  const notes = (s) => s.log.find((e) => e[0] === "notes")?.[1] ?? [];
+  it("R1: 1 blocking + 3 non-blocking with budget 1 files 2 and lists 2 as notes", async () => {
+    const s = fakeSeam({ fins: [four()] });
+    const r = await reviewStep(ctx(s));
+    assert.deepEqual(filedTitles(s), ["blocker", "nb1"]);
+    assert.equal(notes(s).filter((n) => /not filed: over the release self-filing budget/.test(n)).length, 2);
+    assert.equal(r.notFiled, 2);
+  });
+  it("R2: budget 0 files only blocking findings; blocking findings are never capped", async () => {
+    const s = fakeSeam({ fins: [four()] });
+    await reviewStep(ctx(s, {}, { config: { maxFiledNonBlocking: 0 } }));
+    assert.deepEqual(filedTitles(s), ["blocker"]);
+    assert.equal(notes(s).length, 3);
+  });
+  it("R3: m upper bound >= 1 halts all non-blocking filing and the notes state the halt and the m values", async () => {
+    const s = fakeSeam({ fins: [four()], selfFilingResult: { m: 0.9, hi: 1.12, halt: true } });
+    const r = await reviewStep(ctx(s));
+    assert.deepEqual(filedTitles(s), ["blocker"]);
+    assert.ok(notes(s).every((n) => /self-filing halted: trailing-28d m = 0\.90 \(95% upper 1\.12\) >= 1/.test(n)));
+    assert.equal(r.selfFiling.halt, true);
+  });
+  it("R4: a guard that throws does not halt; the budget still applies", async () => {
+    const s = fakeSeam({ fins: [four()] });
+    s.selfFiling = async () => { throw new Error("rate limited"); };
+    const r = await reviewStep(ctx(s));
+    assert.deepEqual(filedTitles(s), ["blocker", "nb1"]);
+    assert.match(r.selfFiling.error, /rate limited/);
+  });
+  it("the guard is not consulted when every finding blocks, and self_filing_guard: off skips it", async () => {
+    let calls = 0;
+    const s = fakeSeam({ fins: [fin({ toFile: [{ id: "b", title: "blocker", severity: "HIGH" }], confirmedIds: ["b"] })] });
+    s.selfFiling = async () => { calls++; return { halt: true }; };
+    await reviewStep(ctx(s));
+    assert.equal(calls, 0);
+    const s2 = fakeSeam({ fins: [four()] });
+    s2.selfFiling = async () => { calls++; return { halt: true }; };
+    await reviewStep(ctx(s2, {}, { config: { selfFilingGuard: false } }));
+    assert.equal(calls, 0); assert.deepEqual(filedTitles(s2), ["blocker", "nb1"]);
+  });
+  it("review SPEC-1 (#6444): the budget is per release, shared by every review pass (state.selfFilingUsed)", async () => {
+    const s = fakeSeam({ fins: [four()] });
+    const c = ctx(s, {}, { config: { maxFiledNonBlocking: 2 } });
+    c.state.selfFilingUsed = 1;
+    await reviewStep(c);
+    assert.deepEqual(filedTitles(s), ["blocker", "nb1"], "only 1 of the 2 left for this release");
+    assert.equal(c.state.selfFilingUsed, 2);
+    const s2 = fakeSeam({ fins: [four()] });
+    const c2 = ctx(s2, {}, { config: { maxFiledNonBlocking: 2 } });
+    c2.state.selfFilingUsed = 2;
+    await reviewStep(c2);
+    assert.deepEqual(filedTitles(s2), ["blocker"], "an exhausted release budget files only blockers");
+  });
+  it("review SPEC-4 (#6444): the legacy fix step's delta review draws on the same release budget, charged per filed issue", async () => {
+    const failed = { pr: 7, head: H1, verdict: "BLOCK DEPLOY", marker: "FORGE:GATE_FAILURE", blocking: [101], filed: [101], ciFailing: 0 };
+    const s = fakeSeam({ heads: [H2], fins: [fin({ toFile: [{ id: "n1", title: "nb1", severity: "MEDIUM" }, { id: "n2", title: "nb2", severity: "MEDIUM" }], confirmedIds: ["n1", "n2"] })] });
+    let saves = 0;
+    const c = ctx(s, { review: { result: failed } }, { config: { reviewFixes: true, maxFiledNonBlocking: 2 } });
+    c.save = () => { saves++; };
+    c.state.selfFilingUsed = 1;
+    await fixStep(c);
+    assert.deepEqual(filedTitles(s), ["nb1"], "only the 1 remaining of this release's budget of 2");
+    assert.equal(c.state.selfFilingUsed, 2);
+    assert.ok(saves > 0, "the charge is saved");
+  });
+  it("review SPEC-3 (#6444): a filing failure after a charged issue keeps the charge", async () => {
+    const s = fakeSeam({ fins: [fin({ toFile: [{ id: "n1", title: "nb1", severity: "MEDIUM" }, { id: "b", title: "blocker", severity: "HIGH" }], confirmedIds: ["n1", "b"] })] });
+    let n = 0;
+    s.fileIssue = async ({ item }) => { s.log.push(["file", item.title]); return ++n === 1 ? 200 : null; };
+    const c = ctx(s, {}, { config: { maxFiledNonBlocking: 2 } });
+    const r = await reviewStep(c);
+    assert.ok(r.blocked);
+    assert.equal(c.state.selfFilingUsed, 1);
   });
 });

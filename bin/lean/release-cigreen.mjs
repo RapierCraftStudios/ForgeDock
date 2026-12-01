@@ -17,6 +17,7 @@ import { requiredChecksRead } from "./effects.mjs";
 import { attemptGuard, classifyFailure } from "./release-flakes.mjs";
 
 export const CI_GREEN_POLL_MS = 30_000;
+import { filingKeys } from "./release-subcritical.mjs";
 export const CI_GREEN_MAX_WAIT_MIN = 40;
 const SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
 const json = (s) => JSON.parse(String(s || "null"));
@@ -33,6 +34,7 @@ export function ciGreenKeys(r) {
   const sev = String(r?.block_severity ?? "").trim().toUpperCase();
   if (SEVERITY_ORDER.includes(sev)) out.blockSeverity = sev;
   if (/^(true|on|yes|1)$/i.test(String(r?.review_fixes ?? ""))) out.reviewFixes = true; // compatibility knob, default off: the #5212 review fix lanes and delta passes
+  Object.assign(out, filingKeys(r)); // #6443: release self-filing budget and m halt (NORTHSTAR rule 1)
   return out;
 }
 

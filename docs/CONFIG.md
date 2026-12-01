@@ -896,7 +896,12 @@ release:
 
 1. **Open-finding gate first**: an open `review-finding` issue blocks the release before CI or any reviewer.
 2. **`ci-green` step** before `review`: waits for every required check on the release PR head (protection, rulesets and `gate.required_checks`; `forgedock/verify`, `forge/deploy-gate` and the gate-marker check excluded). A failed check is rerun once; a pass on the rerun counts as green and files a `flaky-test` issue naming the test when the log shows it. A check still red after its rerun gets one CI fix round in the release PR, then CI is awaited again. A draft release PR (host preflight mode) has no Actions CI yet, so the step skips it.
-3. **One review pass** on the green head. Every finding is filed as an issue (Phase 7). Nothing the review finds is fixed inside the release PR: no review fix lanes and no review-driven delta passes. A head that moves during review stops the job; re-run it.
+3. **One review pass** on the green head. Blocking findings are always filed as issues. Non-blocking findings are bounded (#6443, NORTHSTAR rule 1):
+   - at most `release.max_filed_nonblocking` per release are filed (default 1). It is one budget for the whole release, shared by every review pass. Findings take it in severity order, and a CRITICAL is always filed whatever its confidence;
+   - while the repo's trailing-28-day self-generation ratio m has a 95% upper bound ≥ 1 (measured with the `forgedock audit` code, at most 3 minutes, 60 s per call), none are filed. A measurement that fails or times out never halts;
+   - the rest are listed under "## Non-blocking notes" on the release PR with the reason, never dropped.
+
+   Nothing the review finds is fixed inside the release PR: no review fix lanes and no review-driven delta passes. A head that moves during review stops the job; re-run it.
 4. **Verdict**: a CONFIRMED CRITICAL/HIGH finding (or a failed guard) means BLOCK. The job stops with `blocked: review blockers #A #B`, the release PR is closed, the blocker issues are added to the repo's open orchestrate batch (`orchestrate --add`) when one exists, and the next release starts fresh after they merge (the open-finding gate enforces it). Without blockers the release merges on GATE_PASS and everything else stays filed for later.
 5. `forgedock review-staging <PR>` pre-dispatch (also `--delta`) runs the gate, then refuses while a required check is pending or failing (`CI not green on <sha> (pending: ..., failing: ...)`); `--allow-ci-pending` overrides and is recorded in the route marker. `--gate-only` runs just the open-finding gate.
 6. `release status` prints `timing`: `ci_green_min`, `review_min`, `fix_rounds`, `review_passes`; the release ledger mirrors them.
@@ -908,6 +913,8 @@ release:
   block_severity: high        # lowest blocking severity: critical | high | medium (default high)
   ci_green_max_wait_min: 40   # how long ci-green waits for pending checks before it blocks (max 240)
   review_fixes: false         # compatibility only: true restores the #5212 review fix lanes and delta passes
+  max_filed_nonblocking: 1    # #6443: non-blocking review findings filed per release (0 valid); the rest become PR notes
+  self_filing_guard: on       # #6443: off skips the trailing-28d m check (no halt at m >= 1; the budget still applies)
 ```
 
 ### `.forge/release.yaml` (#5551)

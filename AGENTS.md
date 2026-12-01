@@ -2,7 +2,7 @@ Read NORTHSTAR.md first: purpose, non-negotiables, where a fix belongs, runtime 
 
 # ForgeDock for Codex
 
-ForgeDock is a workflow-spec repository. The shared source of truth lives in `commands/`.
+The ForgeDock runtime is the lean engine (`bin/lean/`); `commands/` holds the skill specs for interactive entrypoints and the release review. NORTHSTAR.md is the source of truth on purpose and rules, and wins any conflict.
 
 Claude Code support remains intact:
 - `install.sh` installs slash-command symlinks into `~/.claude/commands/` for all projects (always global)
@@ -32,7 +32,7 @@ Examples:
 
 ## Runtime Rules
 
-- Treat `commands/**/*.md` as the authoritative workflow spec.
+- Treat `commands/**/*.md` as the authoritative spec for each skill's procedure; NORTHSTAR.md overrides any spec it conflicts with.
 - Preserve GitHub labels, structured comments, branch conventions, and changelog discipline across runtimes.
 - Prefer Codex-native tools for shell, file, git, and web work rather than emulating Claude-specific mechanics.
 - Translate `Skill(...)`, `Agent(...)`, and `Task(...)` semantics into Codex-native continuation and sub-agent behavior instead of skipping phases.
