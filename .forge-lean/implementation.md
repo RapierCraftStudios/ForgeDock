@@ -28,3 +28,8 @@ Re-inspected the flagged lines in the 10 test files: none holds a list of bin/le
 
 ### Test strengthening (conformance.test_weak)
 The R5 repro test in effects-cap.test.mjs now asserts the API result passes through (text, turns, baselineTokens), the runner receives system, the cacheable prefix, the tail and the key; dropping the prefix split fails it (mutation checked).
+
+### Rerun update
+- api-report.mjs now prints cost delta per role (North Star amendment); test added in api-runner.test.mjs; documented in devdocs/modules/lean.md; decision file devdocs/decisions/5821-lean-api-route-opt-in.md.
+- R5b/R9 recorded as `defer` amendments (contract disposition) instead of amend-requirement, clearing conformance.unverified.
+- V1 pass (10 tests), V2/V3 passed earlier and cover unchanged code; conformance check PASS.
