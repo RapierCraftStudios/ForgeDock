@@ -4022,7 +4022,7 @@ async function watch() {
 const SPLASH_COMMANDS = new Set(["run", "bootstrap", "run-issue", "orchestrate", "triage", "probe", "gc", "resume-stalled", "demo", "first-run", "doctor", "watch", "help", "--help", "-h"]);
 const KNOWN_COMMANDS = new Set([
   "install", "init", "enable", "disable", "status", "uninstall", "update",
-  "run", "bootstrap", "backend-check", "run-issue", "orchestrate", "milestone", "milestone-sync", "fix-close-reasons", "guards", "triage", "probe", "close", "acceptance", "interfaces", "docs", "review-staging", "release", "intake", "gc", "env", "sandbox", "resume-stalled", "demo", "first-run", "doctor", "auth", "watch", "issue-watch", "prod-watch", "selftest", "labels", "config", "stats", "scorecard", "limits", "decisions", "audits", "sched", "schedd", "pool", "check", "conformance", "guide", "help", "--help", "-h",
+  "run", "bootstrap", "backend-check", "run-issue", "orchestrate", "milestone", "milestone-sync", "fix-close-reasons", "guards", "triage", "probe", "close", "acceptance", "interfaces", "docs", "review-staging", "release", "intake", "gc", "env", "sandbox", "resume-stalled", "demo", "first-run", "doctor", "auth", "watch", "issue-watch", "prod-watch", "selftest", "labels", "config", "stats", "audit", "scorecard", "limits", "decisions", "audits", "sched", "schedd", "pool", "check", "conformance", "guide", "help", "--help", "-h",
   "ci-step", "ci-hook", "tests",
   "version", "--version", "-v",
 ]);
@@ -4656,6 +4656,12 @@ switch (command) {
   case "stats": {
     const { runStats } = await import("./stats/index.mjs");
     exitCode = await runStats(restArgs);
+    break;
+  }
+  case "audit": {
+    // Read-only audit of any repo's history: self-generation ratio m, regime, origin split, AI-review footprint, escapes.
+    const { runAudit } = await import("./audit/index.mjs");
+    exitCode = await runAudit(restArgs);
     break;
   }
   case "scorecard": {
