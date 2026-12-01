@@ -83,6 +83,7 @@ import { autoRepairContract } from "./contract-repair.mjs";
 import { postMergeCommands } from "./postmerge.mjs";
 import { reportParityGaps, classifyBaseRed, diffTouchesGuard, attribute as attributeBaseRed, runOnBase, reportBaseRed, recordBaseVerdict, bypassesGuard } from "./basered.mjs"; // #5239
 import { guardAfterMerge, withHistoryRows } from "./guards.mjs";
+import { launchSurfaceNotes } from "./launchsurfaces.mjs";
 import { parseProdParity, prodParityFailures as prodParityOf } from "./prodparity.mjs";
 import { routePathsFromFiles, routeReachabilityFailures } from "./routecheck.mjs";
 import { outcomeEvidenceFailures, rawChecksAt } from "./outcomeevidence.mjs";
@@ -383,7 +384,7 @@ export async function runCore(o) {
   const ghMeter = makeGhMeter(), ghBudgetAtStart = o.io?.ghBudget?.stats?.() ?? null; // GH_CALLS: this lane's gh calls by kind (requested) next to what reached GitHub
   if (typeof o.io?.gh === "function") { const rawIo = o.io; o = { ...o, io: new Proxy(rawIo, { get: (t, k, r) => (k === "gh" ? ghMeter.wrap(Reflect.get(t, k, r).bind(t)) : Reflect.get(t, k, r)) }) }; }
   const { issue, repo, lane: requestedLane = null, laneOverride = false, branches = {}, cwd, dir, io, builderModel = null, reviewerModel = DEFAULT_REVIEWER_MODEL, fixModel = null,
-    toolchainOverride = null, testRunners = null, coupledFiles = null, validateRecipes = null, validateRegenerate = null, validateCatalogSources = null, routeReachability = null, docsConfig = null, outcomeEvidenceConfig = null, ciBudget = null, pagesConfig = null, designConfig = null, prodParity = null, envSetup = null, ciMaxMinutes = 360, mergeTrain = "off", holdMergesDuringReleaseCi = true, conformance = "shadow", conformanceKinds = null, conformanceMutation = "off", reviewIncomplete = "needs-human", reproTest = "prefer", reproQuality = "shadow", closeParent = false, mergeWait = "required", maxSessionLimitPauses = DEFAULT_MAX_SESSION_LIMIT_PAUSES, cliIdleMinutes = 15, cliMaxMinutes = 180, cliBusyMinutes = 45, contextCeilingTokens = null, contextWindowShare = WINDOW_SHARE, contextRestartCostUsd = RESTART_COST_USD, contextCeilingBySize = null, routeHandoffTokens: routeHandoffCfg = null, splitPlan = false, turnBudgets = null, laneLimits = null, maxMergeRetries = 5, contractMaxCorrections = 3, reviewMaxResumes = 3, sessionLimitMaxWaitMs = DEFAULT_SESSION_LIMIT_WAIT_MS, contextWaitSeconds = 5, onProgress = () => {}, emitTelemetry = null, random = Math.random } = o;
+    toolchainOverride = null, testRunners = null, coupledFiles = null, validateRecipes = null, validateRegenerate = null, validateCatalogSources = null, routeReachability = null, docsConfig = null, launchSurfaces = null, outcomeEvidenceConfig = null, ciBudget = null, pagesConfig = null, designConfig = null, prodParity = null, envSetup = null, ciMaxMinutes = 360, mergeTrain = "off", holdMergesDuringReleaseCi = true, conformance = "shadow", conformanceKinds = null, conformanceMutation = "off", reviewIncomplete = "needs-human", reproTest = "prefer", reproQuality = "shadow", closeParent = false, mergeWait = "required", maxSessionLimitPauses = DEFAULT_MAX_SESSION_LIMIT_PAUSES, cliIdleMinutes = 15, cliMaxMinutes = 180, cliBusyMinutes = 45, contextCeilingTokens = null, contextWindowShare = WINDOW_SHARE, contextRestartCostUsd = RESTART_COST_USD, contextCeilingBySize = null, routeHandoffTokens: routeHandoffCfg = null, splitPlan = false, turnBudgets = null, laneLimits = null, maxMergeRetries = 5, contractMaxCorrections = 3, reviewMaxResumes = 3, sessionLimitMaxWaitMs = DEFAULT_SESSION_LIMIT_WAIT_MS, contextWaitSeconds = 5, onProgress = () => {}, emitTelemetry = null, random = Math.random } = o;
   // #6207: one builder session by default. The plan session is always resumed by the build (no digest restart); `engine.split_plan: true` restores the
   // two-session path, where a plan above engine.route_handoff_tokens (default 40000) hands the build a digest. An explicit route_handoff_tokens wins.
   const routeHandoffTokens = routeHandoffCfg ?? (splitPlan === true ? 40000 : 0);
@@ -4052,6 +4053,12 @@ export async function runCore(o) {
       if (pagesConfig) gateRec("page", pageFail?.length ? "block" : "pass"); // #6208
       if (designConfig) gateRec("design", designFail.length ? "block" : "pass"); // #6208
       const prodParityFailures = parityRules.length && io.runCommand ? await prodParityOf({ rules: parityRules, changedFiles: files, result, run: async ({ command }) => (await io.runCommand({ command, cwd: wt, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, env: laneEnv() }).then((x) => x?.r ?? x)) ?? { rc: 127 } }) : [];
+      // #6280: forge.yaml launch_surfaces: the repo's own checkers for touched surfaces; advisory only (decision line; the ledger row is "block" when a check fired, but nothing blocks the lane)
+      if (launchSurfaces && io.runCommand) {
+        const lsNotes = await launchSurfaceNotes({ cfg: launchSurfaces, changedFiles: files, run: async ({ command }) => (await io.runCommand({ command, cwd: wt, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, env: laneEnv() }).then((x) => x?.r ?? x)) ?? { rc: 127 } }).catch(() => []);
+        noteAdvisory(lsNotes.filter((n) => n.outcome === "advisory").map((n) => ({ code: "launch_surfaces", kind: n.surface, detail: n.detail })));
+        if (lsNotes.length) gateRec("launch_surfaces", lsNotes.some((n) => n.outcome === "advisory") ? "block" : "pass");
+      }
       // #5338: a declared interface whose provider and consumer no longer agree (route, signature, payload) is flagged at lane review
       const seamRecs = [...readDecisionIndex(repo), ...pendingDecisions].filter((r) => r.seam);
       const ls = seamRecs.length ? String(await git(["ls-files"]).catch(() => "")).split("\n").filter(Boolean) : [];
