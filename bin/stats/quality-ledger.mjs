@@ -33,7 +33,7 @@ export function humanTouches(comments = [], sinceMs = 0) {
  * (reviewer, CI, precheck, conformance...) after the first build; null when the builder triggers are not measurable.
  * cost_usd is THIS run's total (one number per run); the scorecard sums distinct runs per lane, never cumulative rows.
  */
-export function buildMergeLedger({ firstPass = null, zeroRework = null, recovered = false, attempt = 1, ciVerifies = 0, ciFixRounds = 0, files = [], comments = [], sinceMs = 0, costUsd = 0, phases = {}, wallMs = null, engineVersion = null, tier = null, arm = null, builderSessions = null, planSessions = null, splitPlan = null, model = null, pr = null, preflightRan = undefined, preflightClean = undefined, precheckPreflightRan = undefined, precheckPreflightClean = undefined } = {}) {
+export function buildMergeLedger({ firstPass = null, zeroRework = null, recovered = false, attempt = 1, ciVerifies = 0, ciFixRounds = 0, files = [], comments = [], sinceMs = 0, costUsd = 0, phases = {}, wallMs = null, engineVersion = null, tier = null, arm = null, decisions = null, builderSessions = null, planSessions = null, splitPlan = null, model = null, pr = null, preflightRan = undefined, preflightClean = undefined, precheckPreflightRan = undefined, precheckPreflightClean = undefined } = {}) {
   const clean = firstPass === true && !recovered && !(attempt > 1) && !ciFixRounds;
   const byPhase = {};
   for (const [id, v] of Object.entries(phases ?? {})) if (isNum(v?.ms)) byPhase[id] = Math.round(v.ms);
@@ -50,6 +50,6 @@ export function buildMergeLedger({ firstPass = null, zeroRework = null, recovere
     cost_usd: Math.round((costUsd || 0) * 1e6) / 1e6, ...(isNum(wallMs) ? { wall_ms: Math.round(wallMs) } : {}), wall_ms_by_phase: byPhase,
     // #6207: distinct builder CLI sessions (about 2.2 before the fold) and the lane shape; plan time stays in wall_ms_by_phase.plan (a sub-phase of the one builder session)
     ...(isNum(builderSessions) ? { builder_sessions: builderSessions } : {}), ...(isNum(planSessions) ? { plan_sessions: planSessions } : {}), ...(typeof splitPlan === "boolean" ? { split_plan: splitPlan } : {}),
-    engine_version: engineVersion ?? null, model_tier: tier ?? null, ...(arm ? { builder_arm: arm } : {}), ...(model && model !== "default" ? { model } : {}), attempt, recovered: Boolean(recovered),
+    engine_version: engineVersion ?? null, model_tier: tier ?? null, ...(arm ? { builder_arm: arm } : {}), ...(decisions?.length ? { decisions: decisions.map((d) => ({ decision: d.decision, arm: d.arm, p: d.p })) } : {}), ...(model && model !== "default" ? { model } : {}), attempt, recovered: Boolean(recovered),
   };
 }
