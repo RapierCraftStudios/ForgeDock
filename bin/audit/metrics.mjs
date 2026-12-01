@@ -88,7 +88,9 @@ function summarise(prs, issues, mergedAt, reg, windowDays) {
     issues: issues.length,
     origin,
     m: r3(m), m_ci95: ci.map(r3), m_eff: r3(mEff), m_eff_ci95: ciEff.map(r3),
-    W: r3(W(m)), W_eff: r3(W(mEff)), regime: regime(ciEff),
+    // JSON has no Infinity (it would serialise as null, indistinguishable from "no data"): flag unbounded W explicitly.
+    W: Number.isFinite(W(m)) ? r3(W(m)) : null, W_unbounded: W(m) === Infinity,
+    W_eff: Number.isFinite(W(mEff)) ? r3(W(mEff)) : null, W_eff_unbounded: W(mEff) === Infinity, regime: regime(ciEff),
     ai_reviewed_prs: aiReviewed,
     ai_review_share: merged ? r3(aiReviewed / merged) : null,
     in_pr_response_share: aiReviewed ? r3(c.filter((x) => x.inPrResponse).length / aiReviewed) : null,
@@ -100,12 +102,13 @@ function summarise(prs, issues, mergedAt, reg, windowDays) {
 }
 
 /** Full report: overall plus one row per calendar month (UTC). */
-export function auditReport({ repo, since, until, prs, issues, registry, windowDays = 30 }) {
+export function auditReport({ repo, since, until, prs, issues, registry, windowDays = 30, truncation = null }) {
   const mergedAt = new Map(prs.map((p) => [p.number, Date.parse(p.mergedAt)]));
   const month = (d) => String(d).slice(0, 7);
   const months = [...new Set([...prs.map((p) => month(p.mergedAt)), ...issues.map((i) => month(i.createdAt))])].sort();
   return {
     repo, since, until, window_days: windowDays,
+    truncation: truncation ?? { capped_windows: [], prs_reviews_truncated: 0, prs_commits_truncated: 0 },
     overall: summarise(prs, issues, mergedAt, registry, windowDays),
     months: months.map((mo) => ({ month: mo, ...summarise(prs.filter((p) => month(p.mergedAt) === mo), issues.filter((i) => month(i.createdAt) === mo), mergedAt, registry, windowDays) })),
     notes: [
