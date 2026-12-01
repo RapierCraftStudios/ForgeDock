@@ -26,3 +26,6 @@ spec-markers precheck failed on a host-load timing assertion in scripts/ci-local
 
 ### Precheck note
 spec-markers precheck failed only at scripts/symbol-move.test.sh (libcst required via SYMBOL_MOVE_REQUIRE_LIBCST=1, no python with libcst on this host; 10 passed, 1 failed). All other steps passed (check-spec-bash 36/0, ci-local 339/0, etc.). The branch does not touch symbol-move; host-dependent, recorded as an amendment in result.json.
+
+### Precheck rerun
+spec-markers failed again only at symbol-move.test.sh (libcst missing on host; python3 has no libcst, cannot install here). Unrelated to this branch; kept as environment-precheck-failure amendment. Also restored scripts/failure-census.mjs mode to 644 (base mode).
