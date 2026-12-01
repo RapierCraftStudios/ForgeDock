@@ -104,5 +104,10 @@
    "check": "scripts/symbol-move.test.sh (CI job spec-markers)",
    "why": "FAIL is \"libcst required (SYMBOL_MOVE_REQUIRE_LIBCST=1) but not available\": this host has no python with libcst. The branch does not touch scripts/symbol-move*; all other steps in the job passed (36/12/33/336/...). Not fixable in code."
   }
- ]
+ ],
+ "facts": {
+  "conventions": [
+   "precheck symbol-move.test.sh fails on missing libcst in the sandbox (environment), unrelated to the diff"
+  ]
+ }
 }
