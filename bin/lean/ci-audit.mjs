@@ -1,0 +1,79 @@
+// SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
+// SPDX-License-Identifier: AGPL-3.0-or-later
+/**
+ * `forgedock ci audit [--repo owner/repo] [--days N] [--min-runs N] [--json]` (#6376, parent #6169): CI value audit.
+ * Per job name: runs, runner minutes (completed - started), queue minutes (started - created), catches and catch rate.
+ * A catch is a failed job run that did not pass on a later attempt of the same run (fail then pass = flaky, not a catch).
+ * Jobs with zero catches over at least `--min-runs` runs are proposed for cut. Read-only, no LLM; gh is injected.
+ */
+export const AUDIT_USAGE = "usage: forgedock ci audit [--repo owner/repo] [--days N] [--min-runs N] [--json]";
+export const DEFAULT_DAYS = 30, DEFAULT_MIN_RUNS = 20;
+
+const mins = (a, b) => { const ms = Date.parse(b) - Date.parse(a); return Number.isFinite(ms) && ms > 0 ? ms / 60000 : 0; };
+const round = (n) => Math.round(n * 10) / 10;
+
+/** Jobs of one run (every attempt) -> per-name outcomes with the flaky failures removed. */
+export function runJobOutcomes(jobs) {
+  const okAttempts = new Map();
+  for (const j of jobs) if (j.conclusion === "success") okAttempts.set(j.name, Math.max(okAttempts.get(j.name) ?? 0, j.run_attempt ?? 1));
+  return jobs.filter((j) => j.conclusion === "success" || j.conclusion === "failure").map((j) => ({
+    name: j.name, runMin: mins(j.started_at, j.completed_at), queueMin: mins(j.created_at, j.started_at),
+    failed: j.conclusion === "failure", flaky: j.conclusion === "failure" && (okAttempts.get(j.name) ?? 0) > (j.run_attempt ?? 1),
+  }));
+}
+
+/** Per-run job lists -> [{name, runs, runnerMinutes, queueMinutes, failures, flaky, catches, catchRate}] by runner minutes desc. */
+export function aggregateJobs(runJobs) {
+  const by = new Map();
+  for (const jobs of runJobs) for (const o of runJobOutcomes(jobs)) {
+    const r = by.get(o.name) ?? { name: o.name, runs: 0, runnerMinutes: 0, queueMinutes: 0, failures: 0, flaky: 0, catches: 0 };
+    r.runs++; r.runnerMinutes += o.runMin; r.queueMinutes += o.queueMin;
+    if (o.failed) { r.failures++; if (o.flaky) r.flaky++; else r.catches++; }
+    by.set(o.name, r);
+  }
+  return [...by.values()].map((r) => ({ ...r, runnerMinutes: round(r.runnerMinutes), queueMinutes: round(r.queueMinutes), catchRate: r.runs ? r.catches / r.runs : 0 }))
+    .sort((a, b) => b.runnerMinutes - a.runnerMinutes || a.name.localeCompare(b.name));
+}
+
+/** Zero-catch jobs with enough runs to trust the zero. */
+export const proposeCuts = (rows, { minRuns = DEFAULT_MIN_RUNS } = {}) => rows.filter((r) => r.catches === 0 && r.runs >= minRuns);
+
+export function formatAudit({ rows, cuts, days, minRuns }) {
+  if (!rows.length) return `ci audit: no completed job runs in the last ${days} days`;
+  const lines = [`ci audit (last ${days} days): job  runs  catches  catch-rate  runner-min  queue-min`];
+  for (const r of rows) lines.push(`  ${r.name}  ${r.runs}  ${r.catches}  ${(r.catchRate * 100).toFixed(1)}%  ${r.runnerMinutes}  ${r.queueMinutes}${r.flaky ? `  (${r.flaky} flaky excluded)` : ""}`);
+  lines.push(cuts.length ? `propose cut (0 catches over >= ${minRuns} runs): ${cuts.map((c) => `${c.name} (${c.runnerMinutes} runner-min)`).join(", ")}` : `no zero-catch jobs with >= ${minRuns} runs`);
+  return lines.join("\n");
+}
+
+/** Fetches completed runs and their jobs. @returns {runs, jobs: Job[][]} */
+export async function collectJobs({ gh, repo, days, now }) {
+  const since = new Date(now - days * 86400000).toISOString();
+  const runs = JSON.parse(String(await gh(["api", `repos/${repo}/actions/runs?per_page=100&status=completed&created=>=${since}`])) || "{}").workflow_runs ?? [];
+  const jobs = [];
+  for (const r of runs) {
+    try { jobs.push(JSON.parse(String(await gh(["api", `repos/${repo}/actions/runs/${r.id}/jobs?per_page=100&filter=all`]))).jobs ?? []); } catch { /* run's jobs unreadable: skipped */ }
+  }
+  return { runs: runs.length, jobs };
+}
+
+/** `forgedock ci audit ...`; @returns the exit code. `deps`: {gh, out, now}. */
+export async function ciAuditFromCli(argv, deps = {}) {
+  const out = deps.out ?? ((l) => console.log(l)), now = deps.now ?? Date.now();
+  const o = { days: DEFAULT_DAYS, minRuns: DEFAULT_MIN_RUNS, json: false, repo: null };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--json") o.json = true;
+    else if (a === "--repo" || a === "--days" || a === "--min-runs") {
+      const v = argv[++i];
+      if (v == null || v.startsWith("--")) throw new Error(AUDIT_USAGE);
+      if (a === "--repo") o.repo = v;
+      else { const n = Number(v); if (!Number.isInteger(n) || n < 1) throw new Error(AUDIT_USAGE); if (a === "--days") o.days = n; else o.minRuns = n; }
+    } else throw new Error(AUDIT_USAGE);
+  }
+  const repo = o.repo ?? JSON.parse(String(await deps.gh(["repo", "view", "--json", "nameWithOwner"]))).nameWithOwner;
+  const { runs, jobs } = await collectJobs({ gh: deps.gh, repo, days: o.days, now });
+  const rows = aggregateJobs(jobs), cuts = proposeCuts(rows, { minRuns: o.minRuns });
+  out(o.json ? JSON.stringify({ repo, days: o.days, minRuns: o.minRuns, runs, jobs: rows, proposeCut: cuts.map((c) => c.name) }, null, 2) : formatAudit({ rows, cuts, days: o.days, minRuns: o.minRuns }));
+  return 0;
+}
