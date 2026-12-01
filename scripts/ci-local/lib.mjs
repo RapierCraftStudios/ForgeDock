@@ -279,6 +279,8 @@ function lookup(segs, ctx) {
   }
   if (root === 'github') {
     if (!GITHUB_KEYS.has(segs[1])) throw new Unsupported('github.' + segs[1]);
+    // The local context is a pull_request event: another event's payload (merge_group, inputs, push...) is absent, which GitHub reads as null.
+    if (segs[1] === 'event' && segs.length > 2 && segs[2] !== 'pull_request' && segs[2] !== 'before') return null;
     if (segs[1] === 'event' && !EVENT_PATHS.has(segs.slice(2).join('.'))) throw new Unsupported('github.event.' + segs.slice(2).join('.'));
     if (segs[1] === 'repository' && !ctx.github.repository) throw new Unsupported('github.repository');
   } else if (root === 'runner') {

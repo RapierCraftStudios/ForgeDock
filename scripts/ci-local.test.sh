@@ -1166,5 +1166,32 @@ eq "release-only push workflow is a gate with --release-branch" runnable "$(stat
 P=$(plan "$r" --base-branch dev --files "a.txt" --release-branch other | jq -c .)
 eq "a different release branch does not select it" not-applicable "$(state "$P" gha:release)"
 
+# ------------------------------------------------------------------------------------------------ merge_group base_ref env (#6366)
+r=$(blank); mkdir -p "$r/.github/workflows"
+cat > "$r/.github/workflows/ci.yml" <<'YML'
+on:
+  pull_request:
+  merge_group:
+env:
+  CI_BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref }}
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "$CI_BASE_REF" = main
+  odd:
+    runs-on: ubuntu-latest
+    env:
+      T: ${{ github.event.pull_request.bogus }}
+    steps:
+      - run: "true"
+YML
+echo s > "$r/s.txt"; commit_base "$r"; echo x >> "$r/s.txt"
+P=$(plan "$r")
+eq "merge_group base_ref env maps jobs" runnable "$(state "$P" gha:ci:lint)"
+eq "unknown pull_request subpath still defers" deferred "$(state "$P" gha:ci:odd)"
+run_ "$r"
+eq "CI_BASE_REF takes the lane base" 0 "$RC"
+
 echo "ci-local.test.sh: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
