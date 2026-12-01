@@ -10,6 +10,7 @@ import { normalizeStacking, parsePlanned, formatPlanned, parseStackedOn, formatS
 import { parseOutcomeEvidenceConfig } from "./lean/outcomeevidence.mjs";
 import { parsePagesConfig, PAGE_RE, designHold } from "./lean/pagegate.mjs";
 import { parseDesignConfig } from "./lean/design-gate.mjs";
+import { readNorthstar, NORTHSTAR_HINT, formatNorthstarLine } from "./lean/northstar.mjs"; // #6368
 import { execFileSync } from "node:child_process";
 import { mapLimit } from "./lean/pmap.mjs";
 import { execFile, spawn } from "node:child_process";
@@ -384,6 +385,12 @@ export function readPreconditionCmd(cwd = process.cwd()) {
 /** #6285: forge.yaml `design:` for the admission-time design gate, or null. */
 export function readDesignConfig(cwd = process.cwd()) {
   try { return parseDesignConfig(parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.design); } catch { return null; }
+}
+/** #6368: the repo's North Star ({cfg, text, path}) for the alignment gate, or null (none, or `northstar.gate: off`). forge.yaml `northstar:` {gate, path}. */
+export function readNorthstarConfig(cwd = process.cwd()) {
+  let raw = null;
+  try { raw = parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.northstar ?? null; } catch { /* no forge.yaml: defaults */ }
+  return readNorthstar(cwd, raw);
 }
 /** #4425: forge.yaml `post_deploy.min_age` ("24h", "7d"; opt-in soak window for parked post-deploy follow-ups) in ms, or null. */
 export async function readPostDeployMinAge(cwd = process.cwd()) {
@@ -2124,8 +2131,10 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   const { makePrefilter, formatPrefilterSummary, lazyDefaultBranch } = await import("./lean/prefilter.mjs");
   const branches = readBranches(cwd);
   // #4389: the post-deploy gate's default branch is resolved and fetched once, only when a gated issue asks
+  const northstarCfg = argv.includes("--no-prefilter") ? null : readNorthstarConfig(cwd);
+  if (!northstarCfg && !argv.includes("--no-prefilter")) sink.line(NORTHSTAR_HINT);
   const prefilter = argv.includes("--no-prefilter") ? null
-    : makePrefilter({ repo, cwd, io: leanIo, ...prefilterModel(argv), defaultBranch: lazyDefaultBranch({ io: leanIo, repo, cwd, configured: branches.default }), preconditionCmd: readPreconditionCmd(cwd), minAge: await readPostDeployMinAge(cwd), designConfig: readDesignConfig(cwd) });
+    : makePrefilter({ repo, cwd, io: leanIo, ...prefilterModel(argv), defaultBranch: lazyDefaultBranch({ io: leanIo, repo, cwd, configured: branches.default }), preconditionCmd: readPreconditionCmd(cwd), minAge: await readPostDeployMinAge(cwd), designConfig: readDesignConfig(cwd), northstar: northstarCfg, emit: (type, data, ctx) => makeEventEmitter({ repo, config: readEvents(cwd) }).emitEvent(type, data, ctx) });
   const fetched = new Set();
   const laneCache = makeLaneCache(), milestoneOf = new Map(); // #4963: shared default-branch / ls-remote reads; the milestone readBody already fetched
   const laneOf = async (n) => {
@@ -3313,7 +3322,9 @@ export async function triageFromCli(argv, deps = {}) {
   const leanIo = deps.leanIo ?? (await import("./lean/effects.mjs")).makeLeanIo({ repo });
   const { prefilterIssue, formatPrefilterSummary, formatParkedLine, lazyDefaultBranch } = await import("./lean/prefilter.mjs");
   const branches = readBranches();
-  const gate = { defaultBranch: lazyDefaultBranch({ io: leanIo, repo, cwd: process.cwd(), configured: branches.default }), preconditionCmd: readPreconditionCmd(), minAge: await readPostDeployMinAge() }; // #4389, #4425
+  const northstar = readNorthstarConfig(); // #6368
+  if (!northstar) console.log(NORTHSTAR_HINT);
+  const gate = { defaultBranch: lazyDefaultBranch({ io: leanIo, repo, cwd: process.cwd(), configured: branches.default }), preconditionCmd: readPreconditionCmd(), minAge: await readPostDeployMinAge(), designConfig: readDesignConfig(), northstar, emit: (type, data, ctx) => makeEventEmitter({ repo, config: readEvents() }).emitEvent(type, data, ctx) }; // #4389, #4425, #6368
   const parallel = flag(argv, "--parallel") == null ? 8 : parseInt(flag(argv, "--parallel"), 10);
   if (!Number.isInteger(parallel) || parallel < 1) throw new Error("--parallel must be a positive integer");
   // #4141: bounded pool. Each lane is fetched once (memoized promise); output stays in input order.
@@ -3349,6 +3360,8 @@ export async function triageFromCli(argv, deps = {}) {
   console.log(formatPrefilterSummary(rows));
   const parked = formatParkedLine(rows);
   if (parked) console.log(parked);
+  const nsLine = formatNorthstarLine(rows);
+  if (nsLine) console.log(nsLine);
   console.log(`lanes: ${lanes.map((n) => `#${n}`).join(" ") || "(none)"}`);
   return { rows, lanes };
 }

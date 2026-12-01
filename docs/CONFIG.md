@@ -1433,6 +1433,17 @@ forgedock release deploy --resume <release id> --sha <sha>   # same, deploying a
 
 To turn it off, set `enabled: false` or remove the block. A release already started by the engine must be finished (or rolled back) with the engine on.
 
+## `northstar` (OPTIONAL)
+
+North Star alignment gate (#6368), part of the pre-filter (`forgedock triage`, `orchestrate` admission). One small-model call per issue against the repo's own `NORTHSTAR.md`; a repo without one has no gate. Verdicts: `aligned`, `amend`, `off-direction`, `challenges-northstar`, each citing the clause.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `northstar.gate` | `shadow`\|`enforce`\|`off` | `shadow` | `shadow` logs a `northstar.verdict` event and a FORGE:DECISION note, never holds. `enforce`: `amend` posts the rescope and proceeds; `off-direction` is labelled `northstar:review` and never dispatched; `challenges-northstar` drafts a NORTHSTAR.md change as a PR (never on the default branch) and is held. Held issues are in the batch escalation list; `northstar:approved` releases one. |
+| `northstar.path` | string | `NORTHSTAR.md` | Repo-relative path of the North Star. |
+
+Verdict counts and the false-hold rate (held issues that later merged) appear on `forgedock scorecard`.
+
 ## `post_deploy` (OPTIONAL)
 
 Deferred follow-ups whose items are all post-deploy checks are parked (`awaiting-promotion`, no lane) until the parent's fix is on `branches.default`. Keys: `precondition_cmd` (exit 0 ready, 1 parked) and `min_age` (soak window, e.g. `24h`).
