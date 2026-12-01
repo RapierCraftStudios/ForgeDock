@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { tmpDir } from "../tests/_tmp.mjs";
 import { datasetRows, readDatasetRows, FEATURE_EVENTS } from "./dataset.mjs";
 import { parseArgs, runStats } from "./index.mjs";
 
@@ -80,7 +80,7 @@ describe("datasetRows", () => {
 });
 
 describe("export-dataset CLI", () => {
-  const dir = mkdtempSync(join(tmpdir(), "ds-"));
+  const dir = tmpDir("ds-");
   const log = (name, evs) => writeFileSync(join(dir, name), evs.map((e) => JSON.stringify(e)).join("\n") + "\n");
   log("o__r__9.jsonl", run("z").map((e) => (e.issue ? { ...e, issue: 9 } : e)));
   log("o__r__2.jsonl", run("y").map((e) => (e.issue ? { ...e, issue: 2 } : e)));

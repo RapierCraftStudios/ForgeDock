@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tmpDir } from "../tests/_tmp.mjs";
 import { contextOf, decideContextual, kindOf, parseContextual, readOutcomes, resolveLevel, rewardOf } from "./contextual.mjs";
 import { armMetrics, decideShare } from "./abscale.mjs";
 import { parseBuilderRouting, routeBuilder } from "./routing.mjs";
@@ -115,7 +115,7 @@ describe("parseContextual / shadow mode (#6423)", () => {
 
 describe("readOutcomes (#6423)", () => {
   it("joins terminal, ledger and decisions per lane of the repo", () => {
-    const dir = mkdtempSync(join(tmpdir(), "ctx-"));
+    const dir = tmpDir("ctx-");
     const lines = [{ event: "DECISION_LOG", decision: "builder_tier", policy: "rule", arm: "mid", p: 0.5 }, { event: "DECISION_LOG", decision: "builder_tier_contextual", policy: "builder_contextual@1", arm: "mid", arms: { mid: 0.7, top: 0.3 }, p: 0.7 },
       { event: "RUN_TERMINAL", ts: "2026-11-30T00:00:00Z", reason: "merged", builder_arm: "mid", builder_class: "large", builder_kind: "bug" }, { event: "MERGE_LEDGER", builder_arm: "mid", zero_rework: true, cost_usd: 3 }];
     writeFileSync(join(dir, "o__r__5.jsonl"), `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`);
