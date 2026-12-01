@@ -6,6 +6,7 @@
  * so mixed logs stay analysable and a later offline evaluator (inverse-propensity weighting) can use every row. Pure: no I/O.
  * The draws themselves are unchanged (routing.mjs inLargeAb, experiment.mjs assignArm); this only records their distribution.
  */
+import { CONTEXTUAL_POLICY } from "./contextual.mjs";
 export const AB_POLICY = "builder_large_ab@1", EXPERIMENT_POLICY = "experiment_ratio@1";
 
 /** The record; throws when the arms do not sum to 1 or the chosen arm is not one of them (a malformed record is a bug, not data). */
@@ -26,6 +27,14 @@ export function builderTierDecision(route, abShare, seed) {
     return propensityRecord({ decision: "builder_tier", policy: AB_POLICY, arm: route.arm, arms: { mid: abShare, top: 1 - abShare }, context: { ...context, large_ab: abShare }, seed });
   }
   return ruleDecision("builder_tier", route.tier, context);
+}
+
+/**
+ * #6423: the contextual router's decision (decideContextual output). Live (`on`, the lane routed by it) it IS the builder_tier decision; in shadow
+ * it is logged as builder_tier_contextual next to the real one, so the routing record is never double-counted and never changes.
+ */
+export function contextualDecision(dec, { live = false } = {}) {
+  return propensityRecord({ decision: live ? "builder_tier" : "builder_tier_contextual", policy: CONTEXTUAL_POLICY, arm: dec.arm, arms: dec.arms, context: dec.context, seed: dec.seed });
 }
 
 /** An experiment assignment: p = ratio[arm] / sum(ratio), seeded by the same string assignArm hashes. */
