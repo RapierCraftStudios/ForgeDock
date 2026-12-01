@@ -907,6 +907,39 @@ test("verify: a failed verification of an awaiting-promotion issue waits: no nee
   assert.ok(io.calls.some((a) => a[1] === "comment" && /awaiting promotion/.test(a[a.indexOf("--body") + 1])));
 });
 
+test("verify: a bare awaiting-promotion label does not mask a review-degraded or red-check failure (#6365)", async () => {
+  for (const [what, opts] of [
+    ["review-degraded", { prs: { 1: [{ number: 1001, baseRefName: "staging", headRefOid: "aa1", mergeCommit: { oid: "bb1" }, labels: [{ name: "review-degraded" }] }] } }],
+    ["red required check", { checks: { aa1: [["build", "completed", "failure"]], bb1: [["build", "completed", "success"]] }, req: ["build"] }],
+    ["upstream base with a red check", { prs: { 1: [{ number: 1001, baseRefName: "release", headRefOid: "aa1", mergeCommit: { oid: "bb1" }, labels: [] }] }, checks: { aa1: [["build", "completed", "failure"]] }, req: ["build"] }],
+  ]) {
+    const dir = tmp();
+    const io = fakeIo(dir, [iss(1)], { exit: (n) => (io.closed.add(n), 0), ...opts });
+    io.labels = { 1: ["awaiting-promotion"] };
+    if (opts.req) io.requiredChecks = async () => opts.req;
+    const state = { claimed: [], inflight: [], merged: [], verified: [], failed: [], folded: [], retries: {}, lanes: {}, phase: "running" };
+    const handles = new Map(), watch = W({ max_issues: "1" });
+    await tick({ watch, repo: "o/r", io, state, handles }); await tick({ watch, repo: "o/r", io, state, handles });
+    assert.ok(io.calls.some((a) => a[1] === "reopen"), `${what}: reopened`);
+    assert.ok(io.calls.some((a) => a[1] === "edit" && a.includes("needs-human")), `${what}: needs-human`);
+    assert.deepEqual(state.unverified, [1], what);
+  }
+});
+
+test("verify: a green upstream-merged PR with the label waits and is re-verified each tick, not settled (#6365)", async () => {
+  const dir = tmp();
+  const io = fakeIo(dir, [iss(1)], { exit: (n) => (io.closed.add(n), 0), prs: { 1: [{ number: 1001, baseRefName: "release", headRefOid: "aa1", mergeCommit: { oid: "bb1" }, labels: [] }] } });
+  io.labels = { 1: ["awaiting-promotion"] };
+  const state = { claimed: [], inflight: [], merged: [], verified: [], failed: [], folded: [], retries: {}, lanes: {}, phase: "running" };
+  const handles = new Map(), watch = W({ max_issues: "1" });
+  await tick({ watch, repo: "o/r", io, state, handles }); await tick({ watch, repo: "o/r", io, state, handles }); await tick({ watch, repo: "o/r", io, state, handles });
+  assert.deepEqual(state.pendingVerify, [1]);
+  assert.equal(Object.keys(state.verifyFrom ?? {}).length, 0);
+  assert.equal(io.calls.filter((a) => a[1] === "pr" || a[0] === "pr").filter((a) => a[1] === "list" && a.includes("merged")).length >= 2, true, "verified again on the next tick");
+  assert.equal(io.calls.filter((a) => a[1] === "comment").length, 1, "comment once");
+  assert.equal(io.calls.some((a) => a[1] === "reopen"), false);
+});
+
 test("verify: a required check red on the head and on the first parent is the base's: verified, not needs-human (#6336)", async () => {
   const dir = tmp();
   const io = fakeIo(dir, [iss(1)], { exit: (n) => (io.closed.add(n), 0), parents: { bb1: "ee1" }, checks: { aa1: [["build", "completed", "failure"]], bb1: [["build", "completed", "success"]], ee1: [["build", "completed", "failure"]] } });

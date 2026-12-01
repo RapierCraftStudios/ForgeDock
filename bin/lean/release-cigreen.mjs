@@ -22,7 +22,7 @@ const SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
 const json = (s) => JSON.parse(String(s || "null"));
 /** `gh api --paginate --jq '.x[] | {..}'` prints one JSON object per line, across all pages. */
 const ndjson = (s) => String(s || "").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
-/** Polls (CI_GREEN_POLL_MS apart) to wait for a rerun's attempt number to advance before the checks are read again. */
+/** Polls (CI_GREEN_POLL_MS apart) to wait for a rerun's attempt number to advance before the checks are read again (#6173: a stale failed read is not a second failure); an unknown or never-advancing attempt ends after this many polls, bounded by the deadline, and reads as red. */
 const RERUN_SETTLE_POLLS = 10;
 
 /** forge.yaml `release.ci_green.max_wait_min` and `release.block_severity` (lowest blocking severity; default high) -> `{ciGreen, blockSeverity}`; only set keys are returned. */

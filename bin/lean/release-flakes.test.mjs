@@ -173,3 +173,39 @@ describe("classifyFailedStep and deploy-class reruns (#6015)", async () => {
     assert.deepEqual(r.reran, []); assert.match(r.skipped[0].why, /deploy-class/); assert.equal(calls.filter((c) => c[1] === "rerun").length, 0);
   });
 });
+
+describe("flaky quarantine verdict and filing (#6375)", async () => {
+  const { quarantineReport, quarantineVerdict, quarantineFlakes, flakeEntry: fe } = await import("./release-flakes.mjs");
+  const now = Date.parse("2026-11-15T00:00:00Z");
+  const flips = (check, test, n) => Array.from({ length: n }, (_, i) => fe({ check, test, kind: "flip", sha: `s${i}`, runIds: [i], at: new Date(now - i * 3_600_000).toISOString() }));
+  const fcfg = { mode: "non-blocking", quarantineAfter: 3, windowDays: 14, quarantineMax: 15, unskippable: UNSKIPPABLE_CLASSES };
+  const fakeGh = () => { const issues = [], calls = []; return { calls, gh: async (a) => { calls.push(a); if (a[1] === "list") return JSON.stringify(issues); issues.push({ number: 9 + issues.length, body: a[a.indexOf("--body") + 1] }); return `https://github.com/o/r/issues/${8 + issues.length}`; } }; };
+  const all = [...flips("tests", "t/a.test.js", 3), ...flips("tests", "tests/migration/test_up.py", 3), ...flips("tests", "t/b.test.js", 2)];
+
+  it("files one issue per repeated flip, idempotently, and never for an unskippable class", async () => {
+    const { gh, calls } = fakeGh();
+    const r = await quarantineFlakes({ gh, repo: "o/r", flakes: all, cfg: fcfg, now });
+    assert.deepEqual(r.issues, ["tests:t/a.test.js", "tests:tests/migration/test_up.py"].filter((t) => !t.includes("migration/")).concat(r.issues.filter((t) => t.includes("migration/"))));
+    assert.equal(calls.filter((c) => c[1] === "create").length, r.filed.length);
+    const again = await quarantineFlakes({ gh, repo: "o/r", flakes: all, cfg: fcfg, now });
+    assert.equal(calls.filter((c) => c[1] === "create").length, r.filed.length, "second call files nothing new");
+    assert.ok(again.filed.every((f) => f.created === false));
+    assert.equal((await quarantineFlakes({ gh, repo: "o/r", flakes: flips("migration:up", null, 3), cfg: fcfg, now })).filed.length, 0);
+  });
+  it("a repeated flip with an open flake issue is non-blocking; without the issue, unskippable, or without a flip it blocks", () => {
+    const v = (failed, openIssues) => Object.fromEntries(quarantineVerdict({ failed, flakes: all, cfg: fcfg, openIssues }, now).map((x) => [x.test, x.blocking]));
+    assert.deepEqual(v(["t/a.test.js", "t/b.test.js", "t/c.test.js"], ["tests:t/a.test.js"]), { "t/a.test.js": false, "t/b.test.js": true, "t/c.test.js": true });
+    assert.equal(v(["t/a.test.js"], [])["t/a.test.js"], true, "no open issue");
+    assert.equal(v(["tests/migration/test_up.py"], ["tests:tests/migration/test_up.py"])["tests/migration/test_up.py"], true, "unskippable");
+  });
+  it("the quarantine cap and the window restore blocking", async () => {
+    const { gh } = fakeGh();
+    const many = ["a", "b", "c"].flatMap((t) => flips("tests", `t/${t}.test.js`, 3));
+    assert.equal((await quarantineFlakes({ gh, repo: "o/r", flakes: many, cfg: { ...fcfg, quarantineMax: 2 }, now })).issues.length, 2);
+    const old = flips("tests", "t/a.test.js", 3).map((f) => ({ ...f, at: new Date(now - 30 * DAY).toISOString() }));
+    assert.deepEqual(quarantineVerdict({ failed: ["t/a.test.js"], flakes: old, cfg: fcfg, openIssues: ["tests:t/a.test.js"] }, now).map((x) => x.blocking), [true]);
+  });
+  it("report gates non-blocking on `issues` only when given", () => {
+    assert.equal(quarantineReport(all, { mode: "non-blocking", issues: [] }, now)[0].blocking, true);
+  });
+});

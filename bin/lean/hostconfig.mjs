@@ -15,7 +15,7 @@ export const ENV_POETRY_CREATE_FALSE = "env.host_poetry_config";
 
 const realFs = { exists: existsSync, mkdir: (p) => mkdirSync(p, { recursive: true }), read: (p) => readFileSync(p, "utf8"), write: writeFileSync };
 
-/** The env that redirects tool user-config into `<dir>/hostconfig`. Creates the dir and the git include file; {} without a dir. */
+/** The env that redirects tool user-config into `<dir>/hostconfig`. Creates the dir, the git include file and empty uv/pip/npm config files; {} without a dir. */
 export function laneConfigEnv({ dir, hostHome = homedir(), env = process.env, fs = realFs } = {}) {
   if (!dir) return {};
   const root = join(dir, HOSTCONFIG_DIR), poetry = join(root, "poetry"), gitFile = join(root, "gitconfig");
@@ -29,6 +29,8 @@ export function laneConfigEnv({ dir, hostHome = homedir(), env = process.env, fs
   try {
     fs.mkdir(poetry);
     const host = env.GIT_CONFIG_GLOBAL || (hostHome ? join(hostHome, ".gitconfig") : "");
+    // uv exits on a missing UV_CONFIG_FILE (#6321); an empty file is valid for uv, pip and npm
+    for (const f of [out.UV_CONFIG_FILE, out.PIP_CONFIG_FILE, out.npm_config_userconfig]) if (!fs.exists(f)) fs.write(f, "");
     fs.write(gitFile, host && fs.exists(host) ? `[include]\n\tpath = ${host}\n` : "");
   } catch { /* best effort: the vars still redirect writes into the lane dir */ }
   return out;

@@ -29,6 +29,7 @@ export const readActive = async (get, repo) => (await readJsonFile(get, repo, AC
  * Why claims must stop, from GitHub only: `{paused: false}` or `{paused: true, reason, source, resume?}`. Checks, in order,
  * `_active.intake.paused`, an active ledger entry (the lease's release has a ledger without an end `status`) and an open PR
  * whose head is `release/*|train/*|hotfix/*`. `resume` is set when the pause names a release whose ledger has ended and
+ * #6205: a release freeze (`source` ledger|pr) carries `admission: false`: it gates the merge step (releaseMergeHold), not claims.
  * `autoResume` (freeze.intake_auto_resume) is on: the caller clears the pause (WAVE_DONE).
  */
 export async function githubPause({ get, repo, autoResume = false }) {
@@ -42,10 +43,10 @@ export async function githubPause({ get, repo, autoResume = false }) {
     if (!done) return { paused: true, source: "intake", reason: `intake paused${active.intake.reason ? `: ${active.intake.reason}` : ""}${active.intake.by ? ` (by ${active.intake.by})` : ""}` };
     if (!live) return { paused: false, resume: true, reason: `release ${rel} ended` };
   }
-  if (live) return { paused: true, source: "ledger", reason: `release ${relId} active in the ledger` };
+  if (live) return { paused: true, admission: false, source: "ledger", reason: `release ${relId} active in the ledger` };
   const prs = (await get(`repos/${repo}/pulls?state=open&per_page=100`)) ?? [];
   const pr = prs.find((p) => RELEASE_HEAD_RE.test(String(p?.head?.ref ?? "")));
-  if (pr) return { paused: true, source: "pr", reason: `open release PR #${pr.number} (${pr.head.ref})` };
+  if (pr) return { paused: true, admission: false, source: "pr", reason: `open release PR #${pr.number} (${pr.head.ref})` };
   return { paused: false };
 }
 

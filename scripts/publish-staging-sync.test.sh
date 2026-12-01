@@ -36,7 +36,7 @@ stepHas "step pushes to a chore/sync-version-X.Y.Z branch" 'SYNC_BRANCH="chore/s
 stepHas "step force-pushes the sync branch" 'git push -f origin "HEAD:refs/heads/$SYNC_BRANCH"'
 stepHas "step looks up an existing sync PR" 'gh pr list --head "$SYNC_BRANCH" --base staging'
 stepHas "step opens a PR to staging" 'gh pr create --base staging --head "$SYNC_BRANCH"'
-stepHas "step authenticates gh" 'GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}'
+stepHas "step authenticates gh" 'GH_TOKEN: ${{ secrets.SYNC_PR_TOKEN || secrets.GITHUB_TOKEN }}'
 stepHas "step skips when staging is at or above the version" "nothing to sync"
 if printf '%s\n' "$STEP" | grep -E 'git push' | grep -qE 'HEAD:staging|refs/heads/staging|origin staging'; then
   bad "step must not push directly to staging"; else ok "step does not push directly to staging"; fi

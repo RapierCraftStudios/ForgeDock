@@ -6,10 +6,12 @@
  */
 import { validateForgeYaml, formatFinding } from "./config-schema.mjs";
 import { parseDocsConfig } from "./lean/docsgate.mjs";
+import { parseLaunchSurfaces } from "./lean/launchsurfaces.mjs";
 import { normalizeStacking, parsePlanned, formatPlanned, parseStackedOn, formatStackedOn } from "./lean/stacking.mjs";
 import { parseOutcomeEvidenceConfig } from "./lean/outcomeevidence.mjs";
 import { parsePagesConfig, PAGE_RE, designHold } from "./lean/pagegate.mjs";
 import { parseDesignConfig } from "./lean/design-gate.mjs";
+import { readNorthstar, NORTHSTAR_HINT, formatNorthstarLine } from "./lean/northstar.mjs"; // #6368
 import { execFileSync } from "node:child_process";
 import { mapLimit } from "./lean/pmap.mjs";
 import { execFile, spawn } from "node:child_process";
@@ -22,7 +24,7 @@ import { homedir, hostname, cpus } from "node:os";
 import { localLaneCap, ADMISSION_DEFAULTS } from "./lean/admission.mjs";
 import { memAvailableMb } from "./lean/heavy.mjs";
 import { liveOverload, formatOverload, formatHostLoad } from "./lean/hostload.mjs";
-import { join, resolve as resolvePath } from "node:path";
+import { join, dirname, resolve as resolvePath } from "node:path";
 import { holdResumePlan, holdTtlRefusal, runIssue, DEFAULT_MAX_ATTEMPTS, sanitizeLeaseHost, ENGINE_VERSION } from "./engine.mjs";
 import { sandboxBudgetKey } from "./lean/liveness.mjs";
 import { makeProjector } from "./engine/projector.mjs";
@@ -56,7 +58,7 @@ import * as batchHealth from "./lean/batch-health.mjs";
 import { makeAttemptsSeam } from "./lean/attempts.mjs";
 import { cmpVersion } from "./pool/version.mjs";
 import * as _autoChildren from "./lean/autochildren.mjs";
-import { ensureFiledIssueDetailed, updateWaiters, withWaiters } from "./lean/filed-issue.mjs";
+import { ensureFiledIssueDetailed, updateWaiters, withIssueLock, withWaiters } from "./lean/filed-issue.mjs";
 import { ENV_ISSUE_LABEL, DEFAULT_ENGINE_FILED_CAP } from "./lean/engine-filed.mjs";
 
 /**
@@ -310,6 +312,19 @@ export function readFixModel(cwd = process.cwd()) {
   return readLeanSetting("fix_model", cwd);
 }
 /**
+ * forge.yaml `lean.api_roles` (list, #5821: roles run as direct Messages API calls) and `lean.api_fallback` (cli|fail, default cli);
+ * `{}` when no valid role is listed, so the default leaves every role on the CLI.
+ */
+export function readApiRoles(cwd = process.cwd()) {
+  try {
+    const lean = parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.lean ?? {};
+    const raw = Array.isArray(lean.api_roles) ? lean.api_roles : String(lean.api_roles ?? "").replace(/[[\]]/g, "").split(",");
+    const roles = raw.map((r) => String(r).trim()).filter((r) => ["reviewer", "verifier", "grouper", "contract_correction", "enumerating_fix", "duplicate_fix"].includes(r));
+    if (!roles.length) return {};
+    return { apiRoles: roles, apiFallback: String(lean.api_fallback ?? "").trim() === "fail" ? "fail" : "cli" };
+  } catch { return {}; }
+}
+/**
  * forge.yaml `lean.builder_routing` (on|off, #4394) and `lean.builder_mid_model` (else `engine.lean_builder_mid_model`):
  * {mode?, midModel?}; undefined when neither is set or valid (the core defaults to on with claude-sonnet-5-5).
  */
@@ -384,6 +399,12 @@ export function readPreconditionCmd(cwd = process.cwd()) {
 /** #6285: forge.yaml `design:` for the admission-time design gate, or null. */
 export function readDesignConfig(cwd = process.cwd()) {
   try { return parseDesignConfig(parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.design); } catch { return null; }
+}
+/** #6368: the repo's North Star ({cfg, text, path}) for the alignment gate, or null (none, or `northstar.gate: off`). forge.yaml `northstar:` {gate, path}. */
+export function readNorthstarConfig(cwd = process.cwd()) {
+  let raw = null;
+  try { raw = parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.northstar ?? null; } catch { /* no forge.yaml: defaults */ }
+  return readNorthstar(cwd, raw);
 }
 /** #4425: forge.yaml `post_deploy.min_age` ("24h", "7d"; opt-in soak window for parked post-deploy follow-ups) in ms, or null. */
 export async function readPostDeployMinAge(cwd = process.cwd()) {
@@ -681,8 +702,9 @@ export function readEnvConfig(cwd = process.cwd()) {
     const s = (v) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
     const rr = s(y?.topology?.route_reachability); // #5087: repo-supplied command: exits non-zero when the ingress does not deliver the added route paths (args) to their service
     const dc = parseDocsConfig(y?.docs); // #5419: forge.yaml docs: (off unless required_for is set)
+    const ls = parseLaunchSurfaces(y?.launch_surfaces); // #6280: forge.yaml launch_surfaces: (off unless a surface declares paths and check; advisory only)
     const oe = parseOutcomeEvidenceConfig(y?.outcome_evidence); // #5752: forge.yaml outcome_evidence: (off unless paths declares an area)
-    const cb = ["max_workflows", "max_ci_jobs", "monthly_minutes", "shared_regression_job"].some((k) => y?.ci?.[k] !== undefined) ? parseCiBudget(y.ci) : null; // #5760: forge.yaml ci.budget (flattened into ci)
+    const cb = ["max_workflows", "max_ci_jobs", "monthly_minutes", "shared_regression_job", "pre_merge_minutes", "post_merge_minutes", "release_minutes", "nightly_minutes", "auto_approve_minutes"].some((k) => y?.ci?.[k] !== undefined) ? parseCiBudget(y.ci) : null; // #5760: forge.yaml ci.budget (flattened into ci)
     let appPages = false; // #5428: default-on trigger: the repo tracks Next app/**/page.* files
     try { appPages = String(execFileSync("git", ["ls-files", "--", "*page.*"], { cwd, encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "ignore"] })).split("\n").some((f) => PAGE_RE.test(f)); } catch { /* not a git checkout: off */ }
     const pg = parsePagesConfig(y?.pages, { hasAppPages: appPages }); // #5428: forge.yaml pages: (off for repos without pages)
@@ -690,7 +712,7 @@ export function readEnvConfig(cwd = process.cwd()) {
     const dg = parseDesignConfig(y?.design); // #5330: forge.yaml design: (system always read; routes/gate opt in the design gate)
     const kb = typeof e.sparse_max_kb === "string" && /^\d+$/.test(e.sparse_max_kb.trim()) ? Number(e.sparse_max_kb) : e.sparse_max_kb;
     return { ...(s(e.toolchain) ? { toolchainOverride: s(e.toolchain) } : {}), ...(s(e.setup) ? { envSetup: s(e.setup) } : {}),
-      ...(Number.isInteger(kb) && kb >= 0 ? { sparseMaxKb: kb } : {}), ...(Object.keys(runners).length ? { testRunners: runners } : {}), ...(recipes.length ? { validateRecipes: recipes } : {}), ...(s(y?.validate?.regenerate) ? { validateRegenerate: s(y.validate.regenerate) } : {}), ...(catalog.length ? { validateCatalogSources: catalog } : {}), ...(cf && Object.keys(cf).length ? { coupledFiles: cf } : {}), ...(rr ? { routeReachability: rr } : {}), ...(dc ? { docsConfig: dc } : {}), ...(oe ? { outcomeEvidenceConfig: oe } : {}), ...(cb ? { ciBudget: cb } : {}), ...(pg ? { pagesConfig: pg } : {}), ...(dg ? { designConfig: dg } : {}), ...(rc ? { recurrenceConfig: rc } : {}), ...(pp && Object.keys(pp).length ? { prodParity: pp } : {}) };
+      ...(Number.isInteger(kb) && kb >= 0 ? { sparseMaxKb: kb } : {}), ...(Object.keys(runners).length ? { testRunners: runners } : {}), ...(recipes.length ? { validateRecipes: recipes } : {}), ...(s(y?.validate?.regenerate) ? { validateRegenerate: s(y.validate.regenerate) } : {}), ...(catalog.length ? { validateCatalogSources: catalog } : {}), ...(cf && Object.keys(cf).length ? { coupledFiles: cf } : {}), ...(rr ? { routeReachability: rr } : {}), ...(dc ? { docsConfig: dc } : {}), ...(ls ? { launchSurfaces: ls } : {}), ...(oe ? { outcomeEvidenceConfig: oe } : {}), ...(cb ? { ciBudget: cb } : {}), ...(pg ? { pagesConfig: pg } : {}), ...(dg ? { designConfig: dg } : {}), ...(rc ? { recurrenceConfig: rc } : {}), ...(pp && Object.keys(pp).length ? { prodParity: pp } : {}) };
   } catch { return {}; }
 }
 export const ENGINE_PATHS = ["core", "full", "lean", "auto"];
@@ -1178,7 +1200,7 @@ export async function runFromCli(argv, deps = {}) {
       ...(rotatorKind({ execution: readExecution(process.cwd()), env }) ? { accountRotator: rotatorKind({ execution: readExecution(process.cwd()), env }) } : {}), // #5094, #5205: detected
       onTeardown: (fn) => { teardown = fn; }, ...(env.FORGEDOCK_BATCH_ID ? { batchId: env.FORGEDOCK_BATCH_ID } : {}), ...(liveBatches ? { liveBatches } : {}), ...(placement ? { placement } : {}), ...(recover ? { recover } : {}), ...(plan ? { plan: true } : {}), ...(planned ? { planned } : {}), ...(stackedOn ? { stackedOn } : {}), ...(stackedOn ? { stackedOn } : {}),
       emitTelemetry: deps.emitTelemetry ?? composeEmit(makeEmitTelemetry({ repo: leanRepo }), makeEventEmitter({ repo: leanRepo, config: readEvents() }).emit),
-      admission: readAdmission(), heavy: readHeavy(), ...readCoreLimits(), ...readEnvConfig(), ...(readMergeWait() ? { mergeWait: readMergeWait() } : {}), ...(readConformanceMode() ? { conformance: readConformanceMode() } : {}), ...(readConformanceKinds() ? { conformanceKinds: readConformanceKinds() } : {}), ...(readConformanceMutation() ? { conformanceMutation: "report" } : {}), ...(readContextPack() ? { contextPack: readContextPack() } : {}), ...(readSiblingDedupe() ? { siblingDedupe: readSiblingDedupe() } : {}), ...(readSequenceVersioned() ? { sequenceVersioned: readSequenceVersioned() } : {}), ...(readSharedSurfaces() ? { sharedSurfaces: readSharedSurfaces() } : {}), ...(readReviewIncomplete() ? { reviewIncomplete: readReviewIncomplete() } : {}), ...(readLaneInstructions() ? { laneInstructions: readLaneInstructions() } : {}), ...(readReproTest() ? { reproTest: readReproTest() } : {}), ...(readReproQuality() ? { reproQuality: readReproQuality() } : {}), ...(readExplore() ? { explore: readExplore() } : {}), ...(readExperiment() ? { experiment: readExperiment() } : {}), light: readLight(), ...(readCloseParent() ? { closeParent: true } : {}), ...(readOrchestration().mergeTrain === "on" ? { mergeTrain: "on" } : {}), ...(readReviewTrigger() ? { reviewTrigger: readReviewTrigger() } : {}), ...(readVerify() ? { verify: readVerify() } : {}), ...readPrecheckOptions(), ...(model ? { builderModel: model } : {}), ...(readLeanSetting("reviewer_model") ? { reviewerModel: readLeanSetting("reviewer_model") } : {}), ...(readFixModel() ? { fixModel: readFixModel() } : {}), ...(readBuilderRouting() ? { builderRouting: readBuilderRouting() } : {}), ...(readVerifier() ? { verifier: readVerifier() } : {}), ...(readHostCaps() ? { hostCaps: readHostCaps() } : {}), hostFallback: readHostFallback(), ...readRelayCaps(), ...(readSequenceRegenerate() ? { sequenceRegenerate: readSequenceRegenerate() } : {}), ...(readBaseMerge() ? { baseMerge: readBaseMerge() } : {}), ...(readFollowupsDefaultMilestone() ? { followupsDefaultMilestone: readFollowupsDefaultMilestone() } : {}), ...(readFollowupsRollupLabel() ? { followupsRollupLabel: readFollowupsRollupLabel() } : {}), ...readOrchestrateTargets(), ...(readCiFailFast() ? { ci: { fail_fast: readCiFailFast() } } : {}), ...(Number.isInteger(Number(readLeanSetting("contract_max_corrections"))) && Number(readLeanSetting("contract_max_corrections")) >= 1 ? { contractMaxCorrections: Number(readLeanSetting("contract_max_corrections")) } : {}), ...(Number.isInteger(Number(readLeanSetting("review_max_resumes"))) && Number(readLeanSetting("review_max_resumes")) >= 1 ? { reviewMaxResumes: Number(readLeanSetting("review_max_resumes")) } : {}) });
+      admission: readAdmission(), heavy: readHeavy(), ...readCoreLimits(), ...readEnvConfig(), ...(readMergeWait() ? { mergeWait: readMergeWait() } : {}), ...(readConformanceMode() ? { conformance: readConformanceMode() } : {}), ...(readConformanceKinds() ? { conformanceKinds: readConformanceKinds() } : {}), ...(readConformanceMutation() ? { conformanceMutation: "report" } : {}), ...(readContextPack() ? { contextPack: readContextPack() } : {}), ...(readSiblingDedupe() ? { siblingDedupe: readSiblingDedupe() } : {}), ...(readSequenceVersioned() ? { sequenceVersioned: readSequenceVersioned() } : {}), ...(readSharedSurfaces() ? { sharedSurfaces: readSharedSurfaces() } : {}), ...(readReviewIncomplete() ? { reviewIncomplete: readReviewIncomplete() } : {}), ...(readLaneInstructions() ? { laneInstructions: readLaneInstructions() } : {}), ...(readReproTest() ? { reproTest: readReproTest() } : {}), ...(readReproQuality() ? { reproQuality: readReproQuality() } : {}), ...(readExplore() ? { explore: readExplore() } : {}), ...(readExperiment() ? { experiment: readExperiment() } : {}), light: readLight(), ...(readCloseParent() ? { closeParent: true } : {}), ...(readOrchestration().mergeTrain === "on" ? { mergeTrain: "on" } : {}), ...(readReviewTrigger() ? { reviewTrigger: readReviewTrigger() } : {}), ...(readVerify() ? { verify: readVerify() } : {}), ...readPrecheckOptions(), ...(model ? { builderModel: model } : {}), ...(readLeanSetting("reviewer_model") ? { reviewerModel: readLeanSetting("reviewer_model") } : {}), ...(readFixModel() ? { fixModel: readFixModel() } : {}), ...readApiRoles(), ...(readBuilderRouting() ? { builderRouting: readBuilderRouting() } : {}), ...(readVerifier() ? { verifier: readVerifier() } : {}), ...(readHostCaps() ? { hostCaps: readHostCaps() } : {}), hostFallback: readHostFallback(), ...readRelayCaps(), ...(readSequenceRegenerate() ? { sequenceRegenerate: readSequenceRegenerate() } : {}), ...(readBaseMerge() ? { baseMerge: readBaseMerge() } : {}), ...(readFollowupsDefaultMilestone() ? { followupsDefaultMilestone: readFollowupsDefaultMilestone() } : {}), ...(readFollowupsRollupLabel() ? { followupsRollupLabel: readFollowupsRollupLabel() } : {}), ...readOrchestrateTargets(), ...(readCiFailFast() ? { ci: { fail_fast: readCiFailFast() } } : {}), ...(Number.isInteger(Number(readLeanSetting("contract_max_corrections"))) && Number(readLeanSetting("contract_max_corrections")) >= 1 ? { contractMaxCorrections: Number(readLeanSetting("contract_max_corrections")) } : {}), ...(Number.isInteger(Number(readLeanSetting("review_max_resumes"))) && Number(readLeanSetting("review_max_resumes")) >= 1 ? { reviewMaxResumes: Number(readLeanSetting("review_max_resumes")) } : {}) });
     } catch (e) { if (!interrupted) report({ terminalReason: "engine-error", detail: String(e?.message ?? e).slice(0, 500) }); throw e; }
     finally { if (!interrupted) for (const [sig, f] of Object.entries(handlers)) off(sig, f); }
     if (interrupted) return lres; // the signal handler reported and exits
@@ -1454,8 +1476,9 @@ const issuesOf = (argv) => {
 /** #6008: writes/clears the `suspend` marker on an issue's FORGE:STATE: the lane re-reads it before push and merge and stops renewing under it. */
 const suspendMarker = (projector, batchId) => async (n, on, reason) => {
   const cur = (await projector.readState(n)) ?? {};
-  if (on) await projector.writeState(n, { ...cur, suspend: { reason, batch: batchId, at: new Date().toISOString() } });
-  else if (cur.suspend) { const { suspend: _s, ...rest } = cur; await projector.writeState(n, rest); }
+  const { parkedFromSuspend } = await import("./lean/parked.mjs"); // #6205: the typed park rides on FORGE:STATE next to the legacy marker
+  if (on) { const at = new Date().toISOString(); await projector.writeState(n, { ...cur, suspend: { reason, batch: batchId, at }, parked: parkedFromSuspend(reason, at) }); }
+  else if (cur.suspend || cur.parked) { const { suspend: _s, parked: _p, ...rest } = cur; await projector.writeState(n, rest); }
 };
 async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   const batchMod = await import("./lean/batch.mjs"), { selectArgs, parseSelected } = await import("./lean/reconcile.mjs");
@@ -2124,8 +2147,10 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   const { makePrefilter, formatPrefilterSummary, lazyDefaultBranch } = await import("./lean/prefilter.mjs");
   const branches = readBranches(cwd);
   // #4389: the post-deploy gate's default branch is resolved and fetched once, only when a gated issue asks
+  const northstarCfg = argv.includes("--no-prefilter") ? null : readNorthstarConfig(cwd);
+  if (!northstarCfg && !argv.includes("--no-prefilter")) sink.line(NORTHSTAR_HINT);
   const prefilter = argv.includes("--no-prefilter") ? null
-    : makePrefilter({ repo, cwd, io: leanIo, ...prefilterModel(argv), defaultBranch: lazyDefaultBranch({ io: leanIo, repo, cwd, configured: branches.default }), preconditionCmd: readPreconditionCmd(cwd), minAge: await readPostDeployMinAge(cwd), designConfig: readDesignConfig(cwd) });
+    : makePrefilter({ repo, cwd, io: leanIo, ...prefilterModel(argv), defaultBranch: lazyDefaultBranch({ io: leanIo, repo, cwd, configured: branches.default }), preconditionCmd: readPreconditionCmd(cwd), minAge: await readPostDeployMinAge(cwd), designConfig: readDesignConfig(cwd), northstar: northstarCfg, emit: (type, data, ctx) => makeEventEmitter({ repo, config: readEvents(cwd) }).emitEvent(type, data, ctx) });
   const fetched = new Set();
   const laneCache = makeLaneCache(), milestoneOf = new Map(); // #4963: shared default-branch / ls-remote reads; the milestone readBody already fetched
   const laneOf = async (n) => {
@@ -2152,7 +2177,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       laneOverride, ...(ctx.placement ? { placement: { ...ctx.placement, mode: execMode() } } : {}), ...(ctx.recover ? { recover: ctx.recover } : {}), ...(ctx.plan ? { plan: true } : {}), ...(ctx.planned ? { planned: ctx.planned } : {}), ...(ctx.stackedOn ? { stackedOn: ctx.stackedOn } : {}), branches, cwd, dir, io: leanIo, agentId: `orch_${process.pid}_${n}`, emitTelemetry, batchId: batch.id,
       liveBatches: (issue) => batchMod.batchesOwning(root, repo, issue, { exceptId: batch.id }).filter((b) => !b.cancelled).map((b) => b.id), // #5991: a lease of any other batch is taken over at once
       ...(rotatorKind({ execution: readExecution(cwd), env }) ? { accountRotator: rotatorKind({ execution: readExecution(cwd), env }) } : {}), // #5094, #5205: detected
-      admission: readAdmission(cwd), heavy: readHeavy(cwd), ...readCoreLimits(cwd), ...readEnvConfig(cwd), ...(readMergeWait(cwd) ? { mergeWait: readMergeWait(cwd) } : {}), ...(readConformanceMode(cwd) ? { conformance: readConformanceMode(cwd) } : {}), ...(readConformanceKinds(cwd) ? { conformanceKinds: readConformanceKinds(cwd) } : {}), ...(readConformanceMutation(cwd) ? { conformanceMutation: "report" } : {}), ...(readContextPack(cwd) ? { contextPack: readContextPack(cwd) } : {}), ...(readSiblingDedupe(cwd) ? { siblingDedupe: readSiblingDedupe(cwd) } : {}), ...(readSequenceVersioned(cwd) ? { sequenceVersioned: readSequenceVersioned(cwd) } : {}), ...(readSharedSurfaces(cwd) ? { sharedSurfaces: readSharedSurfaces(cwd) } : {}), ...(readReviewIncomplete(cwd) ? { reviewIncomplete: readReviewIncomplete(cwd) } : {}), ...(readLaneInstructions(cwd) ? { laneInstructions: readLaneInstructions(cwd) } : {}), ...(readReproTest(cwd) ? { reproTest: readReproTest(cwd) } : {}), ...(readReproQuality(cwd) ? { reproQuality: readReproQuality(cwd) } : {}), ...(readExplore(cwd) ? { explore: readExplore(cwd) } : {}), ...(readExperiment(cwd) ? { experiment: readExperiment(cwd) } : {}), light: readLight(cwd), ...(readCloseParent(cwd) ? { closeParent: true } : {}), ...(readOrchestration(cwd).mergeTrain === "on" ? { mergeTrain: "on" } : {}), ...(readReviewTrigger(cwd) ? { reviewTrigger: readReviewTrigger(cwd) } : {}), ...(readVerify(cwd) ? { verify: readVerify(cwd) } : {}), ...readPrecheckOptions(cwd), ...(model ? { builderModel: model } : {}), ...(readLeanSetting("reviewer_model", cwd) ? { reviewerModel: readLeanSetting("reviewer_model", cwd) } : {}), ...(readFixModel(cwd) ? { fixModel: readFixModel(cwd) } : {}), ...(readBuilderRouting(cwd) ? { builderRouting: readBuilderRouting(cwd) } : {}), ...(readVerifier(cwd) ? { verifier: readVerifier(cwd) } : {}), ...(readHostCaps(cwd) ? { hostCaps: readHostCaps(cwd) } : {}), hostFallback: readHostFallback(cwd), ...readRelayCaps(), ...(readSequenceRegenerate(cwd) ? { sequenceRegenerate: readSequenceRegenerate(cwd) } : {}), ...(readBaseMerge(cwd) ? { baseMerge: readBaseMerge(cwd) } : {}), ...(readFollowupsDefaultMilestone(cwd) ? { followupsDefaultMilestone: readFollowupsDefaultMilestone(cwd) } : {}), ...(readFollowupsRollupLabel(cwd) ? { followupsRollupLabel: readFollowupsRollupLabel(cwd) } : {}), ...readOrchestrateTargets(cwd), ...(readCiFailFast(cwd) ? { ci: { fail_fast: readCiFailFast(cwd) } } : {}), ...(Number.isInteger(Number(readLeanSetting("contract_max_corrections", cwd))) && Number(readLeanSetting("contract_max_corrections", cwd)) >= 1 ? { contractMaxCorrections: Number(readLeanSetting("contract_max_corrections", cwd)) } : {}), ...(Number.isInteger(Number(readLeanSetting("review_max_resumes", cwd))) && Number(readLeanSetting("review_max_resumes", cwd)) >= 1 ? { reviewMaxResumes: Number(readLeanSetting("review_max_resumes", cwd)) } : {}) }) };
+      admission: readAdmission(cwd), heavy: readHeavy(cwd), ...readCoreLimits(cwd), ...readEnvConfig(cwd), ...(readMergeWait(cwd) ? { mergeWait: readMergeWait(cwd) } : {}), ...(readConformanceMode(cwd) ? { conformance: readConformanceMode(cwd) } : {}), ...(readConformanceKinds(cwd) ? { conformanceKinds: readConformanceKinds(cwd) } : {}), ...(readConformanceMutation(cwd) ? { conformanceMutation: "report" } : {}), ...(readContextPack(cwd) ? { contextPack: readContextPack(cwd) } : {}), ...(readSiblingDedupe(cwd) ? { siblingDedupe: readSiblingDedupe(cwd) } : {}), ...(readSequenceVersioned(cwd) ? { sequenceVersioned: readSequenceVersioned(cwd) } : {}), ...(readSharedSurfaces(cwd) ? { sharedSurfaces: readSharedSurfaces(cwd) } : {}), ...(readReviewIncomplete(cwd) ? { reviewIncomplete: readReviewIncomplete(cwd) } : {}), ...(readLaneInstructions(cwd) ? { laneInstructions: readLaneInstructions(cwd) } : {}), ...(readReproTest(cwd) ? { reproTest: readReproTest(cwd) } : {}), ...(readReproQuality(cwd) ? { reproQuality: readReproQuality(cwd) } : {}), ...(readExplore(cwd) ? { explore: readExplore(cwd) } : {}), ...(readExperiment(cwd) ? { experiment: readExperiment(cwd) } : {}), light: readLight(cwd), ...(readCloseParent(cwd) ? { closeParent: true } : {}), ...(readOrchestration(cwd).mergeTrain === "on" ? { mergeTrain: "on" } : {}), ...(readReviewTrigger(cwd) ? { reviewTrigger: readReviewTrigger(cwd) } : {}), ...(readVerify(cwd) ? { verify: readVerify(cwd) } : {}), ...readPrecheckOptions(cwd), ...(model ? { builderModel: model } : {}), ...(readLeanSetting("reviewer_model", cwd) ? { reviewerModel: readLeanSetting("reviewer_model", cwd) } : {}), ...(readFixModel(cwd) ? { fixModel: readFixModel(cwd) } : {}), ...readApiRoles(cwd), ...(readBuilderRouting(cwd) ? { builderRouting: readBuilderRouting(cwd) } : {}), ...(readVerifier(cwd) ? { verifier: readVerifier(cwd) } : {}), ...(readHostCaps(cwd) ? { hostCaps: readHostCaps(cwd) } : {}), hostFallback: readHostFallback(cwd), ...readRelayCaps(), ...(readSequenceRegenerate(cwd) ? { sequenceRegenerate: readSequenceRegenerate(cwd) } : {}), ...(readBaseMerge(cwd) ? { baseMerge: readBaseMerge(cwd) } : {}), ...(readFollowupsDefaultMilestone(cwd) ? { followupsDefaultMilestone: readFollowupsDefaultMilestone(cwd) } : {}), ...(readFollowupsRollupLabel(cwd) ? { followupsRollupLabel: readFollowupsRollupLabel(cwd) } : {}), ...readOrchestrateTargets(cwd), ...(readCiFailFast(cwd) ? { ci: { fail_fast: readCiFailFast(cwd) } } : {}), ...(Number.isInteger(Number(readLeanSetting("contract_max_corrections", cwd))) && Number(readLeanSetting("contract_max_corrections", cwd)) >= 1 ? { contractMaxCorrections: Number(readLeanSetting("contract_max_corrections", cwd)) } : {}), ...(Number.isInteger(Number(readLeanSetting("review_max_resumes", cwd))) && Number(readLeanSetting("review_max_resumes", cwd)) >= 1 ? { reviewMaxResumes: Number(readLeanSetting("review_max_resumes", cwd)) } : {}) }) };
   } else {
     const laneScript = deps.laneScript ?? fileURLToPath(new URL("./forgedock.mjs", import.meta.url));
     // #4690: lanes learn K (the default MemoryMax is derived from it); one line says so when no scope caps them.
@@ -2586,6 +2611,20 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
     report.push(...formatEfficiencyLines(await (deps.efficiency ?? batchEfficiency)({ batchDir: batch.dir, runsDir: dir, repo, gh: (a) => leanIo.gh(a), rows })));
   } catch (e) { report.push(`efficiency: n/a (${String(e?.message ?? e).split("\n")[0].slice(0, 160)})`); }
   try { report.push(...await (await import("./stats/churn.mjs")).readChurn({ gh: (a) => leanIo.gh(a), repo, issues: rows.map((r) => r.issue).filter(Number.isInteger) })); } catch { /* #5979: churn lines never fail a batch */ }
+  try { // #6080: unhappy lanes by LANE_AUDIT class (trusted comments only); best effort, never fails a batch
+    const q = await import("./lean/lane-audit-query.mjs");
+    const { parseAudit, LANE_AUDIT_MARKER } = await import("./lean/lane-audit.mjs");
+    const { isTrustedIssueComment } = await import("./lean/prefilter.mjs");
+    const unhappy = [...new Set(rows.filter((r) => Number.isInteger(r.issue) && r.outcome != null && !["merged", "invalid", "decomposed"].includes(r.outcome)).map((r) => r.issue))];
+    const audits = [];
+    for (const n of unhappy) {
+      const raw = await leanIo.gh(["api", "--paginate", `repos/${repo}/issues/${n}/comments?per_page=100`, "--jq", `.[] | select(.body | contains("<!-- ${LANE_AUDIT_MARKER}")) | {body, user, author_association} | tojson`]);
+      for (const l of String(raw).split("\n").filter(Boolean)) {
+        try { const c = JSON.parse(l); const au = isTrustedIssueComment(c) ? parseAudit(c.body) : null; if (au) audits.push({ ...au, issue: n }); } catch { /* skip a malformed comment */ }
+      }
+    }
+    report.push(...q.formatAuditRollup(rows, audits));
+  } catch { /* #6080: the audit roll-up never fails a batch */ }
   report.push(await budgetReportLine({ cwd, repo, gh: (a) => leanIo.gh(a) })); // #5278: month usage, projection and any auto switch to local-first
   const adequacyLine = formatTestAdequacySummary(rows); // #5449
   if (adequacyLine) report.push(adequacyLine);
@@ -2801,15 +2840,15 @@ export function makeEnvIssue({ gh, repo }) {
       return no;
     },
     /** #6238: `issue` no longer waits on env issue `number`; closes it with a note when its waiter list empties. */
-    release: async ({ number, issue }) => {
-      const r = await updateWaiters({ ghc: gh, repo, number, remove: [issue] });
+    release: ({ number, issue }) => withIssueLock({ repo, number }, async () => { // #6261: update, empty check and close are one step
+      const r = await updateWaiters({ ghc: gh, repo, number, remove: [issue], locked: true });
       if (r.hadBlock && r.waiters.length === 0 && r.state === "OPEN") {
         await gh(["issue", "comment", String(number), "-R", repo, "--body", `No issue waits on this any more (last: #${issue} closed, delivered or released). Closing; it reopens if the defect recurs.`]);
         await gh(["issue", "close", String(number), "-R", repo]);
         return true;
       }
       return false;
-    },
+    }),
     isClosed: async (number) => JSON.parse(await gh(["issue", "view", String(number), "-R", repo, "--json", "state"]))?.state === "CLOSED",
   };
 }
@@ -3043,6 +3082,29 @@ export async function auditsFromCli(argv, deps = {}) {
 }
 
 /**
+ * The inputs both `forgedock check` and `forgedock check precheck` plan from, resolved once so they cannot disagree with the
+ * engine's own precheck: the engine's plan file (else this checkout's forge.yaml), the changed files and the test map.
+ * `picked` is the change-scoped plan over the learned commands alone; the precheck self-check re-plans with the CI-derived jobs.
+ */
+async function resolvePrecheckInputs({ repo, base: baseArg, git, readJson, usage, pre, fsp, deps = {} }) {
+  const { readTestMap, readTestMapAtRef } = await import("./lean/testmap.mjs");
+  const plan = await readJson(pre.CHECK_PLAN_FILE);
+  const base = baseArg ?? plan?.base;
+  if (!base) throw Object.assign(new Error(`check: no check plan from the engine; pass --base REF\n${usage}`), { exitCode: 2 });
+  const verify = plan ? { mode: plan.mode, precheckTotalSeconds: plan.precheckTotalSeconds, precheckTimeoutSeconds: plan.precheckTimeoutSeconds, invariants: Array.isArray(plan.invariants) ? plan.invariants : [] } : { ...parseVerify({}), ...(readVerify(repo) ?? {}) };
+  const learned = plan ? plan.learned : readPrecheckCommands(repo) ?? [];
+  const maxMinutes = plan ? plan.maxMinutes : readPrecheckBudget(repo);
+  // the engine's changed files (lean.mjs changedFiles: base...HEAD still differing from base), plus uncommitted work
+  const names = (x) => String(x ?? "").split("\n").map((f) => f.trim()).filter(Boolean);
+  const touched = names(await git(["diff", "--name-only", `${base}...HEAD`])), differs = new Set(names(await git(["diff", "--name-only", base, "HEAD"])));
+  const files = [...new Set([...touched.filter((f) => differs.has(f)), ...names(await git(["diff", "--name-only", "HEAD"])), ...names(await git(["ls-files", "-o", "--exclude-standard"]))])]
+    .filter((f) => !f.startsWith(".forge-lean/"));
+  const testMap = (await readTestMapAtRef(git, base)) ?? (await readTestMap([repo], (p) => fsp.readFile(p, "utf8")));
+  const picked = pre.planPrecheck({ testMap, files, learned, maxMinutes, verify });
+  return { plan, base, verify, learned, maxMinutes, files, testMap, picked };
+}
+
+/**
  * `forgedock check [--repo DIR] [--base REF] [--json]` (#4364), also `forgedock conformance check` (same run, conformance-first output): runs in the lane worktree what the engine runs after the
  * builder: the frozen validate commands (.forge-lean/contract.json) and the change-scoped pre-PR checks, with the plan
  * the engine wrote (.forge-lean/check-plan.json; else this checkout's forge.yaml) and the caller's env (lane TMPDIR,
@@ -3068,19 +3130,7 @@ export async function checkFromCli(argv, deps = {}) {
   const readJson = async (f) => { try { return JSON.parse(await (deps.readFile ?? ((p) => fsp.readFile(p, "utf8")))(join(repo, f))); } catch { return null; } };
   const contract = await readJson(".forge-lean/contract.json");
   if (!contract) throw Object.assign(new Error(`check: no .forge-lean/contract.json in ${repo}\n${usage}`), { exitCode: 2 });
-  const plan = await readJson(pre.CHECK_PLAN_FILE);
-  const base = o.base ?? plan?.base;
-  if (!base) throw Object.assign(new Error(`check: no check plan from the engine; pass --base REF\n${usage}`), { exitCode: 2 });
-  const verify = plan ? { mode: plan.mode, precheckTotalSeconds: plan.precheckTotalSeconds, precheckTimeoutSeconds: plan.precheckTimeoutSeconds, invariants: Array.isArray(plan.invariants) ? plan.invariants : [] } : { ...parseVerify({}), ...(readVerify(repo) ?? {}) };
-  const learned = plan ? plan.learned : readPrecheckCommands(repo) ?? [];
-  const maxMinutes = plan ? plan.maxMinutes : readPrecheckBudget(repo);
-  // the engine's changed files (lean.mjs changedFiles: base...HEAD still differing from base), plus uncommitted work
-  const names = (x) => String(x ?? "").split("\n").map((f) => f.trim()).filter(Boolean);
-  const touched = names(await git(["diff", "--name-only", `${base}...HEAD`])), differs = new Set(names(await git(["diff", "--name-only", base, "HEAD"])));
-  const files = [...new Set([...touched.filter((f) => differs.has(f)), ...names(await git(["diff", "--name-only", "HEAD"])), ...names(await git(["ls-files", "-o", "--exclude-standard"]))])]
-    .filter((f) => !f.startsWith(".forge-lean/"));
-  const testMap = (await readTestMapAtRef(git, base)) ?? (await readTestMap([repo], (p) => fsp.readFile(p, "utf8")));
-  const picked = pre.planPrecheck({ testMap, files, learned, maxMinutes, verify });
+  const { plan, base, verify, learned, maxMinutes, files, picked } = await resolvePrecheckInputs({ repo, base: o.base, git, readJson, usage, pre, fsp, deps });
   const par = String(env.FORGE_HOST_PARALLELISM ?? "").trim(), pinned = /^\d+$/.test(par) && Number(par) > 0;
   const runCommand = deps.runCommand ?? (await import("./lean/effects.mjs")).runCheckCommand;
   const { selfReviewFindings } = await import("./lean/selfreview.mjs"); // #5345: the reviewer's deterministic checks, before any reviewer
@@ -3112,12 +3162,92 @@ export async function checkFromCli(argv, deps = {}) {
   const strip = (x) => (x.status ? { ...(x.id ? { id: x.id } : {}), command: x.command, status: x.status } : { ...(x.id ? { id: x.id } : {}), command: x.command, rc: x.rc, ms: x.ms });
   const record = { v: 1, at: new Date((deps.now ?? Date.now)()).toISOString(), base, fingerprint, ok: engineOk, ...(r.review?.length ? { review: r.review.map((f) => ({ code: f.code, detail: f.detail })) } : {}), ...(r.conformance?.length ? { conformance: r.conformance.map((f) => ({ code: f.code, detail: f.detail })) } : {}), validate: r.validate.map(strip), commands: [...r.commands.map(strip), ...r.deferred.map((command) => ({ command, status: "deferred-to-ci" }))] };
   try { await (deps.writeFile ?? ((p, t) => fsp.writeFile(p, t)))(join(repo, pre.SELF_CHECK_FILE), `${JSON.stringify(record)}\n`); } catch { /* .forge-lean missing: still print */ }
+  try { // the run is observable in the lane: the engine reads this at hand-off (CONFORMANCE_PREFLIGHT in the run log, preflight_ran/preflight_clean in the ledger)
+    const pl = await import("./lean/preflight-log.mjs");
+    const failures = [...(r.review ?? []), ...(r.conformance ?? []), ...r.validate.filter((x) => !x.status && x.rc !== 0).map((x) => ({ code: "validate_failed", id: x.id })), ...r.commands.filter((x) => !x.status && x.rc !== 0).map((x) => ({ code: "check_failed", id: x.id }))];
+    const rec = pl.preflightRecord(pl.PREFLIGHT_EVENT, { ok: r.ok, failures, at: record.at, fingerprint });
+    await (deps.appendFile ?? ((p, t) => fsp.appendFile(p, t)))(join(repo, pl.PREFLIGHT_LOG_FILE), `${JSON.stringify(rec)}\n`);
+  } catch { /* observability only */ }
   try { // #5278: parity row for the local green -> remote red hit rate; the attested status in ci.mode local-attested
     const suites = [...record.validate, ...record.commands].filter((x) => !x.status).map((x) => ({ name: x.id ?? x.command, ok: x.rc === 0 }));
     await recordHostCheck({ cwd: repo, head: String(await git(["rev-parse", "HEAD"])).trim(), ok: engineOk, suites });
   } catch { /* best effort */ }
   out(o.json ? JSON.stringify({ ...r, base, fingerprint }, null, 2) : pre.formatCheckTable(r));
   return { ...r, base, fingerprint, files, exitCode: r.ok ? 0 : 1 };
+}
+
+/**
+ * `forgedock check precheck [--repo DIR] [--base REF] [--json]`: the builder's in-session run of the SAME pre-PR command set the
+ * engine runs after hand-off. Same inputs (resolvePrecheckInputs: the engine's check plan, changed files, test map), the same
+ * CI-derived jobs (deriveCiPrecheck over the required checks the engine recorded in the plan, via the same ci-local plan builder),
+ * the same selection (planPrecheck: budget, per-command timeout, deferrals), the same runner (runChecks) and the same failure
+ * classification (ciPrecheckOutcome for derived jobs, splitPrecheckResults: a timeout is host load, an unrunnable derived job is
+ * left to CI). Heavy gate: the commands run under the caller's env, so the lane's heavy shims gate heavy binaries exactly as in
+ * `check`; the engine's own run takes a heavy slot per command. Prints each failing command's exact output (the full text goes to
+ * .forge-lean/logs/), appends PRECHECK_SELFCHECK to .forge-lean/preflight-events.jsonl and returns {ok, failing, ran, exitCode}.
+ */
+export async function precheckCheckFromCli(argv, deps = {}) {
+  const usage = "usage: forgedock check precheck [--repo DIR] [--base REF] [--json]";
+  const pre = await import("./lean/precheck.mjs");
+  const cip = await import("./lean/ci-precheck.mjs");
+  const pl = await import("./lean/preflight-log.mjs");
+  const fsp = await import("node:fs/promises");
+  const out = deps.out ?? ((l) => console.log(l)), env = deps.env ?? process.env;
+  const o = {};
+  for (let i = 0; i < argv.length; i++) {
+    const t = argv[i];
+    if (t === "--repo" || t === "--base") { if (!argv[i + 1]) throw Object.assign(new Error(usage), { exitCode: 2 }); o[t.slice(2)] = argv[++i]; }
+    else if (t === "--json") o.json = true;
+    else throw Object.assign(new Error(usage), { exitCode: 2 });
+  }
+  const run0 = deps.git ?? (async (args, cwd) => (await promisify(execFile)("git", args, { cwd, maxBuffer: 64 * 1024 * 1024 })).stdout);
+  const repo = resolvePath(o.repo ?? String(await run0(["rev-parse", "--show-toplevel"], deps.cwd ?? process.cwd())).trim());
+  const git = (args) => run0(args, repo);
+  const readJson = async (f) => { try { return JSON.parse(await (deps.readFile ?? ((p) => fsp.readFile(p, "utf8")))(join(repo, f))); } catch { return null; } };
+  const inputs = await resolvePrecheckInputs({ repo, base: o.base, git, readJson, usage, pre, fsp, deps });
+  const { plan, base, verify, learned, maxMinutes, files, testMap } = inputs;
+  // the CI-derived jobs, as the engine's ciPrecheckPlan builds them (its required-check lookups are recorded in the plan)
+  const ci = plan?.ci ?? {}, cfg = ci.cfg ?? readCiPrecheck(repo) ?? cip.parseCiPrecheckConfig(null);
+  const lane = ci.lane ?? String(base).replace(/^origin\//, "");
+  const perCommandMs = Number(verify.precheckTimeoutSeconds) > 0 ? Number(verify.precheckTimeoutSeconds) * 1000 : 300000;
+  let derived = { commands: [], unrunnable: [] };
+  if (cfg.mode !== "off") {
+    const buildPlan = deps.ciLocalPlan ?? (await import("./lean/effects.mjs")).ciLocalPlan;
+    derived = await cip.deriveCiPrecheck({ buildPlan, required: ci.required ?? null, releaseRequired: ci.releaseRequired ?? null, releaseBranch: ci.releaseBranch ?? "", cfg, wt: repo, base, lane, files, perCommandMs,
+      writeFile: async (rel, text) => { await fsp.mkdir(dirname(join(repo, rel)), { recursive: true }); await fsp.writeFile(join(repo, rel), text); } });
+  }
+  const ciDerived = new Map(derived.commands.map((c) => [c.command, c]));
+  const picked = pre.planPrecheck({ testMap, files, learned: [...learned, ...derived.commands.map((c) => c.command)], maxMinutes, verify });
+  const par = String(env.FORGE_HOST_PARALLELISM ?? "").trim(), pinned = /^\d+$/.test(par) && Number(par) > 0;
+  const runCommand = deps.runCommand ?? (await import("./lean/effects.mjs")).runCheckCommand;
+  const round = await pre.runChecks({ commands: picked.commands, parallelism: pinned ? Number(par) : 1, budgetMs: picked.budgetMs, perCommandMs: picked.perCommandMs, now: deps.now,
+    run: ({ command, timeoutMs, workers }) => runCommand({ command, cwd: repo, timeoutMs, env: pinned ? { FORGE_HOST_PARALLELISM: String(workers) } : null }) });
+  // the engine's classification: an unrunnable or deferred derived job is left to CI; a timeout is host load; the rest that exited non-zero fail
+  const skip = new Set(round.results.filter((x) => ciDerived.has(x.command) && ["unrunnable", "deferred"].includes(cip.ciPrecheckOutcome(x).status)).map((x) => x.command));
+  const failing = pre.splitPrecheckResults(round.results.filter((x) => !skip.has(x.command))).failed
+    .filter((x) => !ciDerived.has(x.command) || cip.ciPrecheckOutcome(x).status === "fail");
+  const ran = round.results.map((x) => x.command);
+  const mk = deps.mkdir ?? ((p) => fsp.mkdir(p, { recursive: true })), wf = deps.writeFile ?? ((p, t) => fsp.writeFile(p, t));
+  const lines = [];
+  for (const [i, f] of failing.entries()) {
+    let logPath = null;
+    try { const rel = `${pre.CHECK_LOG_DIR}/precheck-self-${i + 1}.log`; await mk(join(repo, pre.CHECK_LOG_DIR)); await wf(join(repo, rel), String(f.output ?? "")); logPath = rel; } catch { /* the tail is still printed */ }
+    const name = ciDerived.get(f.command)?.name;
+    f.logPath = logPath;
+    lines.push(`FAIL precheck ${name ? `${name} ` : ""}\`${f.command}\` (exit ${f.rc})\n${pre.redactSecrets(pre.quietFailure(f.output, { lines: 80, maxChars: 8000, logPath }))}`);
+  }
+  const ok = failing.length === 0;
+  let fingerprint = null;
+  try { fingerprint = await pre.worktreeFingerprint({ git, base }); } catch { /* recorded without one: the engine reads it as not clean on this tree */ }
+  const at = new Date((deps.now ?? Date.now)()).toISOString();
+  try { // observable in the lane: the engine reads this at hand-off (PRECHECK_SELFCHECK in the run log, precheck_preflight_ran/clean in the ledger)
+    const rec = pl.preflightRecord(pl.PRECHECK_SELFCHECK_EVENT, { ok, failures: failing.map(() => ({ code: "check_failed" })), at, fingerprint, ran, failingCommands: failing.map((f) => f.command) });
+    await (deps.appendFile ?? (async (p, t) => { await fsp.mkdir(dirname(p), { recursive: true }); await fsp.appendFile(p, t); }))(join(repo, pl.PREFLIGHT_LOG_FILE), `${JSON.stringify(rec)}\n`);
+  } catch { /* observability only */ }
+  const summary = `precheck self-check: ${ok ? "PASS" : `FAIL (${failing.length} of ${ran.length} command(s))`}; ran ${ran.length}${round.deferred.length ? `, ${round.deferred.length} deferred to CI (budget)` : ""}${skip.size ? `, ${skip.size} CI job(s) unrunnable here, left to CI` : ""}`;
+  const text = [...ran.map((c) => `${failing.some((f) => f.command === c) ? "FAIL" : "PASS"}  ${c}`), ...lines, summary].join("\n");
+  out(o.json ? JSON.stringify({ ok, failing: failing.map((f) => ({ command: f.command, rc: f.rc, output: f.output })), ran, deferred: round.deferred, base, fingerprint }, null, 2) : text);
+  return { ok, failing, ran, deferred: round.deferred, base, fingerprint, files, exitCode: ok ? 0 : 1 };
 }
 
 /**
@@ -3307,7 +3437,9 @@ export async function triageFromCli(argv, deps = {}) {
   const leanIo = deps.leanIo ?? (await import("./lean/effects.mjs")).makeLeanIo({ repo });
   const { prefilterIssue, formatPrefilterSummary, formatParkedLine, lazyDefaultBranch } = await import("./lean/prefilter.mjs");
   const branches = readBranches();
-  const gate = { defaultBranch: lazyDefaultBranch({ io: leanIo, repo, cwd: process.cwd(), configured: branches.default }), preconditionCmd: readPreconditionCmd(), minAge: await readPostDeployMinAge() }; // #4389, #4425
+  const northstar = readNorthstarConfig(); // #6368
+  if (!northstar) console.log(NORTHSTAR_HINT);
+  const gate = { defaultBranch: lazyDefaultBranch({ io: leanIo, repo, cwd: process.cwd(), configured: branches.default }), preconditionCmd: readPreconditionCmd(), minAge: await readPostDeployMinAge(), designConfig: readDesignConfig(), northstar, emit: (type, data, ctx) => makeEventEmitter({ repo, config: readEvents() }).emitEvent(type, data, ctx) }; // #4389, #4425, #6368
   const parallel = flag(argv, "--parallel") == null ? 8 : parseInt(flag(argv, "--parallel"), 10);
   if (!Number.isInteger(parallel) || parallel < 1) throw new Error("--parallel must be a positive integer");
   // #4141: bounded pool. Each lane is fetched once (memoized promise); output stays in input order.
@@ -3343,6 +3475,8 @@ export async function triageFromCli(argv, deps = {}) {
   console.log(formatPrefilterSummary(rows));
   const parked = formatParkedLine(rows);
   if (parked) console.log(parked);
+  const nsLine = formatNorthstarLine(rows);
+  if (nsLine) console.log(nsLine);
   console.log(`lanes: ${lanes.map((n) => `#${n}`).join(" ") || "(none)"}`);
   return { rows, lanes };
 }

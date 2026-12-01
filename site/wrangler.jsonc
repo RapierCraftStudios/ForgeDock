@@ -1,0 +1,17 @@
+// forgedock.io: the marketing site (Vite build in ./dist) served by Cloudflare Workers static assets.
+// The docs live on docs.forgedock.io (Worker forgedock-docs, from docs/site).
+{
+  "name": "forgedock-site",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./dist",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "single-page-application"
+  },
+  "routes": [
+    { "pattern": "forgedock.io", "custom_domain": true },
+    { "pattern": "www.forgedock.io", "custom_domain": true }
+  ],
+  "workers_dev": true,
+  "preview_urls": false
+}

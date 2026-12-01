@@ -393,7 +393,7 @@ describe("#6238 env issue lifecycle", () => {
       const n = Number(a[2]);
       if (a[0] === "label") return "";
       if (a[1] === "list") return JSON.stringify(issues);
-      if (a[1] === "create") { issues.push({ number: 900 + issues.length, state: "OPEN", closedAt: null, body: a[a.indexOf("--body") + 1] }); return `https://x/issues/${899 + issues.length}`; }
+      if (a[1] === "create") { issues.push({ number: 900 + issues.length, state: "OPEN", closedAt: null, author: { login: "forgedock[bot]", is_bot: true }, body: a[a.indexOf("--body") + 1] }); return `https://x/issues/${899 + issues.length}`; }
       if (a[1] === "view") { const i = issues.find((x) => x.number === n); return JSON.stringify({ state: i.state, body: i.body, comments: [] }); }
       if (a[1] === "edit" && a.includes("--body")) { issues.find((x) => x.number === n).body = a[a.indexOf("--body") + 1]; return ""; }
       if (a[1] === "close") { const c = issues.find((x) => x.number === n); c.state = "CLOSED"; c.closedAt = new Date().toISOString(); return ""; }

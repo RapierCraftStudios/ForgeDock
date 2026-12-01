@@ -1,0 +1,22 @@
+/* Brand tokens shared by the docs theme and the landing page. */
+:root {
+  --fd-ember: #ff6a1a;
+  --fd-ember-2: #ffb020;
+  --fd-ink: #090b10;
+  --vp-c-brand-1: #e8590c;
+  --vp-c-brand-2: #f76707;
+  --vp-c-brand-3: #fd7e14;
+  --vp-c-brand-soft: rgba(255, 106, 26, 0.14);
+  --vp-font-family-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.dark {
+  --vp-c-brand-1: #ff8a3d;
+  --vp-c-brand-2: #ff6a1a;
+  --vp-c-brand-3: #e8590c;
+  --vp-c-bg: #0b0d12;
+  --vp-c-bg-alt: #08090d;
+  --vp-c-bg-elv: #12151c;
+  --vp-c-bg-soft: #12151c;
+}
+

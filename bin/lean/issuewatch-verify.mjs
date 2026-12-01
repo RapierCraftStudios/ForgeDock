@@ -96,7 +96,14 @@ export async function verifyMerge({ gh, repo, lane, issue, comments, requiredChe
   if (pr.baseRefName !== lane) { // #6336: merged upstream of the lane and not on it yet (compare: ahead) is a promotion wait, not a failed merge
     let rel0 = "";
     try { rel0 = sha ? String(await gh(["api", `repos/${repo}/compare/${lane}...${sha}`, "--jq", ".status"])).trim() : ""; } catch { rel0 = ""; }
-    return fail(`PR #${pr.number} targets ${pr.baseRefName}, not ${lane}`, { pr: pr.number, ...(rel0 === "ahead" ? { route: "promotion" } : {}) });
+    // #6365: `baseMismatch` marks a failure whose only cause is the base: not review-degraded and every required check green on the head. Only then may a bare awaiting-promotion label read as a wait.
+    let clean = !labelNames(pr).has("review-degraded");
+    if (clean && pr.headRefOid) {
+      let required = [];
+      try { required = (await requiredChecks(lane)) ?? []; } catch { required = []; }
+      if (required.length) { const at = await checkStates({ gh, repo, sha: pr.headRefOid }); clean = required.every((n) => OK_STATES.has(at.find((x) => x.name === n)?.state ?? "missing")); }
+    }
+    return fail(`PR #${pr.number} targets ${pr.baseRefName}, not ${lane}`, { pr: pr.number, ...(clean ? { baseMismatch: true } : {}), ...(rel0 === "ahead" ? { route: "promotion" } : {}) });
   }
   if (labelNames(pr).has("review-degraded")) return fail(`PR #${pr.number} merged with an incomplete review (review-degraded)`, { pr: pr.number });
   let verdict = reviewVerdict(comments);

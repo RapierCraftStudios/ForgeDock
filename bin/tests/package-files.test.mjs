@@ -14,3 +14,12 @@ describe("#4751: npm package ships the bot-token refresh script", () => {
     assert.ok(existsSync(new URL("scripts/refresh-bot-token.sh", root)));
   });
 });
+
+describe("#6321: npm package does not ship tests that import the unshipped bin/tests helpers", () => {
+  it("package.json files excludes bin/tests/ and *.test.mjs", () => {
+    const { files } = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
+    assert.ok(files.includes("!bin/tests/"));
+    assert.ok(files.includes("!bin/**/*.test.mjs"));
+    assert.ok(files.includes("bin/"));
+  });
+});

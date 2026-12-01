@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
-import { readLedger, appendLedger, recallEntry, graduation, flakesFromLedger, quarantineFromLedger } from "./testengine-recall.mjs";
+import { readLedger, appendLedger, recallEntry, graduation, flakesFromLedger, quarantineFromLedger, quarantineVerdictFromLedger } from "./testengine-recall.mjs";
 
 const NOW = Date.parse("2026-11-15T00:00:00Z"), DAY = 86_400_000;
 const subset = { mode: "subset", tests: ["t/a.test.js", "t/b.test.js"], suites: ["@e2e"], total: 5 };
@@ -99,5 +99,24 @@ describe("flaky quarantine from the ledger", () => {
     assert.deepEqual(q.map((x) => [x.test, x.blocking]), [["t/a.test.js", false], ["tests/migration/test_up.py", true]]);
     assert.match(q[1].why, /unskippable/);
     assert.deepEqual(quarantineFromLedger(entries, { ...cfg, quarantine: "off" }, NOW), []);
+  });
+});
+
+describe("flaky verdict from the ledger (#6375)", () => {
+  const at = (d) => NOW - d * DAY;
+  const flip = (sha, d, test = "t/a.test.js") => [entry({ sha, failed: [test], runId: `${sha}-1`, now: at(d) }), entry({ sha, failed: [], runId: `${sha}-2`, now: at(d) + 1000 })];
+  const cfg = { quarantine: "non-blocking", quarantineAfter: 3, quarantineWindowDays: 14 };
+  const entries = [...flip("s1", 1), ...flip("s2", 2), ...flip("s3", 3)];
+  it("is non-blocking only for a repeated flip with an open flake issue", () => {
+    const v = (c, openIssues, failed = ["t/a.test.js", "t/z.test.js"]) => quarantineVerdictFromLedger(entries, failed, c, { openIssues, now: NOW }).map((x) => x.blocking);
+    assert.deepEqual(v(cfg, ["tests:t/a.test.js"]), [false, true]);
+    assert.deepEqual(v(cfg, []), [true, true]);
+    assert.deepEqual(v({ ...cfg, quarantine: "report" }, ["tests:t/a.test.js"]), [true, true]);
+    assert.deepEqual(v({ ...cfg, quarantine: "off" }, ["tests:t/a.test.js"]), [true, true]);
+  });
+  it("a recorded rerun of a subset run is a flip; a plain subset run is not", () => {
+    const sub = (sha, failed, rerun) => entry({ sha, ran: "selection", failed, rerun, runId: `${sha}${failed.length}` });
+    assert.equal(flakesFromLedger([sub("s1", ["t/a.test.js"], true), sub("s1", [], true)]).length, 1);
+    assert.equal(flakesFromLedger([sub("s1", ["t/a.test.js"], false), sub("s1", [], false)]).length, 0);
   });
 });

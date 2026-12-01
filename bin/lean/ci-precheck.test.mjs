@@ -183,3 +183,15 @@ describe("#5820 plan derivation from workflow YAML (ci-local planner)", { skip: 
     assert.match(s.skipped.find((x) => /docs/.test(x.job)).reason, /path filter/);
   });
 });
+
+describe("#6109 per-context attestation inputs", () => {
+  it("run jobs carry the required contexts they satisfy; laneGaps lists required contexts no local job proves", () => {
+    const s = selectCiPrecheck({ plan: PLAN, required: ["Lint", "Docker image", "Nowhere"] });
+    assert.deepEqual(s.run.find((r) => r.job === "gha:ci:lint").contexts, ["Lint"]);
+    assert.deepEqual(s.laneGaps.sort(), ["Docker image", "Nowhere"]);
+  });
+  it("a required context whose job is scoped out of this change is a gap (never attested)", () => {
+    const s = selectCiPrecheck({ plan: PLAN, required: ["Links"] });
+    assert.deepEqual(s.laneGaps, ["Links"]);
+  });
+});

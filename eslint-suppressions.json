@@ -39,11 +39,6 @@
       "count": 1
     }
   },
-  "bin/lean/ci-budget.mjs": {
-    "no-use-before-define": {
-      "count": 1
-    }
-  },
   "bin/lean/conformance.mjs": {
     "no-use-before-define": {
       "count": 16

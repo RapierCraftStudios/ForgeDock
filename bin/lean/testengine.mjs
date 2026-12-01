@@ -79,7 +79,7 @@ export function parseTestsConfig(ci) {
     graduateMinFailing: nonNeg(s.graduate_min_failing, 1),
     shards: posInt(s.shards, 0),
     shardTargetS: posInt(s.shard_target_s, 0),
-    quarantine: pick(s.quarantine, QUARANTINE_MODES, "report"),
+    quarantine: pick(s.quarantine, QUARANTINE_MODES, "non-blocking"),
     quarantineAfter: posInt(s.quarantine_after, 3),
     quarantineWindowDays: posInt(s.quarantine_window_days, 14),
     ledger: str(s.recall_ledger),
@@ -344,6 +344,7 @@ export const TESTS_USAGE = [
   "       forgedock tests shard [--shards <n> | --target-seconds <s>] [--max-shards <n>] [--report <file>]... [--from <selection.json>] [--ecosystem js|python] [--json | --matrix]",
   "       forgedock tests recall record --selection <selection.json> [--report <file>]... [--failed <test>]... [--sha <sha>] [--run-id <id>]",
   "       forgedock tests recall [status] [--json] | recall check",
+  "       forgedock tests quarantine [--failed <test>]... [--repo <owner/repo>] [--json]",
   "       common: [--ledger <file>]",
 ].join("\n");
 
@@ -410,7 +411,7 @@ async function selectFromCli(argv, { out, cwd, env, now, stdin }) {
   const full = fullReason({ flag: argv.includes("--full"), event: flagVal(argv, "--event") ?? env.GITHUB_EVENT_NAME ?? "", ref: flagVal(argv, "--ref") ?? env.GITHUB_REF ?? "", baseRef: flagVal(argv, "--base-ref") ?? env.GITHUB_BASE_REF ?? "", cfg });
   const plan = planRun({ cfg, selection, graduation, full });
   const run_tests = plan.run === "selection" ? selection.tests : testFilesOf(files, cfg);
-  return emit({ plan, config: configHash(cfg), selection, run_tests, run_suites: plan.run === "selection" ? selection.suites : null, quarantined: quarantineFromLedger(entries, cfg, now), graduation });
+  return emit({ plan, config: configHash(cfg), selection, run_tests, run_suites: plan.run === "selection" ? selection.suites : null, quarantined: quarantineFromLedger(entries, cfg, now, []), graduation });
 }
 
 async function shardFromCli(argv, { out, cwd }) {
@@ -441,7 +442,7 @@ async function shardFromCli(argv, { out, cwd }) {
 async function recallFromCli(argv, { out, cwd, env, now }) {
   const sub = argv[0] && !argv[0].startsWith("--") ? argv[0] : "status", rest = argv[0] === sub ? argv.slice(1) : argv;
   if (!["record", "status", "check"].includes(sub)) throw new Error(`unknown tests recall subcommand ${sub}\n${TESTS_USAGE}`);
-  checkFlags(rest, ["--selection", "--report", "--failed", "--sha", "--run-id", "--ledger", "--event"], ["--json"]);
+  checkFlags(rest, ["--selection", "--report", "--failed", "--sha", "--run-id", "--ledger", "--event"], ["--json", "--rerun"]);
   const cfg = readTestsConfig(cwd);
   const R = await import("./testengine-recall.mjs");
   const file = ledgerPath({ cwd, cfg, flag: flagVal(rest, "--ledger"), env });
@@ -456,7 +457,7 @@ async function recallFromCli(argv, { out, cwd, env, now }) {
     let sha = flagVal(rest, "--sha") ?? env.GITHUB_SHA;
     if (!sha) try { sha = git(cwd, ["rev-parse", "HEAD"]).trim(); } catch { sha = ""; }
     const entry = R.recallEntry({ selection: sel.selection, ran: sel.plan?.run ?? "all", config: sel.config ?? configHash(cfg), failed: [...fromReports.failed, ...flagVals(rest, "--failed")],
-      unattributed: fromReports.unattributed, sha, runId: flagVal(rest, "--run-id") ?? env.GITHUB_RUN_ID ?? null, event: flagVal(rest, "--event") ?? env.GITHUB_EVENT_NAME ?? null, now });
+      unattributed: fromReports.unattributed, sha, runId: flagVal(rest, "--run-id") ?? env.GITHUB_RUN_ID ?? null, event: flagVal(rest, "--event") ?? env.GITHUB_EVENT_NAME ?? null, rerun: rest.includes("--rerun"), now });
     R.appendLedger(file, entry);
     if (rest.includes("--json")) out(JSON.stringify(entry));
     else out(`tests recall: ${entry.ok ? "ok" : "MISS"}: ${entry.failed.length} failing test file(s), ${entry.missed.length} outside the selection${entry.unattributed.length ? `, ${entry.unattributed.length} failure(s) without a file` : ""}${entry.missed.length ? `: ${entry.missed.join(" ")}` : ""}`);
@@ -464,7 +465,7 @@ async function recallFromCli(argv, { out, cwd, env, now }) {
   }
   const entries = R.readLedger(file);
   const g = R.graduation(entries, { after: cfg.graduateAfter, minFailing: cfg.graduateMinFailing, config: configHash(cfg) });
-  const quarantined = R.quarantineFromLedger(entries, cfg, now);
+  const quarantined = R.quarantineFromLedger(entries, cfg, now, []);
   if (rest.includes("--json")) out(JSON.stringify({ ledger: file, selection: cfg.selection, runs: entries.length, graduation: g, quarantined }, null, 2));
   else {
     out(`ledger: ${file} (${entries.length} run(s)); ci.tests.selection: ${cfg.selection}`);
@@ -475,12 +476,31 @@ async function recallFromCli(argv, { out, cwd, env, now }) {
   return sub === "check" && !g.graduated ? 1 : 0;
 }
 
-/** `forgedock tests select|shard|recall`. */
+/** #6375: file a flake issue per repeated flip, then say which --failed tests are non-blocking (exit 1 when one still blocks). */
+async function quarantineFromCli(argv, { out, cwd, env, now, gh }) {
+  checkFlags(argv, ["--failed", "--repo", "--ledger"], ["--json"]);
+  const cfg = readTestsConfig(cwd), R = await import("./testengine-recall.mjs");
+  const entries = R.readLedger(ledgerPath({ cwd, cfg, flag: flagVal(argv, "--ledger"), env }));
+  const repo = flagVal(argv, "--repo") ?? env.GITHUB_REPOSITORY;
+  let filed = [], issues = [];
+  if (repo && cfg.quarantine === "non-blocking") ({ filed, issues } = await (await import("./release-flakes.mjs")).quarantineFlakes({ gh, repo, flakes: R.flakesFromLedger(entries), cfg: R.flakeCfgOf(cfg), now }));
+  const verdict = R.quarantineVerdictFromLedger(entries, flagVals(argv, "--failed"), cfg, { openIssues: issues, now });
+  if (argv.includes("--json")) out(JSON.stringify({ filed, verdict }, null, 2));
+  else {
+    for (const f of filed) out(`flake issue #${f.issue} ${f.created ? "filed" : "open"}: ${f.target}`);
+    for (const v of verdict) out(`${v.blocking ? "blocking" : "non-blocking"}: ${v.test}: ${v.why}`);
+  }
+  return verdict.some((v) => v.blocking) ? 1 : 0;
+}
+const ghCli = async (args) => execFileSync("gh", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+
+/** `forgedock tests select|shard|recall|quarantine`. */
 export async function testsFromCli(argv, deps = {}) {
-  const ctx = { out: deps.out ?? ((l) => console.log(l)), cwd: deps.cwd ?? process.cwd(), env: deps.env ?? process.env, now: deps.now ?? Date.now(),
+  const ctx = { out: deps.out ?? ((l) => console.log(l)), cwd: deps.cwd ?? process.cwd(), env: deps.env ?? process.env, now: deps.now ?? Date.now(), gh: deps.gh ?? ghCli,
     stdin: deps.stdin ?? (async () => { let s = ""; for await (const c of process.stdin) s += c; return s; }) };
   if (argv[0] === "select") return selectFromCli(argv.slice(1), ctx);
   if (argv[0] === "shard") return shardFromCli(argv.slice(1), ctx);
   if (argv[0] === "recall") return recallFromCli(argv.slice(1), ctx);
+  if (argv[0] === "quarantine") return quarantineFromCli(argv.slice(1), ctx);
   throw new Error(TESTS_USAGE);
 }

@@ -29,3 +29,9 @@ existing shared job. Nothing in the lane check or the release review counted CI 
 
 - A YAML library: forge.yaml is already parsed by indentation and the gate only needs key presence.
 - An LLM-only review rule: the infra review agent cites the `ci_hygiene` findings; it does not replace them.
+
+## Update (#6083, #6377)
+
+The blocking lane gate was cut in #6083; only the `CI_NET` report remains. #6377 adds a mechanical per-tier budget in `ci-gate.mjs`
+(`ciBudgetDecision`): ceilings `ci.budget.<tier>_minutes`, auto-approve when offset by cuts or under `auto_approve_minutes`. It prints
+`CI_BUDGET: approved|denied` and never blocks, so no human approval is needed. Lanes fold tests into auto-discovered suites.

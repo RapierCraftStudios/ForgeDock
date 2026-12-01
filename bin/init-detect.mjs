@@ -475,6 +475,7 @@ export async function detectConfig(cwd = process.cwd()) {
       ...repoState,
       stagingMissing: stagingBranchField.source !== "git branch -r",
       sandboxes: detectSandboxes(gitRoot),
+      ciTiers: detectCiTiers(gitRoot),
     },
   };
 }
@@ -582,6 +583,60 @@ ${names.map((n) => `#     ${n}: ${sandboxes[n]}`).join("\n")}
 }
 
 // ---------------------------------------------------------------------------
+// ci.tiers proposal (#6373)
+// ---------------------------------------------------------------------------
+
+/** The `on:` block of a workflow file's text (inline or block form); "" when absent. Indentation-based, no YAML dependency. */
+function workflowOn(text) {
+  const lines = String(text).split("\n");
+  const i = lines.findIndex((l) => /^["']?on["']?\s*:/.test(l));
+  if (i < 0) return "";
+  const out = [lines[i].replace(/^["']?on["']?\s*:/, "")];
+  for (const l of lines.slice(i + 1)) { if (/^\S/.test(l) && !/^\s*#/.test(l)) break; out.push(l); }
+  return out.join("\n");
+}
+
+/**
+ * Propose `ci.tiers` from `.github/workflows/*.yml|yaml` triggers. Pure over `fs` ({existsSync, readFileSync, readdirSync}).
+ * Returns `{pre_merge?, post_merge?, release?, nightly?}`, each a sorted list of workflow file names; `{}` when none.
+ * pull_request -> pre_merge, push (branches) -> post_merge, release trigger or tag push -> release, schedule -> nightly.
+ * A proposal only: init writes it commented.
+ */
+export function detectCiTiers(cwd, fs = { existsSync, readFileSync, readdirSync }) {
+  const dir = join(cwd, ".github", "workflows");
+  const out = {};
+  let names = [];
+  try { names = fs.existsSync(dir) ? fs.readdirSync(dir).map((e) => (typeof e === "string" ? e : e.name)) : []; } catch { return out; }
+  const add = (tier, f) => { (out[tier] ??= []).push(f); };
+  for (const f of names.filter((n) => /\.ya?ml$/.test(n)).sort()) {
+    let on = "";
+    try { on = workflowOn(fs.readFileSync(join(dir, f), "utf8")); } catch { continue; }
+    if (/\bpull_request(_target)?\b/.test(on)) add("pre_merge", f);
+    const tagsOnly = /\btags\s*:/.test(on) && !/\bbranches\s*:/.test(on); // a push filtered to tags is a release, not a merge
+    if (/\bpush\b/.test(on) && !tagsOnly) add("post_merge", f);
+    if (/\brelease\b\s*:|\btags\s*:/.test(on) || /\[[^\]]*\brelease\b[^\]]*\]/.test(on)) add("release", f);
+    if (/\bschedule\b/.test(on)) add("nightly", f);
+  }
+  return out;
+}
+
+/** The commented forge.yaml `ci.tiers` block for a detected proposal; "" when there is none. */
+export function ciTiersProposalYaml(tiers) {
+  const names = ["pre_merge", "post_merge", "release", "nightly"].filter((t) => tiers?.[t]?.length);
+  if (!names.length) return "";
+  return `
+# =============================================================================
+# CI TIERS (proposed by init, uncomment to enable; see docs/CONFIG.md ci.tiers)
+# =============================================================================
+# Workflow files per tier: pre_merge (pull requests), post_merge (pushes), release, nightly (schedules).
+#
+# ci:
+#   tiers:
+${names.map((t) => `#     ${t}: [${tiers[t].join(", ")}]`).join("\n")}
+`;
+}
+
+// ---------------------------------------------------------------------------
 // Minimal forge.yaml template builder
 // ---------------------------------------------------------------------------
 
@@ -635,6 +690,7 @@ export function buildMinimalForgeYaml({
   defaultBranch,
   stagingBranch,
   sandboxes = {},
+  ciTiers = {},
 }) {
   const e = escapeYamlScalar;
   const descLine = description
@@ -674,5 +730,5 @@ branches:
   default: "${e(defaultBranch)}"
   staging: "${e(stagingBranch)}"
   feature_pattern: "milestone/{slug}"
-${sandboxesProposalYaml(sandboxes)}`;
+${sandboxesProposalYaml(sandboxes)}${ciTiersProposalYaml(ciTiers)}`;
 }

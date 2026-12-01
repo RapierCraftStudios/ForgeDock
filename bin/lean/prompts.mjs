@@ -274,14 +274,14 @@ ${amendmentPromptLines()}
 New keys: translate, never copy English; status entries in place.
 Never report a deliver requirement as "deferred" or "follow-up" without an amendment.
 Never name or number migration files by hand; use the generator.
-New CI (#5760): join ci.budget.shared_regression_job, else annotate \`# FORGE:CI_BUDGET trigger= minutes= why=\`; a new workflow/job needs concurrency, timeout-minutes, paths, event if:.
+New CI (#5760): join ci.budget.shared_regression_job, else annotate \`# FORGE:CI_BUDGET trigger= minutes= why=\`; a new workflow/job needs concurrency, timeout-minutes, paths, event if:. Add new tests to an auto-discovered suite; never a new CI job or a single-test-file step (#6377).
 A [type:e2e] requirement needs a validate that runs a real e2e check (repo e2e set, Playwright, live stack), not a stubbed unit test; else post-deploy.
 A new keyword/regex classifier ships negative examples (inputs it must not match).
 A forge.yaml outcome_evidence area change needs result outcome_evidence [{area,metric,corpus,before,after,better}] measured on recorded real inputs; its post-deploy checks get a numeric baseline.
 A new workspace-package dependency in a package.json no deliverable names is blocked by the engine: add it through add-deliverable with a why naming the package, or do not add it.
 If scripts/check-devdocs-freshness.sh exists, a behaviour change under its paths adds a new devdocs/decisions/<issue>-<slug>.md in the same change (a new file never conflicts with parallel lanes); run it against the base first.
 
-Before writing ${RESULT_FILE}, after your last edit, run \`node ${FORGEDOCK_CLI} conformance check\` in the worktree (it is \`check\` plus the engine's conformance findings) and fix until it passes; if it cannot pass, report the problem as blocked.
+Before writing ${RESULT_FILE}, after your last edit, run \`node ${FORGEDOCK_CLI} conformance check\` in the worktree (it is \`check\` plus the engine's conformance findings) and fix until it passes; if it cannot pass, report the problem as blocked. Then run \`node ${FORGEDOCK_CLI} check precheck\` (the engine's own precheck commands) and fix every failure before reporting done.
 A \`FAIL review\` or \`FAIL conformance\` line is exactly what the engine's post-hand-off check and the reviewer would fail on (omission, unimplemented, scope creep, preserve, unjustified deferral, a deliver requirement with no linked test that runs green): fix every one in this session, never report done with one open. Also:
 ${Object.values(FINDING_PITFALLS).map((x) => `- ${x}`).join("\n")}
 
@@ -423,6 +423,19 @@ export function sequenceSyncPrompt(base, files, mode = "local") {
 
 export function contractCorrectionPrompt(problems) {
   return `Your ${CONTRACT_FILE} is not valid:\n${problems.slice(0, 20).map((p) => `- ${p}`).join("\n")}\n\nFix the contract (planning only, no code, no commit) and stop. Do not push or touch GitHub.`;
+}
+
+/** #5821: contract correction as one Messages API call: the current contract file and the problems in, the corrected JSON out. */
+export const CONTRACT_CORRECTION_SYSTEM = "You correct one frozen-contract JSON file. Reply with the complete corrected JSON object only, in one ```json fence, changing only what the listed problems require.";
+export function contractCorrectionApiPrompt(problems, contractText) {
+  return `Current ${CONTRACT_FILE}:\n\`\`\`json\n${String(contractText ?? "").slice(0, 60000)}\n\`\`\`\n\nIt is not valid:\n${problems.slice(0, 20).map((p) => `- ${p}`).join("\n")}\n\nReturn the full corrected file.`;
+}
+
+/** #5821: enumerating and duplicate-export fixes as one Messages API call: the named files in, exact search/replace edits out (no tools). */
+export const API_EDIT_SYSTEM = "You fix a small defect in the files shown. Reply with one ```json fence holding {\"edits\":[{\"path\":\"<file>\",\"search\":\"<exact unique text in that file>\",\"replace\":\"<new text>\"}]} and nothing else. Edit only the files shown; each search must occur exactly once.";
+export function apiEditPrompt(task, files) {
+  const body = Object.entries(files).map(([path, text]) => `<file path="${path}">\n${String(text).slice(0, 60000)}\n</file>`).join("\n");
+  return `${body}\n\nTask: ${String(task).split(/\n\n(?=Run |Re-run|Rerun)/)[0].slice(0, 6000)}\n\nReturn the edits.`;
 }
 
 /** The one bounded correction round, in the builder's own session. */
@@ -590,6 +603,15 @@ export function reproFlagNote(flag) {
   if (flag !== "patch_echo" && flag !== "mutation_survivor") return "";
   const why = flag === "patch_echo" ? "its assertions only compare against literals this diff introduced (no behaviour or output is asserted)" : "it still passes when the fix's changed lines are mutated";
   return `\n<repro_quality>${flag}: the repro_test ${why}. Accept or reject it explicitly in a row (a rejection is a failing row naming the behaviour the test must exercise).</repro_quality>`;
+}
+
+/**
+ * #5821: split a reviewer/verifier prompt into the stable shared prefix (issue, contract, rubric, diff: everything through
+ * the last `</diff>`) and the variable tail (structure, domain checks, relaxations). prefix + tail is the prompt, unchanged.
+ */
+export function splitCacheablePrefix(prompt) {
+  const p = String(prompt ?? ""), m = "</diff>", i = p.lastIndexOf(m);
+  return i < 0 ? { prefix: p, tail: "" } : { prefix: p.slice(0, i + m.length), tail: p.slice(i + m.length) };
 }
 
 export function reviewerPrompt({ issue, comments = [], contract, result, files = [], diff, stat = "", base = "", structure = "", ignore = [`${LEAN_DIR}/`], skeleton = null, investigationVerdict = null, domains = [], relaxations = [], reproFlag = null }) {

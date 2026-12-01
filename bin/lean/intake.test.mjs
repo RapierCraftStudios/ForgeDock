@@ -41,6 +41,13 @@ describe("intake pause from GitHub (#5555)", () => {
     const r = await githubPause({ get: g.get, repo: REPO });
     assert.equal(r.paused, true); assert.equal(r.source, "pr"); assert.match(r.reason, /#9/);
   });
+  it("#6205: freeze sources (release PR, ledger) carry admission:false; an intake pause does not", async () => {
+    const pr = await githubPause({ get: fakeGh({ prs: [{ number: 9, head: { ref: "release/x" } }] }).get, repo: REPO });
+    assert.equal(pr.paused, true); assert.equal(pr.admission, false);
+    const g = fakeGh(); g.files["active.json"] = JSON.stringify({ intake: { paused: true } }); g.head = "x";
+    const ip = await githubPause({ get: g.get, repo: REPO });
+    assert.equal(ip.source, "intake"); assert.notEqual(ip.admission, false);
+  });
   it("train/*, hotfix/* heads pause; feature heads do not", async () => {
     for (const ref of ["train/a", "hotfix/b"]) assert.equal((await githubPause({ get: fakeGh({ prs: [{ number: 1, head: { ref } }] }).get, repo: REPO })).paused, true);
     assert.equal((await githubPause({ get: fakeGh({ prs: [{ number: 1, head: { ref: "feat/x" } }] }).get, repo: REPO })).paused, false);
@@ -88,14 +95,20 @@ describe("issue-watch pass reads GitHub intake (#5555)", () => {
     const { runWatch, validateWatch } = await import("./issuewatch.mjs");
     const cwd = tmpDir("intake-"), dir = tmpDir("intake-w-");
     writeFileSync(join(cwd, "forge.yaml"), yaml);
-    const gh = async (a) => { g.calls.push(`gh ${a.join(" ")}`); if (a[0] === "api") return JSON.stringify(await g.get(a[1])); throw new Error(`unexpected gh ${a.join(" ")}`); };
+    const gh = async (a) => { g.calls.push(`gh ${a.join(" ")}`); if (a[0] === "api") return JSON.stringify(await g.get(a[1])); if (a[0] === "pr" && a[1] === "list") return "[]"; if (a[0] === "issue" && a[1] === "list") return "[]"; throw new Error(`unexpected gh ${a.join(" ")}`); };
     const io = { env: { FORGEDOCK_WATCH_DIR: dir, PATH: "" }, gh, now: () => 1_000, sleep: async () => {}, releaseInFlight: () => null };
     return runWatch({ watch: validateWatch("w", { mode: "batch" }), repo: REPO, io, dir, branches: {}, defaults: [], once: true, cwd });
   };
-  it("managed: an open release PR pauses the pass within one poll and nothing is claimed", async () => {
+  it("managed: an open release PR is a freeze, not an admission pause (#6205): the pass is not paused", async () => {
     const g = fakeGh({ prs: [{ number: 9, head: { ref: "release/20261112-1" } }] });
     const state = await run("release:\n  managed: true\n", g);
-    assert.match(state.paused.reason, /release PR #9/); assert.equal(state.claimed.length, 0);
+    assert.ok(!state.paused);
+  });
+  it("managed: an explicit intake pause still stops the pass (#6205)", async () => {
+    const g = fakeGh();
+    g.files["active.json"] = JSON.stringify({ intake: { paused: true, reason: "ops", by: "me" } }); g.head = "x";
+    const state = await run("release:\n  managed: true\n", g);
+    assert.match(state.paused.reason, /intake paused: ops/); assert.equal(state.claimed.length, 0);
   });
   it("unmanaged (defaults): no GitHub call is made for the pause", async () => {
     const g = fakeGh({ prs: [{ number: 9, head: { ref: "release/x" } }] });

@@ -331,6 +331,13 @@ function unmappedFile(changed, extSet, native = false) {
   return '';
 }
 
+// Wide fan-out fallback (#6372): a scoped result that still selects more than `maxRatio` of the suite is not worth the
+// risk of a partial run, so it becomes the full command. Anything else passes through unchanged.
+export function wideFanout(r, maxRatio, cmd) {
+  if (r.mode !== 'scoped' || !(maxRatio > 0) || !r.total || r.selected / r.total <= maxRatio) return r;
+  return full(cmd, `fan-out-ratio: ${r.selected} of ${r.total} tests selected (> ${maxRatio})`, { selector: r.selector, selected: r.total, total: r.total });
+}
+
 // ---- the entry point ----
 // Returns the scoping decision for one simple command line run in cwdRel.
 export function scopeCommand(cmd, cwdRel, sctx, depth = 0) {

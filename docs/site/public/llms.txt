@@ -8,17 +8,17 @@ ForgeDock is distributed as the `forgedock` npm package and installs as a set of
 
 ## Getting Started
 
-- [Getting Started in 5 Minutes](https://rapiercraftstudios.github.io/ForgeDock/getting-started): install ForgeDock, configure `forge.yaml`, and run your first autonomous pipeline against a GitHub issue.
-- [How ForgeDock's Knowledge Graph Works](https://rapiercraftstudios.github.io/ForgeDock/how-it-works): the core architecture — how GitHub issues, PRs, and comments function as persistent agent memory.
-- [GitHub Is Already Your Agents' Memory](https://rapiercraftstudios.github.io/ForgeDock/github-is-the-memory): why a knowledge graph built on GitHub's existing citation structure beats a sidecar vector store.
-- [ForgeDock vs. Manual Claude Code Workflows](https://rapiercraftstudios.github.io/ForgeDock/vs-manual-workflows): what automated orchestration replaces.
-- [Troubleshooting & Recovery Guide](https://rapiercraftstudios.github.io/ForgeDock/troubleshooting): diagnosing and recovering from common pipeline failures.
+- [Getting Started in 5 Minutes](https://docs.forgedock.io/getting-started): install ForgeDock, configure `forge.yaml`, and run your first autonomous pipeline against a GitHub issue.
+- [How ForgeDock's Knowledge Graph Works](https://docs.forgedock.io/how-it-works): the core architecture — how GitHub issues, PRs, and comments function as persistent agent memory.
+- [GitHub Is Already Your Agents' Memory](https://docs.forgedock.io/github-is-the-memory): why a knowledge graph built on GitHub's existing citation structure beats a sidecar vector store.
+- [ForgeDock vs. Manual Claude Code Workflows](https://docs.forgedock.io/vs-manual-workflows): what automated orchestration replaces.
+- [Troubleshooting & Recovery Guide](https://docs.forgedock.io/troubleshooting): diagnosing and recovering from common pipeline failures.
 
 ## Command Reference
 
-- [Complete Command Reference](https://rapiercraftstudios.github.io/ForgeDock/command-reference): every ForgeDock slash command (`/work-on`, `/issue`, `/review-pr`, `/quality-gate`, `/orchestrate`, `/forgedock-init`, and more) with usage and examples.
-- [Command Learning Path](https://rapiercraftstudios.github.io/ForgeDock/command-learning-path): which commands to learn first, tiered by when you need them.
-- [What Are Those FORGE Comments?](https://rapiercraftstudios.github.io/ForgeDock/annotations-explained): a short explainer for the structured comments the pipeline posts on issues and PRs.
+- [Complete Command Reference](https://docs.forgedock.io/command-reference): every ForgeDock slash command (`/work-on`, `/issue`, `/review-pr`, `/quality-gate`, `/orchestrate`, `/forgedock-init`, and more) with usage and examples.
+- [Command Learning Path](https://docs.forgedock.io/command-learning-path): which commands to learn first, tiered by when you need them.
+- [What Are Those FORGE Comments?](https://docs.forgedock.io/annotations-explained): a short explainer for the structured comments the pipeline posts on issues and PRs.
 
 ## FORGE Protocol Specification
 
@@ -32,4 +32,4 @@ ForgeDock is distributed as the `forgedock` npm package and installs as a set of
 
 ## Optional
 
-- [Full-text index (llms-full.txt)](https://rapiercraftstudios.github.io/ForgeDock/llms-full.txt): concatenated full text of the core docs pages and the FORGE protocol specification, for single-fetch ingestion.
+- [Full-text index (llms-full.txt)](https://docs.forgedock.io/llms-full.txt): concatenated full text of the core docs pages and the FORGE protocol specification, for single-fetch ingestion.

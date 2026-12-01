@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /** Core work-on: the real effects behind runCore's injected `io`. Argv only, no shell. */
+import { runApiCall, apiKeyPresent, ApiRunnerError } from "./api-runner.mjs";
+import { splitCacheablePrefix } from "./prompts.mjs";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { readFileSync, chmodSync, appendFileSync, mkdirSync, mkdtempSync, statSync, existsSync, rmSync, writeFileSync, renameSync, readdirSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir, hostname, freemem, loadavg, cpus, tmpdir } from "node:os";
@@ -55,6 +57,19 @@ const pexec = (bin0, args0, opts) => new Promise((res, rej) => {
   liveChildren.add(child);
 });
 const script = (n) => fileURLToPath(new URL(`../../scripts/${n}`, import.meta.url));
+/** #5820: the scripts/ci-local plan (module-level so `forgedock check precheck` builds the identical plan). */
+export async function ciLocalPlan({ repo: wt, base, baseBranch, releaseBranch = "", files = [] }) {
+  const list = join(wt, ".forge-lean", "ci-precheck", "files.txt");
+  mkdirSync(dirname(list), { recursive: true }); writeFileSync(list, `${files.join("\n")}\n`);
+  try {
+    const { stdout } = await pexec(process.execPath, [script("ci-local/cli.mjs"), "plan", "--repo", wt, "--base", base, "--base-branch", baseBranch, ...(releaseBranch ? ["--release-branch", releaseBranch] : []), "--files-from", list, "--json"], { cwd: wt, timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
+    return JSON.parse(String(stdout));
+  } catch (e) {
+    const why = /CI_LOCAL_RESULT: DEGRADED reason=(.*)/.exec(String(e?.stdout ?? ""))?.[1] ?? String(e?.stderr || e?.message || e).split("\n")[0];
+    throw new Error(why);
+  }
+}
+
 /** Argv-only child with stdin input; resolves stdout, rejects on a non-zero exit with stderr attached. */
 export function runWithInput(bin, args, input, timeout = 120000, env = undefined) {
   return new Promise((res, rej) => {
@@ -137,8 +152,18 @@ export const leanSettingsFlags = ({ subagentModel = null, reread = false, guard 
   return ["--settings", JSON.stringify({ env: ownedModelEnv(subagentModel), includeCoAuthoredBy: false, attribution: { commit: "", pr: "" }, ...(Object.keys(hooks).length ? { hooks } : {}) })];
 };
 
-export function makeLeanRunner({ runCli = runCliBackendAsync, probe = systemdRunAvailable, subagentModel = null, sandboxed = inSandbox(), resolveBin = resolveClaudeCliBinary, probeTimedOut = cliProbeTimedOut, platform = process.platform, binMissing = spawnTargetMissing } = {}) {
-  return async ({ role, issue, cwd, model, resume, system, prompt, readOnly = false, noTools = false, rereadNudge = false, maxTurns = null, agents = null, env = null, idleMs = 0, maxMs = 0, laneLimits = null, control = null, onSpawn = null, session = null, contextMax = 0, turnMax = 0, busy = null, busyMs = 0, onIdleExtend = null, bin: pinnedBin = null, fullSession = false }) => {
+export function makeLeanRunner({ runCli = runCliBackendAsync, probe = systemdRunAvailable, subagentModel = null, sandboxed = inSandbox(), apiRoles = [], apiFallback = "cli", apiRunner = runApiCall, env: apiEnv = process.env, resolveBin = resolveClaudeCliBinary, probeTimedOut = cliProbeTimedOut, platform = process.platform, binMissing = spawnTargetMissing } = {}) {
+  return async ({ role, issue, cwd, model, resume, system, prompt, readOnly = false, noTools = false, apiEligible = false, apiOnly = false, apiRoles: callRoles = null, apiFallback: callFallback = null, rereadNudge = false, maxTurns = null, agents = null, env = null, idleMs = 0, maxMs = 0, laneLimits = null, control = null, onSpawn = null, session = null, contextMax = 0, turnMax = 0, busy = null, busyMs = 0, onIdleExtend = null, bin: pinnedBin = null, fullSession = false }) => {
+    // #5821: a configured one-shot role with a key and an eligible prompt is one Messages API call; any failure falls back to the CLI (lean.api_fallback=cli) or throws (fail)
+    const roles = callRoles ?? apiRoles, fallback = callFallback ?? apiFallback;
+    if (apiEligible && !resume && roles.includes(role) && !agents) {
+      if (!apiKeyPresent(apiEnv)) { if (fallback === "fail") throw new ApiRunnerError("auth", `lean.api_roles includes ${role} but ANTHROPIC_API_KEY is not set`); }
+      else {
+        try { return await apiRunner({ model, system, ...splitCacheablePrefix(prompt), maxMs, env: apiEnv }); }
+        catch (e) { if (fallback === "fail" || apiOnly) throw e; }
+      }
+    }
+    if (apiOnly) throw new ApiRunnerError("auth", `${role} is API-only here: the role is not configured, the call is ineligible or ANTHROPIC_API_KEY is not set`);
     // #5205: a rotation relaunch pins the real claude past the tokenbaton shim; absent, the usual resolution
     const resolved = pinnedBin || resolveBin(cwd);
     // #5844: a probe that timed out under host load is not an absent CLI; spawning a bare name would end needs-human
@@ -160,7 +185,7 @@ export function makeLeanRunner({ runCli = runCliBackendAsync, probe = systemdRun
     // #4395: a resumed session's first turn carries the prior history, so only a fresh session reports a baseline.
     return { text: r.text, sessionId: r.sessionId, usage: r.usage, costUsd: r.costUsd, durationMs: r.durationMs, turns: r.turns, model: r.cliModel ?? "default",
       baselineTokens: resume ? null : (r.baselineTokens ?? null), tools: toolStats(r.toolUses), // #4410: tool calls per turn, re-reads
-      endTokens: r.endTokens ?? null, toolUses: Array.isArray(r.toolUses) ? r.toolUses : null }; // #5812: the route hand-off sizes the plan session and lists what it read
+      endTokens: r.endTokens ?? null, toolUses: Array.isArray(r.toolUses) ? r.toolUses : null, route: "cli" }; // #5812: the route hand-off sizes the plan session and lists what it read
   };
 }
 
@@ -579,16 +604,23 @@ export function makeLeanIo({ repo, subagentModel = readSubagentModel() }) {
      * #5820: the scripts/ci-local plan of the lane's change (CI definitions from the base ref plus the lane's edits, change
      * scoped), in a child process so the yq calls never block the lane. Rejects with ci-local's DEGRADED reason (no yq).
      */
-    async ciLocalPlan({ repo: wt, base, baseBranch, releaseBranch = "", files = [] }) {
-      const list = join(wt, ".forge-lean", "ci-precheck", "files.txt");
-      mkdirSync(dirname(list), { recursive: true }); writeFileSync(list, `${files.join("\n")}\n`);
-      try {
-        const { stdout } = await pexec(process.execPath, [script("ci-local/cli.mjs"), "plan", "--repo", wt, "--base", base, "--base-branch", baseBranch, ...(releaseBranch ? ["--release-branch", releaseBranch] : []), "--files-from", list, "--json"], { cwd: wt, timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
-        return JSON.parse(String(stdout));
-      } catch (e) {
-        const why = /CI_LOCAL_RESULT: DEGRADED reason=(.*)/.exec(String(e?.stdout ?? ""))?.[1] ?? String(e?.stderr || e?.message || e).split("\n")[0];
-        throw new Error(why);
-      }
+    ciLocalPlan: (a) => ciLocalPlan(a),
+    /**
+     * The engine's own run of `forgedock conformance check` on a lane whose builder never ran it: same code path as the CLI, not recorded
+     * as a builder run. Resolves {ok, text, failures}; text is the exact table the builder would have seen.
+     */
+    async precheckSelfCheck({ wt, base }) {
+      const { precheckCheckFromCli } = await import("../engine-cli.mjs");
+      const lines = [];
+      const r = await precheckCheckFromCli(["--repo", wt, "--base", base], { out: (l) => lines.push(String(l)), appendFile: async () => {} });
+      return { ok: r.ok === true, text: lines.join("\n"), failing: r.failing, ran: r.ran, fingerprint: r.fingerprint };
+    },
+    async conformancePreflight({ wt, base }) {
+      const { checkFromCli } = await import("../engine-cli.mjs");
+      const lines = [];
+      const r = await checkFromCli(["--repo", wt, "--base", base], { out: (l) => lines.push(String(l)), appendFile: async () => {} });
+      const failures = [...(r.review ?? []), ...(r.conformance ?? []), ...(r.validate ?? []).filter((x) => !x.status && x.rc !== 0).map((x) => ({ code: "conformance.unimplemented", detail: `validate ${x.id} failed (exit ${x.rc})` }))];
+      return { ok: r.ok === true, text: lines.join("\n"), failures };
     },
     /** [{name, state: success|failure|pending, url, head}] for the PR's checks; `head` is the PR head the rollup belongs to (#4240). */
     async checkStates(pr) {

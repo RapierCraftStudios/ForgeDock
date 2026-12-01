@@ -72,8 +72,21 @@ const BAD = new Set(["failure", "timed_out", "cancelled", "action_required", "st
  * Failed checks that the staging branch protection does not require are reported as `parityGap` (lane-check parity).
  * @returns {{ok: true, head, warning?: string, failed?: object[]}|{refused: string, head, failed: object[], pending: string[]}}
  */
+/** #6284: numeric semver `a < b` (never a string compare: 1.10.0 > 1.9.0). */
+const versionLt = (a, b) => { const x = String(a).split(/[.-]/).map(Number), y = String(b).split(/[.-]/).map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0); return false; };
+
+/** #6284: a release must not be cut while staging lags the published default-branch version (the next release PR would fail the version-regression check). Unreadable versions never refuse. */
+async function stagingVersionBehind({ io, repo, staging, def }) {
+  if (!def) return null;
+  const read = async (ref) => { try { const v = JSON.parse(Buffer.from(String(await io.gh(["api", `repos/${repo}/contents/package.json?ref=${ref}`, "--jq", ".content"])), "base64").toString()).version; return typeof v === "string" ? v : null; } catch { return null; } };
+  const [published, cur] = [await read(def), await read(staging)];
+  return published && cur && versionLt(cur, published) ? { published, staging: cur } : null;
+}
+
 export async function stagingHealthStep(ctx) {
   const { io, repo, staging, config } = ctx;
+  const behind = await stagingVersionBehind(ctx);
+  if (behind) return { refused: `staging ${staging} is at ${behind.staging} but ${ctx.def} published ${behind.published}: merge the version-sync PR (chore/sync-version-${behind.published} into ${staging}) or open it with gh pr create --base ${staging} --head chore/sync-version-${behind.published}, then resume.`, head: null, failed: [], pending: [], versionBehind: behind };
   const head = String(await io.gh(["api", `repos/${repo}/commits/${staging}`, "--jq", ".sha"])).trim();
   const runs = await io.gh(["api", `repos/${repo}/commits/${head}/check-runs?per_page=100`, "--jq", "[.check_runs[]|{name,status,conclusion,text:((.output.title//\"\")+\" \"+(.output.summary//\"\"))}]"]).then((t) => { try { const v = json(t); return Array.isArray(v) ? v.filter((c) => c && typeof c.status === "string") : []; } catch { return []; } }, () => []);
   const failed = (runs ?? []).filter((c) => c.status === "completed" && BAD.has(c.conclusion))

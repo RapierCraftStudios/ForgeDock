@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>ForgeDock — file issues, ship merged PRs</title>
+    <meta name="description" content="ForgeDock is the open-source delivery engine for Claude Code. Every GitHub issue becomes a lane that validates, plans, builds, reviews, passes CI and merges, with every step recorded on GitHub." />
+    <meta name="theme-color" content="#0a0908" />
+    <meta property="og:title" content="ForgeDock — file issues, ship merged PRs" />
+    <meta property="og:description" content="The open-source delivery engine for Claude Code." />
+    <meta property="og:image" content="https://forgedock.io/mark.png" />
+    <link rel="icon" href="/mark.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  </head>
+  <body>
+    <div class="loader" id="loader" aria-hidden="true">
+      <div class="ld-row">
+        <img src="/mark.png" alt="" class="ld-mark" />
+        <span class="ld-word">ForgeDock</span>
+      </div>
+      <div class="ld-foot"><span>Heating the forge</span><span class="ld-num" id="ldnum">000</span></div>
+      <div class="ld-bar"><i id="ldbar"></i></div>
+    </div>
+
+    <canvas id="gl" aria-hidden="true"></canvas>
+    <div class="grain-fallback" aria-hidden="true"></div>
+    <div class="veil" id="veil" aria-hidden="true"></div>
+    <div class="cursor" id="cursor" aria-hidden="true"></div>
+
+    <header class="nav">
+      <a class="brand" href="/"><img src="/mark.png" alt="" />ForgeDock</a>
+      <nav class="links" aria-label="Main">
+        <a href="#lanes">How it works</a>
+        <a href="#merge">Proof</a>
+        <a href="https://docs.forgedock.io/">Docs</a>
+      </nav>
+      <div class="nav-end">
+        <a class="gh" href="https://github.com/RapierCraftStudios/ForgeDock">GitHub <span aria-hidden="true">↗</span></a>
+        <a class="btn btn-primary btn-sm" href="#start">Get started</a>
+      </div>
+    </header>
+
+    <nav class="rail" aria-label="Sections">
+      <a href="#forge" data-i="0"><span>00</span>Forge</a>
+      <a href="#issues" data-i="1"><span>01</span>Issues</a>
+      <a href="#lanes" data-i="2"><span>02</span>Lanes</a>
+      <a href="#contract" data-i="3"><span>03</span>Contract</a>
+      <a href="#review" data-i="4"><span>04</span>Review</a>
+      <a href="#merge" data-i="5"><span>05</span>Merge</a>
+      <a href="#start" data-i="6"><span>06</span>Start</a>
+      <i class="rail-bar"><b id="railbar"></b></i>
+    </nav>
+
+    <main>
+      <!-- 00 HERO -->
+      <section class="s s-hero" id="forge" data-stage="0">
+        <div class="col">
+          <a class="chip rv-fade" href="https://github.com/RapierCraftStudios/ForgeDock/releases"><b>v1.75</b>Open source · built with itself<span aria-hidden="true">→</span></a>
+          <h1 class="rv">File issues.<br /><em>Ship merged PRs.</em></h1>
+          <p class="lede rv-fade">ForgeDock is the delivery engine for Claude Code. Every GitHub issue becomes a lane that validates, plans, builds, reviews, passes CI and merges. Every step is written to GitHub.</p>
+          <div class="cta rv-fade">
+            <button class="btn btn-copy" type="button" data-copy="npx forgedock demo"><span class="p">$</span> npx forgedock demo <span class="hint">copy</span></button>
+            <a class="btn btn-ghost" href="#issues">See how it works <span aria-hidden="true">↓</span></a>
+          </div>
+        </div>
+        <div class="scroll-cue" aria-hidden="true"><i></i>Scroll</div>
+      </section>
+
+      <!-- 01 ISSUES -->
+      <section class="s" id="issues" data-stage="1">
+        <div class="col">
+          <p class="idx rv-fade"><b>01</b> / Issues</p>
+          <h2 class="rv">Every issue is a <em>work order.</em></h2>
+          <p class="lede rv-fade">You write the issue. ForgeDock checks it against the repo before anyone writes code. Already fixed, duplicated or invalid issues are closed with the evidence attached.</p>
+          <ul class="facts rv-fade">
+            <li><span>input</span>a GitHub issue, in plain words</li>
+            <li><span>first step</span>validate: is this real and still open work?</li>
+            <li><span>example</span><a href="https://github.com/RapierCraftStudios/ForgeDock/issues/952">#952</a> closed as already shipped, no code</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- 02 LANES -->
+      <section class="s" id="lanes" data-stage="2">
+        <div class="col">
+          <p class="idx rv-fade"><b>02</b> / Lanes</p>
+          <h2 class="rv">One lane per issue. <em>Many at once.</em></h2>
+          <p class="lede rv-fade"><code>forgedock orchestrate</code> reads each issue's <code>Depends on #N</code> lines, keeps K lanes busy and recovers red CI, merge conflicts and engine errors on its own. It only asks you about product, spend, credentials and releases.</p>
+          <div class="board rv-fade" id="board" role="img" aria-label="Five lanes moving issues through validate, plan, build, review, CI and merge">
+            <div class="board-bar"><i></i><i></i><i></i><span>orchestrate --parallel 5</span><em><b class="live"></b><span id="mergedN">0</span> merged</em></div>
+            <div class="board-rows" id="rows"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 03 CONTRACT -->
+      <section class="s" id="contract" data-stage="3">
+        <div class="col">
+          <p class="idx rv-fade"><b>03</b> / Contract</p>
+          <h2 class="rv">Frozen before a line <em>is written.</em></h2>
+          <p class="lede rv-fade">The builder proposes requirements and the engine freezes them as a contract. Then one builder session works in an isolated worktree, checking itself with your repo's own commands.</p>
+          <div class="comment rv-fade">
+            <div class="comment-head"><img src="/mark.png" alt="" /><b>forgedock</b> on <a href="https://github.com/RapierCraftStudios/ForgeDock/issues/5913">#5913</a><span>FORGE:CONTRACT</span></div>
+            <dl>
+              <dt>frozen</dt><dd><code>b1f6d1e6c78f</code> <span class="st st-ok">locked</span></dd>
+              <dt>R1</dt><dd>The phase-trail preflight recognises the lean-lane trail</dd>
+              <dt>R2</dt><dd><code>--owner-requested</code> lands a reviewed PR with every other gate intact</dd>
+              <dt>P1</dt><dd>Classic phase-trail requirements stay unchanged</dd>
+              <dt>V1</dt><dd><code>bash scripts/verify-phase-trail.test.sh</code></dd>
+            </dl>
+          </div>
+        </div>
+      </section>
+
+      <!-- 04 REVIEW -->
+      <section class="s" id="review" data-stage="4">
+        <div class="col">
+          <p class="idx rv-fade"><b>04</b> / Review</p>
+          <h2 class="rv">Checked, <em>not trusted.</em></h2>
+          <p class="lede rv-fade">A separate reviewer reads the diff against the contract and hunts regressions. Fix rounds run in a fresh, narrow session. Before a release, a panel of domain reviewers has to post a gate marker.</p>
+          <ul class="caught rv-fade">
+            <li><a href="https://github.com/RapierCraftStudios/ForgeDock/issues/4465"><span class="st st-fail">HIGH</span><b>#4465</b>Conflict resolution silently dropped a lane's edits, then skipped tests</a></li>
+            <li><a href="https://github.com/RapierCraftStudios/ForgeDock/issues/4468"><span class="st st-fail">HIGH</span><b>#4468</b>The acceptance probe could run a command quoted in a bot-authored issue</a></li>
+            <li><a href="https://github.com/RapierCraftStudios/ForgeDock/issues/4470"><span class="st st-warn">MED</span><b>#4470</b>The findings gate passed when every GitHub read failed</a></li>
+          </ul>
+          <p class="note rv-fade">All caught before release, fixed by a lane, re-verified.</p>
+        </div>
+      </section>
+
+      <!-- 05 MERGE -->
+      <section class="s" id="merge" data-stage="5">
+        <div class="col col-wide">
+          <p class="idx rv-fade"><b>05</b> / Merge</p>
+          <h2 class="rv">Merged, <em>with receipts.</em></h2>
+          <p class="lede rv-fade">Required checks, a base sync if main moved, then merge. Findings, decisions and trajectories stay on GitHub as structured comments that later lanes read. ForgeDock is built with ForgeDock, and every number below can be recounted from the public repo.</p>
+          <div class="stats rv-fade">
+            <div><b data-count="735">0</b><span>PRs merged in November 2026</span></div>
+            <div><b data-count="2893">0</b><span>PRs merged in total</span></div>
+            <div><b data-count="151">0</b><span>releases shipped</span></div>
+            <div><b>2<small>h</small> 19<small>m</small></b><span>median issue → merged, Oct 2026</span></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 06 START -->
+      <section class="s s-final" id="start" data-stage="6">
+        <div class="col col-center">
+          <p class="idx rv-fade"><b>06</b> / Start</p>
+          <h2 class="rv big">Point it at <em>a repo.</em></h2>
+          <div class="term rv-fade">
+            <div class="board-bar"><i></i><i></i><i></i><span>~/your-repo</span></div>
+<pre><span class="c"># the CLI and the durable engine</span>
+<span class="p">$</span> npm install -g forgedock
+<span class="c"># checks gh + Claude Code, writes forge.yaml</span>
+<span class="p">$</span> forgedock
+<span class="c"># one issue, start to merge</span>
+<span class="p">$</span> forgedock run-issue 42</pre>
+          </div>
+          <div class="cta cta-center rv-fade">
+            <button class="btn btn-primary" type="button" data-copy="npx forgedock demo">Try the demo: npx forgedock demo</button>
+            <a class="btn btn-ghost" href="https://github.com/RapierCraftStudios/ForgeDock">Star on GitHub <span aria-hidden="true">↗</span></a>
+          </div>
+          <p class="fine rv-fade">Runs on your own Claude Code account. Resells no compute. AGPL-3.0, <a href="https://github.com/RapierCraftStudios/ForgeDock/blob/main/COMMERCIAL-LICENSE.md">commercial license</a> available.</p>
+        </div>
+      </section>
+
+      <footer class="foot">
+        <div class="foot-cols">
+          <p>The delivery engine for Claude Code.<br />Unrelated to ForgeRock.</p>
+          <div><h4>Product</h4><a href="https://docs.forgedock.io/">Docs</a><a href="https://github.com/RapierCraftStudios/ForgeDock/releases">Changelog</a><a href="https://www.npmjs.com/package/forgedock">npm</a></div>
+          <div><h4>Source</h4><a href="https://github.com/RapierCraftStudios/ForgeDock">GitHub</a><a href="https://github.com/RapierCraftStudios/ForgeDock/issues">Issues</a><a href="https://github.com/RapierCraftStudios/ForgeDock/blob/main/LICENSE">License</a></div>
+          <div><h4>Company</h4><a href="https://github.com/RapierCraftStudios/ForgeDock/blob/main/COMMERCIAL-LICENSE.md">For companies</a><a href="https://github.com/RapierCraftStudios/ForgeDock/blob/main/SECURITY.md">Security</a></div>
+        </div>
+        <div class="wordmark" aria-hidden="true">ForgeDock</div>
+      </footer>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

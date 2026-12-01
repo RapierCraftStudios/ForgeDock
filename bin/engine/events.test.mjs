@@ -15,7 +15,7 @@ const lines = (dir) => readFileSync(join(dir, "o_r.jsonl"), "utf8").trim().split
 
 describe("event contract (v1)", () => {
   it("documents exactly the named lifecycle types", () => {
-    assert.deepEqual(Object.keys(EVENT_TYPES), ["lane.picked_up", "contract.frozen", "pr.opened", "pr.merged", "release.promoted", "probe.passed", "probe.failed", "regression.detected", "experiment.verdict", "watch.dead"]);
+    assert.deepEqual(Object.keys(EVENT_TYPES), ["lane.picked_up", "contract.frozen", "pr.opened", "pr.merged", "release.promoted", "probe.passed", "probe.failed", "regression.detected", "experiment.verdict", "northstar.verdict", "watch.dead"]);
   });
 
   it("every envelope has the same top-level keys and only documented data keys", () => {

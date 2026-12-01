@@ -11,7 +11,7 @@ import { basename, dirname, join } from "node:path";
 import { cpus, hostname } from "node:os";
 import { bearerOk, call, readJson, route, sameSecret, send } from "./http.mjs";
 import { repoRoot, versionOf, laneImageTag, laneBuildArgs, cmpVersion, upgradeGate } from "./version.mjs";
-import { provideLaneImage, pullVariantImage, withIpv4Fallback, fetchLaneDigest } from "./lane-image.mjs";
+import { provideLaneImage, pullVariantImage, withIpv4Fallback, fetchLaneDigest, sweepIpv4Pins } from "./lane-image.mjs";
 import { ensureDaemonDns } from "./docker-dns.mjs";
 import { jsonStore } from "./store.mjs";
 import { makeWarm } from "./warm.mjs";
@@ -1041,11 +1041,11 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     await reclaimIdle();
     laneTick(); // #6061
     await warm.maintain(maxLifeMs);
-    if (pendingResize && capacity().active === 0) {
+    if (pendingResize && capacity().active === 0 && launching === 0) { // #6329: a launch between admission and its record is not yet active
       const r = await resize(pendingResize);
       log.info?.(`pending resize applied: HTTP ${r.status} ${JSON.stringify(r.body)}`);
     }
-    if (pendingUpgrade && capacity().active === 0) { pendingUpgrade = null; log.info?.("pending upgrade: idle, updating"); selfUpdate(); } // #6290
+    if (pendingUpgrade && capacity().active === 0 && launching === 0) { pendingUpgrade = null; log.info?.("pending upgrade: idle, updating"); selfUpdate(); } // #6290
     const knownVols = new Set(Object.values(sb()).filter((r) => !r.workDir).map((r) => workVolume(r.name)));
     for (const v of await docker.listVolumes("cs-work-", AGENT)) if (!knownVols.has(v)) { await docker.removeVolume(v); log.info?.(`removed orphan volume ${v}`); }
     if (t - lastWorkSweep >= WORK_SWEEP_MS) {
@@ -1376,6 +1376,7 @@ export function startAgent(cfg, deps) {
   server.listen(cfg.listen.port, cfg.listen.host);
   const timer = setInterval(() => agent.reap().catch((e) => console.error("reap failed", e)), (cfg.reap_interval_s ?? 30) * 1000);
   agent.reap().catch((e) => console.error("startup reap failed", e));
+  sweepIpv4Pins({ log: console });
   agent.ensureImage().catch((e) => console.error("lane image build failed", e));
   wslNetworkFixup({ idle: () => agent.capacity().active === 0 })
     .catch((e) => console.error("wsl network fixup failed", e))

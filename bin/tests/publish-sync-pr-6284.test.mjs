@@ -22,3 +22,12 @@ test("sync step fails loudly when no PR exists and does not exit 0 after the ret
 test("sync step enables auto-merge best effort", () => {
   assert.match(step, /gh pr merge "\$SYNC_PR" --auto --squash/);
 });
+test("a failed back-sync fails the run after the release with a run-summary entry", () => {
+  assert.match(step, /id: staging_sync/);
+  assert.match(step, /continue-on-error: true/);
+  const after = wf.slice(wf.indexOf("- name: Report a failed staging sync"));
+  assert.match(after, /steps\.staging_sync\.outcome == 'failure'/);
+  assert.match(after, /GITHUB_STEP_SUMMARY/);
+  assert.match(after, /exit 1/);
+  assert.ok(wf.indexOf("- name: Report a failed staging sync") > wf.indexOf("- name: Create GitHub Release"), "reported after the release is created");
+});

@@ -55,6 +55,7 @@ import { prepareToolchain } from "./toolchain.mjs";
 import { toolStats } from "./toolstats.mjs";
 import { readTestMap, readTestMapAtRef, selectCommands, mergeChecks, factsPath, TEST_MAP_FILE } from "./testmap.mjs";
 import { deriveCiPrecheck, ciPrecheckOutcome, parseCiPrecheckConfig } from "./ci-precheck.mjs";
+import { attestConfigSync, attestationDecision, attestStale, postAttestations } from "./ci-budget.mjs";
 import { runChecks, runWithTimeoutRetry, splitPrecheckResults, timedOutDetail, planPrecheck, worktreeFingerprint, selfCheckState, quietFailure, checkFailureTail, CHECK_PLAN_FILE, SELF_CHECK_FILE, CHECK_LOG_DIR } from "./precheck.mjs";
 import { makeGhMeter, ghCallsEvent } from "./gh-budget.mjs";
 import { retrying, ghCacheRetry, refreshAuthOnce, runRefreshScript, GH_AUTH_RE, GH_AUTH_RETRY_SECONDS, PUSH_TRANSIENT_RE, PUSH_PERMANENT_RE, GH_TRANSIENT_RE, MERGE_TRANSIENT_RE, MERGE_CONFLICT_RE } from "./retry.mjs";
@@ -77,14 +78,16 @@ export function missingToolBlock(summary) { return MISSING_TOOL_RE.test(String(s
 import { reserveForBuild, revalidate } from "./seqreserve.mjs";
 import { patchEcho, mutationsOf, runReproMutations, classifyRepro } from "./reproquality.mjs";
 import { writeDigest } from "./lane-digest.mjs";
-import { CHECKS_CLI, FORGEDOCK_CLI, REVIEWER_SYSTEM, LEAN_DIR, RESULT_FILE, INVESTIGATION_FILE, IMPLEMENTATION_FILE, CONTRACT_FILE, builderPlanPrompt, builderImplementPrompt, contractCorrectionPrompt, conformanceResumePrompt, reviewerPrompt, investigationVerdict, decisionNote, reviewerRepairPrompt, REVIEW_DIFF_MAX_BYTES, blockCorrectionPrompt, HUMAN_BLOCK_REASONS, structurePrompt, hotspotPlanNote, hotspotBuildRule, reproPlanNote, unrunnableValidateNote, pagePlanNote, contextPackNote, buildOpeningNote, sequenceBuildRule, ciFailurePrompt, ciUnavailablePrompt, precheckFailurePrompt, contextRestartPrompt, routeDigestPrompt, turnBudgetWrapupPrompt, syncChecks, GROUPING_SYSTEM, enumeratingPlanNote, enumeratingBuildRule, invariantsPlanNote, invariantsBuildRule, missingEntriesPrompt, sequencePrompt, sequenceSyncNote, sequenceSyncPrompt, fixSessionPrompt, postMergeFailurePrompt, duplicateExportsPrompt, execBitsPrompt, migrationGeneratorPrompt, i18nCopiesPrompt, narrowFixPrompt } from "./prompts.mjs";
+import { CHECKS_CLI, FORGEDOCK_CLI, REVIEWER_SYSTEM, LEAN_DIR, RESULT_FILE, INVESTIGATION_FILE, IMPLEMENTATION_FILE, CONTRACT_FILE, builderPlanPrompt, builderImplementPrompt, contractCorrectionPrompt, contractCorrectionApiPrompt, CONTRACT_CORRECTION_SYSTEM, apiEditPrompt, API_EDIT_SYSTEM, conformanceResumePrompt, reviewerPrompt, investigationVerdict, decisionNote, reviewerRepairPrompt, REVIEW_DIFF_MAX_BYTES, blockCorrectionPrompt, HUMAN_BLOCK_REASONS, structurePrompt, hotspotPlanNote, hotspotBuildRule, reproPlanNote, unrunnableValidateNote, pagePlanNote, contextPackNote, buildOpeningNote, sequenceBuildRule, ciFailurePrompt, ciUnavailablePrompt, precheckFailurePrompt, contextRestartPrompt, routeDigestPrompt, turnBudgetWrapupPrompt, syncChecks, GROUPING_SYSTEM, enumeratingPlanNote, enumeratingBuildRule, invariantsPlanNote, invariantsBuildRule, missingEntriesPrompt, sequencePrompt, sequenceSyncNote, sequenceSyncPrompt, fixSessionPrompt, postMergeFailurePrompt, duplicateExportsPrompt, execBitsPrompt, migrationGeneratorPrompt, i18nCopiesPrompt, narrowFixPrompt } from "./prompts.mjs";
 import { autoRepairContract } from "./contract-repair.mjs";
 import { postMergeCommands } from "./postmerge.mjs";
 import { reportParityGaps, classifyBaseRed, diffTouchesGuard, attribute as attributeBaseRed, runOnBase, reportBaseRed, recordBaseVerdict, bypassesGuard } from "./basered.mjs"; // #5239
 import { guardAfterMerge, withHistoryRows } from "./guards.mjs";
+import { launchSurfaceNotes } from "./launchsurfaces.mjs";
 import { parseProdParity, prodParityFailures as prodParityOf } from "./prodparity.mjs";
 import { routePathsFromFiles, routeReachabilityFailures } from "./routecheck.mjs";
 import { outcomeEvidenceFailures, rawChecksAt } from "./outcomeevidence.mjs";
+import { recordGateVerdict } from "./gate-stats.mjs"; // #6208
 import { pageFailures, designSpecApproved, designLabelApproved, pageFiles, designOnlyFiles } from "./pagegate.mjs"; // #5428
 import { changedRoutes, captureVisualCheck, publishToRef, visualMarkdown } from "./page-capture.mjs"; // #5770
 import { uiBuildRule, uiIssue, uiChanged } from "./ui-quality.mjs"; // #5330
@@ -94,7 +97,9 @@ import { analyzeRelaxations, relaxationFailures } from "./relaxation.mjs";
 import { startSpeculative } from "./overlap.mjs";
 import { loadGuards, selectGuards, runGuards, supersededIds, supersessionComment, weakGuardNotes } from "./guardgate.mjs";
 import { buildMergeLedger } from "../stats/quality-ledger.mjs";
-import { freshFix, locatedFindings, decisionFinding, issueSummary, firstPassOf, zeroReworkOf, sessionCostDelta, mergeNarrowTasks } from "./fixround.mjs";
+import { PREFLIGHT_LOG_FILE, PRECHECK_SELFCHECK_EVENT, parsePreflightEvents, preflightSummary, precheckSummary, precheckCleanOnTree, failureIds } from "./preflight-log.mjs";
+import { roundSignature, futileRound } from "./futile-round.mjs";
+import { freshFix, locatedFindings, decisionFinding, issueSummary, firstPassOf, zeroReworkOf, sessionCostDelta, mergeNarrowTasks, capText } from "./fixround.mjs";
 import { resolveAutoShare } from "./abscale.mjs";
 import { floorRoute, parseBuilderRouting, provisionalRoute, routeBuilder, shouldEscalate } from "./routing.mjs";
 import { makeTurnBudget, TURN_BUDGET_DEFAULTS, scaledExtra, laneSize, recoverySize, wrapupGrant, budgetDigest } from "./budget.mjs";
@@ -379,7 +384,7 @@ export async function runCore(o) {
   const ghMeter = makeGhMeter(), ghBudgetAtStart = o.io?.ghBudget?.stats?.() ?? null; // GH_CALLS: this lane's gh calls by kind (requested) next to what reached GitHub
   if (typeof o.io?.gh === "function") { const rawIo = o.io; o = { ...o, io: new Proxy(rawIo, { get: (t, k, r) => (k === "gh" ? ghMeter.wrap(Reflect.get(t, k, r).bind(t)) : Reflect.get(t, k, r)) }) }; }
   const { issue, repo, lane: requestedLane = null, laneOverride = false, branches = {}, cwd, dir, io, builderModel = null, reviewerModel = DEFAULT_REVIEWER_MODEL, fixModel = null,
-    toolchainOverride = null, testRunners = null, coupledFiles = null, validateRecipes = null, validateRegenerate = null, validateCatalogSources = null, routeReachability = null, docsConfig = null, outcomeEvidenceConfig = null, ciBudget = null, pagesConfig = null, designConfig = null, prodParity = null, envSetup = null, ciMaxMinutes = 360, mergeTrain = "off", holdMergesDuringReleaseCi = true, conformance = "shadow", conformanceKinds = null, conformanceMutation = "off", reviewIncomplete = "needs-human", reproTest = "prefer", reproQuality = "shadow", closeParent = false, mergeWait = "required", maxSessionLimitPauses = DEFAULT_MAX_SESSION_LIMIT_PAUSES, cliIdleMinutes = 15, cliMaxMinutes = 180, cliBusyMinutes = 45, contextCeilingTokens = null, contextWindowShare = WINDOW_SHARE, contextRestartCostUsd = RESTART_COST_USD, contextCeilingBySize = null, routeHandoffTokens: routeHandoffCfg = null, splitPlan = false, turnBudgets = null, laneLimits = null, maxMergeRetries = 5, contractMaxCorrections = 3, reviewMaxResumes = 3, sessionLimitMaxWaitMs = DEFAULT_SESSION_LIMIT_WAIT_MS, contextWaitSeconds = 5, onProgress = () => {}, emitTelemetry = null, random = Math.random } = o;
+    toolchainOverride = null, testRunners = null, coupledFiles = null, validateRecipes = null, validateRegenerate = null, validateCatalogSources = null, routeReachability = null, docsConfig = null, launchSurfaces = null, outcomeEvidenceConfig = null, ciBudget = null, pagesConfig = null, designConfig = null, prodParity = null, envSetup = null, ciMaxMinutes = 360, mergeTrain = "off", holdMergesDuringReleaseCi = true, conformance = "shadow", conformanceKinds = null, conformanceMutation = "off", reviewIncomplete = "needs-human", reproTest = "prefer", reproQuality = "shadow", closeParent = false, mergeWait = "required", maxSessionLimitPauses = DEFAULT_MAX_SESSION_LIMIT_PAUSES, cliIdleMinutes = 15, cliMaxMinutes = 180, cliBusyMinutes = 45, contextCeilingTokens = null, contextWindowShare = WINDOW_SHARE, contextRestartCostUsd = RESTART_COST_USD, contextCeilingBySize = null, routeHandoffTokens: routeHandoffCfg = null, splitPlan = false, turnBudgets = null, laneLimits = null, maxMergeRetries = 5, contractMaxCorrections = 3, reviewMaxResumes = 3, sessionLimitMaxWaitMs = DEFAULT_SESSION_LIMIT_WAIT_MS, contextWaitSeconds = 5, onProgress = () => {}, emitTelemetry = null, random = Math.random } = o;
   // #6207: one builder session by default. The plan session is always resumed by the build (no digest restart); `engine.split_plan: true` restores the
   // two-session path, where a plan above engine.route_handoff_tokens (default 40000) hands the build a digest. An explicit route_handoff_tokens wins.
   const routeHandoffTokens = routeHandoffCfg ?? (splitPlan === true ? 40000 : 0);
@@ -482,7 +487,7 @@ export async function runCore(o) {
     if (trigger === "plan") planAttempts++; // plan_sessions: planning attempts this run (one for a typical lane)
     const rec = { event: "PHASE_ATTEMPT_USAGE", phase, attempt: n, trigger, ...(restartOf ? { restart_of: restartOf } : {}), usage: r?.usage ?? null, duration_ms: num(r?.durationMs) ?? 0,
       cost_usd: est ?? num(r?.costUsd), cost_usd_delta: c.delta, ...(est != null ? { cost_estimated: true } : {}), ...(killed && !r?.usage ? { usage_unknown: true } : {}), cost_usd_session: c.session, model: r?.model ?? null, turns: num(r?.turns), ...(mode ? { mode } : {}),
-      ...(num(r?.baselineTokens) != null ? { baseline_tokens: num(r.baselineTokens) } : {}), ...(r?.tools ? { tools: r.tools } : {}), lane_profile: r?.laneProfile ?? laneProfile.name, ...expTag }; // #4410, #4629
+      ...(num(r?.baselineTokens) != null ? { baseline_tokens: num(r.baselineTokens) } : {}), ...(r?.tools ? { tools: r.tools } : {}), lane_profile: r?.laneProfile ?? laneProfile.name, ...(r?.route ? { route: r.route } : {}), ...expTag }; // #4410, #4629
     if (phase === "implement") { ctxStats.turns += num(r?.turns) ?? 0; builderTriggers.push({ trigger, restart_of: restartOf }); impl.cost += c.delta ?? 0; if (r?.model && r.model !== "default") impl.models.add(r.model); tb.note(num(r?.turns), stage === "implement"); }
     ev(rec); await emit(rec);
     modelMs += rec.duration_ms; // #4451: model time next to the lane's wall time
@@ -669,6 +674,8 @@ export async function runCore(o) {
   }
   async function heavyStep(phase, fn) { const g = await heavyAcquire(phase); try { return await fn(); } finally { try { g?.release?.(); } catch { /* fail-open */ } } }
   // ---- lane resource ledger (#4179): every owned resource is registered before it is created, released after its teardown ----
+  let precheckSum = null, preflightEvents = []; // precheckSum {precheck_preflight_ran, precheck_preflight_clean}: the builder's own `forgedock check precheck` runs
+  let preflightSum = null; // {preflight_ran, preflight_clean}: the builder's own `forgedock conformance check` runs, read at hand-off
   let ledger = null, deleteLocalBranch = false, laneHead = null; // #4958: laneHead = {branch, sha, pushedTo}
   let deletionRefusal = null; // #5819: evidence of a checkpoint that refused tracked-file deletions; the lane ends engine-error, nothing pushed
   const ledgerDo = (fn) => { if (!ledger) return; try { fn(ledger); } catch (e) { ev({ event: "LEDGER_ERROR", error: String(e?.message ?? e).slice(0, 300) }); } };
@@ -806,7 +813,7 @@ export async function runCore(o) {
     // forge#4165: pr, milestone and the conformance verdict ride on the existing RUN_TERMINAL write (verdict-mix queries).
     const term = { event: "RUN_TERMINAL", reason, code, ...(extra.cliResult != null ? { cli_result: extra.cliResult } : {}), ...(typeof extra.cliIsError === "boolean" ? { cli_is_error: extra.cliIsError } : {}), ...(extra.account ? { account: extra.account } : {}), // #5762
       ...(extra.pr ? { pr: extra.pr } : {}), ...(milestone ? { milestone } : {}), ...(verifiedLane != null ? { verified: verifiedLane } : {}),
-      ...(reproQ ? { repro_quality: reproQ } : {}), conformance_mode: conformance === "enforce" || riskEnforced ? "enforce" : "shadow", ...(shadowWould ? { shadow_would: shadowWould } : {}), ...(firstReview ? { first_review: firstReview } : {}), ...(adequacyTel ?? {}),
+      ...(reproQ ? { repro_quality: reproQ } : {}), conformance_mode: conformance === "enforce" || riskEnforced ? "enforce" : "shadow", ...(shadowWould ? { shadow_would: shadowWould } : {}), ...(firstReview ? { first_review: firstReview } : {}), ...(adequacyTel ?? {}), ...(preflightSum ? { preflight_ran: preflightSum.preflight_ran, preflight_clean: preflightSum.preflight_clean } : {}), ...(precheckSum ? { precheck_preflight_ran: precheckSum.precheck_preflight_ran, precheck_preflight_clean: precheckSum.precheck_preflight_clean } : {}),
       ...(laneHead && reason !== "merged" ? { lane_branch: laneHead.pushedTo ?? "unpushed", lane_sha: laneHead.sha } : {}), context_pack: ctxCfg.mode, ...ctxAb, ...expTag, explore: exploreCfg.mode, wall_ms: now() - t0, ...(guardAddedMs ? { guard_added_ms: guardAddedMs } : {}), model_ms: modelMs, ...(usageUnknown ? { usage_unknown: true } : {}), light, ...(ctxLane ? { lane_type: ctxLane } : {}), ...(pitMatched != null ? { pitfalls_matched: pitMatched } : {}), ...(laneApiResumes ? { api_resumes: laneApiResumes } : {}), builder_sessions: sessionCosts.size, plan_sessions: planAttempts, split_plan: splitPlan === true, // #6207
       ...(tb.record() ? { turns: tb.record() } : {}),
       ...(routingCfg.tier !== "auto" ? { builder_tier_setting: routingCfg.tier } : {}), ...(route ? { builder_tier: route.tier, builder_class: route.class, builder_escalated: escalated, builder_model: route.model ?? "default", ...(route.arm ? { builder_arm: route.arm } : {}) } : {}) }; // forge#4275: the on/off A/B groups runs by these; #4394: per-tier stats
@@ -821,7 +828,7 @@ export async function runCore(o) {
     if (reason === "merged") { // #6203: one MERGE_LEDGER record per merge (first_pass, human touches, test delta, CI attempts, deduped cost, wall per phase)
       try {
         await emit(buildMergeLedger({ firstPass: firstPassOf(builderTriggers), zeroRework: zeroReworkOf(builderTriggers), recovered: Boolean(recover), attempt: recover?.attempt ?? o.attempt ?? 1, ciVerifies: ciVerifies + ciMergeFixRounds, ciFixRounds: builderTriggers.filter((x) => x.trigger === "ci_red" || x.trigger === "merge_ci").length,
-          files: String(await git(["diff", "--name-only", `${base}...HEAD`]).catch(() => "")).split("\n"), comments: allComments(), sinceMs: Date.now() - (now() - t0), costUsd: usage.cost_usd, phases, wallMs: now() - t0, engineVersion: ENGINE_VERSION, tier: route?.tier, arm: route?.arm, model: route?.model, builderSessions: sessionCosts.size, planSessions: planAttempts, splitPlan: splitPlan === true, pr: extra.pr }));
+          files: String(await git(["diff", "--name-only", `${base}...HEAD`]).catch(() => "")).split("\n"), comments: allComments(), sinceMs: Date.now() - (now() - t0), costUsd: usage.cost_usd, phases, wallMs: now() - t0, engineVersion: ENGINE_VERSION, tier: route?.tier, arm: route?.arm, model: route?.model, builderSessions: sessionCosts.size, planSessions: planAttempts, splitPlan: splitPlan === true, pr: extra.pr, preflightRan: preflightSum?.preflight_ran, preflightClean: preflightSum?.preflight_clean, precheckPreflightRan: precheckSum?.precheck_preflight_ran, precheckPreflightClean: precheckSum?.precheck_preflight_clean }));
       } catch { /* the ledger is best effort */ }
     }
     // #4297: only a final failure the runner never requeues puts needs-human back (needsHuman() relabels on its own path). invalid,
@@ -1089,7 +1096,7 @@ export async function runCore(o) {
       let watch = null; // #5268: the shim execs claude (same pid) after spawn, so keep reading until the account shows
       const spawnHook = smartRotator ? { onSpawn: (child, ...rest) => { if (account === null && !watch) { const pid = child?.pid ?? child; watch = watchAccount(() => rotator.accountOfPid(pid), { onFound: (a) => { account = a; } }); } return args.onSpawn?.(child, ...rest); } } : {};
       const pin = pinned ? { ...(pinned.bin ? { bin: pinned.bin } : {}) } : {};
-      try { const res = await io.runner({ ...args, ...spawnHook, ...pin, system, env: { ...laneEnv(), ...signoffEnv, FORGE_DOCKER_LABELS: labels, COMPOSE_PROJECT_NAME: `forgedock-lane-${issue}`, ...(runTmp ? { CLAUDE_CODE_TMPDIR: runTmp } : {}), ...(toolchain?.env ?? {}), ...heavy, ...profEnv, ...(pinned?.env ?? {}) } }); watch?.stop(); return res; }
+      try { const res = await io.runner({ ...(o.apiRoles?.length ? { apiRoles: o.apiRoles, apiFallback: o.apiFallback ?? "cli" } : {}), ...args, ...spawnHook, ...pin, system, env: { ...laneEnv(), ...signoffEnv, FORGE_DOCKER_LABELS: labels, COMPOSE_PROJECT_NAME: `forgedock-lane-${issue}`, ...(runTmp ? { CLAUDE_CODE_TMPDIR: runTmp } : {}), ...(toolchain?.env ?? {}), ...heavy, ...profEnv, ...(pinned?.env ?? {}) } }); watch?.stop(); return res; }
       catch (e) {
         watch?.stop(); watch?.refresh(); // #5268: the account the shim exec'd, read before the limited child is gone or now
         let epoch = Number.isFinite(e?.resetAtEpochMs) ? e.resetAtEpochMs : null;
@@ -1196,7 +1203,7 @@ export async function runCore(o) {
           ev({ event: "CHECKPOINT_DELETIONS_REFUSED", reason, deleted: dg.deleted.length, foreign: dg.foreign.length, sample: dg.foreign.slice(0, 20), restored: Boolean(dg.restored), ...(dg.error ? { error: dg.error } : {}) });
           T.anomalies.push(deletionRefusal);
         }
-        if (await unstageToolState(git)) await git(["commit", "--no-verify", "-m", `wip(forge): checkpoint after ${reason}`]); // #4590: tool state is never staged
+        if (await unstageToolState(git, { keep, ev })) await git(["commit", "--no-verify", "-m", `wip(forge): checkpoint after ${reason}`]); // #4590: tool state is never staged
         if (deletionRefusal) { ev({ event: "CHECKPOINT", reason, dirty: true, pushed: false, refused: true }); return false; } // committed locally, never pushed; the worktree is kept
       }
       const ahead = String(await git(["diff", "--name-only", `${base}...HEAD`])).trim();
@@ -2069,6 +2076,17 @@ export async function runCore(o) {
     const selfCheckNow = async () => {
       try { return selfCheckState(JSON.parse(await io.fs.read(`${wt}/${SELF_CHECK_FILE}`)), await worktreeFingerprint({ git, base })); } catch { return "skipped"; }
     };
+    /** The builder's in-session check runs (`forgedock conformance check`, `check contract`), copied into the run log once each; sets preflightSum. */
+    let preflightSeen = 0;
+    const syncPreflight = async () => {
+      let events = [];
+      try { events = parsePreflightEvents(await io.fs.read(`${wt}/${PREFLIGHT_LOG_FILE}`)); } catch { /* none recorded */ }
+      for (const e of events.slice(preflightSeen)) ev({ ...e, event: e.event, by: "builder" });
+      preflightSeen = events.length;
+      preflightSum = preflightSummary(events);
+      preflightEvents = events; precheckSum = precheckSummary(events);
+      return preflightSum;
+    };
     /** forge#4195: scripts/hotspots.sh facts in the worktree, or null (no io.hotspots, script failure): never fails a run. */
     let hotCfgNoted = false;
     const hotspotsOf = async (args) => {
@@ -2505,7 +2523,7 @@ export async function runCore(o) {
               slot = null;
               try {
                 await renew();
-                const rr = await callRunner({ role: "grouper", issue, cwd: cwd ?? runTmp ?? wt, model: reviewerModel, resume: null, system: GROUPING_SYSTEM, prompt, noTools: true });
+                const rr = await callRunner({ role: "grouper", issue, cwd: cwd ?? runTmp ?? wt, model: reviewerModel, resume: null, system: GROUPING_SYSTEM, prompt, noTools: true, apiEligible: true });
                 await renew();
                 await attempt("group", 1, rr, null, "plan");
                 return rr?.text ?? "";
@@ -2541,6 +2559,8 @@ export async function runCore(o) {
       const pit = io.pitfalls ? pendingPitfall(trigger, text) : null;
       if (pit) { try { pit.before = String(await git(["rev-parse", "HEAD"])).trim(); pendingPits.push(pit); } catch { /* best effort */ } }
     }
+    /** #6208: one gate verdict into the block-rate ledger (observational; never throws). */
+    const gateRec = (gate, outcome, truePositive = null) => { try { recordGateVerdict({ gate, outcome, truePositive, issue, at: now() }); } catch { /* the ledger is a cache */ } };
     /** #4375: the gate of `triggers` (all when none) passed: record its pending rework rounds as pitfalls. Never fails a run. */
     async function gatePassed(...triggers) {
       for (const pit of pendingPits.filter((x) => !triggers.length || triggers.includes(x.trigger))) {
@@ -2587,6 +2607,27 @@ export async function runCore(o) {
       files = await changedFiles();
       return applied.length;
     }
+    /** #5821: lean.api_roles may name `role` (enumerating_fix | duplicate_fix): one toolless API call returns exact search/replace edits for the named files; applied and committed here, any failure leaves the CLI fix round to do it. */
+    async function apiEditFix(role, task, paths) {
+      if (!o.apiRoles?.includes(role) || !paths.length) return 0;
+      try {
+        const files = {};
+        for (const f of new Set(paths)) files[f] = await io.fs.read(`${wt}/${f}`);
+        const rr = await callRunner({ role, issue, cwd: wt, model: reviewerModel, resume: null, system: API_EDIT_SYSTEM, noTools: true, apiEligible: true, apiOnly: true, prompt: apiEditPrompt(task, files) });
+        const edits = JSON.parse(/```(?:json)?\s*([\s\S]*?)```/.exec(rr?.text ?? "")?.[1] ?? rr?.text ?? "")?.edits;
+        if (!Array.isArray(edits) || !edits.length) return 0;
+        const next = { ...files };
+        for (const e of edits) { // every edit must hit exactly one occurrence in a shown file, else nothing is written
+          const t = next[e?.path];
+          if (typeof t !== "string" || typeof e.search !== "string" || !e.search || typeof e.replace !== "string" || t.split(e.search).length !== 2) return 0;
+          next[e.path] = t.replace(e.search, () => e.replace);
+        }
+        const changed = Object.keys(next).filter((f) => next[f] !== files[f]);
+        for (const f of changed) await io.fs.write(`${wt}/${f}`, next[f]);
+        await attempt("implement", ++attemptN, rr, null, role);
+        return await mechCommit(role === "duplicate_fix" ? "duplicate" : "enumerating", changed.map((x) => ({ symbol: x })), changed);
+      } catch (e) { if (e?.deferUsageLimit || e?.deferCode) throw e; return 0; }
+    }
     const mech = io.mechFix ?? { applyEnumerating, renameDuplicates }; // #5348: a test seam; the engine uses mechfix.mjs
     /** #5480: apply the enumerating edits, then run each edited test; a red or unrunnable one is restored and left to a session. */
     async function enumeratingMech(missing) {
@@ -2613,6 +2654,7 @@ export async function runCore(o) {
       return dups;
     }
     if (planOnly && (adoptPr || isSplit)) return finish("deferred", `plan lane: ${adoptPr ? "an adopted PR" : "a refactor:split"} has nothing to plan ahead`, { code: "plan.unsupported" }); // #5831
+    let ciRequired, ciRelease; // required-check lookups, one read per branch: shared by the check-plan write and ciPrecheckPlan
     if (adoptPr) {
       // ---- 3''. #5469 adopt: the PR's diff is the change; no plan and no builder session, a location-only contract for the renderers ----
       { const f = await gateSetup(); if (f) return f; }
@@ -2875,7 +2917,16 @@ export async function runCore(o) {
         let misses = missed;
         const correctContract = async (problems, note) => {
           T.decisions.push(`Contract rejected (${problems[0]}); ${note}`);
-          await builder(++attemptN, contractCorrectionPrompt(problems), sessionId, false, planPrompt, { trigger: "contract_correction" });
+          // #5821: lean.api_roles may name contract_correction: one API call over the contract file instead of a resumed builder turn; any failure uses the resume below
+          let viaApi = false;
+          if (o.apiRoles?.includes("contract_correction")) {
+            try {
+              const rr = await callRunner({ role: "contract_correction", issue, cwd: wt, model: reviewerModel, resume: null, system: CONTRACT_CORRECTION_SYSTEM, noTools: true, apiEligible: true, apiOnly: true, prompt: contractCorrectionApiPrompt(problems, await io.fs.read(`${wt}/${CONTRACT_FILE}`).catch(() => "")) });
+              const fixed = JSON.parse(/```(?:json)?\s*([\s\S]*?)```/.exec(rr?.text ?? "")?.[1] ?? rr?.text ?? "");
+              if (fixed && typeof fixed === "object" && !Array.isArray(fixed)) { await io.fs.write(`${wt}/${CONTRACT_FILE}`, JSON.stringify(fixed, null, 1)); await attempt("implement", ++attemptN, rr, null, "contract_correction"); viaApi = true; }
+            } catch (e) { if (e?.deferUsageLimit || e?.deferCode) throw e; }
+          }
+          if (!viaApi) await builder(++attemptN, contractCorrectionPrompt(problems), sessionId, false, planPrompt, { trigger: "contract_correction" });
           contract = freezeRewrites(dropScope(await readContract()));
           await persistGenChecks();
           await refreshIssue("contract validation");
@@ -3028,7 +3079,17 @@ export async function runCore(o) {
       }
       if (io.fs.write) { try { await io.fs.write(`${wt}/${CONTRACT_FILE}`, `${contractJson(frozen)}\n`); } catch { /* the prompt still names it */ } }
       // #4364: what `forgedock check` needs from the operator's forge.yaml (gitignored, so not in the worktree)
-      if (io.fs.write) { try { await io.fs.write(`${wt}/${CHECK_PLAN_FILE}`, `${JSON.stringify({ v: 1, base, mode: vcfg.mode, learned: learnedCommands, invariants: vcfg.invariants ?? [], maxMinutes: Number(o.precheck?.maxMinutes) > 0 ? Number(o.precheck.maxMinutes) : null, precheckTotalSeconds: vcfg.precheckTotalSeconds, precheckTimeoutSeconds: vcfg.precheckTimeoutSeconds })}\n`); } catch { /* the CLI falls back to forge.yaml */ } }
+      let ciIn = null; // the required-check inputs of the CI-derived precheck jobs, so `forgedock check precheck` derives the same set (ciPrecheckPlan below)
+      try {
+        const cfg0 = o.precheck?.ci ?? parseCiPrecheckConfig(null), rb = String(defaults.find(Boolean) ?? "");
+        if (cfg0.mode !== "off" && !isSplit && io.ciLocalPlan && io.requiredChecks) { // same gate as ciPrecheckPlan: no ci-local planner, no required-check reads
+          ciRequired = Promise.resolve().then(() => io.requiredChecks(lane)).then((v) => v ?? null, () => null);
+          const useRb = Boolean(rb) && rb !== lane;
+          if (useRb) ciRelease = Promise.resolve().then(() => io.requiredChecks(rb)).then((v) => v ?? [], () => []);
+          ciIn = { cfg: cfg0, lane, required: await ciRequired, ...(useRb ? { releaseBranch: rb, releaseRequired: await ciRelease } : {}) };
+        }
+      } catch { /* the CLI falls back to forge.yaml and the conservative job set */ }
+      if (io.fs.write) { try { await io.fs.write(`${wt}/${CHECK_PLAN_FILE}`, `${JSON.stringify({ v: 1, base, mode: vcfg.mode, learned: learnedCommands, ...(ciIn ? { ci: ciIn } : {}), invariants: vcfg.invariants ?? [], maxMinutes: Number(o.precheck?.maxMinutes) > 0 ? Number(o.precheck.maxMinutes) : null, precheckTotalSeconds: vcfg.precheckTotalSeconds, precheckTimeoutSeconds: vcfg.precheckTimeoutSeconds })}\n`); } catch { /* the CLI falls back to forge.yaml */ } }
       let abShare = routingCfg.largeAb; // #6312: `auto` resolves the repo's live share once per recompute window (never per lane); the share used rides on BUILDER_ROUTE
       if (routingCfg.largeAbAuto && routingCfg.mode === "on" && routingCfg.tier === "auto") {
         try {
@@ -3098,6 +3159,43 @@ export async function runCore(o) {
       }
       // #4364: a builder that writes fixed without a green `forgedock check` on its final tree; recorded, never a failure
       if (result?.status === "fixed") { const state = await selfCheckNow(); if (state !== "green") ev({ event: "SELF_CHECK_MISSING", state }); }
+      await syncPreflight();
+      // The builder reported done without running `forgedock conformance check`: the engine runs the same preflight before the post-hand-off
+      // conformance check and resumes the builder once with its exact output (cheaper than a full conformance round).
+      if (result?.status === "fixed" && sessionId && !preflightSum.preflight_ran && !isSplit && typeof io.conformancePreflight === "function") {
+        let pf = null;
+        try { pf = await io.conformancePreflight({ wt, base }); } catch (e) { ev({ event: "CONFORMANCE_PREFLIGHT", by: "engine", ok: null, error: String(e?.message ?? e).slice(0, 300) }); }
+        if (pf) {
+          const failures = Array.isArray(pf.failures) ? pf.failures : [];
+          ev({ event: "CONFORMANCE_PREFLIGHT", by: "engine", ok: pf.ok === true, failing: failureIds(failures), codes: [...new Set(failures.map((f) => f.code).filter(Boolean))].sort() });
+          if (pf.ok !== true && failures.length) {
+            T.decisions.push(`The builder reported done without running \`forgedock conformance check\`; the engine ran it (${failures.length} finding(s)) and resumed the builder once with the exact output`);
+            const withExact = (prompt) => `${prompt}\n\nThe engine ran \`forgedock conformance check\` on your final tree because you did not. Its exact output:\n\n${capText(String(pf.text ?? ""), 8000)}`;
+            await fixRound("conformance", withExact(conformanceResumePrompt(failures, vcfg.mode, lane)), failures, "conformance", failureLog(failures));
+            result = (await readResult()) ?? result;
+            await syncPreflight();
+          }
+        }
+      }
+      // The builder reported done without a clean `forgedock check precheck` on this tree: the engine runs the same command set once, here, and resumes
+      // the builder with the exact output, so a precheck failure is fixed in the first session instead of a separate precheck fix round (the engine's own
+      // precheck below stays authoritative). A self-check that ran clean on this exact tree (worktree fingerprint) is not run again.
+      if (result?.status === "fixed" && sessionId && !isSplit && typeof io.precheckSelfCheck === "function") {
+        const fp = await worktreeFingerprint({ git, base }).catch(() => null);
+        if (!precheckCleanOnTree(preflightEvents, fp)) {
+          let pc = null;
+          try { pc = await heavyStep("precheck", () => io.precheckSelfCheck({ wt, base })); } catch (e) { ev({ event: PRECHECK_SELFCHECK_EVENT, by: "engine", ok: null, error: String(e?.message ?? e).slice(0, 300) }); }
+          if (pc) {
+            const failing = Array.isArray(pc.failing) ? pc.failing : [];
+            ev({ event: PRECHECK_SELFCHECK_EVENT, by: "engine", ok: pc.ok === true, builder_ran: Boolean(precheckSum?.precheck_preflight_ran), ran: (pc.ran ?? []).slice(0, 40), failing_commands: failing.map((f) => f.command).slice(0, 20), ...(pc.fingerprint ? { fingerprint: pc.fingerprint } : {}) });
+            if (pc.ok !== true && failing.length) {
+              T.decisions.push(`The builder reported done without a clean \`forgedock check precheck\`; the engine ran it (${failing.length} failing command(s)) and resumed the builder once with the exact output`);
+              await fixRound("precheck", `${precheckFailurePrompt(capLogs(failing.map((f) => ({ ...f, log: f.output }))).map((f) => ({ command: f.command, rc: f.rc, output: f.log ?? f.output })), vcfg.mode)}\n\nThe engine ran \`forgedock check precheck\` on your final tree because you did not run it clean; the output above is exact. Run it again yourself until it passes.`, [], "precheck", failing.map((f) => `${f.command}\n${f.output ?? ""}`).join("\n"));
+              result = (await readResult()) ?? result;
+            }
+          }
+        }
+      }
       if (result?.status === "fixed" && sessionId && !result.amendments?.length) { // #5345: a red self-check on the final tree is fixed before any reviewer runs
         let rec = null; try { rec = JSON.parse(await io.fs.read(`${wt}/${SELF_CHECK_FILE}`)); } catch { /* none recorded */ }
         const red = (await selfCheckNow()) === "red" ? selfCheckFailures(rec) : [];
@@ -3128,8 +3226,9 @@ export async function runCore(o) {
     // #4331: a learned command the map covers runs only when its globs match a changed file; unmapped ones always run (#4315)
     // #5820: the PR's required CI jobs (scripts/ci-local plan, heavy jobs CI-only) join the round as derived commands
     const ciCfg = o.precheck?.ci ?? parseCiPrecheckConfig(null);
-    let ciRequired, ciRelease, ciDerived = new Map(); // command -> {job, name, why, steps}
+    let ciDerived = new Map(); // command -> {job, name, why, steps}
     const ciGaveUp = new Set(); // jobs found unrunnable in an earlier round: recorded once, not rerun
+    const ciAttest = { head: null, rows: [], gaps: [], parity: [] }; // #6109: what the last green precheck proved, per required context
     async function ciPrecheckPlan(round) {
       ciDerived = new Map();
       if (ciCfg.mode === "off" || isSplit || !io.ciLocalPlan || !io.fs?.write) return [];
@@ -3143,6 +3242,7 @@ export async function runCore(o) {
       const p = await deriveCiPrecheck({ buildPlan: io.ciLocalPlan, required: ciRequired, releaseRequired: useRelease ? ciRelease : null, releaseBranch: useRelease ? releaseBranch : "", cfg: ciCfg, wt, base, lane, files, perCommandMs: vcfg.precheckTimeoutSeconds * 1000, writeFile: (rel, text) => io.fs.write(`${wt}/${rel}`, text), skipJobs: ciGaveUp });
       { const ms = Math.max(0, now() - t0p); precheckPlanMs += ms; phaseLedger.addStep("precheck", "ci_plan", ms); } // the lead of the round, in the ledger's precheck steps
       for (const c of p.commands) ciDerived.set(c.command, c);
+      ciAttest.gaps = p.laneGaps ?? []; ciAttest.parity = p.parity ?? [];
       if (useRelease && p.parity?.length) {
         ev({ event: "CI_PRECHECK_PARITY", round, release: releaseBranch, gaps: p.parity });
         if (!round) { const issues = await reportParityGaps({ ghc, repo, release: releaseBranch, gaps: p.parity }); T.decisions.push(`Lane-check parity gap(s) vs ${releaseBranch}: ${p.parity.map((g) => g.context).join(", ")}${issues.length ? ` (filed ${issues.map((n) => `#${n}`).join(", ")})` : ""}`); }
@@ -3224,6 +3324,7 @@ export async function runCore(o) {
         if (ciDerived.size) {
           const ciDeferred = deferred.filter((c) => ciDerived.has(c)).map((c) => ({ job: ciDerived.get(c).job, name: ciDerived.get(c).name, status: "deferred-to-ci", reason: "precheck budget reached" }));
           const rows = [...ciRows.map(({ x, c, out }) => ({ job: c.job, name: c.name, status: out.status, rc: x.rc, ms: x.ms, ...(out.reason ? { reason: out.reason } : {}) })), ...ciDeferred];
+          ciAttest.rows = [...ciRows.map(({ c, out }) => ({ job: c.job, name: c.name, contexts: c.contexts ?? [], steps: c.steps, status: out.status })), ...ciDeferred.map((d) => ({ ...d, contexts: [...ciDerived.values()].find((c) => c.job === d.job)?.contexts ?? [] }))];
           ev({ event: "CI_PRECHECK_RESULT", round, green: rows.every((r) => r.status !== "fail"), results: rows });
           for (const r of rows.filter((y) => y.status === "unrunnable" || y.status === "deferred")) { ciGaveUp.add(r.job); T.anomalies.push(`CI precheck job ${r.name} ${r.status} locally (${r.reason}); left to CI`); }
         }
@@ -3237,6 +3338,7 @@ export async function runCore(o) {
         const timedNames = timedOut.length ? timedOutDetail(timedOut, picked.perCommandMs) : "";
         if (timedOut.length) T.anomalies.push(`deferred-to-ci: pre-PR check timed out (host load, not a code failure); left to CI: ${timedNames}`);
         if (!failed.length && timedOut.length && (vcfg.precheckBlock || guardFailing(timedOut))) return await needsHuman(`Environment error (not a check failure): pre-PR check command(s) timed out even after one longer retry, which is host load rather than a failing check; no builder resume was spent, the branch is pushed and nothing merged: ${timedNames}`, ENV_VALIDATE_TIMEOUT);
+        if (!failed.length && ciDerived.size) { try { ciAttest.head = String(await git(["rev-parse", "HEAD"])).trim(); } catch { ciAttest.head = null; } } // #6109
         if (!failed.length) { checkCommandsFailing = false; if (round) T.decisions.push(`Declared check commands pass after ${round} builder fix round(s)`); await gatePassed("precheck"); break; }
         const names = failed.map((f) => `\`${f.command}\` (exit ${f.rc})`).join(", ");
         // #5749/#6107: the park names each failing check and carries the last ~40 lines of its output, secrets redacted (run log too)
@@ -3334,12 +3436,13 @@ export async function runCore(o) {
         const m = await enumeratingMech(missing);
         if (await mechCommit("enumerating", m.applied, m.applied.map((x) => x.test))) missing = await missingNow();
       }
+      if (missing.length && await apiEditFix("enumerating_fix", missingEntriesPrompt(missing, vcfg.mode), missing.map((m) => m.test))) missing = await missingNow(); // #5821
       if (missing.length && sessionId) {
         ev({ event: "ENUMERATING_MISSING", count: missing.length });
         T.decisions.push(`Enumerating test(s) miss new symbol(s): ${missing.slice(0, 5).map((m) => `${m.symbol} → ${m.test}`).join(", ")}; builder resumed once`);
         // #5348: one narrow session per stage: pending duplicate-export and English-copy findings ride along (their gates re-check)
         const pend = [];
-        if (io.duplicateExports && vcfg.duplicateExports !== false) { const d = await dupsResidual(); if (d.length) pend.push({ title: "Duplicate exports", text: duplicateExportsPrompt(d, vcfg.mode), files: d.flatMap((x) => [x.path, ...(x.others ?? [])]) }); }
+        if (io.duplicateExports && vcfg.duplicateExports !== false) { let d = await dupsResidual(); if (d.length && await apiEditFix("duplicate_fix", duplicateExportsPrompt(d, vcfg.mode), d.flatMap((x) => [x.path, ...(x.others ?? [])]))) d = await dupsResidual(); if (d.length) pend.push({ title: "Duplicate exports", text: duplicateExportsPrompt(d, vcfg.mode), files: d.flatMap((x) => [x.path, ...(x.others ?? [])]) }); }
         if (io.englishCopies) { const c = (await io.englishCopies({ cwd: wt, base }).catch(() => null)) ?? []; if (c.length) pend.push({ title: "English copies", text: i18nCopiesPrompt(c, vcfg.mode), files: c.map((x) => x.path) }); }
         const task = pend.length ? mergeNarrowTasks([{ title: "Enumerating tests", text: missingEntriesPrompt(missing, vcfg.mode) }, ...pend]) : missingEntriesPrompt(missing, vcfg.mode);
         if (pend.length) T.decisions.push(`Batched narrow fix: enumerating tests with ${pend.map((x) => x.title.toLowerCase()).join(", ")} in one session`);
@@ -3618,7 +3721,7 @@ export async function runCore(o) {
         const row = (res) => { T.verify = [res, `mode ${vcfg.mode}, ${ciRounds} fix round(s)${v.runUrl ? `, ${v.runUrl}` : ""}`]; };
         if (v.result === "pass" || v.result === "skipped") {
           ciVerifiedHead = head;
-          if (v.result === "pass") await gatePassed("ci_red", "merge_ci");
+          if (v.result === "pass") { await gatePassed("ci_red", "merge_ci"); gateRec("ci", ciRounds > 0 ? "block" : "pass", ciRounds > 0 ? true : null); } // #6208
           row(v.result === "pass" ? `CI green at ${head.slice(0, 12)}` : "skipped (docs-only change)");
           if (v.result === "skipped") T.decisions.push(`CI verification skipped: ${v.detail}`);
           return { fixes };
@@ -3696,7 +3799,7 @@ export async function runCore(o) {
     const recording = () => shadow || (!riskEnforced && Object.keys(kinds).length > 0); // the gate records what it would have blocked
     const blockingOf = (fs, allow) => blockingFailures(fs, { shadow, kinds: kindsNow(), allow });
     const enforcedKinds = () => Object.entries(kinds ?? {}).filter(([, m]) => m === "enforce").map(([c]) => c); // unclog: an explicit enforce re-promotes an advisory code
-    let effective = frozen, review = null, lastAmend = "", resumes = 0, lastFailKey = null, verdict = null, degraded = null, triggerSkipped = false, selfReviewCompared = false;
+    let effective = frozen, review = null, lastAmend = "", resumes = 0, lastFailKey = null, lastRound = null, verdict = null, degraded = null, triggerSkipped = false, selfReviewCompared = false;
     const TRIGGER_SKIP = "skipped (review.trigger enforce: no risk trigger)";
     const triggerSkipNote = "## Conformance Review\n**Skipped by `review.trigger: enforce`:** no risk path, package edge or hotspot in the diff, and every deterministic gate passed; no reviewer ran (#4273).";
     let pendingDecisions = [], firstRounds = null, firstReply = null, lastDecided = "";
@@ -3761,7 +3864,8 @@ export async function runCore(o) {
       const prompt = reviewerPrompt({ reproFlag: reproQ, issue: iss, comments: trustedComments, contract: effective, result, files, diff, stat, base, structure: structureLine, ignore: IGNORE, domains, relaxations, investigationVerdict: investigationVerdict(await io.fs.read(`${wt}/.forge-lean/investigation.md`).catch(() => null)) });
       return { ctx, prompt };
     }
-    const reviewerCall = (prompt) => callRunner({ role: "reviewer", issue, cwd: wt, model: reviewerModel, resume: null, system: REVIEWER_SYSTEM, readOnly: true, prompt });
+    // #5821: API-eligible only with the whole diff embedded (no file reads needed) and no relaxed risk paths; the prompt carries a truncation note otherwise
+    const reviewerCall = (prompt) => callRunner({ role: "reviewer", issue, cwd: wt, model: reviewerModel, resume: null, system: REVIEWER_SYSTEM, readOnly: true, prompt, apiEligible: !relaxations.length && !/\[diff is \d+ bytes, over the \d+-byte budget/.test(prompt) });
     /** #5436: the first reviewer call, started beside guard+precheck by gate(); null when none is pending. */
     let specReview = null;
     async function reviewOnceRaw() {
@@ -3817,7 +3921,7 @@ export async function runCore(o) {
         const { maxMs, maxTurns } = verifierBudget(bytes);
         try {
           await renew();
-          const rr = await callRunner({ role: "verifier", issue, cwd: wt, model: run.model, resume: null, system: VERIFIER_SYSTEM, readOnly: true, maxMs, maxTurns,
+          const rr = await callRunner({ role: "verifier", issue, cwd: wt, model: run.model, resume: null, system: VERIFIER_SYSTEM, readOnly: true, maxMs, maxTurns, apiEligible: bytes <= REVIEW_DIFF_MAX_BYTES && !relaxations.length,
             prompt: verifierPrompt({ issue: iss, comments: trustedComments, contract: effective, diff, stat, base, files, callers, relaxations }) });
           await renew();
           await attempt("verify", ++verifyN, rr, null, "verifier");
@@ -3902,6 +4006,7 @@ export async function runCore(o) {
       if (note !== guardNoted) { guardNoted = note; T.decisions.push(note); }
       const weak = weakGuardNotes(r.runs); // #5752: a broken weak guard (literal-presence test) is a review note, not a park
       guardEv = { event: "guard_run", selected: sel.map((x) => x.guard.issue), reasons: Object.fromEntries(sel.map((x) => [x.guard.issue, x.reason])), batches: r.batches, ran: r.runs.length, broken: r.failures.length, weak: weak.length, skipped: r.skipped.length, wall_ms: r.ms };
+      gateRec("guard", r.failures.length ? "block" : "pass"); // #6208
       for (const f of r.failures) ev({ event: "guard_broken", guard: f.guard, test: f.test });
       for (const w of weak) { ev({ event: "guard_weak", guard: w.guard, test: w.test }); if (!T.decisions.includes(w.note)) T.decisions.push(w.note); }
       return r.failures;
@@ -4009,7 +4114,15 @@ export async function runCore(o) {
       const designFail = [...specRouteRows({ files, cfg: designConfig, comments: (iss?.comments ?? []).filter(isTrustedIssueComment), added: addedNow }), ...designFailures({ cfg: designConfig, files, added: addedNow, bugFix: bugFixIssue, covered: pagesConfig?.require?.includes("design") ? [...pageFiles(files, pagesConfig, { readFile: (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } } }), ...designOnlyFiles(files, pagesConfig)] : [], diff: String(await git(["diff", "-U0", `${base}...HEAD`]).catch(() => "")), specs: designSpecOk({ comments: (iss?.comments ?? []).filter(isTrustedIssueComment), labels: iss?.labels, cfg: designConfig }), readFile: (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } } })];
       // #5284: forge.yaml topology.prod_parity: declared production-only surfaces this diff touches need a check result or a justification
       const parityRules = parseProdParity(prodParity);
+      if (pagesConfig) gateRec("page", pageFail?.length ? "block" : "pass"); // #6208
+      if (designConfig) gateRec("design", designFail.length ? "block" : "pass"); // #6208
       const prodParityFailures = parityRules.length && io.runCommand ? await prodParityOf({ rules: parityRules, changedFiles: files, result, run: async ({ command }) => (await io.runCommand({ command, cwd: wt, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, env: laneEnv() }).then((x) => x?.r ?? x)) ?? { rc: 127 } }) : [];
+      // #6280: forge.yaml launch_surfaces: the repo's own checkers for touched surfaces; advisory only (decision line; the ledger row is "block" when a check fired, but nothing blocks the lane)
+      if (launchSurfaces && io.runCommand) {
+        const lsNotes = await launchSurfaceNotes({ cfg: launchSurfaces, changedFiles: files, run: async ({ command }) => (await io.runCommand({ command, cwd: wt, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, env: laneEnv() }).then((x) => x?.r ?? x)) ?? { rc: 127 } }).catch(() => []);
+        noteAdvisory(lsNotes.filter((n) => n.outcome === "advisory").map((n) => ({ code: "launch_surfaces", kind: n.surface, detail: n.detail })));
+        if (lsNotes.length) gateRec("launch_surfaces", lsNotes.some((n) => n.outcome === "advisory") ? "block" : "pass");
+      }
       // #5338: a declared interface whose provider and consumer no longer agree (route, signature, payload) is flagged at lane review
       const seamRecs = [...readDecisionIndex(repo), ...pendingDecisions].filter((r) => r.seam);
       const ls = seamRecs.length ? String(await git(["ls-files"]).catch(() => "")).split("\n").filter(Boolean) : [];
@@ -4255,7 +4368,7 @@ export async function runCore(o) {
         (firstRounds ??= []).push({ state: outcome.state, failures: (outcome.failures ?? []).map((f) => f?.code) });
         firstReview = firstReviewRecord({ rounds: firstRounds, firstReply, labels: iss?.labels, files });
         for (const f of [...(outcome.failures ?? []), ...(outcome.wouldFail ?? [])]) if (f?.code) failureClasses.add(f.code);
-        if (outcome.state === "conforms") { await gatePassed("conformance"); break; }
+        if (outcome.state === "conforms") { await gatePassed("conformance"); firstRounds.length > 1 ? gateRec("conformance", "block", true) : gateRec("conformance", "pass"); break; } // #6208: a fix round that ended conforming means the block caught a real gap
         const explained = explainFailures(outcome.failures, effective); // #4265: name the unmet requirement, not only the code
         const list = explained.slice(0, 15).map((f) => `- ${f.code}: ${f.detail}`).join("\n");
         if (outcome.state === "environment") return await envNeedsHuman(outcome.failures);
@@ -4283,6 +4396,16 @@ export async function runCore(o) {
         }
         if (outcome.state === "review.incomplete") return await needsHuman(`The conformance review was incomplete twice (a review without complete rows cannot pass); nothing merged:\n${list}`, OUTCOME_CODES.REVIEW_INCOMPLETE);
         if (outcome.state === "review.inconsistent") return await needsHuman(`The conformance reviewer twice said NONCONFORMING without a failing row; nothing merged.`, OUTCOME_CODES.REVIEW_INCONSISTENT);
+        // No-progress detection (not a budget): the same failing ids and failure kinds as the round before, with none of those requirements' files or tests changed
+        if (resumes > 0 && lastRound && sessionId) {
+          const changedNow = new Set([...String(await git(["diff", "--name-only", lastRound.head, "HEAD"]).catch(() => "")).split("\n"), ...String(await git(["diff", "--name-only", "HEAD"]).catch(() => "")).split("\n"), ...String(await git(["ls-files", "-o", "--exclude-standard"]).catch(() => "")).split("\n")].map((x) => x.trim()).filter(Boolean));
+          const fr = futileRound({ prev: lastRound, failures: outcome.failures, contract: effective, changedFiles: [...changedNow] });
+          if (fr.futile) {
+            ev({ event: "CONFORMANCE_NO_PROGRESS", round: resumes, ids: fr.ids, kinds: fr.kinds, codes: [...new Set((outcome.failures ?? []).map((f) => f.code))] });
+            T.decisions.push(`Conformance round ${resumes} made no progress: ${fr.reason}; parked instead of spending another round`);
+            return await needsHuman(`The conformance fix round made no progress: ${fr.reason}. Another round would see the same input, so none was spent; nothing merged:\n${list}`, outcome.failures?.[0]?.code, { kind: "conformance_no_progress", requirements: fr.ids });
+          }
+        }
         let failKey = JSON.stringify((outcome.failures ?? []).map((f) => `${f.code}|${f.detail}`).sort()); // #5644: a round that leaves the failure set unchanged ends the rounds
         if (!sessionId || resumes >= (builderFixable(outcome.failures) ? reviewMaxResumes : 1) || failKey === lastFailKey) {
           // #6058: a requirement with no status row was skipped after the targeted resume, not failed: a distinct park (kind requirement_no_status)
@@ -4291,6 +4414,7 @@ export async function runCore(o) {
           return await needsHuman(`The change does not conform to the issue and its frozen contract after ${resumes ? (resumes === 1 ? "one builder resume" : `${resumes} builder resumes`) : "the build (no session to resume)"} (${outcome.by}); nothing merged:\n${list}`, outcome.failures?.[0]?.code);
         }
         lastFailKey = failKey;
+        lastRound = { signature: roundSignature(outcome.failures), head: String(await git(["rev-parse", "HEAD"]).catch(() => "")).trim() };
         resumes++;
         T.decisions.push(`Not conforming (${outcome.by}${outcome.inconsistent ? ", reviewer verdict contradicted its rows" : ""}): ${[...new Set(outcome.failures.map((f) => f.code))].join(", ")} (${explained.slice(0, 5).map((f) => String(f.detail).slice(0, 160)).join("; ")}); builder resumed (round ${resumes} of ${reviewMaxResumes})`);
         // A failed validate may only mean the base moved on: fetch the lane so the resume can merge it (never rebase).
@@ -4391,6 +4515,29 @@ export async function runCore(o) {
     const policyText = mergeWait === "required" ? (required.length ? `required (${required.join(", ")})` : "required (no required checks: merged right after review)") : mergeWait;
     T.merge = [policyText, "waiting"];
     T.decisions.push(`merge_wait=${mergeWait}: ${policyText}`);
+
+    // ---- #6109 CI by attestation: required checks this lane proved green on the base-synced tree are attested, the rest wait on real CI ----
+    // Only with ci.mode local-attested AND ci.attest_required (the repo's opt-in), and never past a #6049 parity gap. The head must be the
+    // prechecked head and contain the current base tip; a later base sync or a moved base revokes (the full required set waits on CI).
+    const requiredAll = [...required], attested = new Set();
+    const revokeAttest = (why) => { if (!attested.size) return; ev({ event: "CI_ATTEST_REVOKED", pr, why, contexts: [...attested] }); T.decisions.push(`CI attestation revoked (${why}): ${[...attested].join(", ")} wait on remote CI`); attested.clear(); required = [...requiredAll]; };
+    const baseMovedPastHead = async () => { try { await git(["fetch", "origin", lane]); await git(["merge-base", "--is-ancestor", `origin/${lane}`, "HEAD"]); return false; } catch { return true; } };
+    if (mergeWait === "required" && requiredAll.length && ciAttest.head) {
+      const cfg = o.ciAttestConfig ?? attestConfigSync({ cwd: wt });
+      const dec = attestationDecision({ mode: cfg.mode, optIn: cfg.optIn, required: requiredAll, rows: ciAttest.rows, gaps: ciAttest.gaps, parity: ciAttest.parity });
+      if (dec.attest.length) {
+        const why = attestStale({ checkedHead: ciAttest.head, head: localHead, baseContained: ciAttest.head === localHead ? !(await baseMovedPastHead()) : true });
+        if (why) { ev({ event: "CI_ATTEST_SKIPPED", pr, why }); T.decisions.push(`CI attestation skipped (${why}): ${dec.attest.map((a) => a.context).join(", ")} wait on remote CI`); }
+        else {
+          let tree = ""; try { tree = String(await git(["rev-parse", "HEAD^{tree}"])).trim(); } catch { /* recorded without a tree */ }
+          const r = await postAttestations({ gh: ghw, repo, head: localHead, items: dec.attest, lane, issue, tree });
+          for (const a of r.posted) attested.add(a.context);
+          required = requiredAll.filter((n) => !attested.has(n));
+          ev({ event: "CI_ATTESTED", pr, head: localHead, attested: r.posted, failed: r.failed, fallback: dec.fallback });
+          T.decisions.push(`CI by attestation: ${r.posted.map((a) => a.context).join(", ") || "none posted"} attested on ${localHead.slice(0, 12)}${required.length ? `; waiting on remote CI: ${required.join(", ")}` : ""}${r.failed.length ? `; status post failed: ${r.failed.map((f) => f.context).join(", ")}` : ""}`);
+        }
+      } else if (cfg.mode === "local-attested") { ev({ event: "CI_ATTEST_FALLBACK", pr, fallback: dec.fallback }); T.decisions.push(`CI attestation not used: ${dec.fallback.map((f) => `${f.context} (${f.reason})`).join("; ")}`); }
+    }
 
     // ---- base-sync (#4100): merge the lane into the branch when the PR conflicts; merge only, never rebase or force-push ----
     // #4386: the bound counts syncs against one base head; a sync overtaken by a new base head made progress.
@@ -4543,7 +4690,7 @@ export async function runCore(o) {
         await gatePassed("review");
         rereview = `${rv.verdict}: ${rv.reason || "no concrete failure"}`;
       }
-      localHead = await gitOut(["rev-parse", "HEAD"]);
+      localHead = await gitOut(["rev-parse", "HEAD"]); revokeAttest("head moved by a sync or fix round");
       await reportVerify();
       syncRow.push(`${trigger}: ${clean ? "clean" : "conflicts"} (${baseSha})`);
       T.baseSync = [`${syncs} sync(s)`, syncRow.join("; ")];
@@ -4618,7 +4765,7 @@ export async function runCore(o) {
       if (rv.fail) { rv = await reviewFailFix(rv, "after a CI fix round"); if (rv.done) return rv.done; if (rv.env) return await envNeedsHuman(rv.env); }
       if (rv.fail) return await needsHuman(`Review FAIL after a CI fix round: ${rv.reason}`, OUTCOME_CODES.REVIEW_FAILED);
       await gitPush(["push", "origin", branch]); // plain push of the fix commit: never force
-      localHead = await gitOut(["rev-parse", "HEAD"]);
+      localHead = await gitOut(["rev-parse", "HEAD"]); revokeAttest("head moved by a sync or fix round");
       await reportVerify();
       return null;
     }
@@ -4760,7 +4907,7 @@ export async function runCore(o) {
           if (rv.fail) { rv = await reviewFailFix(rv, "after the stacked rebase"); if (rv.done) return rv.done; if (rv.env) return await envNeedsHuman(rv.env); }
           if (rv.unusable || rv.fail) return await needsHuman(`Review ${rv.fail ? "FAIL" : "unusable"} after rebasing onto the moved head of #${stackedState.dependency}: ${rv.reason ?? rv.unusable}`, rv.fail ? OUTCOME_CODES.REVIEW_FAILED : UNUSABLE_REVIEW_CODES[rv.unusable]);
           await gatePassed("review");
-          curSha = di.head; localHead = await gitOut(["rev-parse", "HEAD"]);
+          curSha = di.head; localHead = await gitOut(["rev-parse", "HEAD"]); revokeAttest("head moved by a sync or fix round");
           leaseState = { ...leaseState, stackedOn: { ...stackedState, sha: curSha }, prReady: { pr, branch, sha: localHead } }; try { await writeLease(leaseObj()); } catch { /* best effort */ }
           cascade("reverify", t1); continue;
         }
@@ -4892,6 +5039,7 @@ export async function runCore(o) {
       // #4651: a failed DCO check blocks the merge even when it is not a required check on the lane branch (it would block the release PR)
       let dcoFailed = [];
       try { dcoFailed = ((lastStates ?? await io.checkStates?.(pr)) ?? []).filter((x) => /\bdco\b/i.test(String(x?.name ?? "")) && x.state === "failure" && (!x.head || !localHead || String(x.head).startsWith(localHead) || localHead.startsWith(String(x.head)))); } catch { dcoFailed = []; }
+      gateRec("dco", dcoFailed.length ? "block" : "pass", dcoFailed.length ? true : null); // #6208: a failed DCO check is a real missing sign-off
       if (dcoFailed.length) return await needsHuman(`DCO check failed on PR #${pr} (${[...new Set(dcoFailed.map((x) => x.name))].join(", ")}); a commit lacks a sign-off or has a placeholder author, which would block the release. Nothing merged.`, OUTCOME_CODES.CI_DCO);
       // #5709: a merge into the integration branch restarts CI of an open release PR (head = this branch): hold until it ends
       let heldSince = null, holdPolicy = null;
@@ -4911,6 +5059,10 @@ export async function runCore(o) {
         try { prBase = JSON.parse(String(await ghc(["pr", "view", String(pr), "-R", repo, "--json", "baseRefName"])) || "{}").baseRefName ?? ""; } catch { /* unknown base: refused below */ }
         const why = stackedBaseBlock({ prBase, lane, stackedBranch: stackedState.branch, dependencyMerged: await depMerged() });
         if (why) { T.merge = [policyText, "merge.stacked_base"]; T.decisions.push(`${why}; PR #${pr} not merged`); ev({ event: "MERGE_STACKED_BASE_REFUSED", pr, base: prBase, lane }); return await finish("deferred", `${why}; PR #${pr} stays open`, { pr, code: "merge.stacked_base" }); }
+      }
+      if (attested.size && await baseMovedPastHead()) { // #6109: a concurrent lane moved the base after the attestation: re-sync, re-verify on real CI
+        const rs = await baseSync("base moved after the CI attestation"); if (rs) return rs;
+        localHead = await gitOut(["rev-parse", "HEAD"]); revokeAttest("base moved after the attestation"); continue;
       }
       T.merge = [policyText, `merged at ${localHead.slice(0, 12)}`];
       laneGuard(resumed?.base ?? lane, "merge");

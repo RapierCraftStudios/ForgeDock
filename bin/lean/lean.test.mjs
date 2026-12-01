@@ -25,7 +25,7 @@ import { parseVerify } from "./verify.mjs";
 import { worktreeFingerprint } from "./precheck.mjs";
 import { renderInvestigation, renderPlan, renderImplementation, renderReview, renderPrBody, renderTrajectory, renderStructure, renderContract, renderAmendments, parseAmendmentsComment, contractJson, parseContractComment, sanitizeMd, capComment, section, cell, NR, MAX_COMMENT_CHARS } from "./render.mjs";
 import { orchestrate, parseDeps, formatTable, pickNext } from "./orchestrate.mjs";
-import { REVIEWER_SYSTEM, REVIEW_RUBRIC, approxTokens as rawTokens, FORGEDOCK_CLI, builderPlanPrompt, builderImplementPrompt, reviewerPrompt, investigationVerdict, decisionNote, hotspotPlanNote, hotspotBuildRule, reproPlanNote } from "./prompts.mjs";
+import { REVIEWER_SYSTEM, REVIEW_DIFF_MAX_BYTES, REVIEW_RUBRIC, approxTokens as rawTokens, FORGEDOCK_CLI, builderPlanPrompt, builderImplementPrompt, reviewerPrompt, investigationVerdict, decisionNote, hotspotPlanNote, hotspotBuildRule, reproPlanNote } from "./prompts.mjs";
 import { parseReview, unnamedEdges, structureNote, applyAmendments, validateContract, scopeText, DECISION_SOURCES } from "./conformance.mjs";
 import { mapRecord } from "../engine/telemetry-seam.mjs";
 import { readLog as readRepoLog } from "../engine/runlog.mjs";
@@ -2801,7 +2801,7 @@ describe("hotspot prevention (forge#4195): plan facts, build rule, unexempted gr
     const plan = builderPlanPrompt(7) + hotspotPlanNote(facts([HOT, { ...HOT, path: "a/b.py" }, { ...HOT, path: "c/d.py" }]));
     // 2750: #5750 (outcome vs guidance rows). 2650: #5557 (classification record line) on top of the base's growth. 1850: #4404 (verify out_of_band) and #4396 (split size rule) grew the plan prompt to ~1803 tokens on CI paths; 1900: #4589 (check timeout is not a block, one block-rule line). 2050: #4724 (deferred-row bucket rule). 1675 (hotspot case): #5284 (rubric prod_parity clause). 2375/1825: #5345 (self-check and pitfall lines).
     assert.ok(approxTokens(plan) <= 2900, `plan prompt with hotspots is ${approxTokens(plan)} tokens`); // 2900: #6310 (first-pass prompt text) // 2800: #6137 (base merge is base-sync)
-    assert.ok(approxTokens(builderImplementPrompt() + hotspotBuildRule(facts([]))) <= 2125, `implement prompt with the hotspot rule is ${approxTokens(builderImplementPrompt() + hotspotBuildRule(facts([])))} of 2125 tokens`); // 2125: #6310 // 2075: #5979 (substitute-validate and out-of-band from the shared amendment schema); 2025: #5752 (mechanism supersedes, negative examples, outcome evidence) // 1600: #4591 (never hand-name migration files) and #4596 (i18n translate rule), one line each; 1650: #4726 (e2e rule) // 1925: #5760 (CI budget rule)
+    assert.ok(approxTokens(builderImplementPrompt() + hotspotBuildRule(facts([]))) <= 2175, `implement prompt with the hotspot rule is ${approxTokens(builderImplementPrompt() + hotspotBuildRule(facts([])))} of 2175 tokens`); // 2175: #6403 (run forgedock check precheck before done) and #6377 (new tests join a discovered suite) // 2125: #6310 // 2075: #5979 (substitute-validate and out-of-band from the shared amendment schema); 2025: #5752 (mechanism supersedes, negative examples, outcome evidence) // 1600: #4591 (never hand-name migration files) and #4596 (i18n translate rule), one line each; 1650: #4726 (e2e rule) // 1925: #5760 (CI budget rule)
   });
 
 
@@ -3272,6 +3272,99 @@ describe("comment templates", () => {
     assert.equal((await run(w2, { ...ENF, reviewMaxResumes: 1 })).terminalReason, "needs-human"); assert.equal(builders(w2).length, 3);
   });
 
+  describe("futile conformance rounds and preflight observability", () => {
+    const PFILE = `${WT}/.forge-lean/preflight-events.jsonl`;
+    // what a round changed, as the engine asks git: since the round's start commit, and the working tree
+    const roundDiff = (w, changed) => { const g = w.io.git; w.io.git = async (a, ...r) => {
+      if (a[0] === "ls-files" && a.includes("-o")) return "";
+      if (a[0] === "diff" && a[1] === "--name-only" && ((a.length === 3 && a[2] === "HEAD") || (a.length === 4 && a[3] === "HEAD" && /^[0-9a-f]{8,}$/.test(a[2])))) return changed.join("\n");
+      return g(a, ...r);
+    }; };
+    const seedPreflight = (w, lines) => { const r = w.io.runner; w.io.runner = async (c) => { if (c.role === "builder" && !w.files[PFILE]) w.files[PFILE] = `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`; return r(c); }; };
+    const terminal = (dir) => readLog(dir, 7).find((e) => e.event === "RUN_TERMINAL");
+
+    it("a round that leaves the same failing requirement and kind with none of its files touched parks at once, with the evidence", async () => {
+      const w = world({ reviews: [bad("a"), bad("b"), conf()] }); const dir = tmpDir("core-");
+      roundDiff(w, ["docs/unrelated.md"]);
+      const r = await run(w, { ...ENF, dir });
+      assert.equal(r.terminalReason, "needs-human"); assert.equal(builders(w).length, 3, "plan, build and the one round; no second round");
+      const np = readLog(dir, 7).filter((e) => e.event === "CONFORMANCE_NO_PROGRESS");
+      assert.deepEqual(np.map((e) => [e.round, e.ids]), [[1, ["R1"]]]);
+      assert.match(traj(w)[0], /made no progress/);
+    });
+    it("a round that touches the failing requirement's file is progress and continues as today", async () => {
+      const w = world({ reviews: [bad("a"), bad("b"), conf()] }); const dir = tmpDir("core-");
+      roundDiff(w, ["src/foo.js"]);
+      const r = await run(w, { ...ENF, dir });
+      assert.equal(r.terminalReason, "merged"); assert.equal(builders(w).length, 4);
+      assert.equal(readLog(dir, 7).filter((e) => e.event === "CONFORMANCE_NO_PROGRESS").length, 0);
+    });
+    it("a round that changes the failing set is progress even when no file of the old set changed", async () => {
+      const other = bad("a"); const w = world({ reviews: [other, conf({ verdict: "NONCONFORMING", requirements: [{ id: "R1", status: "implemented", evidence: "x", validated_by: "V1" }], regressions: [{ detail: "src/bar.js:2 broke" }] }), conf()] });
+      roundDiff(w, ["docs/unrelated.md"]);
+      const r = await run(w, ENF);
+      assert.notEqual(builders(w).length, 2, "the changed finding is not judged futile");
+      assert.ok(["merged", "needs-human"].includes(r.terminalReason));
+    });
+
+    it("a builder that ran conformance check: its events reach the run log and preflight_ran / preflight_clean the terminal record; the engine does not rerun it", async () => {
+      const w = world(); const dir = tmpDir("core-"); let engineRuns = 0;
+      w.io.conformancePreflight = async () => { engineRuns++; return { ok: true, text: "", failures: [] }; };
+      seedPreflight(w, [{ event: "CONFORMANCE_PREFLIGHT", ok: false, failing: ["V1"], codes: ["validate_failed"] }, { event: "CONFORMANCE_PREFLIGHT", ok: true, failing: [], codes: [] }, { event: "CONTRACT_SELFCHECK", ok: true, failing: [], codes: [] }]);
+      assert.equal((await run(w, { dir })).terminalReason, "merged");
+      const log = readLog(dir, 7);
+      assert.deepEqual(log.filter((e) => e.event === "CONFORMANCE_PREFLIGHT").map((e) => [e.ok, e.failing]), [[false, ["V1"]], [true, []]]);
+      assert.equal(log.filter((e) => e.event === "CONTRACT_SELFCHECK").length, 1);
+      assert.deepEqual([terminal(dir).preflight_ran, terminal(dir).preflight_clean], [true, true]);
+      assert.equal(engineRuns, 0); assert.equal(builders(w).length, 2);
+    });
+    it("done without a preflight event: the engine runs it and resumes the builder once with its exact output", async () => {
+      const w = world(); const dir = tmpDir("core-"); let engineRuns = 0;
+      w.io.conformancePreflight = async () => { engineRuns++; return { ok: false, text: "V1  FAIL  node --test test/foo.test.js\nEXACT-TABLE-LINE", failures: [{ code: "conformance.unimplemented", detail: "validate V1 failed (exit 1)" }] }; };
+      assert.equal((await run(w, { dir })).terminalReason, "merged");
+      assert.equal(engineRuns, 1); assert.equal(builders(w).length, 3, "plan, build and exactly one preflight resume");
+      assert.match(builders(w)[2][4], /EXACT-TABLE-LINE/);
+      const pf = readLog(dir, 7).filter((e) => e.event === "CONFORMANCE_PREFLIGHT");
+      assert.deepEqual(pf.map((e) => [e.by, e.ok, e.failing]), [["engine", false, ["V1"]]]);
+      assert.deepEqual([terminal(dir).preflight_ran, terminal(dir).preflight_clean], [false, false], "the engine's run is not the builder's");
+    });
+    it("done without a preflight event and a clean engine preflight: no extra builder round", async () => {
+      const w = world(); const dir = tmpDir("core-");
+      w.io.conformancePreflight = async () => ({ ok: true, text: "ok", failures: [] });
+      assert.equal((await run(w, { dir })).terminalReason, "merged"); assert.equal(builders(w).length, 2);
+    });
+
+    // `forgedock check precheck` (PRECHECK_SELFCHECK): the engine runs the same set once when the builder did not, and not again for a clean run on this tree
+    const treeHash = (w) => worktreeFingerprint({ git: (a) => w.io.git(a, { cwd: WT }), base: "origin/staging" });
+    it("a precheck self-check that ran clean on this tree: the engine does not run it again; precheck_preflight_ran/clean reach the ledger", async () => {
+      const w = world(); const dir = tmpDir("core-"); let engineRuns = 0;
+      w.io.precheckSelfCheck = async () => { engineRuns++; return { ok: true, text: "", failing: [], ran: [] }; };
+      const fp = await treeHash(w);
+      seedPreflight(w, [{ event: "PRECHECK_SELFCHECK", ok: true, failing: [], codes: [], ran: ["npm run lint"], failing_commands: [], fingerprint: fp }]);
+      assert.equal((await run(w, { dir })).terminalReason, "merged");
+      assert.equal(engineRuns, 0); assert.equal(builders(w).length, 2);
+      assert.equal(readLog(dir, 7).filter((e) => e.event === "PRECHECK_SELFCHECK").length, 1);
+      assert.deepEqual([terminal(dir).precheck_preflight_ran, terminal(dir).precheck_preflight_clean], [true, true]);
+    });
+    it("a self-check that ran clean on another tree is stale: the engine runs it", async () => {
+      const w = world(); const dir = tmpDir("core-"); let engineRuns = 0;
+      w.io.precheckSelfCheck = async () => { engineRuns++; return { ok: true, text: "", failing: [], ran: [] }; };
+      seedPreflight(w, [{ event: "PRECHECK_SELFCHECK", ok: true, failing: [], codes: [], fingerprint: "f".repeat(64) }]);
+      assert.equal((await run(w, { dir })).terminalReason, "merged");
+      assert.equal(engineRuns, 1); assert.equal(builders(w).length, 2, "clean on the engine run: no resume");
+    });
+    it("done without a precheck self-check: the engine runs it once and resumes the builder with the exact failing output, and records the event", async () => {
+      const w = world(); const dir = tmpDir("core-"); let engineRuns = 0;
+      w.io.precheckSelfCheck = async () => { engineRuns++; return { ok: false, text: "FAIL", failing: [{ command: "npm run lint", rc: 1, output: "EXACT-LINT-LINE eslint-suppressions.json" }], ran: ["npm run lint"], fingerprint: "a".repeat(64) }; };
+      assert.equal((await run(w, { dir })).terminalReason, "merged");
+      assert.equal(engineRuns, 1); assert.equal(builders(w).length, 3, "plan, build and exactly one precheck resume");
+      assert.match(builders(w)[2][4], /EXACT-LINT-LINE/); assert.match(builders(w)[2][4], /npm run lint/);
+      const pc = readLog(dir, 7).filter((e) => e.event === "PRECHECK_SELFCHECK");
+      assert.deepEqual(pc.map((e) => [e.by, e.ok, e.failing_commands, e.builder_ran]), [["engine", false, ["npm run lint"], false]]);
+      assert.deepEqual([terminal(dir).precheck_preflight_ran, terminal(dir).precheck_preflight_clean], [false, false], "the engine's run is not the builder's");
+    });
+  });
+
   it("#5644 builderFixable: regression, deferral, scope are fixable; environment and empty sets are not", () => {
     assert.equal(builderFixable([{ code: "conformance.regression" }, { code: "conformance.unjustified_deferral" }, { code: "conformance.scope_creep" }]), true);
     assert.equal(builderFixable([{ code: "conformance.regression" }, { code: "env.tool_missing" }]), false);
@@ -3350,7 +3443,7 @@ describe("comment templates", () => {
   it("plan and implement prompts carry the stage templates and the contract schema within budget", () => {
     const plan = builderPlanPrompt(7), impl = builderImplementPrompt();
     assert.ok(approxTokens(plan) <= 2800, `plan prompt is ${approxTokens(plan)} tokens`); // 2800: #6310 // 2700: #5750 (outcome vs guidance split) on top of 2650; 2550: first-pass check-id + dependency-block rule; 2500: #5445 (Test plan heading); 2475: staging; 2375: #5432 (duplicate rule); 2075: #5284 (prod_parity plan line); 2050: #4769 (activation-row rule); 2000: #4730 (owner-step remainder); 1950: #4724 (deferred-row bucket rule) // 2325: #5333 (git stash rule + stage stamp line)
-    assert.ok(approxTokens(impl) <= 2100, `implement prompt is ${approxTokens(impl)} of 2100 tokens`); // 2100: #6310 // 2050: #5979; 2000: #5752 // 1650: #4726 e2e rule; 1550: #4596 i18n translate rule // 1850: #5333 (git stash rule + stage stamp) // 1900: #5760 (CI budget rule)
+    assert.ok(approxTokens(impl) <= 2150, `implement prompt is ${approxTokens(impl)} of 2150 tokens`); // 2150: staging #6377 grew the prompt to 2103 (#6080) // 2100: #6310 // 2050: #5979; 2000: #5752 // 1650: #4726 e2e rule; 1550: #4596 i18n translate rule // 1850: #5333 (git stash rule + stage stamp) // 1900: #5760 (CI budget rule)
     for (const h of ["### What Was Claimed", "### What We Found", "### Root Cause", "### Affected Files", "### Sibling Sweep", "### History", "### Recommendation", "### Related Issues", "### Test plan",
       "investigation.md", "contract.json", "PLANNING ONLY", '"requirements"', '"deliverables"', '"preserve"', '"validate"', "verbatim", "defer", "post-deploy"]) assert.ok(plan.includes(h), h);
     for (const h of ["### Approach", "### Changes", "### Acceptance Criteria Status", "### Verification", "### Notes", "implementation.md", "result.json",
@@ -8028,6 +8121,20 @@ describe("enumerating tests + sequence numbers at hand-off (#4322)", () => {
     assert.doesNotMatch(fix[0].prompt, /## Diff/);
   });
 
+  it("#5821 a configured enumerating_fix role writes the list entry from one API edit, no narrow session; a bad edit falls back to the session", async () => {
+    for (const bad of [false, true]) {
+      const w = hworld({ missing: [MISS, []] }); const seen = [];
+      const path = `${WT}/test/registry.test.js`; w.files[path] = "const L = ['a'];\n";
+      w.io.mechFix = { applyEnumerating: async ({ missing }) => ({ applied: [], remaining: missing }), renameDuplicates: async () => ({ applied: [], remaining: [] }) };
+      const inner = w.io.runner; w.io.runner = async (c) => { seen.push({ role: c.role, profile: c.profile ?? null });
+        if (c.role === "enumerating_fix") return { text: "```json\n" + JSON.stringify({ edits: [{ path: "test/registry.test.js", search: bad ? "nope" : "['a']", replace: "['a','fooNew']" }] }) + "\n```", route: "api", usage: null, costUsd: 0.01, turns: 1, durationMs: 1, model: "m" };
+        return inner(c); };
+      assert.equal((await run(w, { apiRoles: ["enumerating_fix"] })).terminalReason, "merged");
+      assert.equal(seen.filter((x) => x.profile === "narrow").length, bad ? 1 : 0);
+      assert.equal(w.files[path], bad ? "const L = ['a'];\n" : "const L = ['a','fooNew'];\n");
+    }
+  });
+
   it("#5480 enumeratingMechanical false (forge.yaml lean.enumerating.mechanical) skips the engine edit and leaves it to a session", async () => {
     const w = hworld({ missing: [MISS, []] }); w.mech = [];
     w.io.mechFix = { applyEnumerating: async ({ missing }) => { w.mech.push("enum"); return { applied: missing, remaining: [] }; }, renameDuplicates: async () => ({ applied: [], remaining: [] }) };
@@ -8413,7 +8520,7 @@ describe("#4362 attempt triggers", () => {
       known(/trigger: "([a-z_]+)"/.exec(l)?.[1], l, n);
     }
     // #4375: a fixRound call may pass the failure text after its trigger
-    for (const [l, n] of fixSites) known(/\), (?:[\w.]+|\[\]), "([a-z_]+)"(?:, .*)?\);$/.exec(l)?.[1], l, n);
+    for (const [l, n] of fixSites) known(/[)`], (?:[\w.]+|\[\]), "([a-z_]+)"(?:, .*)?\);$/.exec(l)?.[1], l, n);
     for (const [l, n] of attemptSites) known(/, "([a-z_]+)"\);/.exec(l)?.[1], l, n);
     assert.match(src, /opts\.trigger = "timeout_restart"/, "a timeout restart is tagged");
   });
@@ -9343,7 +9450,7 @@ describe("#4395 lane profile", () => {
       assert.match(p, /One turn, many calls: when several reads, greps, git show\/log\/blame or gh calls do not depend on each other, issue them all in the same turn/);
       assert.match(p, /Read each file's ranges once .* and keep notes; don't re-read it\./);
     }
-    assert.ok(approxTokens(builderImplementPrompt()) <= 2100, `implement prompt is ${approxTokens(builderImplementPrompt())} of 2100 tokens`); // 2100: #6310 // 2050: #5979; 1900: #5760; 2000: #5752
+    assert.ok(approxTokens(builderImplementPrompt()) <= 2150, `implement prompt is ${approxTokens(builderImplementPrompt())} of 2150 tokens`); // 2150: #6080 (staging #6377) // 2100: #6310 // 2050: #5979; 1900: #5760; 2000: #5752
     assert.ok(approxTokens(builderPlanPrompt(7)) <= 2800, `plan prompt is ${approxTokens(builderPlanPrompt(7))} of 2800 tokens`);
   });
 
@@ -9697,7 +9804,7 @@ describe("prompt budgets (#4969)", () => {
     assert.notEqual(moved, impl);
     assert.equal(approxTokens(moved), approxTokens(impl));
     assert.equal(approxTokens(impl.replaceAll(INSTALL_ROOT, "C:\\fd")), approxTokens(impl));
-    assert.ok(approxTokens(moved) <= 2100, `implement prompt from a deep checkout is ${approxTokens(moved)} of 2100 tokens`); // 2100: #6310 // 1900: #5760; 2000: #5752
+    assert.ok(approxTokens(moved) <= 2150, `implement prompt from a deep checkout is ${approxTokens(moved)} of 2150 tokens`); // 2150: #6080 (staging #6377) // 2100: #6310 // 1900: #5760; 2000: #5752
   });
 });
 
@@ -10425,6 +10532,74 @@ describe("#5820 required CI checks run in the lane before the PR opens", () => {
     await run(w, { dir, precheck: { ci: { mode: "off", include: [], exclude: [], maxJobs: 8 } } });
     assert.equal(w.ran.filter(isCi).length, 0);
     assert.equal(readLog(dir, 7).filter((e) => /^CI_PRECHECK/.test(e.event)).length, 0);
+  });
+});
+
+describe("#5821 api route eligibility at the reviewer and verifier call sites", () => {
+  const capture = (w) => { const seen = [], orig = w.io.runner; w.io.runner = async (c) => { seen.push({ role: c.role, apiEligible: c.apiEligible ?? false, apiRoles: c.apiRoles ?? null, apiFallback: c.apiFallback ?? null }); return orig(c); }; return seen; };
+  it("default config passes no api config; the reviewer is API-eligible and unchanged text reaches the runner", async () => {
+    const w = world(), seen = capture(w), dir = tmpDir("core-api-");
+    const r = await run(w, { dir });
+    assert.equal(r.terminalReason, "merged");
+    const rev = seen.find((c) => c.role === "reviewer");
+    assert.equal(rev.apiEligible, true); assert.equal(rev.apiRoles, null);
+    assert.equal(seen.find((c) => c.role === "builder").apiEligible, false);
+  });
+  it("configured api roles and fallback reach the runner; a reviewer reply from the API route still merges and records the route", async () => {
+    const w = world(), dir = tmpDir("core-api-"), seen = [], orig = w.io.runner;
+    w.io.runner = async (c) => { seen.push(c); const r = await orig(c); return c.role === "reviewer" ? { ...r, route: "api" } : r; };
+    const r = await run(w, { dir, apiRoles: ["reviewer"], apiFallback: "fail" });
+    assert.equal(r.terminalReason, "merged");
+    assert.deepEqual(seen.find((c) => c.role === "reviewer").apiRoles, ["reviewer"]);
+    assert.equal(seen.find((c) => c.role === "reviewer").apiFallback, "fail");
+    assert.ok(readLog(dir, 7).some((e) => e.event === "PHASE_ATTEMPT_USAGE" && e.route === "api"));
+  });
+});
+
+describe("#5821 api eligibility bounds at the reviewer and verifier call sites", () => {
+  const rescue = "diff --git a/src/foo.js b/src/foo.js\n@@ -1,0 +5,1 @@\n+  if (looksThin(page)) return true; // rescue\n";
+  const negTest = "diff --git a/test/foo.test.js b/test/foo.test.js\n@@ -1,0 +1,1 @@\n+  assert.equal(isBenign(cookieChallenge), false);\n";
+  const big = Array.from({ length: 8 }, (_, i) => `diff --git a/corpus/f${i}.txt b/corpus/f${i}.txt\n--- a/corpus/f${i}.txt\n+++ b/corpus/f${i}.txt\n@@ -0,0 +1 @@\n+${"golden - ".repeat(4700)}\n`).join("");
+  const spy = (w) => { const seen = [], orig = w.io.runner; w.io.runner = async (c) => { seen.push({ role: c.role, apiEligible: c.apiEligible ?? false }); return orig(c); }; return seen; };
+  it("an oversize diff keeps the reviewer and the verifier on the CLI", async () => {
+    assert.ok(Buffer.byteLength(big) > REVIEW_DIFF_MAX_BYTES);
+    const w = world(); const g = w.io.git; w.io.git = async (a, o) => (a[0] === "diff" && a[1] === "--stat=200") ? " corpus/f0.txt | 1 +\n 8 files changed" : (a[0] === "diff" && a.length === 2) ? big : g(a, o);
+    const seen = spy(w);
+    await run(w, { dir: tmpDir("core-api-big-"), apiRoles: ["reviewer", "verifier"], verifier: { mode: "enforce" } });
+    const calls = seen.filter((c) => c.role === "reviewer" || c.role === "verifier");
+    assert.ok(calls.some((c) => c.role === "reviewer"));
+    for (const c of calls) assert.equal(c.apiEligible, false, c.role);
+  });
+  it("a relaxed risk path keeps the reviewer and the verifier on the CLI; the same lane without it is eligible", async () => {
+    const mk = (diffText) => { const w = world({ contract: { ...CONTRACT, preserve: [] }, reviews: [conf(), conf()] }); w.diffText = diffText; return w; };
+    const w = mk(rescue + negTest), seen = spy(w);
+    const r = await run(w, { dir: tmpDir("core-api-rx-"), apiRoles: ["reviewer", "verifier"], reviewTrigger: { mode: "shadow", riskPaths: ["src/**"] } });
+    assert.equal(r.terminalReason, "merged");
+    const calls = seen.filter((c) => c.role === "reviewer" || c.role === "verifier");
+    assert.ok(calls.some((c) => c.role === "verifier"), "the verifier ran");
+    for (const c of calls) assert.equal(c.apiEligible, false, c.role);
+  });
+});
+
+describe("#5821 contract correction through the API route", () => {
+  const bad = { ...CONTRACT, requirements: [{ id: "R1", quote: "make foo nicer", disposition: "deliver" }] };
+  const wrap = (w, fail) => { const seen = [], orig = w.io.runner; w.io.runner = async (c) => { seen.push({ role: c.role, apiOnly: c.apiOnly ?? false, resume: c.resume ?? null });
+    if (c.role === "contract_correction") { if (fail) throw new Error("api down"); return { text: `\`\`\`json\n${JSON.stringify(CONTRACT)}\n\`\`\``, route: "api", usage: null, costUsd: 0.01, turns: 1, durationMs: 1, model: "m" }; }
+    return orig(c); }; return seen; };
+  it("a configured contract_correction role fixes the contract with one API call and no resumed builder turn", async () => {
+    const w = world({ contract: bad, fixedContract: CONTRACT }), seen = wrap(w, false), dir = tmpDir("core-api-cc-");
+    const r = await run(w, { dir, apiRoles: ["contract_correction"] });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(seen.find((c) => c.role === "contract_correction").apiOnly, true);
+    const trig = readLog(dir, 7).filter((e) => e.event === "PHASE_ATTEMPT_USAGE" && e.phase === "implement").map((e) => e.trigger);
+    assert.equal(trig.filter((t) => t === "contract_correction").length, 1);
+  });
+  it("an API failure falls back to the resumed builder correction", async () => {
+    const w = world({ contract: bad, fixedContract: CONTRACT }), seen = wrap(w, true), dir = tmpDir("core-api-cc-");
+    const r = await run(w, { dir, apiRoles: ["contract_correction"] });
+    assert.equal(r.terminalReason, "merged");
+    assert.ok(seen.some((c) => c.role === "contract_correction"));
+    assert.ok(seen.some((c) => c.role === "builder" && c.resume), "the builder resumed to correct the contract");
   });
 });
 

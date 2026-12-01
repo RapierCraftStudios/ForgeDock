@@ -4,7 +4,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { tmpDir } from "../tests/_tmp.mjs";
-import { parseCiBudget, parseAnnotation, scanWorkflow, singleTestFile, singleTestFileSteps, netCiChange, ciGateCli } from "./ci-gate.mjs";
+import { parseCiBudget, parseAnnotation, scanWorkflow, singleTestFile, singleTestFileSteps, netCiChange, ciGateCli, ciBudgetDecision } from "./ci-gate.mjs";
 import { parseForgeYaml } from "../forge-utils.mjs";
 
 const kinds = (f) => f.map((x) => x.kind).sort();
@@ -79,9 +79,10 @@ describe("annotation and single-file steps", () => {
 describe("config, net change and wiring", () => {
   it("parseCiBudget reads the flattened ci.budget block and shares monthly_minutes with ci.monthly_minutes", () => {
     const y = parseForgeYaml("ci:\n  mode: auto\n  budget:\n    max_workflows: 12\n    max_ci_jobs: 40\n    monthly_minutes: 50000\n    shared_regression_job: regression\n");
-    assert.deepEqual(parseCiBudget(y.ci), { maxWorkflows: 12, maxCiJobs: 40, monthlyMinutes: 50000, sharedJob: "regression" });
+    const E = { tierMinutes: {}, autoApproveMinutes: null, tiers: { pre_merge: [], post_merge: [], release: [], nightly: [] } };
+    assert.deepEqual(parseCiBudget(y.ci), { maxWorkflows: 12, maxCiJobs: 40, monthlyMinutes: 50000, sharedJob: "regression", ...E });
     assert.equal(y.ci.monthly_minutes, "50000");
-    assert.deepEqual(parseCiBudget(null), { maxWorkflows: null, maxCiJobs: null, monthlyMinutes: null, sharedJob: null });
+    assert.deepEqual(parseCiBudget(null), { maxWorkflows: null, maxCiJobs: null, monthlyMinutes: null, sharedJob: null, ...E });
     assert.equal(parseCiBudget({ max_workflows: "many" }).maxWorkflows, null);
   });
   it("netCiChange reports workflows, jobs and annotated minutes", () => {
@@ -97,5 +98,32 @@ describe("config, net change and wiring", () => {
     assert.equal(await ciGateCli(["net", "--base", "nope", "--head", "nope2"], { print: (s) => out.push(s), cwd }), 0);
     assert.match(out[0], /^CI_NET: unknown \(/);
     assert.equal(await ciGateCli(["net"], { print: (s) => out.push(s) }), 2);
+  });
+});
+
+describe("mechanical per-tier budget (#6377)", () => {
+  const cfg = parseCiBudget({ pre_merge_minutes: "100", pre_merge: ["ci.yml"], auto_approve_minutes: "20" });
+  const wf = (m) => ["on:", "  push:", "jobs:", "  a:", `    # FORGE:CI_BUDGET trigger=push minutes=${m}/month why=x`, "    steps:", "      - run: echo"].join("\n");
+  const run = (b, h, c = cfg) => netCiChange({ base: { [CI]: wf(b) }, head: { [CI]: wf(h) }, cfg: c });
+  it("parses ceilings and tier lists", () => {
+    assert.equal(cfg.tierMinutes.pre_merge, 100);
+    assert.deepEqual(cfg.tiers.pre_merge, ["ci.yml"]);
+    assert.equal(cfg.autoApproveMinutes, 20);
+  });
+  it("approves within the ceiling", () => assert.equal(run(10, 50).budget.status, "approved"));
+  it("approves growth under the threshold over the ceiling", () => assert.equal(run(100, 115).budget.status, "approved"));
+  it("denies growth over the ceiling beyond the threshold", () => assert.equal(run(100, 150).budget.status, "denied"));
+  it("approves an over-ceiling tier that does not grow (offset by cuts)", () => assert.equal(run(200, 150).budget.status, "approved"));
+  it("approves growth offset by cuts elsewhere", () => {
+    assert.equal(ciBudgetDecision({ tiers: { pre_merge: { head: 150, delta: 50 } }, net: -5, cfg }).status, "approved");
+  });
+  it("gives no verdict without ceilings and leaves the CI_NET line unchanged", () => {
+    const r = run(1, 500, parseCiBudget({ monthly_minutes: "9" }));
+    assert.equal(r.budget, null);
+    assert.match(r.line, /^CI_NET: workflows \+0, jobs \+0, est\. minutes\/month \+499 of 9 budget$/);
+  });
+  it("builder prompt carries the test-folding rule", async () => {
+    const { readFileSync } = await import("node:fs");
+    assert.match(readFileSync(new URL("./prompts.mjs", import.meta.url), "utf8"), /Add new tests to an auto-discovered suite/);
   });
 });

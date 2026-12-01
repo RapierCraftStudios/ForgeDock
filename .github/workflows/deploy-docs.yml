@@ -2,7 +2,7 @@ name: Deploy Documentation Site
 
 on:
   push:
-    # Deploy only on main — GitHub Pages has a single production endpoint.
+    # Deploy only on main — docs.forgedock.io has a single production endpoint.
     # Staging pushes must not overwrite the live site with WIP content.
     # Use workflow_dispatch below to manually validate docs from a staging build.
     branches: [main]
@@ -10,21 +10,26 @@ on:
       - 'docs/site/**'
       - 'package.json'
       - '.github/workflows/deploy-docs.yml'
+      - 'wrangler.jsonc'
 
-  # Allow manual trigger from GitHub Actions UI (use this for staging validation)
+  # Allow manual trigger from GitHub Actions UI
   workflow_dispatch:
 
 # Allow one concurrent deploy; cancel in-flight runs on new push
 concurrency:
-  group: pages
+  group: site-deploy
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  deploy:
     runs-on: ubuntu-latest
+
+    environment:
+      name: docs.forgedock.io
+      url: https://docs.forgedock.io/
 
     steps:
       - name: Checkout
@@ -33,7 +38,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
 
       - name: Install dependencies
@@ -42,24 +47,9 @@ jobs:
       - name: Build documentation site
         run: npm run docs:build
 
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: docs/site/.vitepress/dist
-
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-
-    permissions:
-      pages: write
-      id-token: write
-
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+      # Static assets Worker `forgedock-docs` (wrangler.jsonc) on docs.forgedock.io.
+      - name: Deploy to Cloudflare Workers
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4.163.0 deploy

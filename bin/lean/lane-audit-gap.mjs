@@ -1,5 +1,5 @@
 // Gap audit of an active pipeline/env/pool failure (#6078): opt-in (forge.yaml orchestrate.lane_audit.file_gaps, default off) engine-gap issue per signature with a count and the affected lanes.
-import { findFiledIssues } from "./filed-issue.mjs";
+import { findFiledIssues, REOPEN_WITHIN_MS } from "./filed-issue.mjs";
 export const GAP_CLASSES = Object.freeze(["pipeline", "env", "pool"]);
 export const DEFAULT_GAP = Object.freeze({ fileGaps: false, repo: "RapierCraftStudios/ForgeDock", label: "engine-gap" });
 
@@ -45,7 +45,8 @@ export function makeGapAuditor({ gh, cfg = DEFAULT_GAP, repo = "" } = {}) {
       const sig = String(c.signature), marker = `<!-- forge-gap: ${sig} -->`, lane = Number(bundle?.issue);
       if (!Number.isSafeInteger(lane)) return null;
       const version = bundle?.stamp?.engine_version ?? null;
-      const found = (await findFiledIssues({ ghc: gh, repo: cfg.repo, key: marker }))[0]; // #6238: state all, local marker filter
+      const hits = await findFiledIssues({ ghc: gh, repo: cfg.repo, key: marker }); // #6238: state all, local marker filter; #6262: trusted authors only
+      const found = hits.find((h) => String(h.state).toUpperCase() === "OPEN") ?? hits.find((h) => Date.now() - Date.parse(h.closedAt) < REOPEN_WITHIN_MS); // #6262: a long-closed gap is not reopened
       if (found && String(found.state).toUpperCase() !== "OPEN") await gh(["issue", "reopen", String(found.number), "--repo", cfg.repo]);
       if (found) {
         const lanes = lanesOf(String(found.body));

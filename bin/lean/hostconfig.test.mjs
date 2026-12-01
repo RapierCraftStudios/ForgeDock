@@ -40,6 +40,20 @@ describe("laneConfigEnv (#5917)", () => {
     assert.equal(g("config", "user.name").stdout.trim(), "Host Person");
     assert.equal(g("config", "--global", "--get", "core.foo").stdout.trim(), "bar");
   });
+  it("laneConfigEnv seeds empty uv.toml, pip.conf and npmrc", () => {
+    const dir = tmpDir("hc-dir-");
+    const e = laneConfigEnv({ dir, hostHome: tmpDir("hc-home-"), env: {} });
+    for (const k of ["UV_CONFIG_FILE", "PIP_CONFIG_FILE", "npm_config_userconfig"]) assert.equal(readFileSync(e[k], "utf8"), "", k);
+    writeFileSync(e.UV_CONFIG_FILE, "[pip]\n");
+    laneConfigEnv({ dir, hostHome: tmpDir("hc-home-"), env: {} });
+    assert.equal(readFileSync(e.UV_CONFIG_FILE, "utf8"), "[pip]\n");
+  });
+  it("laneConfigEnv env lets uv --version run", (t) => {
+    const e = laneConfigEnv({ dir: tmpDir("hc-dir-"), hostHome: tmpDir("hc-home-"), env: {} });
+    const r = spawnSync("uv", ["--version"], { env: { ...process.env, ...e }, encoding: "utf8" });
+    if (r.error) return t.skip("uv not installed");
+    assert.equal(r.status, 0, r.stderr);
+  });
   it("no host gitconfig: an empty lane file", () => {
     const dir = tmpDir("hc-dir-");
     const e = laneConfigEnv({ dir, hostHome: tmpDir("hc-home-"), env: {} });

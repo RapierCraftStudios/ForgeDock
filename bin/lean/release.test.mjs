@@ -307,6 +307,8 @@ describe("release post-merge step (#5213)", () => {
         if (a[0] === "run" && a[1] === "list") { assert.ok(j.includes(`--commit ${SHA}`) && j.includes(`--workflow ${o.wf ?? "publish.yml"}`)); const r = st.runs[Math.min(st.runCalls++, st.runs.length - 1)]; return JSON.stringify(r); }
         if (a[0] === "workflow" && a[1] === "run") { st.dispatched++; assert.ok(a.includes("main")); return ""; }
         if (a[0] === "api" && j.includes("contents/package.json?ref=staging") && a.includes("--jq")) return Buffer.from(JSON.stringify({ version: o.stagingVersion ?? "1.2.2" })).toString("base64");
+        // #6284: the pre-cut guard reads the default branch by name; the fixture keeps it level with staging (the release is not yet published).
+        if (a[0] === "api" && j.includes("contents/package.json?ref=main") && a.includes("--jq")) return Buffer.from(JSON.stringify({ version: o.stagingVersion ?? "1.2.2" })).toString("base64");
         if (a[0] === "api" && j.includes("contents/package.json") && a.includes("--jq")) return PKG;
         if (a[0] === "api" && j.includes("git/ref/heads/staging")) return "s".repeat(40);
         if (a[0] === "api" && a.includes("POST") && j.includes("git/refs")) { st.refs = (st.refs ?? 0) + 1; return ""; }

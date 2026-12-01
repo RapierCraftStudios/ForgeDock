@@ -10,6 +10,8 @@
 #   ci-local.sh run  --repo <worktree> --base <ref> [same options] [--budget-minutes N] [--max-parallel N]
 #                    [--iteration N] [--result-file FILE]
 #
+# select  prints the selected test command for ONE test command (--cmd), full fallback on unknown or wide (--max-ratio) impact
+#       ci-local.sh select --repo <dir> --base <ref> --cmd '<test command>' [--max-ratio 0.5] [--json]
 # plan  derives the check set from the repo's CI definitions (GitHub Actions, GitLab CI, CircleCI, Azure Pipelines,
 #       Bitbucket Pipelines, Buildkite; task runners when no CI gates the change; forge.yaml ci_local.extra_commands),
 #       reading definitions from the trusted base ref plus the PR's own edits, and scopes every check to what the
@@ -35,9 +37,9 @@ degraded() { echo "CI_LOCAL_RESULT: DEGRADED reason=$1"; exit 2; }
 
 SUB="${1:-}"
 case "$SUB" in
-  plan|run) shift ;;
+  plan|run|select) shift ;;
   -h|--help|help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-  *) echo "usage: ci-local.sh plan|run --repo <worktree> --base <ref> [options]" >&2; exit 2 ;;
+  *) echo "usage: ci-local.sh plan|run|select --repo <worktree> --base <ref> [options]" >&2; exit 2 ;;
 esac
 
 command -v node >/dev/null 2>&1 || degraded "node not found"
@@ -46,6 +48,11 @@ command -v node >/dev/null 2>&1 || degraded "node not found"
 # Telemetry reuses the shared emitter (never fails the caller; FORGE_TELEMETRY=off disables it).
 type forge_emit >/dev/null 2>&1 || { [ -f "$SCRIPT_DIR/lib/telemetry.sh" ] && . "$SCRIPT_DIR/lib/telemetry.sh"; }
 type forge_emit >/dev/null 2>&1 || forge_emit() { :; }
+
+if [ "$SUB" = "select" ]; then
+  node "$CLI" select "$@"
+  exit $?
+fi
 
 if [ "$SUB" = "plan" ]; then
   node "$CLI" plan "$@"

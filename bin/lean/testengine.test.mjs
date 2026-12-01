@@ -34,10 +34,10 @@ describe("globs", () => {
 });
 
 describe("parseTestsConfig", () => {
-  it("defaults to off, report-only quarantine and 50 runs", () => {
+  it("defaults to off, issue-gated non-blocking quarantine and 50 runs", () => {
     const c = parseTestsConfig(undefined);
     assert.equal(c.selection, "off");
-    assert.equal(c.quarantine, "report");
+    assert.equal(c.quarantine, "non-blocking");
     assert.equal(c.graduateAfter, 50);
     assert.equal(c.graduateMinFailing, 1);
     assert.deepEqual(c.runAll, RUN_ALL_DEFAULT);
@@ -289,6 +289,26 @@ describe("forgedock tests CLI", () => {
       const n = JSON.parse((await run(dir, ["select", "--changed", "src/util/math.js", "--json"], { GITHUB_EVENT_NAME: "schedule" })).text);
       assert.deepEqual([n.plan.run, n.run_tests.length], ["all", 7]);
     }
+  });
+  it("#6375: tests quarantine files the flake issue and reports the flipped test non-blocking; a plain failure blocks (exit 1)", async () => {
+    const dir = setup(SHADOW);
+    const f = join(dir, ".ledger"), at = Date.parse("2026-11-14T00:00:00Z");
+    const { appendLedger, recallEntry } = await import("./testengine-recall.mjs");
+    const sel = { mode: "all", tests: [], suites: [], total: 1 };
+    const file = (await run(dir, ["recall", "--json"])).code === 0 ? ledgerPath({ cwd: dir, cfg: { ledger: "" }, env: { FORGEDOCK_TESTS_DIR: f } }) : null;
+    for (const i of [1, 2, 3]) for (const failed of [["t/flaky.test.js"], []]) appendLedger(file, recallEntry({ selection: sel, config: "c", failed, sha: `s${i}`, runId: `r${i}${failed.length}`, now: at + i * 1000 + (failed.length ? 0 : 1) }));
+    const issues = [], calls = [];
+    const gh = async (a) => { calls.push(a); if (a[1] === "list") return JSON.stringify(issues); issues.push({ number: 5, body: a[a.indexOf("--body") + 1] }); return "https://github.com/o/r/issues/5"; };
+    const lines = []; const go = (argv) => testsFromCli(argv, { cwd: dir, out: (l) => lines.push(l), gh, env: { FORGEDOCK_TESTS_DIR: f }, now: at + 86_400_000 });
+    const rc = await go(["quarantine", "--repo", "o/r", "--failed", "t/flaky.test.js"]);
+    assert.equal(rc, 0, lines.join("\n"));
+    assert.match(lines.join("\n"), /flake issue #5 filed: tests:t\/flaky.test.js[\s\S]*non-blocking: t\/flaky.test.js/);
+    lines.length = 0;
+    assert.equal(await go(["quarantine", "--repo", "o/r", "--failed", "t/flaky.test.js", "--failed", "t/real.test.js"]), 1);
+    assert.equal(calls.filter((c) => c[1] === "create").length, 1, "idempotent");
+    assert.match(lines.join("\n"), /blocking: t\/real.test.js/);
+    lines.length = 0;
+    assert.equal(await go(["quarantine", "--failed", "t/flaky.test.js"]), 1, "without a repo no issue is known: blocking");
   });
   it("rejects unknown subcommands and flags", async () => {
     await assert.rejects(testsFromCli(["nope"], { out: () => {} }), /usage: forgedock tests select/);
