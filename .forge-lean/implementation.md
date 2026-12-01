@@ -19,3 +19,5 @@ Keep the earlier commit (seeding, ENV_RE, tests, package.json exclusion) and add
 No env var changes.
 ### Precheck failure (ci-local.test.sh REG-6 / 4057)
 Timing assertions that flake under host clock skew (negative durations in the log; REG-6 passed on rerun). Branch does not touch scripts/ci-local*; recorded as an amendment, no code change.
+### Precheck failure (symbol-move.test.sh libcst)
+Host has no python with libcst, and the CI step sets SYMBOL_MOVE_REQUIRE_LIBCST=1 so the skip becomes a failure. Unrelated to this branch (no symbol-move changes); recorded as an amendment, no code change.
