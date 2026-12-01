@@ -18,3 +18,6 @@ No formatter configured in the repo. The workflow has no `paths` filter because 
 
 ## Precheck failure: ci-local.test.sh timing (spec-markers job)
 Two timing assertions (queue-wait recording, "queued behind holder >= 500ms") failed under host load. The script is not touched by this branch; run alone it passes 327/0, and the V1 command passes 42/0. No code change needed; treated as host-load flake.
+
+## Precheck failure: symbol-move.test.sh requires libcst (spec-markers job)
+`symbol-move.test.sh` runs with SYMBOL_MOVE_REQUIRE_LIBCST=1 and failed "libcst required but not available" (10 passed, 1 failed). `python3 -c "import libcst"` raises ModuleNotFoundError on this host. The branch does not touch symbol-move or any Python/script; every other step in the job passed. Host dependency gap, no code change; installing packages on the shared host is out of scope.
