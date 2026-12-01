@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { CHURN_HIGH, LIGHT_MODES, LIGHT_DEFAULTS, parseLightConfig, lightEligibility, upgradeTriggers } from "./light.mjs";
 import { readLight } from "../engine-cli.mjs";
+import { deriveLightContract } from "./lightlane.mjs";
 
 const ON = { mode: "on", maxLines: 40, maxFiles: 2 };
 const BODY = "## Steps to reproduce\n```js\nchunk([1, 2], 0)\n```\nExpected behaviour: a ValueError.";
@@ -230,5 +231,18 @@ describe("lightEligibility source/size/pre_text (#5426)", () => {
     assert.equal(parseLightConfig({ source: "investigation" }).source, "investigation");
     assert.equal(parseLightConfig({ source: "text" }).source, "text");
     assert.equal("source" in parseLightConfig({ source: "bogus" }), false);
+  });
+});
+
+describe("light contract carries every AC (#6332)", () => {
+  it("6332 light contract carries every AC", () => {
+    const issueText = "Crash.\n\n## Acceptance\n- [ ] foo handles null.\n- [ ] Callers keep working.\n- [x] A test covers it.\n<!-- - [ ] hidden -->";
+    const c = deriveLightContract({ title: "foo crashes", issueText, result: { requirement: "foo handles null." }, files: ["src/foo.js"] });
+    assert.deepEqual(c.requirements.map((r) => [r.id, r.quote, r.disposition]), [["R1", "foo handles null.", "deliver"], ["R2", "Callers keep working.", "deliver"], ["R3", "A test covers it.", "deliver"]]);
+    assert.deepEqual(c.deliverables[0].requirements, ["R1", "R2", "R3"]);
+  });
+  it("an issue with no checklist keeps the single R1 row", () => {
+    const c = deriveLightContract({ title: "t", issueText: "- plain bullet", result: null, files: [] });
+    assert.equal(c.requirements.length, 1);
   });
 });

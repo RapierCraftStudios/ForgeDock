@@ -93,7 +93,18 @@ export async function verifyMerge({ gh, repo, lane, issue, comments, requiredChe
   if (!pr) return { status: "unmerged", evidence: [`no merged PR from feat/issue-${issue}-lean`] };
   const sha = pr.mergeCommit?.oid ?? "";
   ev.push(`PR #${pr.number} merged into ${pr.baseRefName} at ${sha.slice(0, 12) || "?"}`);
-  if (pr.baseRefName !== lane) return fail(`PR #${pr.number} targets ${pr.baseRefName}, not ${lane}`, { pr: pr.number });
+  if (pr.baseRefName !== lane) { // #6336: merged upstream of the lane and not on it yet (compare: ahead) is a promotion wait, not a failed merge
+    let rel0 = "";
+    try { rel0 = sha ? String(await gh(["api", `repos/${repo}/compare/${lane}...${sha}`, "--jq", ".status"])).trim() : ""; } catch { rel0 = ""; }
+    // #6365: `baseMismatch` marks a failure whose only cause is the base: not review-degraded and every required check green on the head. Only then may a bare awaiting-promotion label read as a wait.
+    let clean = !labelNames(pr).has("review-degraded");
+    if (clean && pr.headRefOid) {
+      let required = [];
+      try { required = (await requiredChecks(lane)) ?? []; } catch { required = []; }
+      if (required.length) { const at = await checkStates({ gh, repo, sha: pr.headRefOid }); clean = required.every((n) => OK_STATES.has(at.find((x) => x.name === n)?.state ?? "missing")); }
+    }
+    return fail(`PR #${pr.number} targets ${pr.baseRefName}, not ${lane}`, { pr: pr.number, ...(clean ? { baseMismatch: true } : {}), ...(rel0 === "ahead" ? { route: "promotion" } : {}) });
+  }
   if (labelNames(pr).has("review-degraded")) return fail(`PR #${pr.number} merged with an incomplete review (review-degraded)`, { pr: pr.number });
   let verdict = reviewVerdict(comments);
   if (verdict === null) { // no trusted issue-level record: the PR's own review record (FORGE:REVIEW incl. the trigger-skip note), best effort
@@ -113,6 +124,14 @@ export async function verifyMerge({ gh, repo, lane, issue, comments, requiredChe
       bad = bad.filter((n) => !sup.includes(n) || r.pending.includes(n) || r.red.some((x) => x.startsWith(`${n}=`)));
       if (r.pending.length) return { status: "pending", evidence: [...ev, `required check(s) cancelled on the head, no newer ${lane} run finished: ${r.pending.join(", ")}`], pr: pr.number, sha };
       ev.push(...r.green);
+    }
+    if (bad.length && sha) { // #6336: a required check red on the head that is red on the merge commit's first parent too is the base's, not the diff's
+      let parent = "";
+      try { parent = String(await gh(["api", `repos/${repo}/commits/${sha}`, "--jq", ".parents[0].sha"])).trim(); } catch { parent = ""; }
+      const before = parent ? await checkStates({ gh, repo, sha: parent }) : [];
+      const redBefore = (n) => { const b = before.find((c) => c.name === n); return Boolean(b) && !OK_STATES.has(b.state) && b.state !== "pending" && !SUPERSEDED_STATES.has(b.state); };
+      const inherited = bad.filter((n) => stateOf(n) !== "pending" && stateOf(n) !== "missing" && redBefore(n));
+      if (inherited.length) { ev.push(`base-red on the head, not blamed on the PR: ${inherited.join(", ")} (also red on the first parent ${parent.slice(0, 12)})`); bad = bad.filter((n) => !inherited.includes(n)); }
     }
     if (bad.length) return fail(`required check(s) not green on the merged head ${pr.headRefOid.slice(0, 12)}: ${bad.map((n) => `${n}=${stateOf(n)}`).join(", ")}`, { pr: pr.number });
     ev.push(`required checks green on the head: ${required.join(", ")}`);

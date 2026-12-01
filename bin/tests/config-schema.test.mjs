@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { validateForgeYaml, scanKeys, TOP_LEVEL } from "../config-schema.mjs";
+import { validateForgeYaml, scanKeys, TOP_LEVEL, CLOSED } from "../config-schema.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const BASE = 'project:\n  owner: "o"\n  repo: "r"\npaths:\n  root: "/x"\nbranches:\n  default: "main"\n';
@@ -66,6 +66,29 @@ describe("ci.tests block (#5710)", () => {
   });
 });
 
+describe("ci.tiers block (#6373)", () => {
+  it("accepts the documented keys beside ci.tests and ci.budget", () => {
+    const t = BASE + "ci:\n  tiers:\n    pre_merge: [ci.yml]\n    post_merge:\n      - ci.yml\n    release: [publish.yml]\n    nightly: [e2e.yml]\n  tests:\n    selection: shadow\n";
+    assert.deepEqual(validateForgeYaml(t), []);
+  });
+  it("flags an unknown tier and a non-list value", () => {
+    assert.deepEqual(codes(BASE + "ci:\n  tiers:\n    premerge: [ci.yml]\n"), ["unknown-key:ci.tiers.premerge"]);
+    assert.deepEqual(codes(BASE + "ci:\n  tiers:\n    pre_merge: ci.yml\n"), ["wrong-type:ci.tiers.pre_merge"]);
+  });
+});
+
+describe("ci.tiers documentation (#6373)", () => {
+  it("docs/CONFIG.md and forge.yaml.example name every closed ci.tiers key", () => {
+    const docs = readFileSync(join(root, "docs/CONFIG.md"), "utf8");
+    const example = readFileSync(join(root, "forge.yaml.example"), "utf8");
+    assert.match(docs, /^### `ci\.tiers`/m);
+    for (const k of CLOSED["ci.tiers"]) {
+      assert.ok(docs.includes("`" + k + "`"), `docs/CONFIG.md misses ${k}`);
+      assert.match(example, new RegExp(`^#     ${k}: \\[`, "m"));
+    }
+  });
+});
+
 describe("ci.budget block (#5760)", () => {
   it("accepts the four keys beside the #5278 ci keys", () => {
     assert.deepEqual(validateForgeYaml(BASE + "ci:\n  mode: auto\n  budget:\n    max_workflows: 12\n    max_ci_jobs: 40\n    monthly_minutes: 50000\n    shared_regression_job: regression\n"), []);
@@ -107,5 +130,14 @@ describe("list-not-array warning (#5504)", () => {
   it("orchestration.stacking (#5831) accepts off|plan|full and rejects another value", () => {
     for (const v of ["off", "plan", "full"]) assert.deepEqual(validateForgeYaml(BASE + `orchestration:\n  stacking: ${v}\n`), [], v);
     assert.ok(codes(BASE + "orchestration:\n  stacking: yes\n").length > 0);
+  });
+});
+
+describe("ci.budget tier ceilings (#6377)", () => {
+  it("accepts per-tier ceilings and the auto-approve threshold", () => {
+    assert.deepEqual(validateForgeYaml(BASE + "ci:\n  budget:\n    pre_merge_minutes: 100\n    nightly_minutes: 500\n    auto_approve_minutes: 20\n"), []);
+  });
+  it("flags a non-number ceiling", () => {
+    assert.deepEqual(codes(BASE + "ci:\n  budget:\n    release_minutes: lots\n"), ["wrong-type:ci.budget.release_minutes"]);
   });
 });

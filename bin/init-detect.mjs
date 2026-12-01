@@ -475,6 +475,7 @@ export async function detectConfig(cwd = process.cwd()) {
       ...repoState,
       stagingMissing: stagingBranchField.source !== "git branch -r",
       sandboxes: detectSandboxes(gitRoot),
+      ciTiers: detectCiTiers(gitRoot),
     },
   };
 }
@@ -529,14 +530,47 @@ export function detectSandboxes(cwd, fs = { existsSync, readFileSync }) {
   }
   if (hasMigrations && !out.postgres && (hasTests || compose)) out.postgres = '{ image: postgres:16, init: "<your migrate command> $SANDBOX_URL" }';
   else if (hasMigrations && out.postgres && !out.postgres.includes("init:")) out.postgres = out.postgres.replace(/ }$/, ', init: "<your migrate command> $SANDBOX_URL" }');
+  if (detectDocker(cwd, fs, compose)) Object.defineProperty(out, "poolDocker", { value: true, enumerable: false }); // #6196: carried to the proposal without becoming a sandbox entry
   return out;
+}
+
+// #6196: docker/testcontainers/postgres-image references in test files or compose files => propose the pool repo entry `docker: true`
+const DOCKER_REF_RE = /testcontainers|\bdocker(?:-compose)?\s+(?:run|compose|exec)\b|\bpostgres:\d|pgvector\/pgvector|image present locally/i;
+const DOCKER_SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", "vendor", ".venv", "venv", "__pycache__", "target"]);
+const DOCKER_TEST_DIR_RE = /^(?:tests?|__tests__|specs?|e2e|integration|scripts)$/i;
+const DOCKER_TEST_FILE_RE = /(?:\.(?:test|spec)\.[cm]?[jt]sx?|(?:^|\/)test_[^/]*\.py|(?:^|\/)conftest\.py|_test\.(?:py|go|rb)|Tests?\.java|\.sh)$/;
+/** True when a compose file or a (bounded scan of the repo's) test file references docker, testcontainers or a postgres image. Pure over `fs`; readdirSync is optional. */
+export function detectDocker(cwd, fs = { existsSync, readFileSync, readdirSync }, compose = COMPOSE_FILES.find((f) => fs.existsSync(join(cwd, f)))) {
+  const read = (f) => { try { return String(fs.readFileSync(f, "utf8")); } catch { return ""; } };
+  if (compose && DOCKER_REF_RE.test(read(join(cwd, compose)))) return true;
+  if (typeof fs.readdirSync !== "function") return false;
+  let budget = 500; // files read
+  const walk = (dir, depth, inTests) => {
+    let ents = [];
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+    for (const e of ents) {
+      if (budget <= 0) return false;
+      const full = join(dir, e.name);
+      if (e.isDirectory()) { if (depth < 6 && !DOCKER_SKIP_DIRS.has(e.name) && walk(full, depth + 1, inTests || DOCKER_TEST_DIR_RE.test(e.name))) return true; }
+      else if ((DOCKER_TEST_FILE_RE.test(e.name) || (inTests && /\.(?:[cm]?[jt]sx?|py|go|rb|sh)$/.test(e.name))) && budget-- > 0 && DOCKER_REF_RE.test(read(full))) return true;
+    }
+    return false;
+  };
+  return walk(cwd, 0, false);
 }
 
 /** The commented forge.yaml block for a detected proposal; "" when there is none. */
 export function sandboxesProposalYaml(sandboxes) {
   const names = Object.keys(sandboxes ?? {});
-  if (!names.length) return "";
-  return `
+  const dockerPool = sandboxes?.poolDocker === true
+    ? `
+# POOL DOCKER (proposed by init): tests reference docker/testcontainers/postgres images. A remote pool lane has no Docker
+# daemon unless the pool repo entry enables the dind sidecar (operator-owned pool config, per repo):
+#   docker: true
+`
+    : "";
+  if (!names.length) return dockerPool;
+  return dockerPool + `
 # =============================================================================
 # TEST SANDBOXES (proposed by init, uncomment to enable; see docs/CONFIG.md verify.sandboxes)
 # =============================================================================
@@ -545,6 +579,60 @@ export function sandboxesProposalYaml(sandboxes) {
 # verify:
 #   sandboxes:
 ${names.map((n) => `#     ${n}: ${sandboxes[n]}`).join("\n")}
+`;
+}
+
+// ---------------------------------------------------------------------------
+// ci.tiers proposal (#6373)
+// ---------------------------------------------------------------------------
+
+/** The `on:` block of a workflow file's text (inline or block form); "" when absent. Indentation-based, no YAML dependency. */
+function workflowOn(text) {
+  const lines = String(text).split("\n");
+  const i = lines.findIndex((l) => /^["']?on["']?\s*:/.test(l));
+  if (i < 0) return "";
+  const out = [lines[i].replace(/^["']?on["']?\s*:/, "")];
+  for (const l of lines.slice(i + 1)) { if (/^\S/.test(l) && !/^\s*#/.test(l)) break; out.push(l); }
+  return out.join("\n");
+}
+
+/**
+ * Propose `ci.tiers` from `.github/workflows/*.yml|yaml` triggers. Pure over `fs` ({existsSync, readFileSync, readdirSync}).
+ * Returns `{pre_merge?, post_merge?, release?, nightly?}`, each a sorted list of workflow file names; `{}` when none.
+ * pull_request -> pre_merge, push (branches) -> post_merge, release trigger or tag push -> release, schedule -> nightly.
+ * A proposal only: init writes it commented.
+ */
+export function detectCiTiers(cwd, fs = { existsSync, readFileSync, readdirSync }) {
+  const dir = join(cwd, ".github", "workflows");
+  const out = {};
+  let names = [];
+  try { names = fs.existsSync(dir) ? fs.readdirSync(dir).map((e) => (typeof e === "string" ? e : e.name)) : []; } catch { return out; }
+  const add = (tier, f) => { (out[tier] ??= []).push(f); };
+  for (const f of names.filter((n) => /\.ya?ml$/.test(n)).sort()) {
+    let on = "";
+    try { on = workflowOn(fs.readFileSync(join(dir, f), "utf8")); } catch { continue; }
+    if (/\bpull_request(_target)?\b/.test(on)) add("pre_merge", f);
+    const tagsOnly = /\btags\s*:/.test(on) && !/\bbranches\s*:/.test(on); // a push filtered to tags is a release, not a merge
+    if (/\bpush\b/.test(on) && !tagsOnly) add("post_merge", f);
+    if (/\brelease\b\s*:|\btags\s*:/.test(on) || /\[[^\]]*\brelease\b[^\]]*\]/.test(on)) add("release", f);
+    if (/\bschedule\b/.test(on)) add("nightly", f);
+  }
+  return out;
+}
+
+/** The commented forge.yaml `ci.tiers` block for a detected proposal; "" when there is none. */
+export function ciTiersProposalYaml(tiers) {
+  const names = ["pre_merge", "post_merge", "release", "nightly"].filter((t) => tiers?.[t]?.length);
+  if (!names.length) return "";
+  return `
+# =============================================================================
+# CI TIERS (proposed by init, uncomment to enable; see docs/CONFIG.md ci.tiers)
+# =============================================================================
+# Workflow files per tier: pre_merge (pull requests), post_merge (pushes), release, nightly (schedules).
+#
+# ci:
+#   tiers:
+${names.map((t) => `#     ${t}: [${tiers[t].join(", ")}]`).join("\n")}
 `;
 }
 
@@ -602,6 +690,7 @@ export function buildMinimalForgeYaml({
   defaultBranch,
   stagingBranch,
   sandboxes = {},
+  ciTiers = {},
 }) {
   const e = escapeYamlScalar;
   const descLine = description
@@ -641,5 +730,5 @@ branches:
   default: "${e(defaultBranch)}"
   staging: "${e(stagingBranch)}"
   feature_pattern: "milestone/{slug}"
-${sandboxesProposalYaml(sandboxes)}`;
+${sandboxesProposalYaml(sandboxes)}${ciTiersProposalYaml(ciTiers)}`;
 }

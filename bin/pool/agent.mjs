@@ -6,16 +6,20 @@ const LANE_BUILD_RETRY_AFTER_S = 300;
 import { randomBytes } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, statfsSync, lstatSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, statfsSync, lstatSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { cpus, hostname } from "node:os";
 import { bearerOk, call, readJson, route, sameSecret, send } from "./http.mjs";
-import { repoRoot, versionOf, laneImageTag, laneBuildArgs } from "./version.mjs";
+import { repoRoot, versionOf, laneImageTag, laneBuildArgs, cmpVersion, upgradeGate } from "./version.mjs";
+import { provideLaneImage, pullVariantImage, withIpv4Fallback, fetchLaneDigest, sweepIpv4Pins } from "./lane-image.mjs";
+import { ensureDaemonDns } from "./docker-dns.mjs";
 import { jsonStore } from "./store.mjs";
 import { makeWarm } from "./warm.mjs";
 import { resolveLaneImage, laneImageNow, laneToolsTag, isLaneToolsTagOf } from "./lane-tools.mjs";
+import { projectLayerTag, projectLayerImageNow, isProjectLayerTagOf } from "./project-layer.mjs";
 import { hostDiskFree, hostMemFree, ensureNatPin, netState } from "./health.mjs";
 import { laneDiskUsedGb, planDiskCap, fstrimDue, runFstrim } from "./disk.mjs";
+import { step as laneStep, drainState, pressured } from "./lane-target.mjs";
 import { makeMirrorSeed, dockerRunner } from "./mirror-seed.mjs";
 import { planIdleEviction, CACHE_LABEL, agentLabel } from "./cache-sweep.mjs";
 import { cpuQuotaEnv } from "./docker.mjs";
@@ -34,6 +38,8 @@ export function netRx(now = Date.now(), read = () => readFileSync("/proc/net/dev
   } catch { return null; }
 }
 const LOG_CHUNK = 256 * 1024;
+const RUNS_IN_SANDBOX = "/root/.forge/runs/."; // #6117: where the lane engine writes its run log (docker cp source)
+const RUNLOG_MAX = 20 * 1024 * 1024, TAIL_LINES = 200, GRAVE_LOG_MAX = 1024 * 1024;
 const run = promisify(execFile);
 
 /** What this machine/VM actually has (on WSL: the VM caps from .wslconfig). */
@@ -68,6 +74,15 @@ export function liveHeadroom(cfg = {}) {
   } catch { return { ok: true }; }
 }
 export const dindName = (name) => `${name}-dind`;
+/** #6062: rolls usageView rows up for one worker: admitted (reserved) vs used (summed lane avg and peak) and the utilization ratios. Read-only; null ratios when nothing is reserved. */
+export function usageSummary(rows) {
+  const f = (x) => Math.round(x * 100) / 100, list = (rows ?? []).filter((r) => r && r.reserved);
+  const sum = (g) => f(list.reduce((a, r) => a + (Number.isFinite(g(r)) ? g(r) : 0), 0));
+  const admitted = { cpus: sum((r) => r.reserved.cpus), mem_gb: sum((r) => r.reserved.mem_gb) };
+  const used = { cpu_avg: sum((r) => r.cpu_avg), cpu_peak: sum((r) => r.cpu_peak), mem_avg_gb: sum((r) => r.mem_avg_gb), mem_peak_gb: sum((r) => r.mem_peak_gb) };
+  const ratio = (u, d) => (d > 0 ? f(u / d) : null);
+  return { lanes: list.length, admitted, used, utilization: { cpu: ratio(used.cpu_avg, admitted.cpus), mem: ratio(used.mem_avg_gb, admitted.mem_gb) } };
+}
 export const workVolume = (name) => `cs-work-${name.replace(/^cs-/, "")}`;
 /** #5696: the lane worktree is a plain dir on the cache volume (one mount), so depcache hardlinks never hit EXDEV. */
 export const workDirOf = (name) => `/cache/work/${name.replace(/^cs-/, "")}`;
@@ -117,20 +132,52 @@ export async function buildWithRetry(build, { sleep = (ms) => new Promise((r) =>
   }
 }
 
-export function createAgent(cfg, { docker, now = () => Date.now(), log = console, live = liveHeadroom, hostDisk = null, hostMem = null, net = netState, vm = vmSize, trim = runFstrim, mirrorRunner = null } = {}) {
+const BURY_TIMEOUT_MS = 30000; // evidence copy before a destroy (run logs out of the container) never holds the destroy longer
+/** An fd for a regular file a lane may have written, opened without following a symlink and without blocking on a FIFO; null otherwise. Caller closes it. */
+export function openLaneFile(path) {
+  let fd = null;
+  try {
+    if (!lstatSync(path).isFile()) return null;
+    fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+    if (fstatSync(fd).isFile()) return fd;
+  } catch { /* gone, a link, or not a file */ }
+  if (fd !== null) { try { closeSync(fd); } catch { /* closed */ } }
+  return null;
+}
+/** A regular file the lane may have written, read without following symlinks (a lane can plant a link to a host file); "" otherwise. */
+export function readLaneFile(path) {
+  const fd = openLaneFile(path);
+  if (fd === null) return "";
+  try { return readFileSync(fd, "utf8"); } catch { return ""; } finally { try { closeSync(fd); } catch { /* closed */ } }
+}
+export function createAgent(cfg, { docker, now = () => Date.now(), log = console, live = liveHeadroom, hostDisk = null, hostMem = null, net = netState, vm = vmSize, trim = runFstrim, mirrorRunner = null, fetchDigest = fetchLaneDigest } = {}) {
   const stateDir = cfg.state_dir;
   const store = jsonStore(join(stateDir, "state.json"), { sandboxes: {} });
   const sb = () => store.data.sandboxes;
+  const usageView = (r) => {
+    const u = r.usage; const f = (x) => Math.round(x * 100) / 100;
+    return u?.samples ? { reserved: { cpus: r.cpus, mem_gb: r.mem_gb }, cpu_avg: f(u.cpu_sum / u.samples), cpu_peak: f(u.cpu_peak), mem_avg_gb: f(u.mem_sum / u.samples), mem_peak_gb: f(u.mem_peak), samples: u.samples } : null;
+  };
+  let pendingResize = null;
+  let pendingUpgrade = null; // #6290: `/admin/update` with sandboxes active and wait:true: admit nothing, restart once idle
+  const view = (r) => ({ id: r.id, state: r.state, issue: r.issue, cpus: r.cpus, mem_gb: r.mem_gb, started_at: new Date(r.startedAt).toISOString(), ...(r.error ? { error: r.error } : {}), ...(r.diskPaused ? { status_detail: "paused (disk)" } : {}), ...(r.memPaused ? { status_detail: "paused (host memory)" } : {}), ...(r.diskPressure ? { code: "sandbox.disk_pressure", status_detail: "stopped (disk pressure): worktree kept for resume" } : {}), ...(r.memPressure ? { code: "sandbox.mem_pressure", status_detail: "stopped (host memory pressure): worktree kept for resume" } : {}) });
+  let warm; // assigned below once launch/destroy exist
   const activeRecs = () => Object.values(sb()).filter((s) => s.state !== "exited");
   // Sandbox ids come from requests: read own keys only, so "__proto__" or "constructor" never resolves to an inherited member (#4566).
   const own = (id) => (typeof id === "string" && Object.hasOwn(sb(), id) ? sb()[id] : warm.byAlias(id)); // #4912: a claimed warm sandbox also answers to its lane id
   const leaseTtlMs = (cfg.lease_ttl_s ?? 600) * 1000;
   const maxLifeMs = (cfg.max_lifetime_s ?? 6 * 3600) * 1000;
   const keepExitedMs = (cfg.keep_exited_s ?? 2 * 3600) * 1000;
+  const keepLogMs = (cfg.keep_log_s ?? 600) * 1000; // #6117: a destroyed sandbox's last log, run log and result stay readable this long, so a late fetch still works
+  const graveyard = new Map(); // sandbox id -> {until, log: {from, size, text}, tail, runLog, result}
   const keepPressureMs = (cfg.keep_disk_pressure_s ?? 24 * 3600) * 1000; // #5891: a disk-pressure stop keeps its worktree long enough for the requeue
   const running = versionOf(cfg.code_root ?? repoRoot);
   // The lane image tracks the installed ForgeDock version; only an explicit non-legacy cfg.image overrides it.
   const image = cfg.image && cfg.image !== "computeshare-lane:1" ? cfg.image : laneImageTag(running.version);
+  // #6187: lane_tools variants of the published default tag are pulled from ghcr first; every build runs under the IPv4 fallback
+  const variantDocker = (base) => (base === laneImageTag(running.version) && docker.pull && docker.tag
+    ? Object.assign(Object.create(docker), { withFallback: (op) => withIpv4Fallback(op, { log }), pullVariant: (tag) => pullVariantImage({ docker, tag, version: running.version, log }) })
+    : Object.assign(Object.create(docker), { withFallback: (op) => withIpv4Fallback(op, { log }) }));
   const upgrade = { state: "idle", error: null };
   const prepull = { error: null };
   const dindImage = cfg.dind_image ?? "docker:27.5.1-dind";
@@ -138,10 +185,15 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   const agentId = String(cfg.agent_id ?? cfg.name ?? hostname()).toLowerCase().replace(/[^a-z0-9_.-]/g, "-").slice(0, 60);
   const AGENT = agentLabel(agentId);
   const OWN = [LABEL, AGENT];
+  // #6195/#6234: a dockerd DNS failure triggers a daemon.json dns repair. Admission is held across the idle check and the restart; the restart runs only with no sandbox and no container at all (co-tenants included) on the daemon. Lane containers use per-container --dns (netArgs).
+  let dnsHold = 0;
+  let launching = 0; // #6244: launches between admission and their record in sb(); the DNS repair must not restart dockerd under them
+  const noOtherContainers = async () => { if (typeof docker.listRunning !== "function") return false; try { return (await docker.listRunning()).length === 0; } catch { return false; } };
+  const pinOpts = { ensureDns: () => ensureDaemonDns({ hold: () => { dnsHold++; return () => { dnsHold--; }; }, idle: async () => launching === 0 && activeRecs().length === 0 && await noOtherContainers() && activeRecs().length === 0, restart: () => run("systemctl", ["restart", "docker"], { timeout: 120000 }), log }) };
   /** Images a sandbox may need are pulled ahead of time, never inside a launch request (which has a short timeout). */
   async function prepullImages() {
     if (await docker.hasImage?.(dindImage)) { prepull.error = null; return; }
-    try { await docker.pull(dindImage); prepull.error = null; return; }
+    try { await withIpv4Fallback(() => docker.pull(dindImage), { ...pinOpts, log }); prepull.error = null; return; }
     catch (e) { log.warn?.(`pull ${dindImage} failed (${String(e.stderr || e.message).slice(0, 160)}); fetching it from the router`); }
     // Fallback: the router host pulls the image and streams it (some hosts' daemons cannot reach the registry).
     const file = join(stateDir, "image.tar");
@@ -252,8 +304,8 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   const memPausedRecs = () => activeRecs().filter((r) => r.memPaused);
   function hostMemView() {
     let hm = null; try { hm = readHostMem(); } catch { hm = null; }
-    if (!hm || !Number.isFinite(hm.free_gb)) return {};
-    return { host_mem_free_gb: hm.free_gb, host_mem_low: hm.free_gb < memFloorGb() || memPausedRecs().length > 0, host_mem_floor_gb: memFloorGb(), ...(Array.isArray(hm.vmmem) && hm.vmmem.length ? { vmmem: hm.vmmem } : {}), ...(memPausedRecs().length ? { mem_paused: memPausedRecs().length } : {}) };
+    if (!hm || !Number.isFinite(hm.free_gb)) return memPausedRecs().length ? { host_mem_low: true, host_mem_floor_gb: memFloorGb(), mem_paused: memPausedRecs().length } : {}; // #6270: a paused sandbox refuses admission even when the reading is gone
+    return { host_mem_free_gb: hm.free_gb, host_mem_low: hm.free_gb < memFloorGb() || memPausedRecs().length > 0, host_mem_floor_gb: memFloorGb(), ...(Number.isFinite(hm.win_free_gb) ? { host_mem_win_free_gb: hm.win_free_gb, host_mem_guest_reclaimable_gb: hm.guest_reclaimable_gb } : {}), ...(Array.isArray(hm.vmmem) && hm.vmmem.length ? { vmmem: hm.vmmem } : {}), ...(memPausedRecs().length ? { mem_paused: memPausedRecs().length } : {}) };
   }
   let netCache = { at: -Infinity, v: null };
   const readNet = () => { if (now() - netCache.at > 60000) netCache = { at: now(), v: net() }; return netCache.v; };
@@ -278,10 +330,10 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   const reservations = () => (Array.isArray(cfg.reservations) ? cfg.reservations.filter((r) => r && typeof r.name === "string" && r.cpus > 0 && r.mem_gb > 0) : []);
   const prioOf = (r) => r.priority ?? "normal";
   const peakUse = () => activeRecs().reduce((a, r) => { const e = estimateFor(r.repo ?? null, { cpus: r.cpus, mem: r.mem_gb }); return { cpus: a.cpus + Math.max(r.cpus, e.cpus), mem: a.mem + Math.max(r.mem_gb, e.mem) }; }, { cpus: 0, mem: 0 });
-  // #6047: heavy tokens (cfg.elastic_lanes, default off). A lane is admitted on its base reservation; each heavy step leases a token
+  // #6047: heavy tokens (cfg.elastic_lanes, default on since #6204). A lane is admitted on its base reservation; each heavy step leases a token
   // (weight = max(default, p90 history - base)) from this host's pool. Tokens live in store.data.heavy and expire with their lease,
   // when the sandbox exits or when it is destroyed.
-  const elastic = () => cfg.elastic_lanes === true;
+  const elastic = () => cfg.elastic_lanes !== false; // #6204: on by default; `elastic_lanes: false` restores worst-case accounting
   const heavyTtlMs = () => (cfg.heavy_ttl_s ?? 300) * 1000;
   const heavyDefault = () => ({ cpus: cfg.heavy_weight?.cpus ?? 1, mem: cfg.heavy_weight?.mem_gb ?? 2 });
   const heavyTokens = () => (store.data.heavy ??= {});
@@ -291,7 +343,36 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     if (dropped) store.save();
     return Object.values(heavyTokens()).reduce((a, t) => ({ cpus: a.cpus + t.cpus, mem: a.mem + t.mem, n: a.n + 1 }), { cpus: 0, mem: 0, n: 0 });
   }
-  const baseUse = () => activeRecs().reduce((a, r) => ({ cpus: a.cpus + r.cpus, mem: a.mem + r.mem_gb }), { cpus: 0, mem: 0 });
+  /** #6204: elastic admission charges a lane its measured footprint (cfg.elastic_base floor, raised to the mean live usage of the running lanes), never above what it asked for. */
+  function elasticBase() {
+    const fl = { cpus: cfg.elastic_base?.cpus ?? 0.4, mem: cfg.elastic_base?.mem_gb ?? 0.3 };
+    const us = activeRecs().map((r) => r.usage).filter((u) => u?.samples >= 3);
+    if (!us.length) return fl;
+    const mean = (k) => us.reduce((a, u) => a + u[k] / u.samples, 0) / us.length;
+    return { cpus: Math.max(fl.cpus, mean("cpu_sum")), mem: Math.max(fl.mem, mean("mem_sum")) };
+  }
+  // #6235: only a lane whose image carries the remote heavy backend (`remote`) is charged the elastic base: its heavy steps lease tokens.
+  // Any other lane (a pre-1.72 image, an unlabelled image, a record from before this field) gates nothing, so it is charged what it asked for.
+  const charge = (cpus, mem, base = elastic() ? elasticBase() : null, remote = false) => (base && remote ? { cpus: Math.min(cpus, base.cpus), mem: Math.min(mem, base.mem) } : { cpus, mem });
+  const HEAVY_REMOTE_MIN = "1.72.0"; // first engine version whose bin/lean/heavy.mjs speaks the pool agent's /heavy route (#6047, default #6204)
+  /** #6235: does this lane image carry the remote heavy backend? Read its version label (derived tools/project images inherit it); unknown fails closed. */
+  const heavyCapCache = new Map(); // image -> {at, v}: launches are frequent, the label is not
+  async function laneHasRemoteHeavy(img) {
+    const hit = heavyCapCache.get(img);
+    if (hit && now() - hit.at < 60000) return hit.v;
+    const v = await laneHasRemoteHeavyNow(img);
+    heavyCapCache.set(img, { at: now(), v });
+    return v;
+  }
+  async function laneHasRemoteHeavyNow(img) {
+    try {
+      const v = String((await docker.imageLabel?.(img, "org.opencontainers.image.version")) ?? "").trim();
+      const c = cmpVersion(v, HEAVY_REMOTE_MIN);
+      if (c === null) { log.warn?.(`lane image ${img} has no engine version label; charging its lanes worst-case`); return false; }
+      return c >= 0;
+    } catch { return false; }
+  }
+  const baseUse = () => { const b = elastic() ? elasticBase() : null; return activeRecs().reduce((a, r) => { const c = charge(r.cpus, r.mem_gb, b, r.heavyRemote === true); return { cpus: a.cpus + c.cpus, mem: a.mem + c.mem }; }, { cpus: 0, mem: 0 }); };
   /** Elastic: base reservations plus held tokens; flat: each lane's projected peak (#5858). */
   const projectedUse = () => { if (!elastic()) return peakUse(); const b = baseUse(), h = heavyHeld(); return { cpus: b.cpus + h.cpus, mem: b.mem + h.mem }; };
   /** Lane ceiling derived from the token pool when elastic: a multiple of the default-weight heavy steps the host holds. */
@@ -303,6 +384,12 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     const held = heavyHeld(), mine = Object.entries(heavyTokens()).find(([, t]) => t.sandbox === r.id);
     const ttl = Math.round(heavyTtlMs() / 1000);
     if (mine) { mine[1].refs = (mine[1].refs ?? 1) + 1; mine[1].expires = now() + heavyTtlMs(); store.save(); return { status: 200, body: { granted: true, token: mine[0], ttl_s: ttl } }; }
+    const hm = hostMemView(); // #5967/#6235: below the floor no NEW lease is granted (a lane already holding one keeps it above), so heavy work stops before the host OOMs
+    if (hm.host_mem_low) {
+      const since = (r.heavyMemSince ??= now()), maxMs = (cfg.heavy_mem_max_wait_s ?? 600) * 1000; // #6270: bounded wait, then a loud env-class denial instead of an idle builder
+      if (now() - since >= maxMs) return { status: 200, body: { granted: false, denied: true, reason: `host memory below the floor for ${Math.round((now() - since) / 1000)}s (free ${hm.host_mem_free_gb ?? "?"} GB, floor ${hm.host_mem_floor_gb} GB): env`, host_mem_free_gb: hm.host_mem_free_gb, floor_gb: hm.host_mem_floor_gb } };
+    } else delete r.heavyMemSince;
+    if (hm.host_mem_low) return { status: 200, body: { granted: false, retry_after_s: cfg.host_mem_retry_after_s ?? 30, reason: "host_mem", host_mem_free_gb: hm.host_mem_free_gb, floor_gb: hm.host_mem_floor_gb, held: held.n } };
     const est = estimateFor(r.repo ?? null, { cpus: r.cpus, mem: r.mem_gb }), d = heavyDefault();
     const w = { cpus: Math.max(d.cpus, est.cpus - r.cpus), mem: Math.max(d.mem, est.mem - r.mem_gb) };
     const e = effectiveCapacity(), b = baseUse(), live_ = live(cfg), ram = Number.isFinite(live_?.mem_available_gb) ? live_.mem_available_gb : Infinity;
@@ -324,9 +411,9 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   function heavyView() {
     if (!elastic()) return {};
     const h = heavyHeld(), e = effectiveCapacity(), b = baseUse();
-    return { elastic_lanes: true, heavy_tokens: h.n, heavy_held: { cpus: r2(h.cpus), mem_gb: r2(h.mem) }, cpus_free_elastic: r2(e.cpus - b.cpus - h.cpus - coTenant.cpus), mem_free_gb_elastic: r2(e.mem - b.mem - h.mem - coTenant.mem_gb), lanes_ceiling_derived: derivedCeiling() };
+    return { elastic_lanes: true, elastic_base: { cpus: r2(elasticBase().cpus), mem_gb: r2(elasticBase().mem) }, heavy_tokens: h.n, heavy_held: { cpus: r2(h.cpus), mem_gb: r2(h.mem) }, cpus_free_elastic: r2(e.cpus - b.cpus - h.cpus - coTenant.cpus), mem_free_gb_elastic: r2(e.mem - b.mem - h.mem - coTenant.mem_gb), lanes_ceiling_derived: derivedCeiling() };
   }
-  const sumRecs = (rs) => rs.reduce((a, s) => ({ cpus: a.cpus + s.cpus, mem: a.mem + s.mem_gb }), { cpus: 0, mem: 0 });
+  const sumRecs = (rs) => { const b = elastic() ? elasticBase() : null; return rs.reduce((a, s) => { const c = charge(s.cpus, s.mem_gb, b, s.heavyRemote === true); return { cpus: a.cpus + c.cpus, mem: a.mem + c.mem }; }, { cpus: 0, mem: 0 }); }; // #6204: elastic lanes are charged their measured base
   const weighted = () => reservations().length > 0 || Boolean(cfg.idle_only);
   const SHARES = () => ({ reserved: 4096, normal: 1024, borrow: 128, throttled: 2, ...(cfg.cpu_shares ?? {}) });
   /** Admission headroom per class: free = physical, unreserved_free = space outside every reservation, borrowable = what `borrow` may take. */
@@ -405,6 +492,9 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   }
   /** #5886: a router-pushed policy (allowlisted keys, persisted beside the agent config). Its `paused` is separate from the owner's pause: the router can set or clear only its own, never the owner's. */
   let policyPaused = Boolean(cfg.policy_paused);
+  const laneS = { target: null, greenSince: null, busySince: null };
+  const laneTargetOn = () => cfg.lane_autoscale !== false && Number.isInteger(cfg.max_lanes) && cfg.max_lanes >= 1;
+  const laneNow = () => laneS.target ?? Math.min(cfg.max_lanes, cfg.lane_start ?? 1);
   function applyPolicy(body) {
     const p = body && typeof body === "object" ? body : {}, int = (v, lo, hi) => (Number.isInteger(v) && v >= lo && v <= hi);
     if ((p.cpus !== undefined && !int(p.cpus, 1, 256)) || (p.mem_gb !== undefined && !int(p.mem_gb, 1, 1024)) || (p.idle_only !== undefined && typeof p.idle_only !== "boolean") || (p.paused !== undefined && typeof p.paused !== "boolean") || (p.elastic_lanes !== undefined && typeof p.elastic_lanes !== "boolean")
@@ -437,11 +527,12 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     const active = Object.values(sb()).filter((s) => s.state !== "exited").length;
     const e = effectiveCapacity();
     const h = live(cfg);
-    return { host: cfg.name ?? hostname(), ...running, vm: e.vm, ...(pendingResize ? { pending_resize: { cpus: pendingResize.cpus, mem_gb: pendingResize.mem_gb } } : {}), upgrading: upgrade.state, ...(upgrade.log && upgrade.state === "failed" ? { upgrade_log: upgrade.log } : {}), ...(upgrade.error ? { upgrade_error: upgrade.error } : {}), ...(prepull.error ? { prepull_error: prepull.error } : {}), ...(cacheErr.size ? { cache_sweep_error: [...cacheErr.values()][0] } : {}), ...(cacheInfo.size ? { cache_volumes: Object.fromEntries([...cacheInfo].map(([v, i]) => [v, { size_gb: Math.round(i.size_bytes / 107374182.4) / 10, ...(i.depcache_bytes ? { depcache_gb: Object.fromEntries(Object.entries(i.depcache_bytes).map(([k, b]) => [k, Math.round(b / 107374182.4) / 10])) } : {}) }])) } : {}), cpus_total: e.cpus, mem_total_gb: e.mem, cpus_free: r2(e.cpus - u.cpus - coTenant.cpus), mem_free_gb: r2(e.mem - u.mem - coTenant.mem_gb), configured: { cpus: cfg.allow_cpus, mem_gb: cfg.allow_mem_gb }, clamped: e.clamped, ...(coTenant.cpus || coTenant.mem_gb ? { cotenant: { cpus: r2(coTenant.cpus), mem_gb: r2(coTenant.mem_gb) } } : {}), active, ...priorityView(), ...throttleView(h), ...diskView(), ...laneDiskView(), ...hostDiskView(active), ...hostMemView(), ...heavyView(), runners: Object.entries(runners()).map(([name, r]) => ({ name, label: r.label })), net: (() => { const rx = netRx(now()); const n = readNet(); return rx ? { ...(n ?? {}), ...rx } : n; })(), paused: Boolean(cfg.paused || ownerPaused || policyPaused), owner_paused: ownerPaused, ...(Number.isFinite(h?.load_per_core) ? { load_per_core: h.load_per_core } : {}), ...(Number.isFinite(h?.mem_available_gb) ? { mem_available_gb: h.mem_available_gb } : {}), live: h, usage: Object.fromEntries(Object.values(sb()).filter((r) => r.usage?.samples).map((r) => [r.issue ?? r.id, { ...usageView(r), state: r.state }])) };
+    return { host: cfg.name ?? hostname(), usage_summary: usageSummary(Object.values(sb()).filter((r) => r.state !== "exited").map(usageView)), ...running, vm: e.vm, ...(pendingUpgrade ? { pending_upgrade: true } : {}), ...(pendingResize ? { pending_resize: { cpus: pendingResize.cpus, mem_gb: pendingResize.mem_gb } } : {}), upgrading: upgrade.state, ...(upgrade.log && upgrade.state === "failed" ? { upgrade_log: upgrade.log } : {}), ...(upgrade.error ? { upgrade_error: upgrade.error } : {}), ...(prepull.error ? { prepull_error: prepull.error } : {}), ...(cacheErr.size ? { cache_sweep_error: [...cacheErr.values()][0] } : {}), ...(cacheInfo.size ? { cache_volumes: Object.fromEntries([...cacheInfo].map(([v, i]) => [v, { size_gb: Math.round(i.size_bytes / 107374182.4) / 10, ...(i.depcache_bytes ? { depcache_gb: Object.fromEntries(Object.entries(i.depcache_bytes).map(([k, b]) => [k, Math.round(b / 107374182.4) / 10])) } : {}) }])) } : {}), cpus_total: e.cpus, mem_total_gb: e.mem, cpus_free: r2(e.cpus - u.cpus - coTenant.cpus), mem_free_gb: r2(e.mem - u.mem - coTenant.mem_gb), configured: { cpus: cfg.allow_cpus, mem_gb: cfg.allow_mem_gb }, clamped: e.clamped, ...(coTenant.cpus || coTenant.mem_gb ? { cotenant: { cpus: r2(coTenant.cpus), mem_gb: r2(coTenant.mem_gb) } } : {}), active, ...priorityView(), ...throttleView(h), ...diskView(), ...laneDiskView(), ...hostDiskView(active), ...hostMemView(), ...heavyView(), runners: Object.entries(runners()).map(([name, r]) => ({ name, label: r.label })), net: (() => { const rx = netRx(now()); const n = readNet(); return rx ? { ...(n ?? {}), ...rx } : n; })(), paused: Boolean(cfg.paused || ownerPaused || policyPaused || dnsHold > 0), owner_paused: ownerPaused, ...laneTargetView(), ...(Number.isFinite(h?.load_per_core) ? { load_per_core: h.load_per_core } : {}), ...(Number.isFinite(h?.mem_available_gb) ? { mem_available_gb: h.mem_available_gb } : {}), live: h, usage: Object.fromEntries(Object.values(sb()).filter((r) => r.usage?.samples).map((r) => [r.issue ?? r.id, { ...usageView(r), state: r.state }])) };
   }
 
   /** The image a spec's lanes run (the per-repo lane_tools tag when tools are listed), without building it. */
-  const envImageOf = (spec) => (spec.lane_tools?.length ? laneToolsTag(spec.image ?? image, spec.lane_tools) : (spec.image ?? image));
+  const laneBaseOf = (spec) => (spec.lane_tools?.length ? laneToolsTag(spec.image ?? image, spec.lane_tools) : (spec.image ?? image));
+  const envImageOf = (spec) => (spec.project_deps?.hash ? projectLayerTag(laneBaseOf(spec), spec.project_deps.hash) : laneBaseOf(spec));
   const envEnsured = new Map(); // cache volume -> last ensure start
   /**
    * env.snapshots: start the snapshot helper for the repo, at most once per ENV_ENSURE_GAP_MS and one at a time per cache
@@ -466,7 +557,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     const envFile = join(dir, `${name}.env`); // the JIT config is a credential: an 0600 env file, never argv
     writeFileSync(envFile, `ACTIONS_RUNNER_INPUT_JITCONFIG=${jitconfig}\n`, { mode: 0o600 });
     try {
-      await docker.run(["--rm", "--name", `cs-runner-${name}`.slice(0, 120), "--label", RUNNER_LABEL, "--label", `computeshare.runner.label=${label}`, "--cpus", String(cpus), "--memory", "2048m", "--env-file", envFile, cfg.runner_image ?? "ghcr.io/actions/actions-runner:latest", "/home/runner/run.sh"]);
+      await docker.run(["--rm", "--name", `cs-runner-${name}`.slice(0, 120), "--label", RUNNER_LABEL, "--label", `computeshare.runner.label=${label}`, "--cpus", String(cpus), "--memory", `${Math.round(mem_gb * 1024)}m`, "--env-file", envFile, cfg.runner_image ?? "ghcr.io/actions/actions-runner:latest", "/home/runner/run.sh"]);
     } finally { rmSync(envFile, { force: true }); }
     runners()[name] = { label, cpus, mem_gb, startedAt: now() }; store.save();
     return { status: 201, body: { name, state: "running" } };
@@ -496,11 +587,15 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   } });
   const seedFail = (e) => { if (e.status) throw Object.assign(new Error(e.message), { status: e.status, body: { error: e.message, ...(e.extra ?? {}) } }); throw e; };
 
-  async function launch({ spec, cpus, mem_gb, limit = null, max_lanes = null }) {
+  async function launch(req) {
+    launching++;
+    try { return await launchOne(req); } finally { launching--; }
+  }
+  async function launchOne({ spec, cpus, mem_gb, limit = null, max_lanes = null }) {
     if (typeof spec?.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(spec.id) || !Array.isArray(spec.command) || !spec.command.length) throw Object.assign(new Error("spec.id ([A-Za-z0-9._-], max 128) and spec.command are required"), { status: 400 });
     let existing = own(spec.id);
     if (existing?.drained && existing.state === "exited") { await destroy(existing.id, "drained: relaunch"); existing = null; } // #5856: the router/dispatcher rescheduled a drained lane under the same id
-    if (existing?.diskPressure && existing.state === "exited") { await destroy(existing.id, "disk pressure: resume", { keepWork: true }); existing = null; } // #5891: the worktree stays, the lane adopts it
+    if ((existing?.diskPressure || existing?.memPressure) && existing.state === "exited") { await destroy(existing.id, "host pressure: resume", { keepWork: true }); existing = null; } // #5891: the worktree stays, the lane adopts it
     if (existing) { existing.lease = now(); store.save(); return { status: 200, body: view(existing) }; }
     if (now() - lastLaunchSweep > 60000) { lastLaunchSweep = now(); await cacheSweep(now()).catch(() => {}); } // #5901: trim the depcache to its cap before this lane can write a new entry (throttled; the periodic sweep also runs)
     if (Number.isInteger(spec.warm)) warm.configure({ spec, cpus, mem_gb, limit, n: spec.warm }); // #4912: the lane's execution.warm_sandboxes sizes the repo's pool
@@ -509,7 +604,12 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     const reservation = prio === "reserved" ? (spec.reservation ?? (reservations().length === 1 ? reservations()[0].name : null)) : null;
     const c = capacity();
     const h = live(cfg);
-    const adm = admit({ prio, cpus, mem_gb, reservation, h });
+    const heavyRemote = elastic() ? await laneHasRemoteHeavy(spec.image ?? image) : false; // #6235
+    if (dnsHold > 0 && !c.paused) return { status: 503, body: { error: "paused: docker DNS repair in progress", code: "pool.paused", capacity: capacity() }, retryAfter: 60 }; // #6244: a hold taken during the await above must stop this launch too
+    const adm = admit({ prio, cpus: charge(cpus, mem_gb, undefined, heavyRemote).cpus, mem_gb: charge(cpus, mem_gb, undefined, heavyRemote).mem, reservation, h }); // #6204
+    if (pendingUpgrade && !c.paused) return { status: 503, body: { error: "draining: upgrade pending (restarts when the active sandboxes finish)", code: "pool.draining", capacity: c }, retryAfter: 60 }; // #6290
+    if (c.draining && !c.paused) return { status: 503, body: { error: `draining: ${c.draining_reason}`, code: "pool.draining", capacity: c }, retryAfter: 60 }; // #6061: finish running lanes, accept none
+    if (laneTargetOn() && !c.paused && c.active >= laneNow()) return { status: 503, body: { error: `lane target ${laneNow()} reached (${c.active} running)`, code: "pool.lane_target", lane_target: laneNow(), capacity: c }, retryAfter: 60 };
     if (c.paused || adm.refuse) {
       const f = adm.refuse ?? {};
       if (f.status === 400) return { status: 400, body: { error: f.error } };
@@ -518,7 +618,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     // Burst model: reservations are small, so also refuse when the VM is genuinely short of memory or overloaded right now.
     // A reserved launch skips the load gate: it must never be refused because lanes are busy (they are throttled/drained below).
     if (prio !== "reserved") { // #5858: ramp-aware: the admitted lanes' projected peaks plus this one must fit, however low the load is right now
-      const e = effectiveCapacity(), pu = projectedUse(), est = elastic() ? { cpus, mem: mem_gb } : estimateFor(slugOf(spec), { cpus, mem: mem_gb }), nm = Math.max(mem_gb, est.mem), nc = Math.max(cpus, est.cpus);
+      const e = effectiveCapacity(), pu = projectedUse(), est = elastic() ? { cpus, mem: mem_gb } : estimateFor(slugOf(spec), { cpus, mem: mem_gb }), ch = charge(cpus, mem_gb, undefined, heavyRemote), nm = elastic() ? ch.mem : Math.max(mem_gb, est.mem), nc = elastic() ? ch.cpus : Math.max(cpus, est.cpus);
       const availMem = e.mem - coTenant.mem_gb, availCpus = e.cpus - coTenant.cpus;
       if (pu.mem + nm > availMem + 1e-9 || pu.cpus + nc > availCpus + 1e-9) return { status: 503, body: { error: `projected peak ${r1(pu.mem + nm)} GB / ${r1(pu.cpus + nc)} cpus exceeds capacity ${r1(availMem)} GB / ${r1(availCpus)} cpus`, code: "pool.projected_peak", capacity: c }, retryAfter: 60 };
     }
@@ -538,9 +638,17 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     }
     if (spec.lane_tools?.length) { // #5650 follow-up: never build inside the launch request (router timeout); 503 + retry while it builds
       let st;
-      try { st = await laneImageNow({ tools: spec.lane_tools, baseImage: spec.image ?? image, docker }); } catch (e) { return { status: 422, body: { error: e.message, code: e.code ?? "lane_tools.invalid" } }; }
+      try { st = await laneImageNow({ tools: spec.lane_tools, baseImage: spec.image ?? image, docker: variantDocker(spec.image ?? image), buildTimeoutMs: (cfg.lane_build_timeout_s ?? 1200) * 1000, log }); } catch (e) { return { status: 422, body: { error: e.message, code: e.code ?? "lane_tools.invalid" } }; }
       if (st.building) return { status: 503, body: { error: `lane image ${st.tag} building`, code: "lane_tools.building" }, retryAfter: LANE_BUILD_RETRY_AFTER_S };
       if (st.failed) return { status: 422, body: { error: st.failed, code: "lane_tools.build_failed" } };
+    }
+    // #6038: the project-deps layer builds in the background; a launch never waits for it and runs the lane image meanwhile.
+    let projectImage = null;
+    if (spec.project_deps?.hash) {
+      try {
+        const st = await projectLayerImageNow({ deps: spec.project_deps, baseImage: laneBaseOf(spec), docker });
+        if (st.image && st.image !== laneBaseOf(spec)) projectImage = st.image;
+      } catch (e) { log.warn?.(`project layer: ${String(e.message).slice(0, 200)}`); }
     }
     // Last refusal point passed: only now stop borrowed lanes (#5897), a launch refused above must not have drained any.
     if (prio === "reserved") {
@@ -555,10 +663,10 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     const envFile = join(dir, "env");
     const credToken = randomBytes(24).toString("hex");
     const withDocker = Boolean(spec.docker);
-    const env = { ...(spec.env ?? {}), ...(withDocker ? { DOCKER_HOST: "tcp://127.0.0.1:2375" } : {}), ...(elastic() ? { CS_HEAVY_BASE: `http://host.docker.internal:${cfg.listen.port}/sandboxes/${encodeURIComponent(spec.id)}/heavy` } : {}), CS_CRED_BASE: `http://host.docker.internal:${cfg.listen.port}/sandboxes/${encodeURIComponent(spec.id)}/creds`, CS_RELAY_BASE: `http://host.docker.internal:${cfg.listen.port}/sandboxes/${encodeURIComponent(spec.id)}/relay`, CS_CRED_TOKEN: credToken, CS_SANDBOX_ID: spec.id, ...cpuQuotaEnv(limit?.lane_cpus ?? cpus), CS_REPO_SLUG: spec.repo?.slug ?? "", CS_REPO_URL: spec.repo?.url ?? "", CS_REPO_REF: spec.repo?.ref ?? "", CS_RESULT_FILE: spec.result_file ?? "", CS_WORK_DIR: workDirOf(name),
+    const env = { ...(spec.env ?? {}), ...(withDocker ? { DOCKER_HOST: "tcp://127.0.0.1:2375" } : {}), ...(elastic() && heavyRemote ? { CS_HEAVY_BASE: `http://host.docker.internal:${cfg.listen.port}/sandboxes/${encodeURIComponent(spec.id)}/heavy` } : {}), CS_CRED_BASE: `http://host.docker.internal:${cfg.listen.port}/sandboxes/${encodeURIComponent(spec.id)}/creds`, CS_RELAY_BASE: `http://host.docker.internal:${cfg.listen.port}/sandboxes/${encodeURIComponent(spec.id)}/relay`, CS_CRED_TOKEN: credToken, CS_SANDBOX_ID: spec.id, ...cpuQuotaEnv(limit?.lane_cpus ?? cpus), CS_REPO_SLUG: spec.repo?.slug ?? "", CS_REPO_URL: spec.repo?.url ?? "", CS_REPO_REF: spec.repo?.ref ?? "", CS_RESULT_FILE: spec.result_file ?? "", CS_WORK_DIR: workDirOf(name),
       ...(spec.env_snapshots?.enabled ? { FORGE_ENV_IMAGE: envImageOf(spec) } : {}) }; // the image is part of the snapshot key
     writeFileSync(envFile, Object.entries(env).map(([k, v]) => envLine(k, v)).join("\n") + "\n", { mode: 0o600 });
-    const rec = { id: spec.id, name, dir, issue: spec.issue ?? null, slug: spec.repo?.slug ?? null, repo: slugOf(spec), batch: spec.batch ?? null, cpus, mem_gb, result_file: spec.result_file ?? null, state: "starting", startedAt: now(), finishedAt: null, lease: now(), credToken, docker: withDocker, ...(weighted() || spec.priority ? { priority: prio, ...(reservation ? { reservation } : {}) } : {}) };
+    const rec = { heavyRemote, id: spec.id, name, dir, issue: spec.issue ?? null, slug: spec.repo?.slug ?? null, repo: slugOf(spec), batch: spec.batch ?? null, cpus, mem_gb, result_file: spec.result_file ?? null, state: "starting", startedAt: now(), finishedAt: null, lease: now(), credToken, docker: withDocker, ...(weighted() || spec.priority ? { priority: prio, ...(reservation ? { reservation } : {}) } : {}) };
     sb()[spec.id] = rec;
     store.save();
     rec.cacheVolume = cacheVolumeOf(spec.cache?.key ?? spec.repo?.slug); // an explicit agent_id gives this agent its own volume: a shared one would let its work sweep delete a co-resident agent's worktrees
@@ -572,7 +680,8 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     const cacheMount = ["-v", `${rec.cacheVolume}:/cache`];
     try {
       // #5650: a repo's lane_tools select a derived image (built once per tool list); none keeps spec.image ?? image.
-      const laneImage = spec.lane_tools?.length ? await resolveLaneImage({ tools: spec.lane_tools, baseImage: spec.image ?? image, docker }) : (spec.image ?? image);
+      const toolsImage = spec.lane_tools?.length ? await resolveLaneImage({ tools: spec.lane_tools, baseImage: spec.image ?? image, docker: variantDocker(spec.image ?? image), buildTimeoutMs: (cfg.lane_build_timeout_s ?? 1200) * 1000, log }) : (spec.image ?? image);
+      const laneImage = projectImage ?? toolsImage; // #6038: the project layer sits on the tools image, or is skipped (base) while building
       if (withDocker) {
         // Private Docker daemon per sandbox (never the host socket). The lane joins its network namespace, so ports the
         // project's compose stack publishes are on the lane's localhost, and the API listens on loopback only. Both share
@@ -620,9 +729,8 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     return { status: 201, body: view(rec) };
   }
 
-  const view = (r) => ({ id: r.id, state: r.state, issue: r.issue, cpus: r.cpus, mem_gb: r.mem_gb, started_at: new Date(r.startedAt).toISOString(), ...(r.error ? { error: r.error } : {}), ...(r.diskPaused ? { status_detail: "paused (disk)" } : {}), ...(r.memPaused ? { status_detail: "paused (host memory)" } : {}), ...(r.diskPressure ? { code: "sandbox.disk_pressure", status_detail: "stopped (disk pressure): worktree kept for resume" } : {}) });
 
-  const warm = makeWarm({ store, sb, own, now, launch, destroy: (id, why) => destroy(id, why), view, log });
+  warm = makeWarm({ store, sb, own, now, launch, destroy: (id, why) => destroy(id, why), view, log });
 
   async function refresh(r) {
     if (r.state === "exited") return r;
@@ -651,9 +759,54 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     try { return JSON.parse(readFileSync(join(r.dir, "result", basename(r.result_file)), "utf8")); } catch { return null; }
   }
 
+  /** #6117: the lane's own run log (jsonl text, newest RUNLOG_MAX bytes), copied out of the container (running or exited); "" when unavailable. */
+  async function readRunLog(r) {
+    if (typeof docker.copyOut !== "function") return "";
+    let tmp = null;
+    try {
+      tmp = mkdtempSync(join(stateDir, "runlog-"));
+      await docker.copyOut(r.name, RUNS_IN_SANDBOX, tmp);
+      const want = new RegExp(`(^|__)${String(r.issue ?? "").replace(/[^\w.-]/g, "")}\\.jsonl$`);
+      const files = readdirSync(tmp).filter((f) => want.test(f) && (() => { try { return lstatSync(join(tmp, f)).isFile(); } catch { return false; } })());
+      if (!files.length) return "";
+      const text = readLaneFile(join(tmp, files.sort((a, b) => lstatSync(join(tmp, b)).size - lstatSync(join(tmp, a)).size)[0]));
+      if (text.length <= RUNLOG_MAX) return text;
+      const cut = text.slice(-RUNLOG_MAX); return cut.slice(cut.indexOf("\n") + 1); // whole lines only
+    } catch { return ""; } finally { if (tmp) rmSync(tmp, { recursive: true, force: true }); }
+  }
+  /** The last TAIL_LINES lines of the sandbox's lane log (its engine stderr/stdout). */
+  function logTail(r) {
+    const t = readLaneFile(join(r.dir, "out", "lane.log")); return t ? t.split("\n").slice(-(TAIL_LINES + 1)).join("\n") : "";
+  }
+  const grave = (id) => { const g = typeof id === "string" ? graveyard.get(id) : null; if (g && g.until <= now()) { graveyard.delete(id); return null; } return g ?? null; };
+  /** #6117: `{run_log, tail}` of a live sandbox, or of a destroyed one inside its grace period; null when unknown. */
+  async function evidence(id) {
+    const r = own(id);
+    if (r) return { run_log: await readRunLog(r), tail: logTail(r) };
+    const g = grave(id);
+    return g ? { run_log: g.runLog, tail: g.tail } : null;
+  }
+  /** Keeps what a late fetch needs once the container and its dir are gone. */
+  const GRAVE_MAX = 64; // destroyed sandboxes whose evidence is kept at once; the oldest goes first
+  async function bury(r) {
+    while (graveyard.size >= GRAVE_MAX) graveyard.delete(graveyard.keys().next().value);
+    try {
+      let text = "", size = 0;
+      const fd = openLaneFile(join(r.dir, "out", "lane.log")); // no symlink, no FIFO: a lane can plant either (#6145 delta review)
+      if (fd !== null) { try { size = fstatSync(fd).size; const len = Math.min(size, GRAVE_LOG_MAX); const buf = Buffer.alloc(len); readSync(fd, buf, 0, len, size - len); text = buf.toString("utf8"); } catch { /* no log */ } finally { closeSync(fd); } }
+      graveyard.set(r.id, { until: now() + keepLogMs, log: { from: size - Buffer.byteLength(text), size, text }, tail: logTail(r), runLog: await readRunLog(r), result: readResult(r) });
+    } catch { /* best effort: the destroy goes on */ }
+  }
+  function graveLog(g, cursor) {
+    const c = Math.max(Number(cursor) || 0, g.log.from);
+    if (c >= g.log.size) return { text: "", cursor: g.log.size };
+    return { text: Buffer.from(g.log.text).subarray(c - g.log.from).toString("utf8"), cursor: g.log.size };
+  }
+
   async function destroy(id, why, { keepWork = false } = {}) {
     const r = own(id);
     if (!r) return false;
+    if (keepLogMs > 0) await Promise.race([bury(r), new Promise((res) => { const t = setTimeout(res, BURY_TIMEOUT_MS); t.unref?.(); })]); // #6117: before the container and its dir go; bounded so a hung copy never blocks the destroy
     if (r.slug && r.diskPeakMb) { const h = (hist()[r.slug] ??= []); h.push(r.diskPeakMb); if (h.length > 50) h.shift(); }
     const history = r.usage?.samples ? JSON.stringify({ at: new Date(now()).toISOString(), id: r.id, issue: r.issue, repo: r.repo ?? null, docker: Boolean(r.docker), minutes: Math.round((((r.finishedAt ?? now()) - r.startedAt) / 60000) * 10) / 10, ...usageView(r) }) : null;
     await docker.remove(r.name);
@@ -688,7 +841,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
       const keepN = Math.max(1, Number(cfg.keep_lane_images ?? 2) || 2);
       const keep = [...bases.slice(0, keepN), laneImageTag(running.version), image, ...alsoKeep];
       for (const t of tags) {
-        if (keep.some((b) => isLaneToolsTagOf(t, b)) || inUse.has(t)) continue;
+        if (keep.some((b) => isLaneToolsTagOf(t, b) || isProjectLayerTagOf(t, b)) || inUse.has(t)) continue;
         try { await docker.removeImage(t); log.info?.(`removed superseded lane image ${t}`); } catch (e) { log.warn?.(`rmi ${t}: ${String(e.stderr || e.message).slice(0, 200)}`); }
       }
     } catch (e) { log.warn?.(`lane image prune: ${String(e.stderr || e.message).slice(0, 200)}`); }
@@ -808,20 +961,29 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   // #5967: runtime host-memory control, once per reap. Below floor/2 pause the newest running sandbox (lease kept); at floor + margin resume.
   async function hostMemPressure(t) {
     hostMemCache.at = -Infinity;
+    // #6270: a sandbox paused past host_mem_max_pause_s (default 10 min) is stopped with sandbox.mem_pressure (worktree kept) so its lane requeues.
+    const maxPauseMs = (cfg.host_mem_max_pause_s ?? 600) * 1000;
+    for (const r of memPausedRecs()) {
+      if (t - (r.memPausedAt ?? (r.memPausedAt = t)) < maxPauseMs) continue;
+      for (const n of cntNames(r)) { try { await docker.unpause?.(n); } catch { /* not paused */ } }
+      for (const n of cntNames(r)) { try { await docker.kill(n, "KILL"); } catch { /* gone */ } }
+      r.memPaused = false; r.diskPaused = false; r.state = "exited"; r.finishedAt = t; r.memPressure = true;
+      log.error?.(`stopped ${r.id} (sandbox.mem_pressure): paused ${Math.round((t - r.memPausedAt) / 1000)} s on host memory`);
+    }
     let hm = null; try { hm = readHostMem(); } catch { hm = null; }
     if (!hm || !Number.isFinite(hm.free_gb)) return;
     const free = hm.free_gb, floor = memFloorGb();
     for (const r of memPausedRecs()) r.lease = t; // a paused lane stays leased: it is not lost
     if (free >= floor + (cfg.host_mem_resume_margin_gb ?? 1)) {
       for (const r of memPausedRecs()) {
-        try { for (const n of cntNames(r)) await docker.unpause?.(n); r.memPaused = false; r.state = r.diskPaused ? "paused" : "running"; log.info?.(`resumed ${r.id}: host memory ${free} GB`); } catch (e) { log.warn?.(`unpause ${r.id}: ${String(e.stderr || e.message).slice(0, 200)}`); }
+        try { for (const n of cntNames(r)) await docker.unpause?.(n); r.memPaused = false; delete r.memPausedAt; r.state = r.diskPaused ? "paused" : "running"; log.info?.(`resumed ${r.id}: host memory ${free} GB`); } catch (e) { log.warn?.(`unpause ${r.id}: ${String(e.stderr || e.message).slice(0, 200)}`); }
       }
       return;
     }
     if (free >= floor / 2 || memPausedRecs().length) return; // one paused sandbox at a time; resumes only above floor + margin
     const victim = activeRecs().filter((r) => r.state === "running").sort((a, b) => b.startedAt - a.startedAt)[0];
     if (!victim) return;
-    try { for (const n of cntNames(victim)) await docker.pause?.(n); victim.memPaused = true; victim.state = "paused"; victim.lease = t; log.warn?.(`paused ${victim.id} (memory): host free ${free} GB < ${floor / 2} GB`); } catch (e) { log.warn?.(`pause ${victim.id}: ${String(e.stderr || e.message).slice(0, 200)}`); }
+    try { for (const n of cntNames(victim)) await docker.pause?.(n); victim.memPaused = true; victim.memPausedAt = t; victim.state = "paused"; victim.lease = t; log.warn?.(`paused ${victim.id} (memory): host free ${free} GB < ${floor / 2} GB`); } catch (e) { log.warn?.(`pause ${victim.id}: ${String(e.stderr || e.message).slice(0, 200)}`); }
   }
   /** #5884: at the prune threshold of lane_disk_cap_gb prune this agent's own leftovers and sweep caches; fstrim on an interval and after a prune. Log lines only. */
   let lastFstrim = -Infinity;
@@ -843,11 +1005,31 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     if (!r.ok) log.warn?.(`fstrim: ${r.error}`);
   }
 
+  // #6061: per-worker lane target, evaluated once per reap. Active only with an integer cfg.max_lanes (the ceiling) unless cfg.lane_autoscale is false.
+  // Draining refuses new launches only; running lanes are never stopped here (drainOne stays for idle_only borrowed lanes).
+  function laneDrain() {
+    const paused = Boolean(cfg.paused || ownerPaused || policyPaused);
+    return drainState({ paused, ownerPaused, policyPaused, busyForMs: laneS.busySince === null ? 0 : now() - laneS.busySince, drainAfterMs: (cfg.drain_busy_s ?? 300) * 1000 });
+  }
+  function laneTargetView() {
+    const d = laneDrain();
+    return { draining: d.draining, ...(d.reason ? { draining_reason: d.reason } : {}), accepting: !d.draining, ...(laneTargetOn() ? { lane_target: laneNow(), lane_ceiling: cfg.max_lanes } : {}) };
+  }
+  function laneTick() {
+    const h = live(cfg), t = now();
+    laneS.busySince = pressured(h) ? (laneS.busySince ?? t) : null;
+    if (!laneTargetOn()) { laneS.target = null; return; }
+    const r = laneStep({ target: laneNow(), ceiling: cfg.max_lanes, live: h, now: t, greenSince: laneS.greenSince, holdMs: (cfg.lane_hold_s ?? 60) * 1000 });
+    laneS.target = r.target; laneS.greenSince = r.greenSince;
+    if (r.change) log.info?.(`lane target ${r.change} to ${r.target}/${cfg.max_lanes}`);
+  }
+
   async function reap() {
     const t = now();
+    for (const id of [...graveyard.keys()]) grave(id); // #6117: expired grace entries go
     for (const r of Object.values(sb())) {
       try { await refresh(r); } catch { /* docker hiccup: judge by lease only */ }
-      const why = t - r.lease > leaseTtlMs && !r.diskPaused && !r.memPaused ? "lease expired" : t - r.startedAt > maxLifeMs ? "max lifetime" : r.state === "exited" && r.finishedAt && t - r.finishedAt > (r.diskPressure ? keepPressureMs : keepExitedMs) ? "exited retention" : null;
+      const why = t - r.lease > leaseTtlMs && !r.diskPaused && !r.memPaused ? "lease expired" : t - r.startedAt > maxLifeMs ? "max lifetime" : r.state === "exited" && r.finishedAt && t - r.finishedAt > ((r.diskPressure || r.memPressure) ? keepPressureMs : keepExitedMs) ? "exited retention" : null;
       if (why) await destroy(r.id, why);
     }
     await hostDiskPressure(t); // #5891
@@ -857,11 +1039,13 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     await sweepRunners().catch((e) => log.warn?.(`runner sweep: ${e.message}`));
     await sampleUsage();
     await reclaimIdle();
+    laneTick(); // #6061
     await warm.maintain(maxLifeMs);
-    if (pendingResize && capacity().active === 0) {
+    if (pendingResize && capacity().active === 0 && launching === 0) { // #6329: a launch between admission and its record is not yet active
       const r = await resize(pendingResize);
       log.info?.(`pending resize applied: HTTP ${r.status} ${JSON.stringify(r.body)}`);
     }
+    if (pendingUpgrade && capacity().active === 0 && launching === 0) { pendingUpgrade = null; log.info?.("pending upgrade: idle, updating"); selfUpdate(); } // #6290
     const knownVols = new Set(Object.values(sb()).filter((r) => !r.workDir).map((r) => workVolume(r.name)));
     for (const v of await docker.listVolumes("cs-work-", AGENT)) if (!knownVols.has(v)) { await docker.removeVolume(v); log.info?.(`removed orphan volume ${v}`); }
     if (t - lastWorkSweep >= WORK_SWEEP_MS) {
@@ -940,10 +1124,11 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
       if (want.image !== running.image || want.version !== running.version) {
         const nextImage = cfg.image && cfg.image !== "computeshare-lane:1" ? cfg.image : laneImageTag(want.version);
         log.info?.(`rebuilding ${nextImage} (${running.version}/${running.image} -> ${want.version}/${want.image})`);
-        // 2026-11-26: a host pre-seeded with the image (docker load from another host) skips the build: on a slow or memory-tight
-        // host the build itself is the risk (an upgrade build coincided with a host crash)
-        if (await docker.hasImage?.(nextImage)) log.info?.(`${nextImage} already present; no build`);
-        else await buildWithRetry(() => docker.build(join(next, "pool", "image"), nextImage, laneBuildArgs(want.version)), { log }); // #5919
+        // #6166: present (pre-seeded) -> pull the published image -> local build only as the fallback
+        const pub = nextImage === laneImageTag(want.version) ? await fetchDigest(want.version) : null; // #6185: pull by the publisher-recorded digest
+        const how = await provideLaneImage({ docker, image: nextImage, version: want.version, recipe: want.image, digest: pub?.digest, publishable: nextImage === laneImageTag(want.version), log, pinOpts,
+          build: () => buildWithRetry(() => docker.build(join(next, "pool", "image"), nextImage, laneBuildArgs(want.version, want.image)), { log }) }); // #5919
+        log.info?.(`${nextImage}: ${how}`);
       }
       await pruneLaneImages([laneImageTag(want.version)]);
       await prepullImages();
@@ -988,11 +1173,6 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     }
     store.save();
   }
-  const usageView = (r) => {
-    const u = r.usage; const f = (x) => Math.round(x * 100) / 100;
-    return u?.samples ? { reserved: { cpus: r.cpus, mem_gb: r.mem_gb }, cpu_avg: f(u.cpu_sum / u.samples), cpu_peak: f(u.cpu_peak), mem_avg_gb: f(u.mem_sum / u.samples), mem_peak_gb: f(u.mem_peak), samples: u.samples } : null;
-  };
-  let pendingResize = null;
   async function resize(body) {
     const int = (v, lo, hi) => (Number.isInteger(v) && v >= lo && v <= hi ? v : null);
     const cpus = int(body.cpus, 1, 256), mem = int(body.mem_gb, 1, 1024), vmCpus = int(body.vm_cpus ?? body.cpus, 1, 256), vmMem = int(body.vm_mem_gb ?? (body.mem_gb + 2), 2, 1024);
@@ -1057,8 +1237,9 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     [route("POST", "/warm"), async (_p, body) => { const r = warm.configure({ ...(body ?? {}), n: body?.n }); await warm.replenish(); return { status: 200, body: { ...r, warm: warm.list() } }; }],
     [route("POST", "/warm/claim"), async (_p, body) => warm.claim(body ?? {})],
     [route("GET", "/sandboxes/:id"), async ({ id }) => { const r = own(id); if (!r) return { status: 404, body: { state: "gone" } }; await refresh(r); store.save(); return { status: 200, body: view(r) }; }],
-    [route("GET", "/sandboxes/:id/logs"), async ({ id }, _b, url) => { const r = own(id); return r ? { status: 200, body: readLog(r, url.searchParams.get("cursor")) } : { status: 404, body: { text: "", cursor: 0 } }; }],
-    [route("GET", "/sandboxes/:id/result"), async ({ id }) => { const r = own(id); const x = r && readResult(r); if (!x && r?.drained) return { status: 200, body: { drained: true, reason: r.drained } }; if (!x && r?.diskPressure) return { status: 200, body: { disk_pressure: true, code: "sandbox.disk_pressure", reason: "host drive below the hard floor" } }; /* #5891 */ return x ? { status: 200, body: x } : { status: 404, body: { error: "no result" } }; }], // #5856: a drained lane without its own result is reported so the dispatcher reschedules it
+    [route("GET", "/sandboxes/:id/logs"), async ({ id }, _b, url) => { const r = own(id), g = !r && grave(id); return r ? { status: 200, body: readLog(r, url.searchParams.get("cursor")) } : g ? { status: 200, body: graveLog(g, url.searchParams.get("cursor")) } : { status: 404, body: { text: "", cursor: 0 } }; }],
+    [route("GET", "/sandboxes/:id/runlog"), async ({ id }) => { const e = await evidence(id); return e ? { status: 200, body: e } : { status: 404, body: { error: "no run log" } }; }], // #6117
+    [route("GET", "/sandboxes/:id/result"), async ({ id }) => { const r = own(id); const x = r ? readResult(r) : grave(id)?.result; if (!x && r?.drained) return { status: 200, body: { drained: true, reason: r.drained } }; if (!x && r?.diskPressure) return { status: 200, body: { disk_pressure: true, code: "sandbox.disk_pressure", reason: "host drive below the hard floor" } }; /* #5891 */ if (!x && r?.memPressure) return { status: 200, body: { mem_pressure: true, code: "sandbox.mem_pressure", reason: "host memory stayed below the floor past the max pause" } }; /* #6270 */ return x ? { status: 200, body: x } : { status: 404, body: { error: "no result" } }; }], // #5856: a drained lane without its own result is reported so the dispatcher reschedules it
     [route("GET", "/sandboxes/:id/usage"), async ({ id }) => { const r = own(id); return r ? { status: 200, body: { minutes: Math.round((((r.finishedAt ?? now()) - r.startedAt) / 60000) * 10) / 10 } } : { status: 404, body: {} }; }],
     [route("POST", "/sandboxes/:id/lease"), async ({ id }) => { const r = own(id); if (!r) return { status: 404, body: { state: "gone" } }; r.lease = now(); store.save(); return { status: 200, body: { ok: true } }; }],
     // #5274: SIGTERM the lane (PID 1) so its teardown checkpoints and reports deferred run.interrupted; the sandbox is kept, never destroyed.
@@ -1079,7 +1260,15 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     [route("POST", "/admin/policy"), async (_p, body) => applyPolicy(body)], // #5886
     [route("POST", "/pause"), async () => setOwnerPause(true)], // #5885: box-local `forgedock pool pause`; running lanes finish
     [route("POST", "/resume"), async () => setOwnerPause(false)],
-    [route("POST", "/admin/update"), async () => { selfUpdate(); return { status: 202, body: { ok: true, from: running } }; }],
+    // #6290: the same safety check as the router's route, under this agent's own count: restarting kills the lanes' 7711 endpoint.
+    [route("POST", "/admin/update"), async (_p, body) => {
+      const g = upgradeGate({ active: capacity().active, force: body?.force === true, wait: body?.wait === true });
+      if (g.action === "refuse") return { status: 409, body: { error: g.why, active: g.active } };
+      if (g.action === "drain") { pendingUpgrade = { at: now() }; log.info?.(`upgrade pending: ${g.why}`); return { status: 202, body: { ok: true, from: running, pending: true, draining: g.active } }; }
+      pendingUpgrade = null;
+      selfUpdate();
+      return { status: 202, body: { ok: true, from: running } };
+    }],
     [route("DELETE", "/sandboxes/:id"), async ({ id }) => ((await destroy(id, "requested")) ? { status: 200, body: { ok: true } } : { status: 404, body: { state: "gone" } })],
   ];
 
@@ -1116,13 +1305,13 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
 
   /** Build the lane image for the running ForgeDock version when this host does not have it yet. */
   async function ensureImage() {
-    if (await docker.hasImage?.(image)) { await pruneLaneImages(); return; }
-    log.info?.(`building ${image}`);
-    await docker.build(join(cfg.code_root ?? repoRoot, "pool", "image"), image, laneBuildArgs(running.version));
+    const pub = image === laneImageTag(running.version) && !(await docker.hasImage?.(image)) ? await fetchDigest(running.version) : null; // #6185
+    await provideLaneImage({ docker, image, version: running.version, recipe: running.image, digest: pub?.digest, publishable: image === laneImageTag(running.version), log, pinOpts,
+      build: () => docker.build(join(cfg.code_root ?? repoRoot, "pool", "image"), image, laneBuildArgs(running.version, running.image)) });
     await pruneLaneImages();
   }
 
-  return { handle, launch, warm, reap, destroy, capacity, refresh, store, prepullImages, ensureImage };
+  return { handle, launch, warm, reap, destroy, capacity, refresh, store, prepullImages, ensureImage, evidence, graveLog: (id, cursor) => { const g = grave(id); return g ? graveLog(g, cursor) : null; } };
 }
 
 /**
@@ -1187,6 +1376,7 @@ export function startAgent(cfg, deps) {
   server.listen(cfg.listen.port, cfg.listen.host);
   const timer = setInterval(() => agent.reap().catch((e) => console.error("reap failed", e)), (cfg.reap_interval_s ?? 30) * 1000);
   agent.reap().catch((e) => console.error("startup reap failed", e));
+  sweepIpv4Pins({ log: console });
   agent.ensureImage().catch((e) => console.error("lane image build failed", e));
   wslNetworkFixup({ idle: () => agent.capacity().active === 0 })
     .catch((e) => console.error("wsl network fixup failed", e))

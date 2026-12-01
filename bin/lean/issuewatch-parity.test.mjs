@@ -91,8 +91,16 @@ test("#5313 a release in flight pauses the watch (no claims), the next pass resu
 
 test("#5560 releaseInFlight: an unconfigured (trace-less) deploy is not the pending step after post-merge", () => {
   const env = tmpDir("iwp-"), root = join(env, "releases"), done = { done: true };
-  relDir(env, "r20261110-120000-1", { repo: "o/r", steps: { preflight: done, "host-preflight": done, "release-pr": done, review: done, fixes: done, "mark-ready": done, rehearsal: done, promotion: done, "post-merge": done } }, 60000);
+  relDir(env, "r20261110-120000-1", { repo: "o/r", steps: { preflight: done, "host-preflight": done, "release-pr": done, "ci-green": done, review: done, fixes: done, "mark-ready": done, rehearsal: done, promotion: done, "post-merge": done } }, 60000);
   assert.equal(releaseInFlight({ root, repo: "o/r", now: NOW }).step, null);
+});
+
+test("#6338 a heartbeat older than 29 min is dead whatever the pass interval; a fresh one is unaffected", () => {
+  const beat = (ms) => new Date(NOW - ms).toISOString();
+  assert.equal(watchLiveness({ phase: "running", heartbeat: beat(30 * 60000), heartbeatEveryMs: 3600000 }, NOW).state, "dead");
+  assert.equal(watchLiveness({ phase: "running", heartbeat: beat(28 * 60000), heartbeatEveryMs: 3600000 }, NOW).state, "running");
+  assert.equal(watchLiveness({ phase: "running", heartbeat: beat(10 * 60000), heartbeatEveryMs: 300000 }, NOW).state, "running");
+  assert.equal(watchLiveness({ phase: "running", heartbeat: beat(20 * 60000), heartbeatEveryMs: 300000 }, NOW).state, "dead", "3 passes + 1 min = 16 min still wins when smaller");
 });
 
 test("#5313 watchLiveness: a fresh heartbeat runs, an old one is dead, a finished watch is done", () => {

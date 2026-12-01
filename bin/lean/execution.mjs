@@ -367,12 +367,28 @@ function commentSources(comments) {
   return [...bodies.filter((b) => b.startsWith("<!-- FORGE:DECISION")), ...validate];
 }
 
+/** #6333: lane kinds whose work reads production: labels that mark an investigation, an incident or a host task. */
+const PROD_READ_LABELS = new Set(["investigate", "investigation", "incident", "host-task"]);
+/** #6333: prose that asks for production evidence (a prod read verb on prod data, a "needs prod telemetry" ask, an eMemo source). */
+const PROD_READ_PROSE = [
+  /\b(?:query|read|measure|inspect|pull|compare)\b[^.\n]{0,40}\b(?:prod(?:uction)?|live)\s+(?:data(?:base)?|telemetry|metrics|logs|db|traffic)\b/i,
+  /\bneeds?\s+(?:read[- ]only\s+)?prod(?:uction)?\s+(?:telemetry|data|evidence|access)\b/i,
+  /\bememo\s+source\b|\bsource:\s*ememo\b/i,
+];
+
+/** Whether an issue's labels or body prose mean its lane reads production data (#6333), pure, zero LLM. */
+export function proseNeedsProdRead(prose = "", labels = []) {
+  const names = (Array.isArray(labels) ? labels : []).map((l) => String(typeof l === "string" ? l : l?.name ?? "").trim().toLowerCase());
+  return names.some((l) => PROD_READ_LABELS.has(l)) || PROD_READ_PROSE.some((re) => re.test(String(prose ?? "")));
+}
+
 /**
  * Host-only capabilities an issue needs for placement (#5725), pure, sorted: body prose (`proseOf`) counts only command
  * signals (`detectNeeds` `prose: true`), while FORGE:DECISION comments and the frozen contract's commands also count mentions.
  */
-export function placementNeeds({ body = "", comments = [] } = {}, exec = null) {
+export function placementNeeds({ body = "", comments = [], labels = [] } = {}, exec = null) {
   const found = new Set(detectNeeds(proseOf(body), exec, { prose: true }));
+  if (proseNeedsProdRead(proseOf(body), labels)) found.add("prod_monitor"); // #6333
   for (const n of detectNeeds(commentSources(comments).join("\n"), exec)) found.add(n);
   return [...found].sort();
 }
@@ -701,6 +717,7 @@ export function usageLimitInTail(tail) {
   return { resetAt: RESETS_RE.exec(t)?.[1]?.trim() ?? null };
 }
 
+const ADOPT_CONFIRM = 2; // #6282: extra polls before an adopted sandbox that reads as not running is reaped
 const HALTED = { terminalReason: "deferred", detail: "batch halted (schedd handover); sandbox kept for adopt" }; // #5669: dropped by orchestrate's settle
 
 /**
@@ -772,7 +789,7 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
   const settleClone = (r, id) => (r?.terminalReason === "engine-error" && r.code === undefined && isEgressTimeout(r.detail) ? egressDeferred(id, errLine(r.detail))
     : r?.terminalReason === "engine-error" && r.code === undefined && isCloneFailure(r.detail) ? cloneDeferred(id, errLine(r.detail)) : r);
   // #5669: a halted batch (schedd handover) stops polling; the sandbox is neither torn down nor released, so the next daemon adopts it.
-  const wait = async (h, g = guard({ waited: 0, tries: 0, h }), sig = null) => {
+  const wait = async (h, g = guard({ waited: 0, tries: 0, h }), sig = null, onStage = null) => {
     for (;;) {
       if (sig?.aborted) return null;
       const r = await g(() => provider.fetchResult(h));
@@ -794,6 +811,10 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
         if (isEgressTimeout(tail)) return egressDeferred(h.id, why);
         return isCloneFailure(tail) ? cloneDeferred(h.id, why) : { terminalReason: "engine-error", detail: why, lostWithoutResult: true, ...(typeof h?.agent === "string" && h.agent ? { agent: h.agent } : {}) };
       }
+      if (h.stage && typeof onStage === "function" && (h.stage.stage !== h.stageSeen?.stage || h.stage.round !== h.stageSeen?.round || now() - (h.stageSeenAt ?? 0) >= 60000)) { // #6245: persisted when the sub-phase changes, else at most once a minute
+        h.stageSeen = { stage: h.stage.stage, round: h.stage.round }; h.stageSeenAt = now();
+        try { onStage({ ...h.stage }); } catch { /* status only */ }
+      }
       await sleep(pollMs);
     }
   };
@@ -802,7 +823,7 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
   const startFailed = (id, e) => ([401, 403].includes(e?.status)
     ? { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_AUTH, retryInSeconds: 300, detail: `sandbox ${id} could not start (auth): ${errText(e)}; ${e?.hop === "agent" ? "the pool agent refused the router (re-enroll or fix the agent token)" : "check the pool token (COMPUTESHARE_TOKEN or ~/.config/computeshare/forgedock.token)"}` }
     : e?.retryable === true
-    ? { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_CAPACITY, detail: `sandbox ${id} could not start (capacity): ${errText(e)}`, ...(typeof e.poolCode === "string" ? { reason: e.poolCode.replace(/^pool\./, "").replace(/^disk_(low|cap)$/, "disk") } : {}), ...(e.live ? { live: e.live } : {}), ...(Number(e.retryInSeconds) > 0 ? { retryInSeconds: Number(e.retryInSeconds) } : {}) }
+    ? { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_CAPACITY, detail: `sandbox ${id} could not start (capacity): ${errText(e)}`, ...(typeof e.poolCode === "string" ? { reason: e.poolCode.replace(/^pool\./, "").replace(/^disk_(low|cap)$/, "disk") } : {}), ...(e.live ? { live: e.live } : {}), ...(typeof e.agent === "string" && e.agent ? { agent: e.agent } : {}), ...(Number(e.retryInSeconds) > 0 ? { retryInSeconds: Number(e.retryInSeconds) } : {}) }
     // #5095: a 5xx from the pool router or agent is infrastructure: deferred with backoff (capped), never needs-human
     : (Number.isInteger(e?.status) && e.status >= 500 && e.status <= 599) || e?.transient === true || (isTransportError(e) && !isCloneFailure(errText(e))) // #5656: fetch failed, ECONNRESET, ETIMEDOUT; a clone timeout keeps its own code
     ? { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_TRANSIENT, retryInSeconds: Number(e.retryInSeconds) > 0 ? Number(e.retryInSeconds) : TRANSIENT_RETRY_S,
@@ -822,6 +843,9 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
       return ok;
     },
     runOne: async (n, lane, ctx = {}) => {
+      // #6124: this dispatcher owns the lane now: a suspend marker left by an earlier keep-for-adopt would make the fresh lane
+      // refuse its own push ("kept for adopt") on every relaunch, so it is cleared before the lane starts.
+      try { await resumeKept?.(n); } catch { /* best effort: the lane fails open on an unreadable state */ }
       const led = ledgerFor(n);
       const base = { provider: provider.name, id: provider.idFor(n), issue: n, startedAt: now() };
       // A sandbox an earlier attempt left behind (same id) goes first, or the new one could not start.
@@ -839,7 +863,7 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
         if (!Number.isFinite(h.startedAt)) h.startedAt = base.startedAt;
         started = true;
         ctx.onStart?.({ ...(Number.isInteger(h.pid) ? { pid: h.pid } : {}), handle: h, remote: true });
-        r = settleClone(await wait(h, undefined, ctx.signal), base.id);
+        r = settleClone(await wait(h, undefined, ctx.signal, ctx.onStage), base.id);
         if (ctx.signal?.aborted) return keepNote(HALTED, n, h); // #5669: the sandbox stays for adopt, whatever `r` is
       } catch (e) {
         if (started && e?.unreachable) return withUsage(unreachable(h, e), h); // #4672: no tear, the ledger keeps it
@@ -867,9 +891,20 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
       let r;
       const g = guard({ waited: 0, tries: 0, h });
       try {
-        const ended = await g(() => provider.fetchResult(h));
-        if (!ended && (await g(() => provider.status(h))) !== "running") r = null; // relaunched
-        else { if (!ended) ctx.onLive?.(); r = await wait(h, g, ctx.signal); } // #4504: a live sandbox is awaited in the background
+        let ended = await g(() => provider.fetchResult(h));
+        let st = ended ? "ended" : await g(() => provider.status(h));
+        // #6282: one reading of "not running" must not destroy a live sandbox (an agent or docker hiccup reads as exited, and the
+        // teardown below deletes it with its uncommitted work): it is confirmed over a few polls, a result or a running reading wins.
+        for (let i = 0; i < ADOPT_CONFIRM && st !== "running" && !ended; i++) {
+          await sleep(pollMs);
+          if (ctx.signal?.aborted) break;
+          ended = await g(() => provider.fetchResult(h));
+          st = ended ? "ended" : await g(() => provider.status(h));
+        }
+        if (ctx.signal?.aborted && !ended) { keepNote(HALTED, n, h); return null; }
+        if (!ended && st !== "running") r = null; // confirmed gone or exited without a result: relaunched
+        else if (ended) r = ended;
+        else { ctx.onLive?.(); r = await wait(h, g, ctx.signal, ctx.onStage); } // #4504: a live sandbox is awaited in the background
         if (ctx.signal?.aborted) { keepNote(HALTED, n, h); return null; } // #5669: halted: left for the next adopt, no tear
       } catch (e) {
         if (e?.unreachable) return withUsage(unreachable(h, e), h); // #4672: same tolerance; no tear, left for the next adopt

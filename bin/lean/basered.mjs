@@ -9,10 +9,12 @@
 import * as nodeFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { liveOverload } from "./hostload.mjs";
+import { ensureFiledIssueDetailed, findFiledIssues } from "./filed-issue.mjs";
 
 const TIMEOUT_RC = 124, MISSING_RC = 127;
 const FILE_RE = /(?:^|[\s"'`(=:])((?:\.{0,2}\/)?[\w.-]+(?:\/[\w.-]+)+\.(?:py|mjs|cjs|js|jsx|ts|tsx|go|rs|rb|sh|ya?ml|json))\b/g;
-const ENV_RE = /ModuleNotFoundError|ImportError|fail(?:s|ed)? closed|unknown revision|bad revision|not a valid ref|Needed a single revision/i;
+const ENV_RE = /ModuleNotFoundError|ImportError|fail(?:s|ed)? closed|unknown revision|bad revision|not a valid ref|Needed a single revision|failed to open file [`'\"]?[^\n]*[\\/]hostconfig[\\/]/i;
 const OUTPUT_TAIL = 4096, DAY_MS = 86400000;
 const TEST_RE = /(?:^|[/_.-])(?:tests?|spec)(?:[/_.-]|$)/i;
 
@@ -130,14 +132,8 @@ export async function reportTrainBaseRed({ ghc, repo, base, baseSha, checks = []
   return fileBaseRed({ ghc, repo, att: null, key, body, title: `fix: ${base} is red on required check ${checks[0]?.name ?? ""}` });
 }
 
-/** Issues carrying `key`, newest first: [{number, state, closedAt, createdAt}]. Empty on any failure. */
-async function findKeyed({ ghc, repo, key }) {
-  try {
-    const raw = await ghc(["issue", "list", "-R", repo, "--state", "all", "--search", `${key.replace(/^<!-- | -->$/g, "")} in:body`, "--json", "number,state,closedAt,createdAt,body", "--limit", "20"]);
-    const rows = JSON.parse(String(raw));
-    return (Array.isArray(rows) ? rows : []).filter((r) => String(r?.body ?? "").includes(key)).sort((x, y) => Number(y.number) - Number(x.number));
-  } catch { return []; }
-}
+/** Issues carrying `key`, newest first: [{number, state, closedAt, createdAt}]. Local marker filter over the issue list (#6238); empty on any failure. */
+const findKeyed = findFiledIssues;
 
 async function fileBaseRed({ ghc, repo, att, body, title, key, commitDate }) {
   try {
@@ -168,6 +164,7 @@ async function fileBaseRed({ ghc, repo, att, body, title, key, commitDate }) {
 
 // #5992: one red-base verdict per (repo, base ref), valid for BASE_PROBE_TTL_MS and only while the base sha is unchanged.
 export const BASE_PROBE_TTL_MS = 10 * 60 * 1000;
+const CONFIRM_WAITS = 6, CONFIRM_WAIT_MS = 10_000; // #6327: wait up to a minute for an overloaded host before the confirming run
 const probeCache = new Map();
 const probeKey = (repo, base) => `${repo ?? ""}\u0000${base}`;
 
@@ -193,16 +190,26 @@ export function clearBaseVerdicts() { probeCache.clear(); }
  * returned as is, otherwise `commands` run once on the base (runOnBase) and the verdict, with its attribution, is cached.
  * Never throws; null when the sha or the base run gives no evidence (a timeout or env failure is not a red base).
  */
-export async function probeBase({ repo, base, commands = [], readSha, git, runCommand, cwd, env, timeoutMs, now = Date.now(), ttlMs = BASE_PROBE_TTL_MS, fs = nodeFs } = {}) {
+export async function probeBase({ repo, base, commands = [], readSha, git, runCommand, cwd, env, timeoutMs, now = Date.now(), ttlMs = BASE_PROBE_TTL_MS, fs = nodeFs, overloaded = () => liveOverload()().overloaded, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   try {
     if (!commands.length) return null;
     const sha = String((await readSha()) ?? "").trim();
     if (!sha) return null;
     const hit = cachedBaseVerdict({ repo, base, sha, now, ttlMs });
     if (hit) return hit;
-    const baseRuns = await runOnBase({ commands, git, runCommand, mergeBase: sha, cwd, env, timeoutMs, fs });
-    const { baseRed } = classifyBaseRed({ failed: commands.map((command) => ({ command })), baseRuns });
+    let baseRuns = await runOnBase({ commands, git, runCommand, mergeBase: sha, cwd, env, timeoutMs, fs });
+    let { baseRed } = classifyBaseRed({ failed: commands.map((command) => ({ command })), baseRuns });
     if (!baseRuns.length) return null;
+    // #6327: one failing run (often a load flake) is not a red base: re-run only the red commands, after the host calms down, and keep red only when they fail again.
+    if (baseRed.length) {
+      try { if (overloaded && sleep) for (let i = 0; i < CONFIRM_WAITS && overloaded(); i++) await sleep(CONFIRM_WAIT_MS); } catch { /* confirm now */ }
+      const redCmds = baseRed.map((f) => f.command);
+      const again = await runOnBase({ commands: redCmds, git, runCommand, mergeBase: sha, cwd, env, timeoutMs, fs });
+      if (!again.length) return null; // no confirming tree: no verdict rather than a guess
+      const second = classifyBaseRed({ failed: redCmds.map((command) => ({ command })), baseRuns: again }).baseRed.map((f) => f.command);
+      baseRed = baseRed.filter((f) => second.includes(f.command));
+      baseRuns = [...baseRuns.filter((b) => !redCmds.includes(b.command)), ...again];
+    }
     const cmds = baseRed.map((f) => f.command);
     const att = cmds.length ? await attribute({ failed: baseRuns.filter((b) => cmds.includes(b.command)), git, base: sha }) : null;
     const outputs = Object.fromEntries(baseRuns.filter((b) => cmds.includes(b.command)).map((b) => [b.command, b.output]));
@@ -230,11 +237,9 @@ export async function reportParityGaps({ ghc, repo, release, gaps = [] }) {
   for (const g of gaps) {
     const key = `<!-- FORGE:PARITY_GAP ${String(g.context).replace(/[^\w .:/()-]/g, "_")} -->`;
     try {
-      if ((await findKeyed({ ghc, repo, key })).length) continue;
       const body = `${key}\n## Lane-check parity gap\nThe required check \`${g.context}\` on \`${release}\` has no lane equivalent, so a lane cannot catch its failures before the release PR: ${g.reason}.`;
-      const url = String(await ghc(["issue", "create", "-R", repo, "--title", `ci: required release check ${g.context} has no lane pre-PR check`.slice(0, 120), "--body", body])).trim();
-      const n = url.match(/\/issues\/(\d+)/);
-      if (n) filed.push(Number(n[1]));
+      const r = await ensureFiledIssueDetailed({ ghc, repo, key, body, title: `ci: required release check ${g.context} has no lane pre-PR check`, occurrence: "" });
+      if (r.created && r.number) filed.push(r.number);
     } catch { /* best effort */ }
   }
   return filed;

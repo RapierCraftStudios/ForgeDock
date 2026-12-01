@@ -40,6 +40,40 @@ export function classifyFailure(text) {
   const hit = INFRA_SIGNATURES.find(([, re]) => re.test(String(text ?? "")));
   return hit ? { class: "infra", signature: hit[0] } : { class: "unknown", signature: null };
 }
+/** #6015: a deploy or rehearsal workflow is never a CI flake: its failures go through release-deploy recover (classify, file, bounded rerun). */
+export const isDeployWorkflow = (name) => /deploy|rehears|migrat/i.test(String(name ?? ""));
+
+const STEP_SECRETS = /decrypt|sops|secrets?\b|age[- ]key|gpg/i, STEP_SSH = /\bssh\b|scp\b|rsync/i;
+const LOG_SECRETS = /failed to decrypt|decryption failed|sops.*(error|failed)|no matching keys|cannot decrypt|age: error/i;
+const LOG_SSH = /permission denied \(publickey|ssh: connect to host|ssh_exchange_identification|kex_exchange_identification|host key verification failed|ssh: .*(timed out|refused)/i;
+
+/** The step named by the first `--log-failed` line (`job<TAB>step<TAB>time line`) or the first failed step of `steps` [{name, conclusion}]. */
+function failedStepName(steps, log) {
+  const s = (steps ?? []).find((x) => x?.conclusion === "failure" || x?.conclusion === "timed_out");
+  if (s?.name) return String(s.name);
+  const m = /^[^\t\n]*\t([^\t\n]+)\t/m.exec(String(log ?? ""));
+  return m ? m[1].trim() : null;
+}
+
+/**
+ * #6015: name the failed deploy step (DEPLOY_FREEZE / LIVE_CHECK semantics of #5560 via `reason`). Pure.
+ * Secrets decrypt, SSH, rehearsal, migration, freeze and live-check failures are never transient; only a network/infra signature
+ * (shared INFRA_SIGNATURES or `sigs`) in some other step is. @returns {{class, transient: boolean, step: string|null, excerpt: string}}
+ */
+export function classifyFailedStep({ steps, log, reason, sigs } = {}) {
+  const text = String(log ?? ""), step = failedStepName(steps, text), name = step ?? "";
+  const excerpt = text.trim().slice(-400), out = (cls, transient = false) => ({ class: cls, transient, step, excerpt });
+  if (/DEPLOY_FREEZE|\bfreeze\b/i.test(String(reason ?? ""))) return out("freeze");
+  if (/LIVE_CHECK/.test(String(reason ?? ""))) return out("live-check");
+  if (STEP_SECRETS.test(name) || LOG_SECRETS.test(text)) return out("secrets");
+  if (STEP_SSH.test(name) || (!step && LOG_SSH.test(text))) return out("ssh");
+  if (/rehears/i.test(name)) return out("rehearsal");
+  if (/migrat/i.test(name) || (!step && /migrat/i.test(text))) return out("migration");
+  const configured = (sigs ?? []).some((x) => { try { return new RegExp(x, "i").test(text); } catch { return text.includes(x); } });
+  if (INFRA_SIGNATURES.some(([, re]) => re.test(text)) || configured) return out("infra", true);
+  return /migrat/i.test(text) ? out("migration") : out("deterministic");
+}
+
 export const signatureHash = (check, test, signature) => createHash("sha256").update([check, test ?? "", signature ?? ""].join("\0")).digest("hex").slice(0, 16);
 
 /** Same-SHA flips in `runs` [{sha, check, test?, conclusion, id, at}]: a check that failed and then passed on one sha. */
@@ -117,14 +151,45 @@ export function repeatedFlakes(flakes, cfg, now = Date.now()) {
  * (as a check name, or as a path segment of the test file); `off` reports nothing.
  * @returns {{target, check, test, count, evidence, blocking: boolean, why: string}[]}
  */
-export function quarantineReport(flakes, { mode = "report", quarantineAfter = 3, windowDays = 14, unskippable = UNSKIPPABLE_CLASSES } = {}, now = Date.now()) {
+export function quarantineReport(flakes, { mode = "report", quarantineAfter = 3, windowDays = 14, unskippable = UNSKIPPABLE_CLASSES, issues } = {}, now = Date.now()) {
   if (mode === "off") return [];
+  const open = issues === undefined ? null : new Set(issues);
   return repeatedFlakes(flakes, { quarantineAfter, windowDays }, now).map((g) => {
     const locked = isUnskippable(g.target, unskippable) || unskippable.some((c) => String(g.test ?? "").split("/").includes(c));
-    const blocking = mode !== "non-blocking" || locked;
-    const why = locked ? "unskippable class: stays blocking" : blocking ? "report only: still blocking" : "non-blocking by the repo's opt-in: still run";
+    const unfiled = open !== null && !open.has(g.target);
+    const blocking = mode !== "non-blocking" || locked || unfiled;
+    const why = locked ? "unskippable class: stays blocking" : mode !== "non-blocking" ? "report only: still blocking" : unfiled ? "no open flake issue: still blocking" : "non-blocking: flake issue is open, still run";
     return { ...g, blocking, why };
   });
+}
+
+/**
+ * #6375: which of the `failed` tests (check `tests`) may not block: the report's non-blocking targets, i.e. repeated flips with an
+ * open flake issue (`openIssues` = targets) and no unskippable class. Every other failure stays blocking. Pure.
+ * @returns {{test: string, blocking: boolean, why: string}[]}
+ */
+export function quarantineVerdict({ failed = [], flakes = [], cfg = {}, openIssues = [] }, now = Date.now()) {
+  const rep = new Map(quarantineReport(flakes, { ...cfg, issues: openIssues }, now).map((q) => [q.target, q]));
+  return [...new Set(failed)].map((test) => {
+    const q = rep.get(`tests:${test}`);
+    return q ? { test, blocking: q.blocking, why: q.why } : { test, blocking: true, why: "not a repeated flake: blocking" };
+  });
+}
+
+/**
+ * #6375: file one `flake` issue per repeated-flip target (idempotent through the marker; unskippable targets are skipped) and
+ * return the targets that now have an open issue, capped at `cfg.quarantineMax` (most flips first).
+ * @returns {Promise<{filed: {target, issue, created}[], issues: string[]}>}
+ */
+export async function quarantineFlakes({ gh, repo, flakes, cfg, now = Date.now() }) {
+  const rep = repeatedFlakes(flakes, cfg, now).sort((a, b) => b.count - a.count).slice(0, num(cfg.quarantineMax, 15));
+  const filed = [];
+  for (const g of rep) {
+    if (!canQuarantine({ target: g.target, exemptions: {}, issueLabels: [FLAKE_LABEL], cfg, now }).ok) continue;
+    const r = await fileFlakeIssue({ gh, repo, target: g.target, evidence: g.evidence, count: g.count, cfg });
+    if (r?.issue) filed.push({ target: g.target, issue: r.issue, created: r.created });
+  }
+  return { filed, issues: filed.map((f) => f.target) };
 }
 
 const markerFor = (target) => `<!-- ${FLAKE_MARKER} target=${target} -->`;

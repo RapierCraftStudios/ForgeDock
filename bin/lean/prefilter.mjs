@@ -24,7 +24,10 @@ import { capComment, sanitizeMd, noComments } from "./render.mjs";
 import { PREFILTER_SYSTEM, prefilterPrompt, parsePrefilterVerdict } from "./prompts.mjs";
 import { isTrustedComment } from "../engine/phases.mjs";
 import { APP_SLUG } from "../init-repo.mjs";
-import { probeResultOf } from "./probe.mjs";
+import { probeResultOf, outcomeOf, outcomeMarker } from "./probe.mjs";
+export { outcomeOf, outcomeMarker };
+import { designGate } from "./design-gate.mjs"; // #6285
+import { northstarAdmission } from "./northstar.mjs"; // #6368
 import { AWAITING_MEASUREMENT_LABEL, MONITORING_LABEL, OWNER_ASK_MARKER, itemCheckIds, measureFollowup } from "./postdeploy-check.mjs";
 
 export const DEFAULT_PREFILTER_MODEL = "claude-haiku-5-5";
@@ -79,30 +82,27 @@ export async function resolveOwnLogins(gh) {
   }
   return { logins: [...out], resolved };
 }
-// #5734: the markers whose comments may record a post-deploy outcome, and the wording that says the fix failed in production
-const PROD_MARKER_RE = /FORGE:(?:DECISION|VERIFIED|PROBE)\b/;
-const PROD_RE = /\b(?:prod(?:uction)?|live|deployed|deploy)\b/i;
-const PROD_FAIL_RE = /\b(?:fail(?:s|ed|ing|ures?)?|broken|not\s+fixed|ineffective|regress(?:ed|ion)?|did(?:\s+not|n['’]t)\s+(?:hold|work|fix)|does(?:\s+not|n['’]t)\s+work|still\s+(?:fail\w*|broken|happen\w*|reproduc\w*|occur\w*))\b|(?:^|[^\d.])(?:~\s*)?0(?:\.0+)?\s?%/i;
-const PROD_OK_RE = /\b(?:no\s+longer\s+(?:fail\w*|broken|reproduc\w*)|not\s+failing|(?:fix|issue)\s+(?:holds|held))\b/i;
+// #6297: a production outcome is a structured marker, never prose. `<!-- FORGE:OUTCOME {"prod":"fail"|"pass","sha":"..","evidence":".."} -->`
+// (or a FORGE:PROBE result) is the only thing that records it; word-matching decisions, status digests and park notices re-parked lanes.
+const PROD_MARKER_RE = /<!--\s*FORGE:(?:OUTCOME|VERIFIED|PROBE)\b/;
 /**
- * #5734: the latest trusted (or `own`) comment carrying a FORGE:DECISION, FORGE:VERIFIED or FORGE:PROBE marker that records
- * the fix failing in production (a failed probe, or production wording plus failure wording), unless a later trusted
- * FORGE:VERIFIED without failure wording or a passing probe cleared it. {why, url, excerpt} or null. Deterministic: no agent.
+ * #5734/#6297: the latest trusted (or `own`) FORGE:OUTCOME prod=fail or FORGE:PROBE result=fail, unless a later trusted
+ * FORGE:OUTCOME prod=pass, passing FORGE:PROBE or FORGE:VERIFIED cleared it. {why, url, excerpt} or null. Prose never
+ * blocks (the old word heuristic over DECISION comments is dropped, not flagged: it re-parked lanes on every comment that
+ * quoted a failure). Deterministic: no agent.
  */
 export function prodFailureSignal(comments, own = [bareLogin(APP_SLUG)]) {
   const mine = new Set((own ?? []).map(bareLogin));
   let hit = null;
   for (const c of comments ?? []) {
     const body = String(c?.body ?? "");
-    if (!PROD_MARKER_RE.test(body) || !(trusted(c) || mine.has(bareLogin(loginOf(c))))) continue;
+    if (!PROD_MARKER_RE.test(body.trimStart().slice(0, 40)) || !(trusted(c) || mine.has(bareLogin(loginOf(c))))) continue;
     const probe = probeResultOf(body);
-    const text = noComments(body, " ");
-    const failed = probe ? probe.result === "fail" : PROD_RE.test(text) && PROD_FAIL_RE.test(text) && !PROD_OK_RE.test(text);
-    if (failed) {
-      const line = text.split("\n").map((l) => l.trim()).find((l) => PROD_FAIL_RE.test(l)) ?? text.trim();
-      const kind = probe ? "FORGE:PROBE" : /FORGE:VERIFIED/.test(body) ? "FORGE:VERIFIED" : "FORGE:DECISION";
-      hit = { why: `${kind} comment by ${loginOf(c) || "unknown"} records the fix failing in production`, url: c?.url ?? null, excerpt: line.replace(/\s+/g, " ").slice(0, 200) };
-    } else if (probe?.result === "pass" || (!probe && /FORGE:VERIFIED/.test(body))) hit = null;
+    const out = outcomeOf(body);
+    if (out?.prod === "fail" || probe?.result === "fail") {
+      const kind = out ? "FORGE:OUTCOME" : "FORGE:PROBE";
+      hit = { why: `${kind} comment by ${loginOf(c) || "unknown"} records the fix failing in production`, url: c?.url ?? null, excerpt: String(out?.evidence || (probe ? `probe failed for ${probe.fix}` : "")).replace(/\s+/g, " ").slice(0, 200) };
+    } else if (out?.prod === "pass" || probe?.result === "pass" || /^<!--\s*FORGE:VERIFIED\b/.test(body.trimStart())) hit = null;
   }
   return hit;
 }
@@ -133,6 +133,25 @@ const PATH_RE = /(?:^|[\s`'"(\[])((?:\.{0,2}\/)?(?:[\w@.-]+\/)+[\w@.-]+\.[A-Za-z
 export function namedPaths(text) {
   const s = noComments(sanitizeMd(text), " ").replace(/\b[a-z]+:\/\/\S+/gi, " ");
   return [...new Set([...s.matchAll(PATH_RE)].map((m) => m[1].replace(/^\.\//, "")).filter((p) => !p.startsWith("/") && !p.startsWith("../")))];
+}
+
+/**
+ * #6285: the design gate evaluated at admission from the issue text alone (forge.yaml design.gate: blocking, design.routes):
+ * the issue names a page entry under design.routes that is not on origin/<lane> and carries no FORGE:DESIGN_SPEC or
+ * design.spec_label label. Returns { pages, reason } or null (off, advisory, a spec present, nothing named). Never throws.
+ */
+export async function designAdmission({ iss, lane, cwd, io, cfg }) {
+  try {
+    if (!cfg || cfg.gate !== "blocking") return null;
+    const named = namedPaths(iss.body);
+    if (!named.length) return null;
+    const onBase = [];
+    for (const p of named.slice(0, 40)) {
+      try { await io.git(["cat-file", "-e", `origin/${lane}:${p}`], { cwd }); onBase.push(p); } catch { /* not on the base: a new page */ }
+    }
+    const g = designGate({ files: named, cfg, comments: (iss.comments ?? []).filter(isTrustedIssueComment), labels: iss.labels, baseFiles: onBase });
+    return g.blocked ? { pages: g.pages, reason: g.reason } : null;
+  } catch { return null; }
 }
 
 /**
@@ -433,7 +452,7 @@ export function formatParkedLine(rows) {
  * Pre-filter one issue. Never throws.
  * @returns {Promise<{issue:number, closed:boolean, kind:?string, candidate:boolean, verdict:?string, cost_usd:number, detail:string}>}
  */
-export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAULT_PREFILTER_MODEL, dryRun = false, agentId = null, maxMinutes = 5, selfLogins = null, defaultBranch = null, preconditionCmd = null, minAge = null, gateOnly = false }) {
+export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAULT_PREFILTER_MODEL, dryRun = false, agentId = null, maxMinutes = 5, selfLogins = null, defaultBranch = null, preconditionCmd = null, minAge = null, gateOnly = false, designConfig = null, northstar = null, emit = null }) {
   const out = { issue, closed: false, kind: null, candidate: false, verdict: null, cost_usd: 0, detail: "" };
   try {
     const iss = JSON.parse(String(await io.gh(["issue", "view", String(issue), "-R", repo, "--json", "number,title,body,state,labels,comments"])));
@@ -486,6 +505,9 @@ export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAU
       if (fr?.reason === "probe-failed") return { ...out, detail: "acceptance probe failed after promotion (FORGE:PROBE): no already-fixed close; lane" };
       if (fr?.reason === "prod-failed") return { ...out, detail: `production failure recorded after the fix (${fr.why}): no already-fixed close; lane` };
     }
+    // #6285: design gate at admission: an issue naming a new page under design.routes with no spec never dispatches a builder
+    const dg = await designAdmission({ iss, lane, cwd, io, cfg: designConfig });
+    if (dg) return { ...out, parked: true, kind: "design-spec-required", lane, pages: dg.pages, detail: dg.reason };
     const sig = await collectSignals({ iss, repo, lane, io, cwd, selfLogins });
     // #5152: `completed` for a delivered outcome (CI green again, ALREADY-FIXED); only an INVALID verdict is dropped scope
     const close = async (kind, body, detail, reason = "completed") => {
@@ -509,6 +531,14 @@ export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAU
     };
 
     // #4305: a skipped CI-green shortcut is named in every non-closing detail line that follows (#4316: with its reason).
+    // #6368: North Star alignment runs after the deterministic already-fixed checks, only on an issue that stays open: a held verdict parks it
+    const withNs = async (res) => {
+      if (!northstar || res.closed || res.parked) return res;
+      const ns = await northstarAdmission({ iss, repo, cwd, io, northstar, model, dryRun, maxMinutes, isTrusted: isTrustedIssueComment, emit });
+      if (!ns) return res;
+      const next = { ...res, northstar: ns, cost_usd: (res.cost_usd ?? 0) + ns.cost_usd };
+      return ns.held ? { ...next, parked: true, kind: "northstar-review", lane, detail: `North Star (${ns.verdict}): ${ns.detail}${ns.proposal ? `; proposed wording: ${ns.proposal.replace(/\s+/g, " ").slice(0, 400)}` : ""}` } : next;
+    };
     const keep = (detail) => ({ ...out, detail: sig.ciSkip ? `skipped CI-green shortcut: ${sig.ciSkip.reason} (${sig.ciSkip.why}); ${detail}` : detail });
     if (sig.ci) {
       out.candidate = true;
@@ -516,7 +546,7 @@ export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAU
       return await close("ci-green", `## Pre-filter: CI failure no longer reproduces\n**Workflow:** ${c.workflow} on \`${c.branch}\`\n**Failing run:** ${c.failedUrl}\n**Latest run (green):** ${c.greenUrl}${c.greenSha ? ` at \`${c.greenSha.slice(0, 12)}\`` : ""}\n\nClosed without a lane. Reopen if the failure comes back.`,
         `CI green again: ${c.greenUrl}`);
     }
-    if (!sig.prs.length && !sig.commits.length && !sig.missingPaths.length) return keep("no already-fixed signal");
+    if (!sig.prs.length && !sig.commits.length && !sig.missingPaths.length) return await withNs(keep("no already-fixed signal"));
     out.candidate = true;
     const why = [...sig.prs.map((p) => `PR #${p.number}`), ...sig.commits.map((c) => c.sha.slice(0, 12)), ...(sig.missingPaths.length ? ["named paths missing"] : [])].join(", ");
     if (dryRun) return keep(`candidate: ${why}`);
@@ -524,11 +554,11 @@ export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAU
     try {
       r = await io.runner({ role: "prefilter", issue, cwd, model, resume: null, system: PREFILTER_SYSTEM, readOnly: true,
         prompt: prefilterPrompt({ issue: iss, lane, signals: sig }), maxMs: Math.round(maxMinutes * 60000) });
-    } catch (e) { return keep(`validation failed (${String(e?.message ?? e).slice(0, 120)}): lane`); }
+    } catch (e) { return await withNs(keep(`validation failed (${String(e?.message ?? e).slice(0, 120)}): lane`)); }
     out.cost_usd = Number.isFinite(r?.costUsd) ? r.costUsd : 0;
     const v = parsePrefilterVerdict(r?.text);
     out.verdict = v?.verdict ?? null;
-    if (!v || v.verdict === "CONFIRMED" || !v.evidence.length) return keep(`candidate (${why}) ${v ? (v.verdict === "CONFIRMED" ? "confirmed" : "without evidence") : "unparseable verdict"}: lane`);
+    if (!v || v.verdict === "CONFIRMED" || !v.evidence.length) return await withNs(keep(`candidate (${why}) ${v ? (v.verdict === "CONFIRMED" ? "confirmed" : "without evidence") : "unparseable verdict"}: lane`));
     const ev = v.evidence.map((x) => `- ${sanitizeMd(x).replace(/\s+/g, " ").slice(0, 400)}`).join("\n");
     return await close("validated", `## Pre-filter: ${v.verdict}\n**Signal:** ${why}\n**Summary:** ${sanitizeMd(v.summary).replace(/\s+/g, " ").slice(0, 600) || "not reported"}\n\n**Evidence:**\n${ev}\n\nValidated by a single read-only check (${model}), without a lane. Reopen if this is wrong.`,
       `${v.verdict.toLowerCase()} (${why})`, v.verdict === "INVALID" ? "not planned" : "completed");

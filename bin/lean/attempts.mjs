@@ -8,6 +8,7 @@
  */
 import { createHash } from "node:crypto";
 import { parseContractComment } from "./render.mjs";
+import { AMENDMENT_ERROR_RE } from "./amendment-schema.mjs";
 import { postUpsert, findLeading, engineCommentCount } from "./statuscomment.mjs";
 
 export const ATTEMPTS_MARKER = "FORGE:ATTEMPTS";
@@ -25,6 +26,18 @@ export function computeInputHash({ title = "", body = "", labels = [], decisions
   const ls = (labels ?? []).map(labelName).filter((n) => n && n !== "needs-human" && !String(n).startsWith("needs-human:")).sort();
   return sha(JSON.stringify([String(title), String(body), ls, (decisions ?? []).map(String), majorMinor(engineVersion), majorMinor(sandboxVersion), contractHash ?? null]));
 }
+
+/** #6334: wording variants of one contract or tooling defect share a class, so alternating signatures still count together. */
+const ZERO_TESTS_RE = /no test files found|\b0 tests? collected|collected 0 items|no tests? (?:ran|were collected|found)/i;
+const CLI_USAGE_RE = /\bUnknown option\b|Unrecognized CLI Parameter|error: unrecognized arguments/i;
+export const CONTRACT_CLASS = "contract.invalid";
+export function failureClass(code, detail) {
+  const d = String(detail ?? "");
+  return code === CONTRACT_CLASS || ZERO_TESTS_RE.test(d) || CLI_USAGE_RE.test(d) || AMENDMENT_ERROR_RE.test(d) ? CONTRACT_CLASS : null;
+}
+const sigClass = (s) => s.cls ?? (s.sig.includes("|") ? failureClass(s.sig.split("|")[0], s.sig.split("|").slice(1).join("|")) : null);
+/** Hash of a failure's whole output with numbers and hex ids normalised: two identical validate outputs hash alike. */
+export const outputHash = (d) => (String(d ?? "").trim() ? sha(String(d).replace(/\b[0-9a-f]{7,40}\b/g, "").replace(/\d+/g, "#").replace(/\s+/g, " ").trim()) : null);
 
 export const emptyLedger = () => ({ attempts: 0, signatures: [], lastInputHash: null, spend: 0 });
 export function normalizeLedger(x) {
@@ -46,21 +59,24 @@ export function blockerSignature({ code = null, detail = "", contractHash = null
 /** A credentials block naming ops_credentials is pinned to the host on readmit. */
 export const isCredentialsBlock = (detail) => /ops_credentials/i.test(String(detail ?? "")) && /credential/i.test(String(detail ?? ""));
 
-export function recordFailure(ledger, { signature, hash = null, spend = 0, run = null, blocker = null }) {
+export function recordFailure(ledger, { signature, hash = null, spend = 0, run = null, blocker = null, output = null }) {
   const l = normalizeLedger(ledger);
   const changed = hash && l.lastInputHash && hash !== l.lastInputHash; // a new input starts a new escalation window, the lifetime counters stay
   const { escalated, ...rest } = l;
+  const cls = failureClass(String(signature ?? "").split("|")[0], String(signature ?? "").split("|").slice(1).join("|"));
   const pin = l.hostPin || (blocker && isCredentialsBlock(blocker.detail)); // `comments` (the engine comment count seen at the last mirror) rides along
-  return { ...rest, ...(pin ? { hostPin: true } : {}), ...(escalated && !changed ? { escalated } : {}), attempts: l.attempts + 1, signatures: [...l.signatures, { sig: String(signature ?? ""), ...(hash ? { hash } : {}), ...(run ? { run } : {}), ...(blocker ? { blocker } : {}) }], lastInputHash: hash ?? l.lastInputHash, spend: Math.round((l.spend + (Number(spend) || 0)) * 1e6) / 1e6 };
+  return { ...rest, ...(pin ? { hostPin: true } : {}), ...(escalated && !changed ? { escalated } : {}), attempts: l.attempts + 1, signatures: [...l.signatures, { sig: String(signature ?? ""), ...(cls ? { cls } : {}), ...(output ? { out: output } : {}), ...(hash ? { hash } : {}), ...(run ? { run } : {}), ...(blocker ? { blocker } : {}) }], lastInputHash: hash ?? l.lastInputHash, spend: Math.round((l.spend + (Number(spend) || 0)) * 1e6) / 1e6 };
 }
 
-/** The breach of the lifetime budget, or null: attempts reached the cap, or one signature exceeded `maxIdentical` failures. */
+/** The breach of the lifetime budget, or null: attempts reached the cap, or one signature reached `maxIdentical` failures. */
 export function breach(ledger, cfg) {
   const l = normalizeLedger(ledger), { maxAttempts, maxIdentical } = budgets(cfg);
   const counts = new Map();
-  for (const s of l.signatures) counts.set(s.sig, (counts.get(s.sig) ?? 0) + 1);
+  for (const s of l.signatures) { const k = sigClass(s) ? `class ${sigClass(s)}` : s.sig; counts.set(k, (counts.get(k) ?? 0) + 1); }
   const worst = [...counts].sort((a, b) => b[1] - a[1])[0];
   if (worst && worst[1] >= maxIdentical) return { kind: "identical", detail: `failure signature \`${worst[0]}\` repeated ${worst[1]} times (max_identical_signature ${maxIdentical})` };
+  const [p, q] = l.signatures.slice(-2); // #6334: the same output twice in a row is a loop whatever the signature says
+  if (p?.out && p.out === q?.out) return { kind: "identical", detail: "the last two failures had identical output" };
   if (l.attempts >= maxAttempts) return { kind: "attempts", detail: `${l.attempts} lanes ran (max_attempts_per_issue ${maxAttempts})` };
   return null;
 }

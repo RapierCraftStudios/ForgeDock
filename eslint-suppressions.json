@@ -46,7 +46,7 @@
   },
   "bin/lean/conformance.mjs": {
     "no-use-before-define": {
-      "count": 17
+      "count": 16
     }
   },
   "bin/lean/conformance.test.mjs": {
@@ -81,7 +81,7 @@
   },
   "bin/lean/lean.mjs": {
     "no-use-before-define": {
-      "count": 25
+      "count": 27
     }
   },
   "bin/lean/orchestrate.mjs": {
@@ -101,7 +101,7 @@
   },
   "bin/lean/prefilter.mjs": {
     "no-use-before-define": {
-      "count": 2
+      "count": 3
     }
   },
   "bin/lean/prompts.mjs": {
@@ -110,11 +110,6 @@
     }
   },
   "bin/lean/release-fence.mjs": {
-    "no-use-before-define": {
-      "count": 2
-    }
-  },
-  "bin/lean/release-review.mjs": {
     "no-use-before-define": {
       "count": 2
     }
@@ -137,11 +132,6 @@
   "bin/lean/statuscomment.mjs": {
     "no-use-before-define": {
       "count": 1
-    }
-  },
-  "bin/pool/agent.mjs": {
-    "no-use-before-define": {
-      "count": 11
     }
   },
   "bin/stats/efficiency.mjs": {

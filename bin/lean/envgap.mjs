@@ -34,6 +34,24 @@ export function envGapBlockCode(why, text) {
   return null;
 }
 
+const BASE_MERGE_RE = /\b(?:merge|merging|merged|sync|syncing|rebase|rebasing|update|updating|bring(?:ing)?)\b[^.\n]{0,50}\b(?:staging|main|master|develop|trunk|the base(?: branch)?|base branch|upstream|origin\/\w+)\b|\b(?:staging|main|master|the base(?: branch)?|base branch)\b[^.\n]{0,40}\b(?:merge|merged|into (?:the |this |my |our )?(?:lane|branch|worktree))\b/i;
+const APPROVAL_NOISE_RE = /\b(?:user|owner|human|operator)[- ]?(?:approved|approval)\b|\bapprov(?:al|ed|e)\b|CLAUDE\.md[^.\n]{0,60}\b(?:forbids?|prohibits?|disallows?|says|rule)\b[^.\n]{0,40}/gi;
+
+/**
+ * #6137: merging the base into the lane's own branch is the engine's base-sync, never a human gate. A human block whose only
+ * reason is such a merge (a repo rule against agents merging is meant for PRs and protected branches) is a mechanical base-sync.
+ * Other human signals (spend, credentials, a PR merge, promotion to main) keep the block human.
+ * @param {string} why
+ * @param {string} text
+ */
+export function baseMergeOnlyBlock(why, text) {
+  if (String(why) !== "product-decision") return false;
+  const s = String(text ?? "");
+  if (!BASE_MERGE_RE.test(s)) return false;
+  if (/\b(?:pull request|PR)\b[^.\n]{0,20}\bmerge|\bmerge\b[^.\n]{0,20}\b(?:PR|pull request)\b|\bpromot|\brelease\b|\b(?:to|into) (?:main|production|prod)\b/i.test(s)) return false;
+  return !HUMAN_SIGNAL_RE.test(s.replace(APPROVAL_NOISE_RE, " "));
+}
+
 /** The failed check results (`{command, rc, output}`) whose output names a missing tool. */
 export function toolGapFailures(failed = []) {
   return failed.filter((f) => CHECK_TOOL_GAP_RE.test(String(f?.output ?? "")));
@@ -61,7 +79,23 @@ export function packageDirsMissingDeps(commands = [], exists = () => false) {
   return [...dirs].filter((d) => exists(`${d}/package.json`) && !exists(`${d}/node_modules`));
 }
 
-const SOURCE_PATH_RE = /(?:[\w@.-]+\/)*[\w@.-]+\.(?:test|spec)\.[cm]?[jt]sx?\b|(?:[\w@.-]+\/)*(?:test_[\w-]+|[\w-]+_test)\.(?:py|go|rb|rs)\b|(?:[\w@.-]+\/)*[\w-]+Tests?\.(?:java|kt|cs)\b/g;
+// #6094: test-file names in check output. A linear token scan (split on non-path characters, then an anchored test of each
+// basename): the earlier single regex nested quantifiers over overlapping classes and backtracked exponentially on long
+// path-like output, which froze the lane (and the test suite) in a microtask-free spin.
+const TEST_BASENAME_RES = [/^[\w@.-]+\.(?:test|spec)\.[cm]?[jt]sx?$/, /^(?:test_[\w-]+|[\w-]+_test)\.(?:py|go|rb|rs)$/, /^[\w-]+Tests?\.(?:java|kt|cs)$/];
+const MAX_SCAN_CHARS = 512 * 1024, MAX_TOKEN_CHARS = 400;
+function testFilesNamed(output) {
+  const text = String(output ?? "");
+  const out = new Set();
+  for (const raw of (text.length > MAX_SCAN_CHARS ? text.slice(-MAX_SCAN_CHARS) : text).split(/[^\w@./-]+/)) {
+    if (!raw || raw.length > MAX_TOKEN_CHARS) continue;
+    const tok = raw.replace(/^[./]+(?=[\w@])/, "").replace(/[.]+$/, "");
+    const slash = tok.lastIndexOf("/");
+    const base = slash < 0 ? tok : tok.slice(slash + 1);
+    if (base && TEST_BASENAME_RES.some((re) => re.test(base))) out.add(tok);
+  }
+  return [...out];
+}
 
 /**
  * #6094: a failing check whose output names test files and none of them is in the diff is not caused by the change: the lane
@@ -70,7 +104,7 @@ const SOURCE_PATH_RE = /(?:[\w@.-]+\/)*[\w@.-]+\.(?:test|spec)\.[cm]?[jt]sx?\b|(
  * @param {string[]} changed  files the lane's diff touches
  */
 export function failureOutsideDiff(output, changed = []) {
-  const named = [...new Set(String(output ?? "").match(SOURCE_PATH_RE) ?? [])];
+  const named = testFilesNamed(output);
   if (!named.length) return false;
   const touched = (p) => changed.some((c) => c === p || c.endsWith(`/${p}`) || p.endsWith(`/${c}`) || c.split("/").pop() === p.split("/").pop());
   return !named.some(touched);

@@ -131,7 +131,7 @@ export function selectCiPrecheck({ plan, required = null, releaseRequired = null
     if (j.deferred_reason) { unrunnable.push({ ...base, reason: str(j.deferred_reason) }); continue; }
     const steps = liveSteps(j).map((s) => (s.cwd && s.cwd !== "." ? `cd ${s.cwd} && ${s.command}` : s.command));
     if (!steps.length) { skipped.push({ ...base, reason: "no step runs for this change (scoped out)" }); continue; }
-    run.push({ ...base, workflow: str(j.workflow) || null, kind, why: reason, steps, plan: { ...plan, jobs: [j] } });
+    run.push({ ...base, workflow: str(j.workflow) || null, kind, why: reason, steps, contexts: requiredFor(j, req), plan: { ...plan, jobs: [j] } });
   }
   const cap = Number.isInteger(cfg.maxJobs) ? cfg.maxJobs : DEFAULT_MAX_JOBS;
   for (const r of run.splice(cap)) skipped.push({ job: r.job, name: r.name, reason: `over lean.ci_precheck_max_jobs (${cap}): left to CI` });
@@ -143,7 +143,11 @@ export function selectCiPrecheck({ plan, required = null, releaseRequired = null
     const s = [...skipped, ...unrunnable].find((x) => x.job === j.id);
     return { context, job: j.id, reason: s?.reason ?? "job not run in the lane" };
   });
-  return { source, run, skipped, unrunnable, note, parity };
+  // #6109: the lane base's required contexts no local job proves green (none runs, or an unrunnable job touches it): never attested
+  const runCtx = new Set(run.flatMap((r) => r.contexts));
+  const unrunCtx = new Set(unrunnable.flatMap((u) => requiredFor(jobs.find((j) => j.id === u.job) ?? {}, req)));
+  const laneGaps = req.filter((c) => !runCtx.has(c) || unrunCtx.has(c));
+  return { source, run, skipped, unrunnable, note, parity, laneGaps };
 }
 
 const slug = (id) => str(id).replace(/[^A-Za-z0-9_.-]+/g, "_").slice(0, 120) || "job";
@@ -162,8 +166,13 @@ export function ciPrecheckCommand(sel, { perCommandMs = 300000, script = CI_LOCA
  * @returns {Promise<{source, note, commands:{job,name,workflow,kind,why,steps,command}[], skipped, unrunnable}>}
  */
 export async function deriveCiPrecheck({ buildPlan, required = null, releaseRequired = null, releaseBranch = "", cfg, wt, base, lane, files = [], perCommandMs, writeFile, skipJobs = new Set() }) {
+  // The plan build (ci-local, a subprocess) and the two required-check lookups (gh) are independent: they overlap, so the
+  // lead of a precheck round costs the slower of them, not their sum. `required`/`releaseRequired` may be promises.
   let plan;
-  try { plan = await buildPlan({ repo: wt, base, baseBranch: lane, ...(releaseBranch ? { releaseBranch } : {}), files }); } catch (e) {
+  const planP = Promise.resolve().then(() => buildPlan({ repo: wt, base, baseBranch: lane, ...(releaseBranch ? { releaseBranch } : {}), files }));
+  const [planR, requiredV, releaseV] = await Promise.all([planP.then((v) => ({ v }), (e) => ({ e })), Promise.resolve(required).catch(() => null), Promise.resolve(releaseRequired).catch(() => null)]);
+  required = requiredV; releaseRequired = releaseV;
+  try { if (planR.e) throw planR.e; plan = planR.v; } catch (e) {
     return { source: "none", note: "", commands: [], skipped: [], unrunnable: [{ job: "*", name: "ci-local plan", reason: `CI check plan unavailable: ${str(e?.message ?? e).split("\n")[0].slice(0, 200)}` }], parity: [] };
   }
   const sel = selectCiPrecheck({ plan, required, releaseRequired, cfg });
@@ -171,9 +180,9 @@ export async function deriveCiPrecheck({ buildPlan, required = null, releaseRequ
   for (const r of sel.run) {
     if (skipJobs.has(r.job)) { skipped.push({ job: r.job, name: r.name, reason: "unrunnable in an earlier round: left to CI" }); continue; }
     try { await writeFile(`${CI_PRECHECK_DIR}/${slug(r.job)}.json`, `${JSON.stringify(r.plan)}\n`); } catch (e) { unrunnable.push({ job: r.job, name: r.name, reason: `plan file not written: ${str(e?.message ?? e).slice(0, 120)}` }); continue; }
-    commands.push({ job: r.job, name: r.name, workflow: r.workflow, kind: r.kind, why: r.why, steps: r.steps, command: ciPrecheckCommand(r, { perCommandMs }) });
+    commands.push({ job: r.job, name: r.name, workflow: r.workflow, kind: r.kind, why: r.why, steps: r.steps, contexts: r.contexts, command: ciPrecheckCommand(r, { perCommandMs }) });
   }
-  return { source: sel.source, note: sel.note, commands, skipped, unrunnable, parity: sel.parity };
+  return { source: sel.source, note: sel.note, commands, skipped, unrunnable, parity: sel.parity, laneGaps: [...sel.laneGaps, ...unrunnable.filter((u) => !sel.unrunnable.includes(u)).flatMap((u) => sel.run.find((r) => r.job === u.job)?.contexts ?? [])] };
 }
 
 /** The first line of `output` starting with `prefix`, without it; "" when none. */

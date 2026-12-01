@@ -12,6 +12,7 @@
  * The pack also reports whether the Forge Ledger recall index exists, so a missing index is never skipped silently.
  */
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -46,6 +47,16 @@ export const MAX_SUBJECT_ITEMS = 8;
 /** #5085: where the Forge Ledger recall CLI ships (the ForgeDock install) and its default index file (bin/recall.mjs). */
 const RECALL_INSTALL = fileURLToPath(new URL("../recall.mjs", import.meta.url));
 const RECALL_INDEX = join(homedir(), ".forge", "index", "knowledge.jsonl");
+const BUILD_INDEX_CLI = fileURLToPath(new URL("../../scripts/build-knowledge-index.mjs", import.meta.url));
+/** #6338: build the Forge Ledger index once, bounded (3 min), never mirroring to the orphan branch; true when it exited 0. */
+export const defaultBuildIndex = ({ timeoutMs = 180000, cmd = process.execPath, args = [BUILD_INDEX_CLI, "--full-rebuild", "--no-mirror"] } = {}) => new Promise((resolve) => { // #6365: async spawn, so the lane's event loop keeps running during the build
+  try {
+    const child = spawn(cmd, args, { stdio: "ignore" });
+    const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* already gone */ } resolve(false); }, timeoutMs);
+    child.on("error", () => { clearTimeout(timer); resolve(false); });
+    child.on("close", (code) => { clearTimeout(timer); resolve(code === 0); });
+  } catch { resolve(false); }
+});
 export const REPO_FACT_FILES = Object.freeze([REPO_FACTS_FILE, TEST_MAP_FILE]);
 const ATTEMPT_MARKERS = ["NEEDS_HUMAN", "BASE_SYNC", "FIX_CI"];
 const LINE_MAX = 200;
@@ -306,7 +317,13 @@ async function recallStatus(io, dirs, index) {
   let cli = false;
   for (const p of [...dirs.filter(Boolean).map((d) => `${d}/bin/recall.mjs`), RECALL_INSTALL]) if (await io.exists(p)) { cli = true; break; }
   if (!cli) return { present: false, reason: "bin/recall.mjs missing" };
-  if (!(await io.exists(index))) return { present: false, reason: "index ~/.forge/index missing" };
+  if (!(await io.exists(index))) {
+    // #6338: one bounded best-effort build (scripts/build-knowledge-index.mjs --full-rebuild --no-mirror) instead of skipping silently
+    const build = typeof io.buildIndex === "function" ? io.buildIndex : index === RECALL_INDEX ? defaultBuildIndex : null; // the default builder only ever targets the real default index
+    let built = false;
+    try { built = build != null && (await build({ index })) === true && (await io.exists(index)); } catch { /* the reason below says it is missing */ }
+    if (!built) return { present: false, reason: "index ~/.forge/index missing" };
+  }
   return { present: true, reason: "" };
 }
 

@@ -10,6 +10,14 @@ last_compacted: "2026-11-15"
 
 Rolling per-module knowledge log. Hard cap: 150 lines.
 
+## Entry 2026-11-26 — project-deps image layer (#6038)
+`bin/pool/project-layer.mjs`. `deriveProjectDeps(worktree, fs)` returns `{ecosystems, lockfiles, node, python, files, hash}`: lockfiles come from depcache `detect`
+(pnpm/npm/yarn/uv/poetry, nested service dirs), runtimes from `.nvmrc`, `.tool-versions`, `.python-version` and CI `setup-node`/`setup-python`; `hash` covers lockfile+manifest
+contents, runtimes and arch (null when nothing to install). A launch spec carrying `project_deps` {hash, lockfiles, files, node, python} runs on the layer
+`<lane image>-p<12 hex>` (FROM the lane image, i.e. the `-t` lane_tools tag when tools are listed; the `-t` and `-p` tags never collide). Deps install under
+`/opt/project-deps[/<dir>]` from the frozen-install commands of depcache `depCommands`. The build is single-flight and runs in the background: a launch never waits, it runs the
+lane image while the layer builds or after a failed build (failure memo 10 min). `isProjectLayerTagOf` marks `-p` tags as owned in the image prune. Specs without `project_deps` use the same image as before.
+
 ## Entry 2026-11-26 — light lanes + heavy-phase tokens (#6047)
 Default-off `cfg.elastic_lanes` (pushed through the router `/policy` allowlist). On: a lane is admitted on its base reservation, and each
 heavy step leases a token from the agent: `POST /sandboxes/:id/heavy/acquire|release|renew` (sandbox credential, like `creds`/`relay`;
@@ -156,6 +164,13 @@ The router ships agents only `AGENT_BUNDLE_PATHS` (`package.json`, `bin/pool`, `
 
 - `pool/image/entrypoint.sh` points `UV_CACHE_DIR`, `npm_config_cache`, `POETRY_CACHE_DIR` and `PIP_CACHE_DIR` at `/cache/forge-depcache/stores/*`, the same layout as `depcache.mjs` `env()`. `cache-sweep.mjs` `PACKAGE_STORES` still includes `LEGACY_STORES` (`uv`, `npm`, `pip`, `poetry`) so old volumes and old images stay swept, capped and pruned. `pool-cache.test.mjs` pins every `/cache/...` path exported by the entrypoint to a `PACKAGE_STORES` entry.
 
+## Entry 2026-11-26 — per-worker lane target and draining (#6061)
+
+- `lane-target.mjs` is pure: `step()` moves a worker's lane target with the orchestrator's AIMD thresholds (imported from `lean/concurrency.mjs`): +1 per `lane_hold_s` (60) window while load is under 1.0/core and free memory is above floor + headroom, halve (min 1) on load above 1.5/core or memory under the floor, never above the ceiling. `drainState()` says draining when paused (owner, policy, config) or the host stayed pressured for `drain_busy_s` (300).
+- The agent evaluates it once per `reap()` (`laneTick`). The loop is on only with an integer `cfg.max_lanes` (the ceiling) and `cfg.lane_autoscale` not false; it starts at `cfg.lane_start` (1). `capacity()` adds `lane_target`, `lane_ceiling` (loop on only), `draining`, `draining_reason`, `accepting`. `launch` answers 503 `pool.draining` while draining and 503 `pool.lane_target` when `active >= lane_target`. Draining never stops a running lane; `drainOne` stays only for idle_only borrowed lanes and the disk/mem pauses are unchanged.
+- Router: `ceilingOf` is the lower of the configured `max_lanes` and the `lane_target` from the agent's last `/capacity` (no report = the static ceiling, as before; `pool limit` is unchanged). Placement (`launch`, `claim`) skips agents reporting `draining` or `accepting:false`. A join/leave mid-batch is safe: an agent that stops answering has its pending reservations and reported target dropped, and a newly enrolled agent is eligible on the next `capacities()` poll.
+- `pool status` shows `lane target N/ceiling` and `draining: <reason>` in REASON. Tests: `bin/tests/pool-lane-target.test.mjs`.
+
 ## Entry 2026-11-26 — per-repo agent affinity (#6041)
 
 - `router.json` `repos.<slug>.agents` (allowlist) and `exclude_agents` pin a repo to hosts. `placeable(c, spec)` in `router.mjs` is the one eligibility rule: account (#5886) AND allowlist AND not excluded. `launch()`, `claim()` and `seedAgent()` all use it, so no placement path bypasses it. A repo whose allowed agents are all busy gets the usual 503 capacity deferral, never another host.
@@ -167,3 +182,16 @@ The router ships agents only `AGENT_BUNDLE_PATHS` (`package.json`, `bin/pool`, `
 - `status()` agents carry `engine_version` and `engine_skew` (below the target); `pool status` shows an ENGINE column and `SKEW`. `pool upgrade` and `forgedock update` name agents still on an older engine.
 - The orchestrator re-admits an engine-held remote lane on the agent's engine (`envHold.agentVersion`, from the router status), not its own.
 
+## Lane image distribution (#6166)
+
+- `publish.yml` pushes `ghcr.io/rapiercraftstudios/forgedock-lane:<version>` (and `:r-<recipe hash>`, linux/amd64) after each release. The package must be public.
+- `bin/pool/lane-image.mjs` `provideLaneImage` (self-update and `ensureImage`): present locally, else `docker pull` + retag to `forgedock-lane:<version>` after checking the `forgedock.recipe` label equals `versionOf().image`, else the local build (today's path). Mismatched pulls are removed.
+- Pull and build are retried once under temporary `/etc/hosts` IPv4 pins on an IPv6 dial error (`cannot assign requested address`, `network is unreachable`); pins are marked `# forgedock-ipv4-pin` and removed afterwards.
+- Seed a host by hand: `docker pull ghcr.io/rapiercraftstudios/forgedock-lane:<version> && docker tag ... forgedock-lane:<version>`. Decision: `devdocs/decisions/6166-prebuilt-lane-image.md`.
+
+## Entry 2026-11-28 — WSL-aware host memory, max pause, bounded heavy wait (#6270)
+
+- `hostMemFree` now reports effective free = Windows `FreePhysicalMemory` + the guest's reclaimable memory (`MemAvailable - MemFree` from `/proc/meminfo`, injectable as `meminfo`), because on WSL the guest page cache holds Windows RAM and the raw reading sat at 1-2 GB with 13+ GB available. `win_free_gb` and `guest_reclaimable_gb` are returned too. One reading feeds admission (`launch`, `/capacity`), `hostMemPressure` and the heavy gate (`heavyAcquire`).
+- A sandbox memory-paused longer than `host_mem_max_pause_s` (600) is stopped with `sandbox.mem_pressure` (`memPressure`, worktree and volume kept, retention `keep_disk_pressure_s`); `GET /sandboxes/:id/result` answers `mem_pressure: true` and the lane provider settles it as a deferred outcome, like `sandbox.disk_pressure`.
+- A memory-paused sandbox keeps the host `host_mem_low` for admission even when the probe returns nothing.
+- `heavyAcquire` refuses under the floor for at most `heavy_mem_max_wait_s` (600) per sandbox; then it replies `denied: true` (reason ends `env`), `acquireRemote` returns `{denied, env}` at once and `heavy.mjs run` exits 75 with the `forgedock heavy:` line (infra, not a code failure). Tests: `bin/tests/pool-host-mem-gate.test.mjs`, `pool-heavy-token.test.mjs`, `bin/lean/heavy.test.mjs`.

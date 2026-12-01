@@ -733,3 +733,46 @@ it("#5450 detectSandboxes proposes postgres/redis images, compose services and a
   assert.deepEqual(detectSandboxes("/q", { existsSync: () => false, readFileSync: () => "" }), {});
   assert.equal(sandboxesProposalYaml({}), "");
 });
+
+import { detectDocker } from "../init-detect.mjs";
+it("#6196 detectSandboxes proposes pool `docker: true` when tests or compose reference docker/testcontainers/postgres images", () => {
+  const files = { "/p/tests/db.test.mjs": "import { GenericContainer } from 'testcontainers';" };
+  const fs = { existsSync: (f) => f === "/p/tests" || f in files, readFileSync: (f) => files[f], readdirSync: (d) => (d === "/p" ? [{ name: "tests", isDirectory: () => true }] : d === "/p/tests" ? [{ name: "db.test.mjs", isDirectory: () => false }] : []) };
+  assert.equal(detectDocker("/p", fs), true);
+  assert.match(sandboxesProposalYaml(detectSandboxes("/p", fs)), /^#   docker: true$/m);
+  const cfs = { existsSync: (f) => f === "/c/compose.yml", readFileSync: () => "services:\n  db:\n    image: postgres:16\n" };
+  assert.equal(detectDocker("/c", cfs), true);
+  // a python test nested under a package is found too
+  const pf = { "/y/svc/tests/test_db.py": "def test(): run('docker run postgres:16')" };
+  const pfs = { existsSync: () => false, readFileSync: (f) => pf[f], readdirSync: (d) => (d === "/y" ? [{ name: "svc", isDirectory: () => true }] : d === "/y/svc" ? [{ name: "tests", isDirectory: () => true }] : d === "/y/svc/tests" ? [{ name: "test_db.py", isDirectory: () => false }] : []) };
+  assert.equal(detectDocker("/y", pfs), true);
+  // negative: no docker reference anywhere
+  const nfiles = { "/n/tests/a.test.mjs": "assert.equal(1, 1) // a dockerfile is mentioned only as a word" };
+  const nfs = { existsSync: (f) => f === "/n/tests" || f in nfiles, readFileSync: (f) => nfiles[f], readdirSync: (d) => (d === "/n" ? [{ name: "tests", isDirectory: () => true }] : [{ name: "a.test.mjs", isDirectory: () => false }]) };
+  assert.equal(detectDocker("/n", nfs), false);
+  assert.doesNotMatch(sandboxesProposalYaml(detectSandboxes("/n", nfs)), /docker: true/);
+});
+
+import { detectCiTiers, ciTiersProposalYaml } from "../init-detect.mjs";
+it("#6373 detectCiTiers maps workflow triggers to tiers and proposes a commented block", () => {
+  const files = {
+    "/p/.github/workflows/ci.yml": "name: ci\non:\n  push:\n    branches: [staging]\n  pull_request:\njobs:\n  a:\n    runs-on: x\n",
+    "/p/.github/workflows/publish.yml": "name: pub\non:\n  release:\n    types: [published]\n",
+    "/p/.github/workflows/nightly.yaml": "on:\n  schedule:\n    - cron: '0 3 * * *'\n",
+    "/p/.github/workflows/tag.yml": "on:\n  push:\n    tags: ['v*']\n",
+    "/p/.github/workflows/inline.yml": "on: [pull_request]\n",
+    "/p/.github/workflows/README.md": "on:\n  push:\n",
+  };
+  const fs = { existsSync: (f) => f === "/p/.github/workflows", readFileSync: (f) => files[f], readdirSync: () => Object.keys(files).map((f) => f.split("/").pop()) };
+  const t = detectCiTiers("/p", fs);
+  assert.deepEqual(t, { pre_merge: ["ci.yml", "inline.yml"], post_merge: ["ci.yml"], release: ["publish.yml", "tag.yml"], nightly: ["nightly.yaml"] });
+  assert.match(ciTiersProposalYaml(t), /^#     pre_merge: \[ci.yml, inline.yml\]$/m);
+  // negatives: no workflows dir, and a non-workflow file, propose nothing
+  assert.deepEqual(detectCiTiers("/q", { existsSync: () => false, readFileSync: () => "", readdirSync: () => [] }), {});
+  assert.equal(ciTiersProposalYaml({}), "");
+});
+it("#6373 buildMinimalForgeYaml embeds the ci.tiers proposal and is unchanged without one", () => {
+  const b = { projectName: "A", owner: "o", repo: "r", root: "/r", worktreeBase: "/r/w", defaultBranch: "main", stagingBranch: "staging" };
+  assert.equal(buildMinimalForgeYaml({ ...b, ciTiers: {} }), buildMinimalForgeYaml(b));
+  assert.match(buildMinimalForgeYaml({ ...b, ciTiers: { nightly: ["n.yml"] } }), /^#     nightly: \[n.yml\]$/m);
+});

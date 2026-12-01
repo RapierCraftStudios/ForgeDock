@@ -457,6 +457,7 @@ orchestration:
 | `max_deferrals` | integer | No | `forgedock orchestrate`: requeues of one issue after a non-host `deferred` (usage limit, merge/push transient, CLI idle, lease held, gh unavailable) before its row is final. `host.busy` and `sandbox.capacity` (sandbox pool full) deferrals are not capped. Default: 3 |
 | `transient_retries` | integer | No | `forgedock orchestrate` (#5161): backoff retries of an issue whose lane ended `engine-error` with a transport or gateway failure in its detail (curl `returned error: 5xx`, `HTTP/1.1 5xx`, `Bad Gateway`, `Service Unavailable`, `overloaded`, connection reset/refused/timeout). Delays 30s, 2m, 8m, then 15m each; dependents stay pending meanwhile. Not counted against the single engine-error relaunch; once spent, the row ends `engine-error`. Every such error still counts toward the breaker. `0` turns transient retries off. Default: 4 |
 | `blocked_label` | string | No | `forgedock orchestrate` (#4773): an open issue carrying this label is admitted to the batch but not dispatched; removing the label releases it on the next scheduler pass. A `Blocked by #N` / `Depends on #N` line in the body of a trusted author (OWNER, MEMBER, COLLABORATOR or a bot) is a DAG edge to #N, and `--add` prints the edges it created. Empty turns the label off. Default: `blocked` |
+| `max_engine_filed` | integer | No | `forgedock orchestrate` (#6299): the most engine-filed issues (the `forge:env` env issues the engine files) one batch admits as work; past it the batch holds them and logs a decision. Selectors never match engine-filed issues (labels `host-task`, `followup:host`, `followup:external`, `external-prerequisite`, `forge:env`, or a `FORGE:ENVSIG` / `FORGE:WAITERS` body marker). Default: `3` |
 | `auto_add_children` | string | No | `forgedock orchestrate` (#4965): which children a running batch adds by itself. `off` (no auto-adds; a decomposed lane's sub-issues stay out too), `decomposed` (a decomposed lane's sub-issues join, as before), `epic` (also the open children of every batch issue and of each `--epic N`, found by a `**Parent**: #P` line, the `parent` field or GitHub sub-issues, including children filed after the batch started) or `all`. Only children whose author is trusted (an owner, member or collaborator, or a bot, the `Blocked by` rule) are auto-added; any other is skipped with a logged row. Children labelled `needs-human` and children another live batch of the repo still holds are not added. Each pass that adds posts one batch decision and one `added` row listing the children and edges. `forgedock orchestrate --auto-children <mode>` overrides it per batch and `--resume` keeps it. Default: `decomposed` |
 | `auto_add_children_poll_s` | integer | No | Seconds between child scans for `epic`/`all` (one `gh issue list` per scan). Default: `120` |
 | `global_parallel` | integer | No | `forgedock orchestrate` (#4191): host-wide cap on running lanes across every batch and repo on the host, enforced through the host lane registry (`~/.forge/sched/`, or `FORGEDOCK_SCHED_DIR`). A freed slot goes to the highest-priority queued issue (`priority:P<n>` / `P<n>` labels, unlabelled P2); within a priority, slots are shared across repos by weight (#4193: `forgedock sched weight <owner/repo> N`, `--clear` resets; default equal, FIFO inside a repo), and priority always dominates weights; running lanes are never preempted and `--parallel` K still bounds each batch. `forgedock sched cap N` overrides it live for the whole host (`--clear` reverts); `forgedock sched show` lists the weights, slots and the queue. Default: unset (no global cap) |
@@ -485,6 +486,22 @@ orchestration:
 **CLI overrides**: `--policy`, `--max-generation`, `--token-budget` on `/orchestrate` take precedence over these keys for a single invocation — see `commands/orchestrate/config.md` → "Cascade Policy CLI Flags".
 
 **Commands that use this section**: `orchestrate`
+
+---
+
+## `orchestrate.lane_audit` (OPTIONAL)
+
+Engine-gap filing of the lane audit (#6078). When a lane ends needs-human or engine-error on an active pipeline/env/pool signature, the audit can file an issue in the engine repo.
+
+```yaml
+orchestrate:
+  lane_audit:
+    file_gaps: false              # default false; only the string true enables
+    repo: RapierCraftStudios/ForgeDock   # optional: engine repo to file in
+    label: engine-gap             # optional
+```
+
+One issue per signature: it is found by the `<!-- forge-gap: SIGNATURE -->` marker among open issues with the label; a further lane with the same signature updates its occurrence count and affected-lane list (`#N`, a lane is counted once). Nothing is filed for `fixed_in_later` signatures or genuine/spec classes. Redaction: the body holds only the signature, class, owner, action, engine version, count and lane issue numbers; any text in it has the lane's repo name, `owner/name` patterns and absolute paths replaced by `<repo>`/`<path>`. Filing failures are ignored and never change how the lane ends.
 
 ---
 
@@ -635,6 +652,21 @@ ci:
 | `local-attested` | As `local-first`, and the host result is posted as a `forgedock/ci-local` commit status; paid CI only for release/nightly. Trust trade-off: the status is attested by ForgeDock, not run by Actions, the same trust as a self-hosted runner. |
 | `auto` | `remote` while the projected month stays under `monthly_minutes` less `reserve_pct`; otherwise `local-first`, announced in the next batch/release report. A public repo (free hosted minutes) is never switched; an unreadable billing API stays `remote`. |
 
+#### CI by attestation (`ci.attest_required`, #6109)
+
+```yaml
+ci:
+  mode: local-attested
+  attest_required: true   # default false: the repo's explicit opt-in
+```
+
+With `mode: local-attested` **and** `attest_required: true`, a lane that ran the repo's own required-check commands green on its base-synced tree posts one commit status per required check (same context name, so branch protection is satisfied) and merges without waiting for Actions. Without the opt-in, an attestation never satisfies a required check and the lane waits on real CI as before.
+
+- **Parity gate (#6049):** a required context is attested only when every job mapped to it ran green locally and has no parity gap (no local job covers it, an unrunnable job touches it, or it is a release-branch parity gap). Any other context falls back to remote CI automatically, per context.
+- **Merged tree:** attestation requires the prechecked head to be the PR head and to contain the current base tip. A base sync or fix round after the attestation revokes it, and a base that moves before the merge re-syncs the lane and waits on remote CI.
+- **Verifiable:** each status description names the commands digest, node version, lane and tree; the full record (commands, versions, result, lane, issue, tree) is in the `CI_ATTESTED` trace event. Fallbacks are `CI_ATTEST_FALLBACK` / `CI_ATTEST_SKIPPED`.
+- **Release CI:** staging to main always runs the full suite; attestation applies to lane PRs only.
+
 `forgedock ci budget [--repo owner/repo] [--json] [--digest] [--propose [--base REF]]` prints the plan, included minutes, month-to-date usage across the account (billing usage API: needs a token that can read the org or user billing), the projection, the active mode, alerts (projected overage, a new burn source such as a repo flipped private) and the parity hit rate (local green -> remote red, per suite). `--digest` adds the per-repo and per-workflow month digest; `--propose` lists the runnable local jobs derived from the repo's workflow files (same tool pins). `--set-mode`, `--budget`, `--reserve`, `--plan` write the `ci` block (see `/forgedock-ci-setup`). Runner minutes are weighted by OS (Linux 1, Windows 2, macOS 10). Caches live in `~/.forge/ci-budget/` (`FORGEDOCK_CI_BUDGET_DIR`).
 
 ### `ci.tests` test engine (forge#5710)
@@ -672,6 +704,25 @@ ci:
 | `recall_ledger` | string | per-repo file under `~/.forge/tests/` | Where the recall ledger lives. |
 
 Scheduled runs and `full_branches` always run the full suite, whatever the mode. **Commands that use this section**: `forgedock tests select`, `forgedock tests shard`, `forgedock tests recall`.
+
+### `ci.tiers` CI tier contract (forge#6373)
+
+Declares which workflow files belong to which CI tier, so selection, budget and quarantine work (#6169) read one contract. Block style; each child is a list of workflow file names under `.github/workflows/`. Nothing reads it yet beyond the schema check. Separate from `.forge/release.yaml` `ci.tiers` (a job list per named tier).
+
+```yaml
+ci:
+  tiers:
+    pre_merge: [ci.yml]       # pull requests: selected tests only
+    post_merge: [ci.yml]      # pushes to staging/default: full suite once per merge batch
+    release: [publish.yml]    # release or tag triggers
+    nightly: [e2e.yml]        # schedules: full plus slow end-to-end
+```
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `pre_merge`, `post_merge`, `release`, `nightly` | list | none | Workflow file names in the tier. Any other child of `ci.tiers` is an `unknown-key` error and a non-list value is a `wrong-type` error (`forgedock doctor`). The parser flattens `ci`, so these names stay unique within `ci`. |
+
+`forgedock init` proposes the block, commented, from workflow triggers: `pull_request` is `pre_merge`, `push` to branches is `post_merge`, a `release` trigger or tag push is `release`, `schedule` is `nightly`. It writes nothing when no workflow is found.
 
 ## `execution` (OPTIONAL)
 
@@ -720,6 +771,10 @@ engine:
 | `cli_idle_minutes` | number | No | Core builder idle timeout (#4112): the builder CLI runs with `--output-format stream-json` and is killed (code `cli.idle`) when it shows no stream activity for this many minutes. The run log records the last tool call and the live child processes. Default 15. |
 | `cli_busy_minutes` | number | No | Extended idle window for a core builder (#4405). When the idle timeout is reached but the session has a live heavy step (a heavy-shim step, test runner, linter or type checker child) or a queued or running heavy-queue entry of its own processes, the kill waits until `cli_idle_minutes` + this many minutes of silence. The run log records `CLI_IDLE_EXTENDED` once per silent stretch, and a later `CLI_IDLE_KILL` carries `heavyQueue` ({queued, running}) and `extended: true`. A silent session with no such child is still killed at `cli_idle_minutes`. Default 45 (the heavy queue's 30-minute maximum wait plus the 15-minute idle default). |
 | `cli_max_minutes` | number | No | Absolute ceiling for a core builder session (code `cli.timeout`), replacing the fixed 60-minute kill. A session that keeps making progress is never idle-killed. Default 180. On either kill, uncommitted work is committed as `wip(forge): checkpoint after <reason>` and the lane branch is pushed (with the push retry), the builder retries once from the checkpoint, and a second kill ends `deferred`; a rerun resumes from the branch. |
+| `split_plan` | boolean | No | `false` (default, #6207): one builder session. The plan, contract and implement calls resume the same CLI session, so the code the plan read is reused and the build never restarts cold from a digest (an explicit `route_handoff_tokens` still applies). `true` restores the two-session path (a plan above `route_handoff_tokens`, default 40000, hands the build a digest). |
+| `builder_model_tier` | string | No | `auto` (default, #6207): today's size/risk routing (`lean.builder_routing`). `mid` or `top` pins the builder tier so an A/B can compare them on the #6203 scorecard (`builder_tier_setting` on RUN_TERMINAL). A pinned `mid` still sends risk-class lanes to the top model, and a failed validate round still escalates a mid lane. |
+| `builder_routing.large_ab` | number | No | `0` (default, off): share (0..1) of **large non-risk** lanes routed to the mid tier, chosen deterministically per `repo#issue` (hash). The arm (`mid` or `top`) is recorded as `arm` on `BUILDER_ROUTE`, `builder_arm` on `RUN_TERMINAL` and `MERGE_LEDGER`, and as an Arm column in `forgedock stats --tiers`, so merge rate, first-pass and $/merge compare per arm. Risk classes always stay top; `builder_model_tier` pins and `lean.builder_routing: off` disable the arm. A lane with no deliverable paths yet is class `unknown` (tier from the issue signals), never `large`. |
+| `builder_routing.large_ab: auto` (+ `large_ab_min` `0.1`, `large_ab_max` `0.9`, `large_ab_start` `0.5`) | string | No | Adaptive mid share (#6312). The share starts at `large_ab_start` and is recomputed per repo from its run logs (RUN_TERMINAL and MERGE_LEDGER `builder_arm`) over the last 14 days, at most once per 6 hours (a batch start), never per lane. With fewer than 15 lanes in either arm it holds. Mid worse than top by more than 5 points on zero_rework rate or merge rate steps the share down 0.1; otherwise mid cheaper per merge steps it up 0.1; else it holds. The share stays inside [min, max], strictly between 0 and 1, so both arms keep producing data. Each move logs an `AB_SCALE` event (old and new share, per-arm metrics, reason) and a `FORGE:DECISION` line in the lane trace; `BUILDER_ROUTE` records the share used (`large_ab`). `forgedock stats --tiers` prints the current share and the metrics behind it. Risk classes stay top. |
 | `turn_budget_s` / `turn_budget_m` / `turn_budget_l` | number | No | Core implement turn budget per lane size (#4392). Size comes from a `size:S|M|L` issue label, else the frozen contract's distinct deliverable paths (S ≤ 2, M ≤ 5, else L). The build call and its context/timeout restarts share the budget; at the limit the session is stopped, checkpointed, and one fresh wrap-up session of max(5, budget/5) turns either finishes or writes `status: budget-exceeded` with a digest. A stop or overrun ends with the non-human `budget-exceeded` reason and code `budget.exceeded` (no `needs-human` label, forge#4505), which `forgedock orchestrate` recovers once (continue from the checkpoint or split); a batch that does not recover it labels it `needs-human` once. Lane results carry `turns: {size, budget, build, total, exceeded}`, and the batch report prints `turns by size`. Defaults 25 / 60 / 100; 0 disables that size. An L lane's budget scales with the contract: +10 turns per distinct deliverable path above 5 (capped at +2x `turn_budget_l`), and a `budget.exceeded` recovery of an L lane gets a further +50% of `turn_budget_l` (#4587). |
 | `lane_limits` | map | No | Cap each core lane's whole process tree (#4115, #4690), under `pipeline:` or `engine:`: `tasks_max` (default `1024`; `0`/`off` disables), `memory_max` (for example `3G`) and `cpu_quota` (for example `150%`). Where `systemd-run --user --scope` works (probed once) every lane's builder CLI is spawned as `systemd-run --user --scope -q --unit=forgedock-lane-... -p TasksMax=... -p MemoryMax=... -p CPUQuota=... -- claude ...` by default. `memory_max` has no default: lanes get no `MemoryMax` unless it is set (`off` also disables; #4740). A lane that hits `TasksMax` or `MemoryMax` is stopped and ends `needs-human` with `env.lane_limit` (not an engine-error, so the breaker ignores it). Where scopes are unavailable the run logs one line saying lanes are uncapped and the limits are ignored. Write it nested or flat (`lane_limits_tasks_max`, `lane_limits_memory_max`, `lane_limits_cpu_quota`). While a builder runs the engine polls host load and memory every 15 s against the `admission` thresholds: over them it SIGSTOPs the lane's process group, under them SIGCONT, and never pauses longer than 10 minutes. |
 | `admission` | map | No | Host-resource admission for the core work-on (#4105), checked before the lease, worktree or any GitHub call. When a check fails the run ends `deferred` (code `host.busy`, exit 75) with a last line such as `issue #N → deferred (host busy: mem 1.2G < 2G; retry in 60s)`; no lease is taken and nothing is posted. Keys: `enabled` (default `true`; `false` disables admission), `min_free_mem_mb` (default 2048; `MemAvailable` from `/proc/meminfo`, else `os.freemem()`), `min_free_tmp_mb` (default 1024; free space of the run TMPDIR filesystem, `~/.forge/tmp`, and of `/tmp`, via `statfs`), `max_load_per_core` (default 4; 1-minute load average divided by cores), `lane_cpu_reservation` (default 1) and `lane_mem_mb` (default 2048). The last two feed the live local lane cap (#4777), on by default: `min(--parallel / global_parallel, max(1, min(floor(cores / lane_cpu_reservation), floor((MemAvailable - min_free_mem_mb) / lane_mem_mb))))`, re-probed at every admission attempt, so `--parallel 12` on a 4-core / 8 GB host runs fewer concurrent local lanes. Remote sandbox lanes are exempt; `enabled: false` removes the cap. The cap reads the `forge.yaml` of the batch's repo, also when the batch runs under the schedd daemon. Write it nested (`engine:` then `admission:` with the keys indented) or flat as `admission_enabled`, `admission_min_free_mem_mb`, `admission_min_free_tmp_mb`, `admission_max_load_per_core`, `admission_lane_cpu_reservation`, `admission_lane_mem_mb`; the parser reads one nested level into `engine`. `/orchestrate` requeues a host-busy lane and lowers K by 1 for 5 minutes. Host overload hold (#5174): `overload_load_per_core` (flat `admission_overload_load_per_core`; default 2, `0` disables) holds every new local lane admission of a host-wide batch while the 1-minute load average divided by cores is above it; the issue stays queued and is retried on the next poll, and remote sandbox placements are never held. While it holds, the batch log has one `host-overloaded` row per episode, and `forgedock status` (`host` row) and `forgedock schedd status` print `host_overloaded (load X.X/core > T): new local admissions held` (otherwise `load X.X/core (threshold T)`). Unlike `max_load_per_core` it never defers a running lane. The env `FORGEDOCK_OVERLOAD_LOAD_PER_CORE` (same values) overrides it for every batch on the host. Local heavy steps (the heavy-shim semaphore path) run at nice 10 and, on Linux with `ionice` on PATH, in the idle IO class, so test runners and installs do not starve the schedd daemon. |
@@ -834,6 +889,26 @@ release:
 
 `forgedock release verify <release id>` (#5562) re-runs the deploy verification of a release that passed LIVE_CHECK; a release id (`rYYYYMMDD-HHMMSS-N`) is never mistaken for a sha. Policy `verify` block (default branch, `.forge/release.yaml`): `results` (list of `{workflow, kind: smoke|edge|convergence}`, layer 1), `workflow` (verification workflow dispatched through the epoch fence, layer 2), `slis` (layer 3, entries `{name, tolerance, worse: higher|lower, abs}` read through an injected read-only metric source; without one the layer reports `sli: skipped (no host)`), `post_deploy_checks_file` (layer 4, each issue's `[check:id]` runs once; entries with `for` are windowed and become rollup follow-ups), `flags` (layer 5, `{flag, off_command}` verified in the off state, never activated) and `close_requires: verified|deployed`. With `verified` (default once the block is set) an issue is closed only after a `FORGE:VERIFIED <deploy sha>` comment; `deployed` closes without it. Soak minutes by risk class: low 10, medium 20, full 30, p0 15, overridden by `lanes.<lane>.soak_min` (a number or a map by class). An empty `verify` block leaves VERIFYING a bare transition to LIVE.
 
+### Default release flow: the v1.0 contract (#6164)
+
+`forgedock release` and `forgedock review-staging` follow the original release contract of `commands/review-pr-staging.md` (commit dcfb86bf, 2026-06-05), restored as the default for every repo. There is no switch to turn it off.
+
+1. **Open-finding gate first**: an open `review-finding` issue blocks the release before CI or any reviewer.
+2. **`ci-green` step** before `review`: waits for every required check on the release PR head (protection, rulesets and `gate.required_checks`; `forgedock/verify`, `forge/deploy-gate` and the gate-marker check excluded). A failed check is rerun once; a pass on the rerun counts as green and files a `flaky-test` issue naming the test when the log shows it. A check still red after its rerun gets one CI fix round in the release PR, then CI is awaited again. A draft release PR (host preflight mode) has no Actions CI yet, so the step skips it.
+3. **One review pass** on the green head. Every finding is filed as an issue (Phase 7). Nothing the review finds is fixed inside the release PR: no review fix lanes and no review-driven delta passes. A head that moves during review stops the job; re-run it.
+4. **Verdict**: a CONFIRMED CRITICAL/HIGH finding (or a failed guard) means BLOCK. The job stops with `blocked: review blockers #A #B`, the release PR is closed, the blocker issues are added to the repo's open orchestrate batch (`orchestrate --add`) when one exists, and the next release starts fresh after they merge (the open-finding gate enforces it). Without blockers the release merges on GATE_PASS and everything else stays filed for later.
+5. `forgedock review-staging <PR>` pre-dispatch (also `--delta`) runs the gate, then refuses while a required check is pending or failing (`CI not green on <sha> (pending: ..., failing: ...)`); `--allow-ci-pending` overrides and is recorded in the route marker. `--gate-only` runs just the open-finding gate.
+6. `release status` prints `timing`: `ci_green_min`, `review_min`, `fix_rounds`, `review_passes`; the release ledger mirrors them.
+
+Drift this removes: #4358 and #4360 (pre-dispatch and delta passes in the review loop), #5212 (review step fix lanes and delta passes), #5567 (CI and panel started on the same head, `ci.fix.co_start`, now ignored).
+
+```yaml
+release:
+  block_severity: high        # lowest blocking severity: critical | high | medium (default high)
+  ci_green_max_wait_min: 40   # how long ci-green waits for pending checks before it blocks (max 240)
+  review_fixes: false         # compatibility only: true restores the #5212 review fix lanes and delta passes
+```
+
 ### `.forge/release.yaml` (#5551)
 
 Nested release policy (`schema: 1`) lives in a committed `.forge/release.yaml`, not in the host-local forge.yaml. It is read from the default branch with `git show origin/<default>:.forge/release.yaml`, never from the PR head or the worktree, so a PR cannot weaken its own gates. The flat `release.*` keys above stay the fallback when the file is absent there. Sections: `branches`, `trust`, `state`, `units`, `couplings`, `contracts`, `forces`, `classify`, `risk`, `plan`, `lanes`, `merge`, `ci`, `preflight`, `deploy`, `verify`, `rollback`, `controls`.
@@ -851,6 +926,7 @@ The forge.yaml reader handles two levels, so the rehearsal block is written as t
 | `publish_workflow` | string | No | Workflow file post-merge looks for (and dispatches when no run appears) for the merge commit. Default: `publish.yml`. |
 
 | `preflight_command` | string | No | Shell command run on the host (not as Actions minutes) in the repo checkout on the staging head **before** the release PR is opened (#5277), again after each fix round, and once more on the final head before the PR is marked ready. Put the repo's own suites here, e.g. `preflight_command: npm test`. Setting it also opens the release PR as a **draft** and marks it ready only after review and a passing preflight, so Actions CI runs once on the final head. Unset: no preflight, the PR is opened ready as before. |
+| `allow_red_staging` | bool | No | Staging-health gate (#6013): before a release is cut, every check-run of the staging head must be finished and green; otherwise the preflight step refuses and names **all** failed checks (classified regression or runner) and pending ones, so the fixes go out together and the next snapshot is cut once. `allow_red_staging: true` proceeds with a recorded warning. Default `false`. The ledger records each round (`rounds`: pr, head, outcome, cause, times) and `forgedock stats --release-ledger` trends snapshot rounds per release. |
 | `preflight_timeout` | integer | No | Seconds before the command is killed (counts as a failure). Default: `1200`. |
 | `preflight_blocking` | boolean | No | `true` (default): a failure files one `release-blocker` issue per head (a re-run comments on it) and stops the job before the PR is opened or marked ready; fix it and `--resume <id>`. `false`: the failure is recorded and the release goes on. |
 | `rehearsal_command` | string | No | Shell command run on the host (not as Actions minutes) in the repo checkout, on the release-PR head after review and before promotion (#5253). Wire the project's deploy dry-run here: bundle build, env load and the trusted-runtime closure check, e.g. `rehearsal_command: ./scripts/deploy-dry-run.sh` where the script builds the release bundle, loads the production env file in check mode and verifies the trusted-runtime closure, exiting non-zero on the first failure. Unset: no rehearsal, release behavior is unchanged. |
@@ -1289,6 +1365,21 @@ Deferred follow-ups (`scripts/file-deferred-followups.sh`) are routed by kind (#
 | `verify-now` | The release rollup, like `post-deploy` (#5207). |
 | Engineering (bucket `new-issue`, class `engineering`, or no class) | Never filed (#5207): the conformance review rejects the deferral and the builder delivers it in the same lane; the script exits 2. No per-parent follow-up issue is filed for any class. |
 
+Repo-level destinations (#6339): a repo that declares them never gets a per-batch tracker.
+
+```yaml
+orchestrate:
+  owner_tracker: 41812        # external, ops and host items append here (`#41812` also accepted)
+  postdeploy_rollup: 39554    # post-deploy and verify-now items append here
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `orchestrate.owner_tracker` | unset | Open issue that receives every external, ops and host item under a `### #<parent>` heading, deduplicated on normalized text. Replaces the per-batch `FORGE:EXTERNAL_BATCH` / `FORGE:HOST_BATCH` issues. |
+| `orchestrate.postdeploy_rollup` | unset | Open issue that receives every post-deploy item. Replaces the marker / `followups.rollup_issue_label` lookup. |
+
+A declared issue that is closed, a PR, not by a trusted author or unreadable fails the filing (`DEFERRED_LOOKUP=FAILED`, exit 3); a new issue is never opened in its place. Unset keys keep the per-batch behaviour above. The script reads them as `FORGE_OWNER_TRACKER` and `FORGE_POSTDEPLOY_ROLLUP`. Detecting items that are already done or API-doable is not part of this routing.
+
 Each issue carries the label `followup:<class>` and inherits the parent's milestone. A requirement may set an optional `class` in the contract. Otherwise `post-deploy` items are `post-deploy` and the rest `engineering` (rejected). A parent milestone that has shipped (closed) is replaced by the next open milestone by due date, else `followups.default_milestone`. The batch report lists `follow-ups appended: #N (<class>: k item(s) from #a,#b)` per issue, not "issues filed".
 
 ```yaml
@@ -1375,6 +1466,19 @@ forgedock release deploy --resume <release id> --sha <sha>   # same, deploying a
 ```
 
 To turn it off, set `enabled: false` or remove the block. A release already started by the engine must be finished (or rolled back) with the engine on.
+
+## `northstar` (OPTIONAL)
+
+North Star alignment gate (#6368), part of the pre-filter (`forgedock triage`, `orchestrate` admission). A repo without a `NORTHSTAR.md` (or `northstar.path`) has no gate. Verdicts: `aligned`, `amend`, `off-direction`, `challenges-northstar`, each citing the clause.
+
+Deterministic first. No model call is made for: an issue the pre-filter closes as already fixed; engine-filed, `host-task` and `external-prerequisite` issues (labels or markers); `epic`/`tracking` issues; or an issue whose body cites NORTHSTAR clause numbers (placed `aligned`). Only the remaining issues get one small-model call.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `northstar.gate` | `shadow`\|`enforce`\|`off` | `shadow` | `shadow` logs a `northstar.verdict` event and a FORGE:DECISION note, never holds. `enforce`: `amend` posts the rescope and proceeds; `off-direction` is labelled `northstar:review` and never dispatched; `challenges-northstar` is held and goes to the batch's owner question list with the proposed NORTHSTAR wording in the escalation text (no PR is ever drafted). `northstar:approved` releases a held issue. |
+| `northstar.path` | string | `NORTHSTAR.md` | Repo-relative path of the North Star. |
+
+Shadow exit criterion. Ship in `shadow`; move to `enforce` only when the scorecard (`forgedock scorecard`) shows at least 20 hold-class verdicts (`off-direction` + `challenges-northstar`) and a false-hold rate of at most 10%, where a false hold is a hold-class issue the owner later approves (it merged). The scorecard prints `shadow exit: met | not met | insufficient (k/20)`. Shadow is a calibration period, not a permanent state.
 
 ## `post_deploy` (OPTIONAL)
 
@@ -1702,6 +1806,10 @@ ci:
 | `max_ci_jobs` | number | unset (no cap) | Jobs across all workflows; same rule. |
 | `monthly_minutes` | number | unset | Actions minutes per month, shown in the release-bundle `CI_NET:` line. The forge.yaml parser flattens `ci`, so this is the same key as `ci.monthly_minutes` (#5278). Keep the other `ci.budget` names unique within `ci`. |
 | `shared_regression_job` | string | unset | Where new one-file checks belong; a step added to this job (or running a file under this dir) needs no annotation. |
+| `pre_merge_minutes`, `post_merge_minutes`, `release_minutes`, `nightly_minutes` | number | unset | Runner-minute/month ceiling per `ci.tiers` tier (#6377), summed from the `FORGE:CI_BUDGET minutes=` annotations of that tier's workflow files. Flat names, because the parser flattens `ci`. |
+| `auto_approve_minutes` | number | unset | Growth of a tier over its ceiling up to this many minutes/month is auto-approved. |
+
+Mechanical verdict (#6377, replaces human approval): `forgedock`'s `ci-gate.mjs net` prints `CI_BUDGET: approved|denied (reason)` after `CI_NET` when a tier ceiling is set. A tier over its ceiling is approved when the change does not grow CI (offset by cuts) or grows the tier by at most `auto_approve_minutes`; otherwise denied. It is a report: 0 LLM calls, no human gate. Lane test-folding rule: add new tests to an auto-discovered suite (see `ci.tests`), never a new CI job or single-test-file step.
 
 Failure kinds (`conformance.unimplemented`): `ci_budget_unannotated`, `ci_budget_annotation_invalid`, `ci_budget_exceeded`, and `ci_hygiene`. `ci_hygiene` covers a new workflow or job with no `concurrency`, no job-level `timeout-minutes`, no `paths`/`paths-ignore` on `push`/`pull_request`, or no job-level `if:` on `issues`/`issue_comment`/`pull_request_review_comment`/`discussion_comment` events. The staging review prints the bundle's net change (`CI_NET: workflows ±N, jobs ±M, est. minutes/month ±K`). This block is separate from the `.forge/release.yaml` `ci.budget` (`on_exceed`) block.
 
@@ -1969,13 +2077,36 @@ services:
 | `analytics.umami.url` | string | No | Base URL for Umami self-hosted analytics instance |
 | `analytics.umami.website_id` | string | No | Umami website UUID for metric queries |
 | `analytics.clarity.project_id` | string | No | Microsoft Clarity project identifier |
-| `analytics.history_file` | string (absolute path) | No | Path to the persistent audit history YAML file. Written after each `/analytics` run; provides trend baselines. Do not commit. |
+| `analytics.history_file` | string (absolute path) | Yes, for `/analytics` | Path to the persistent audit ledger YAML file, written after each `/analytics` run. `/analytics` stops and asks for the path when it is unset, or missing while sibling/backup history files exist. Do not commit. See the ledger schema below. |
 | `analytics.ga4.property_id` | string | No | Numeric Google Analytics 4 property ID (from GA4 Admin → Property Details) |
 | `analytics.ga4.service_account_key` | string (absolute path) | No | Path to a GA4 service account JSON key file. Grant the account Viewer access in GA4. Do not commit. |
 | `app_url` | string | No | Frontend app URL used by `qa-sweep` for page accessibility testing. Default: `http://localhost:3000` |
 | `api_url` | string | No | Base URL for the project's API. Used in health checks |
 | `server_ssh` | string | No | SSH target for production server health checks. Format: `user@host` (e.g., `ubuntu@203.0.113.42`). Used by `/autopilot` Phase 1 to run server-level checks over SSH. |
 | `ememo_path` | string | No | Absolute path on the production server to open eMemo files. Used by `/autopilot` to surface in-progress work notes. Only relevant if your team uses eMemo. |
+
+**`analytics.history_file` ledger schema** (read and written only by `scripts/analytics-history.py`; a bare list of audits is also accepted):
+
+```yaml
+audits:
+  - date: "2026-01-01"
+    metrics: { cf_5xx_7d: 120 }
+    issues_created:
+      - number: 123
+        title: "Reduce 5xx"
+        target_metric: cf_5xx_7d      # required
+        value_at_filing: 120          # required
+        check_after: "2026-02-01"     # required (date); graded after this date
+        better: down                  # optional: down (default) or up
+falsified_levers:                     # candidates matching `lever` or any `match` keyword are dropped
+  - lever: title-meta-rewrite
+    match: ["title/meta", "ctr rewrite"]
+    evidence: "https://github.com/org/repo/issues/1"
+metric_definitions:                   # pinned; a changed definition is flagged, never trended
+  visitors: "excludes bot traffic"
+```
+
+An issue counts as delivered only when its target metric is graded after `check_after`; otherwise it is reported "unverified" or "pending".
 
 **Commands that use this section**: `analytics`, `geo-audit`, `autopilot` (analytics snapshot, SSH health check)
 
@@ -2176,6 +2307,7 @@ topology:
 | `docs.paths` / `docs.registries` | list | No | Globs of the docs pages and of their registration files (nav, sitemap, `llms.txt`). A diff touching a surface with no changed file under either, and no `docs: [{surface, justification}]` in the result file, fails `docs_missing` (`conformance.unimplemented`). `paths` defaults to `docs/**`. The planner is told to add an R-docs requirement naming them. |
 | `docs.surfaces` | map (kind → globs) | No | Repo globs for each kind's surface files. |
 | `docs.link_prefixes` / `docs.link_check` | list / command | No | Default prefix `/docs`. Each internal `href="/docs/..."` or `docsHref` link the diff adds must resolve: `link_check` gets the links as arguments and a non-zero exit fails `docs_link_broken`; without it a docs file under `paths` must serve the link. With `docs.required_for` set, `docs` is also a review domain (reviewer check for undocumented or contradicting docs), `forgedock docs gate --milestone T --repo o/r` blocks closing a milestone with user-facing children and no merged `docs` child, and `/review-pr-staging` Phase 1G blocks undocumented user-facing changes. |
+| `launch_surfaces` | block | No | Default unset (#6280): off. `launch_surfaces: {mode: advisory, surfaces: {<name>: {paths: [globs], check: "<command>"}}}` declares customer-facing surfaces beyond docs (sdk, pricing, ui, mcp, ...) and the repo's own checker for each; a surface without `paths` or `check` is dropped. A lane whose diff touches a surface's `paths` runs its `check` once with the touched files as arguments (0 LLM calls). A non-zero or unstartable check is an advisory decision line and a `launch_surfaces` gate-ledger `block` row; it never fails the lane. `mode: enforce` is read as `advisory`. **Exit criterion before enforcing:** at least 20 `launch_surfaces` ledger evaluations (`forgedock gate-stats`) with an advisory-fire rate neither near 0% nor above about 50%; enforcement is a later change. Read by `readEnvConfig`, run by `bin/lean/launchsurfaces.mjs`. |
 | `outcome_evidence.paths` | map (area → globs) | No | Default unset (#5752): no check. Declares areas whose changes must show a before/after measurement on recorded real inputs (a replay corpus, production samples), not only mocks. A lane whose non-test changed files match an area fails precheck (`conformance.unimplemented`, kind `outcome_evidence_missing`) unless its result.json carries `"outcome_evidence": [{"area": "<area>", "metric": "<name>", "corpus": "<path>", "before": <number>, "after": <number>, "better": "higher\|lower"}]`. A row with no metric, a missing or undeclared corpus or non-numeric values is `outcome_evidence_invalid`; an `after` worse than `before` is `outcome_evidence_regressed`. Each failure names the area, the files and the required row shape. |
 | `outcome_evidence.corpus` | map (area → globs) | No | Where each area's recorded real inputs live; a row's `corpus` must match them and exist in the tree. Corpus files themselves do not trigger the area. A `post-deploy` requirement of a lane touching an area needs a metric baseline on its `.forge/post-deploy-checks.json` entry, `"baseline": {"metric": "<name>", "value": <number>, "better": "higher\|lower"}`, not a string match (`outcome_evidence_baseline_missing`). |
 | `topology.prod_parity` | block map | No | Default unset (no check, no behaviour change; #5284). Production-only facts the lane tests cannot exercise (runtime build mode, migration role vs app role, env-file scope, ingress). Key: path glob; value: a check command, run once with the matching changed paths as arguments (non-zero or cannot-start blocks, `conformance.unimplemented` kind `prod_parity_failed`), or `note: <how to verify>`, which blocks (kind `prod_parity_unjustified`) until `.forge-lean/result.json` carries `parity: [{surface: <glob>, justification}]`. Read by `readEnvConfig`, run by `bin/lean/prodparity.mjs`. |

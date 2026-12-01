@@ -19,3 +19,9 @@ test("gh network failures are transient, validation errors are not (2026-11-26: 
     for (const t of ["error connecting to api.github.com", "check your internet connection", "dial tcp: lookup api.github.com: no such host", "net/http: TLS handshake timeout", "read tcp: i/o timeout", "connect: connection refused"]) assert.ok(NET_RE.test(t), t);
     for (const t of ["HTTP 422: Validation Failed", "GraphQL: Could not resolve to a PullRequest", "HTTP 404: Not Found"]) assert.ok(!NET_RE.test(t), t);
 });
+
+// #6287: a status number is transient only in a transport-shaped phrase, never as an issue number.
+test("GH_TRANSIENT_RE ignores bare 50x numbers such as issue #503", () => {
+  for (const t of ["dependency #503 could not be read", "issue 502 not found", "Could not resolve to an issue with the number of 504", "see #500"]) assert.equal(NET_RE.test(t), false, t);
+  for (const t of ["HTTP 503", "gh: status 502", "status: 504", "502 Bad Gateway", "503 Service Unavailable", "error connecting to api.github.com", "read tcp: i/o timeout", "connection reset by peer"]) assert.equal(NET_RE.test(t), true, t);
+});

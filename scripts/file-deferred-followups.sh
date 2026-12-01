@@ -175,9 +175,28 @@ verify_labelled() { # number -> `number<TAB>open` when a trusted, open, non-PR i
       select(.pull_request == null) | select(trusted) | select(.state == "open") | select(any(.labels[]?; (.name // .) == $l))
       | "\(.number)\t\(.state)"' 2>/dev/null
 }
+# #6339: repo-level destinations (forge.yaml orchestrate.owner_tracker / orchestrate.postdeploy_rollup): when declared they are the
+# aggregate (external, ops and host -> the owner tracker; post-deploy -> the rollup) and no per-batch tracker is ever created. A
+# declared issue that is closed, a PR, untrusted or unreadable is a failed lookup (exit 3), never a reason to open a new issue.
+OWNER_TRACKER="${FORGE_OWNER_TRACKER:-}"; OWNER_TRACKER="${OWNER_TRACKER#\#}"
+POSTDEPLOY_ROLLUP="${FORGE_POSTDEPLOY_ROLLUP:-}"; POSTDEPLOY_ROLLUP="${POSTDEPLOY_ROLLUP#\#}"
+case "$OWNER_TRACKER" in ''|*[!0-9]*) OWNER_TRACKER="" ;; esac
+case "$POSTDEPLOY_ROLLUP" in ''|*[!0-9]*) POSTDEPLOY_ROLLUP="" ;; esac
+verify_declared() { # number -> `number<TAB>open` when a trusted, open, non-PR issue; empty when not
+  local out
+  out=$(gh api "repos/${REPO}/issues/$1" 2>/dev/null) || return 1
+  printf '%s' "$out" | jq -r --arg assoc "$TRUSTED_ASSOC" --arg logins "$TRUSTED_LOGINS" "$JQ_PRE"'
+      select(.pull_request == null) | select(trusted) | select(.state == "open") | "\(.number)\t\(.state)"' 2>/dev/null
+}
 find_aggregate() { # kind (post-deploy|external|host) ; sets CANON/CSTATE to the lowest open one; non-zero only when a lookup failed
-  local kind="$1" m q cands n r
+  local kind="$1" m q cands n r decl=""
   CANON=""; CSTATE=""
+  if [ "$kind" = "post-deploy" ]; then decl="$POSTDEPLOY_ROLLUP"; else decl="$OWNER_TRACKER"; fi
+  if [ -n "$decl" ]; then
+    r=$(verify_declared "$decl") || return 1
+    [ -n "$r" ] || { echo "file-deferred-followups: declared tracker #${decl} is not an open trusted issue" >&2; return 1; }
+    CANON="${r%%$'\t'*}"; CSTATE="${r#*$'\t'}"; return 0
+  fi
   m=$(agg_marker "$kind"); q="${m#<!-- }"; q="${q% -->}"
   cands=$(gh api -X GET search/issues -f per_page=50 -f q="\"${q}\" in:body repo:${REPO} is:issue is:open" 2>/dev/null \
     | jq -r '[.items[].number] | sort | .[]' 2>/dev/null) || return 1
