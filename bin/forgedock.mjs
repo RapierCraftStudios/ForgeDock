@@ -4313,6 +4313,11 @@ switch (command) {
         exitCode = contractCheckFromCli(restArgs.slice(1)).exitCode;
         break;
       }
+      if (restArgs[0] === "precheck") { // the lane's exact pre-PR command set, as the engine runs it after hand-off
+        const { precheckCheckFromCli } = await import("./engine-cli.mjs");
+        exitCode = (await precheckCheckFromCli(restArgs.slice(1))).exitCode;
+        break;
+      }
       const { checkFromCli } = await import("./engine-cli.mjs");
       exitCode = (await checkFromCli(restArgs)).exitCode;
     } catch (err) {

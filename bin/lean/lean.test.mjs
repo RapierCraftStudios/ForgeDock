@@ -3333,6 +3333,36 @@ describe("comment templates", () => {
       w.io.conformancePreflight = async () => ({ ok: true, text: "ok", failures: [] });
       assert.equal((await run(w, { dir })).terminalReason, "merged"); assert.equal(builders(w).length, 2);
     });
+
+    // `forgedock check precheck` (PRECHECK_SELFCHECK): the engine runs the same set once when the builder did not, and not again for a clean run on this tree
+    const treeHash = (w) => worktreeFingerprint({ git: (a) => w.io.git(a, { cwd: WT }), base: "origin/staging" });
+    it("a precheck self-check that ran clean on this tree: the engine does not run it again; precheck_preflight_ran/clean reach the ledger", async () => {
+      const w = world(); const dir = tmpDir("core-"); let engineRuns = 0;
+      w.io.precheckSelfCheck = async () => { engineRuns++; return { ok: true, text: "", failing: [], ran: [] }; };
+      const fp = await treeHash(w);
+      seedPreflight(w, [{ event: "PRECHECK_SELFCHECK", ok: true, failing: [], codes: [], ran: ["npm run lint"], failing_commands: [], fingerprint: fp }]);
+      assert.equal((await run(w, { dir })).terminalReason, "merged");
+      assert.equal(engineRuns, 0); assert.equal(builders(w).length, 2);
+      assert.equal(readLog(dir, 7).filter((e) => e.event === "PRECHECK_SELFCHECK").length, 1);
+      assert.deepEqual([terminal(dir).precheck_preflight_ran, terminal(dir).precheck_preflight_clean], [true, true]);
+    });
+    it("a self-check that ran clean on another tree is stale: the engine runs it", async () => {
+      const w = world(); const dir = tmpDir("core-"); let engineRuns = 0;
+      w.io.precheckSelfCheck = async () => { engineRuns++; return { ok: true, text: "", failing: [], ran: [] }; };
+      seedPreflight(w, [{ event: "PRECHECK_SELFCHECK", ok: true, failing: [], codes: [], fingerprint: "f".repeat(64) }]);
+      assert.equal((await run(w, { dir })).terminalReason, "merged");
+      assert.equal(engineRuns, 1); assert.equal(builders(w).length, 2, "clean on the engine run: no resume");
+    });
+    it("done without a precheck self-check: the engine runs it once and resumes the builder with the exact failing output, and records the event", async () => {
+      const w = world(); const dir = tmpDir("core-"); let engineRuns = 0;
+      w.io.precheckSelfCheck = async () => { engineRuns++; return { ok: false, text: "FAIL", failing: [{ command: "npm run lint", rc: 1, output: "EXACT-LINT-LINE eslint-suppressions.json" }], ran: ["npm run lint"], fingerprint: "a".repeat(64) }; };
+      assert.equal((await run(w, { dir })).terminalReason, "merged");
+      assert.equal(engineRuns, 1); assert.equal(builders(w).length, 3, "plan, build and exactly one precheck resume");
+      assert.match(builders(w)[2][4], /EXACT-LINT-LINE/); assert.match(builders(w)[2][4], /npm run lint/);
+      const pc = readLog(dir, 7).filter((e) => e.event === "PRECHECK_SELFCHECK");
+      assert.deepEqual(pc.map((e) => [e.by, e.ok, e.failing_commands, e.builder_ran]), [["engine", false, ["npm run lint"], false]]);
+      assert.deepEqual([terminal(dir).precheck_preflight_ran, terminal(dir).precheck_preflight_clean], [false, false], "the engine's run is not the builder's");
+    });
   });
 
   it("#5644 builderFixable: regression, deferral, scope are fixable; environment and empty sets are not", () => {
