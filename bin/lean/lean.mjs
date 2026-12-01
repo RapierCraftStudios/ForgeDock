@@ -2219,6 +2219,8 @@ export async function runCore(o) {
       ev({ event: "ISSUE_EDITED", old, new: now, stage });
       T.decisions.push(`Issue edited during the run (${old} -> ${now}); ${stage} uses the current text`);
     }
+    // Declared before endIfBlocked, which reads `frozen` (#6425); it is first assigned in the plan step below.
+    let frozen = null, hash = null, planned = false, files = [], split = null, planMisses = null; // planMisses (#5331): validate preflight misses from this run
     /** A typed block ends the run; an untyped one climbs the #6425 ladder (env end, contract recovery, one fresh top session, else one corrective resume). `freshBase`: the plan prompt when no contract is frozen yet. */
     async function endIfBlocked(freshBase = null) {
       let block = result?.status === "blocked" ? await resolveBlock(result) : null;
@@ -2584,7 +2586,6 @@ export async function runCore(o) {
     }
     /** #4694: the engine appends guard-derived H preserve rows from the local index (one file read; the same contract when none apply). */
     const historyRows = (c) => { const w = withHistoryRows(c, { repo, issue }); const n = (w.preserve ?? []).length - (c.preserve ?? []).length; if (w !== c && n > 0) T.decisions.push(`History preserve rows: ${w.preserve.filter((p) => p.source === "guard").map((p) => p.id).join(", ")} from guards (#4694)`); return w; };
-    let frozen = null, hash = null, planned = false, files = [], split = null, planMisses = null; // planMisses (#5331): validate preflight misses from this run
     /** #5804: paths that place the change: the issue's named paths, then the frozen deliverables once they exist */
     const toolFiles = () => [...namedPaths(iss?.body ?? ""), ...(frozen?.deliverables ?? []).map((d) => d?.path)].filter(Boolean);
     let priorAmendments = []; // #4899: accepted amendments recovered with the frozen contract
