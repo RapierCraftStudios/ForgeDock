@@ -1695,6 +1695,22 @@ describe("issue edited mid-run (#4188)", () => {
     assert.match(traj(w).at(-1), /Issue edited during the run \([0-9a-f]{12} -> [0-9a-f]{12}\)/);
   });
 
+  it("INPUT_SNAPSHOT (R1, R14): one per RUN_START, before any usage event, engine markup stripped (#6420)", async () => {
+    const dir = tmpDir("input-snapshot-");
+    const marked = `${ISSUE_BODY}\n\n<!-- FORGE:STATE\n{"v":1,"terminalReason":"merged","terminalCode":"x","mergedTo":"staging"}\n-->\n<!-- FORGE:OUTCOME {"prod":"fail"} -->`;
+    const w = world({ issueBodies: [marked] });
+    assert.equal((await run(w, { dir })).terminalReason, "merged");
+    const log = readLog(dir, 7);
+    const snaps = log.filter((e) => e.event === "INPUT_SNAPSHOT");
+    assert.equal(snaps.length, log.filter((e) => e.event === "RUN_START").length);
+    assert.equal(snaps.length, 1);
+    assert.ok(log.findIndex((e) => e.event === "INPUT_SNAPSHOT") > log.findIndex((e) => e.event === "RUN_START"));
+    const u = log.findIndex((e) => e.event === "PHASE_ATTEMPT_USAGE");
+    assert.ok(u < 0 || log.findIndex((e) => e.event === "INPUT_SNAPSHOT") < u);
+    assert.doesNotMatch(JSON.stringify(snaps[0]), /FORGE:|terminalReason|mergedTo/);
+    assert.equal(snaps[0].snapshot_version, 1);
+  });
+
   it("an unchanged issue emits no ISSUE_EDITED", async () => {
     const dir = tmpDir("issue-unedited-");
     const w = world({ issueBodies: [ISSUE_BODY] });
