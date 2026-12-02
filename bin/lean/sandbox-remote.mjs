@@ -177,7 +177,7 @@ export function httpTransport({ endpoint, token = null, fetchFn = globalThis.fet
       try {
         const r = await call("GET", `/status${q}`);
         reached = true;
-        if (r.ok) { const { free, online, total } = r.data ?? {}; const agents = (Array.isArray(r.data?.agents) ? r.data.agents : []).filter((a) => typeof a?.engine_version === "string").map((a) => ({ name: a.name, ok: a.ok === true, paused: a.paused === true, engine_version: a.engine_version })); // R6: per-agent lane engines
+        if (r.ok) { const { free, online, total } = r.data ?? {}; const agents = (Array.isArray(r.data?.agents) ? r.data.agents : []).filter((a) => typeof a?.engine_version === "string").map((a) => ({ name: a.name, ok: a.ok === true, paused: a.paused === true, engine_version: a.engine_version, ...(typeof a.upgrading === "string" ? { upgrading: a.upgrading } : {}), ...(typeof a.upgrade_error === "string" ? { upgrade_error: a.upgrade_error } : {}) })); // R6, #6399: per-agent lane engines
           const hosts = (Array.isArray(r.data?.agents) ? r.data.agents : []).filter((a) => typeof a?.name === "string").map((a) => ({ name: a.name, ok: a.ok === true, paused: a.paused === true, at_limit: a.host_mem_low === true || a.host_disk_low === true || a.disk_capped === true })); // #6267: per-host limits
           out = { ...(ok(free) ? { free } : {}), ...(ok(online) ? { online } : {}), ...(ok(total) ? { total } : {}), ...(agents.length ? { agents } : {}), ...(hosts.length ? { hosts } : {}) }; }
       } catch (e) { out = {}; lastErr = e; }
@@ -323,7 +323,7 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
     idFor,
     relays,
     serviceRelay,
-    async start({ issue, args = [], env: laneEnv = env, secrets = settings.secrets ?? [] }) {
+    async start({ issue, args = [], env: laneEnv = env, secrets = settings.secrets ?? [], minLaneEngine = null }) {
       if (settings.laneToolsErrors?.length) throw Object.assign(new Error(settings.laneToolsErrors.join("; ")), { code: "lane_tools.invalid" }); // #5650
       const id = idFor(issue);
       // Each allowlisted secret from the env, else the keychain (#4254); nothing else from the host.
@@ -337,7 +337,7 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
       const envSnap = settings.forgeYaml ? readEnvSnapshots(settings.forgeYaml) : null; // env.snapshots: off unless enabled
       const spec = {
         id, issue, batch: batch.id, image: settings.image ?? null,
-        ...(typeof settings.minLaneEngine === "string" && settings.minLaneEngine ? { min_lane_engine: settings.minLaneEngine } : {}), // R2: the router drops lower-engine agents (pool.engine_old deferral)
+        ...(minLaneEngine || (typeof settings.minLaneEngine === "string" && settings.minLaneEngine) ? { min_lane_engine: minLaneEngine || settings.minLaneEngine } : {}), // R2, #6399: a per-lane pin wins; the router drops lower-engine agents (pool.engine_old deferral)
         priority: "borrow", // #5856: lanes run on leftover capacity; a pool with reservations throttles/drains them for reserved work
         repo: { slug: repo, url: repo ? `https://github.com/${repo}.git` : null, ref: li >= 0 ? args[li + 1] ?? null : null },
         ...(settings.laneTools?.length ? { lane_tools: settings.laneTools } : {}), // #5650: per-repo lane image

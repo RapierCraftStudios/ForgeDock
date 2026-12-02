@@ -2320,6 +2320,31 @@ describe("pool router upgrade guard (#5726)", () => {
   });
 });
 
+describe("#6399 min_lane_engine", () => {
+  it("#6399 min_lane_engine places on the new agent only, and defers while only the old one is free", async () => {
+    const { createRouter } = await import("../pool/router.mjs");
+    const { versionOf } = await import("../pool/version.mjs");
+    const target = versionOf(process.cwd()).version, pin = `${target.split(".").slice(0, 2).join(".")}.0`;
+    const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json" } });
+    const mk = (newFree) => {
+      const posts = [], caps = { old: { version: "1.66.0", cpus_free: 8, mem_free_gb: 16 }, new: { version: target, cpus_free: newFree ? 2 : 0, mem_free_gb: newFree ? 16 : 0 } };
+      const fetchFn = async (url, init) => { const u = new URL(url); if (u.pathname === "/capacity") return json(caps[u.hostname]); posts.push(u.hostname); return json({ id: JSON.parse(init.body).spec.id, state: "running" }, 201); };
+      const quiet = { info() {}, warn() {}, error() {} };
+      const router = createRouter({ state_dir: tmpDir("cs-pin-"), lane: { cpus: 2, mem_gb: 3 }, enroll_token: "e", forgedock_token: "fd", repo_root: process.cwd() }, { fetchFn, now: () => 5_000_000, log: quiet });
+      router.store.data.agents.old = { url: "http://old:7711", token: "t" };
+      router.store.data.agents.new = { url: "http://new:7711", token: "t" };
+      return { router, posts };
+    };
+    const spec = (id) => ({ id, issue: 1, batch: "b", repo: { slug: "o/x", url: "https://github.com/o/x.git" }, command: ["x"], min_lane_engine: pin });
+    const a = mk(true), r1 = await a.router.launch(spec("p1"));
+    assert.equal(r1.body.agent, "new");
+    const b = mk(false), r2 = await b.router.launch(spec("p2"));
+    assert.equal(r2.status, 503);
+    assert.equal(r2.body.code, "pool.engine_old");
+    assert.deepEqual(b.posts, []);
+  });
+});
+
 // #6395: a pending --wait upgrade holds the host at ceiling 0 until the agent stops reporting it pending; the stored limit is untouched.
 describe("pool router upgrade drain hold (#6395)", () => {
   it("a pending upgrade zeroes the lane ceiling, then the configured limit applies again", async () => {
