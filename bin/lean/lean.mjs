@@ -1167,7 +1167,8 @@ export async function runCore(o) {
     try { st = await io.projector.readState(issue); } catch { return; /* unreadable: fail open like admission */ }
     if (!st) return; // no FORGE:STATE readable at all: unknown, fail open
     const l = st?.lease, mine = l && (l.by === agentId || l.batch === o.batchId);
-    const why = st?.suspend ? `the issue is ${st.suspend.reason ?? "held"} by the dispatcher (${st.suspend.batch ?? "batch"})`
+    const ownMarker = st?.suspend && (!st.suspend.batch || st.suspend.batch === o.batchId); // #6447: another batch's marker is stale for this lane
+    const why = ownMarker ? `the issue is ${st.suspend.reason ?? "held"} by the dispatcher (${st.suspend.batch ?? "batch"})`
       : !l ? "no dispatcher lease is current" : l.until <= now() ? "the dispatcher lease expired" : !mine && !gone(l) ? `the lease belongs to ${l.batch ?? l.by}, not batch ${o.batchId}` : null;
     if (!why) return;
     ev({ event: "LANE_SUSPENDED", what, reason: why });
