@@ -24,6 +24,7 @@ function parseArgs(argv) {
     else if (t === '--cmd') o.cmd = take(); else if (t === '--cwd') o.cwd = take(); else if (t === '--max-ratio') o.maxRatio = Number(take());
     else if (t === '--cache-dir') o.cacheDir = take(); else if (t === '--result-cache-dir') o.resultCacheDir = take();
     else if (t === '--tests') o.tests = take().split(/[\n ]+/).filter(Boolean); else if (t === '--test-cache') o.testCache = true; else if (t === '--test-cache-dir') o.testCacheDir = take();
+    else if (t === '--keys') o.keys = take();
     else if (t.startsWith('-')) throw new Error(`unknown option ${t}`); else o._.push(t);
   }
   return o;

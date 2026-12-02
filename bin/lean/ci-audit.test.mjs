@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { aggregateJobs, proposeCuts, ciAuditFromCli, AUDIT_USAGE } from "./ci-audit.mjs";
+import { aggregateJobs, proposeCuts, ciAuditFromCli, collectJobs, formatAudit, AUDIT_USAGE } from "./ci-audit.mjs";
 import { ciFromCli } from "./ci-budget.mjs";
 
 const T = (m) => new Date(Date.UTC(2026, 10, 1, 0, m)).toISOString();
@@ -49,4 +49,51 @@ test("CLI prints table, --json, and routes through ci audit", async () => {
 test("bad flags give the usage error", async () => {
   await assert.rejects(ciAuditFromCli(["--bogus"], { gh: fakeGh }), { message: AUDIT_USAGE });
   await assert.rejects(ciAuditFromCli(["--days", "0"], { gh: fakeGh }), { message: AUDIT_USAGE });
+});
+
+const pagedGh = (total, { reportTotal = true } = {}) => {
+  const calls = [];
+  const gh = async (args) => {
+    const p = args[1] ?? "";
+    if (p.includes("/jobs")) return JSON.stringify({ jobs: [job("quiet", "success")] });
+    calls.push(p);
+    const page = Number(/[?&]page=(\d+)/.exec(p)?.[1] ?? 1);
+    const n = Math.max(0, Math.min(100, total - (page - 1) * 100));
+    return JSON.stringify({ ...(reportTotal ? { total_count: total } : {}), workflow_runs: Array.from({ length: n }, (_, i) => ({ id: (page - 1) * 100 + i + 1 })) });
+  };
+  return { gh, calls };
+};
+
+test("audit paginates: 150 runs over two pages are all read, not truncated", async () => {
+  const { gh, calls } = pagedGh(150);
+  const r = await collectJobs({ gh, repo: "o/r", days: 30, now: NOW });
+  assert.deepEqual([r.runs, r.truncated, r.jobs.length, calls.length], [150, false, 150, 2]);
+  const lines = [];
+  await ciAuditFromCli(["--json"], { gh, now: NOW, out: (l) => lines.push(l) });
+  const j = JSON.parse(lines.join(""));
+  assert.deepEqual([j.runs, j.truncated], [150, false]);
+});
+
+test("audit labels truncation when the page cap leaves runs unread", async () => {
+  const { gh, calls } = pagedGh(450);
+  const r = await collectJobs({ gh, repo: "o/r", days: 7, now: NOW, maxPages: 2 });
+  assert.deepEqual([r.runs, r.truncated, calls.length], [200, true, 2]);
+  const exact = await collectJobs({ gh: pagedGh(200).gh, repo: "o/r", days: 7, now: NOW, maxPages: 2 });
+  assert.equal(exact.truncated, false);
+  const unknown = await collectJobs({ gh: pagedGh(200, { reportTotal: false }).gh, repo: "o/r", days: 7, now: NOW, maxPages: 2 });
+  assert.equal(unknown.truncated, true);
+  const rows = aggregateJobs(r.jobs);
+  const text = formatAudit({ rows, cuts: [], days: 7, minRuns: 20, truncated: true, runs: 200 });
+  assert.match(text, /first 200 runs of the last 7 days, truncated/);
+  assert.doesNotMatch(formatAudit({ rows, cuts: [], days: 7, minRuns: 20 }), /truncated/);
+});
+
+test("ci audit over more than 1000 runs reports truncated in JSON and text", async () => {
+  const { gh } = pagedGh(1500);
+  const j = [];
+  await ciAuditFromCli(["--json"], { gh, now: NOW, out: (l) => j.push(l) });
+  assert.deepEqual([JSON.parse(j.join("")).runs, JSON.parse(j.join("")).truncated], [1000, true]);
+  const t = [];
+  await ciAuditFromCli([], { gh, now: NOW, out: (l) => t.push(l) });
+  assert.match(t.join("\n"), /first 1000 runs of the last 30 days, truncated/);
 });
