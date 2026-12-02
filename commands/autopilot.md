@@ -252,7 +252,7 @@ OPEN_FAST_LANE=$(gh issue list $GH_FLAG \
   --json number,title,milestone,labels \
   --jq '[.[] | select(
     .milestone == null and
-    (.labels | map(.name) | any(. == "workflow:merged" or . == "workflow:invalid" or . == "workflow:decomposed") | not)
+    (.labels | map(.name) | any(. == "workflow:merged" or . == "workflow:invalid" or . == "workflow:decomposed" or . == "forge:hold") | not)
   )] | length' \
   2>/dev/null || echo '0')
 echo "STATE: $OPEN_FAST_LANE open unmilestoned issue(s) for fast lane"

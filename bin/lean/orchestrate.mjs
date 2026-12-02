@@ -128,6 +128,7 @@
  */
 import { decideClear, decideAutoReset } from "./clear-breaker.mjs";
 import { createQueueClock } from "./queuecause.mjs";
+import { isHeld } from "./hold.mjs";
 import { engineFiledReason, isHostCapabilityCode, DEFAULT_ENGINE_FILED_CAP } from "./engine-filed.mjs";
 import { RECONCILE_MS, BREAKER_COOLDOWN_MS, diffSelection, readmitDue, needsDecisionDigest, environmentalDetail, closesManually } from "./reconcile.mjs";
 import { parseDependsOn } from "../engine/phases.mjs";
@@ -152,6 +153,7 @@ import { openPrerequisites } from "./prereq.mjs";
 import { makeController, classifyRepo, formatConcurrency } from "./concurrency.mjs";
 import { GH_TRANSIENT_RE } from "./retry.mjs";
 import { withParked } from "./parked.mjs";
+import { isSkewSig, skewPin, staleAgents, staleText, skewRepeats } from "./engine-skew.mjs";
 import { admitInput, breach, recordFailure, outputHash, blockerSignature, markEscalated, NO_NEW_INPUT } from "./attempts.mjs";
 
 // A dependency that finished like this no longer blocks its dependents.
@@ -408,7 +410,10 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const ehWatchMs = Number(envHold?.watchMs) > 0 ? Number(envHold.watchMs) : ENV_WATCH_MS;
   const curVersion = () => { try { return envHold?.version?.() ?? version ?? null; } catch { return version ?? null; } };
   const vmm2 = (x) => (/^v?(\d+\.\d+)/.exec(String(x ?? "")) ?? [])[1] ?? null;
-  const agentVersionOf = async () => { try { return (await envHold?.agentVersion?.()) ?? null; } catch { return null; } };
+  const skewPins = toMap(saved?.skewPins), skewReadmits = toMap(saved?.skewReadmits); // #6399: issue -> required engine / {sig} of a skew re-admit
+  let staleNow = Array.isArray(saved?.staleAgents) ? saved.staleAgents : []; // #6399: agents the pool reports behind the host or with a failed upgrade
+  const refreshStale = async () => { try { const a = await envHold?.agents?.(); if (Array.isArray(a)) staleNow = staleAgents(a, curVersion()); } catch { /* status only */ } };
+  const agentVersionOf = async () => { try { const v = (await envHold?.agentVersion?.()) ?? null; await refreshStale(); return v; } catch { return null; } };
   const curEnvValues = () => { try { return envHold?.envValues?.() ?? null; } catch { return null; } }; // #5931
   const curEnv = () => { try { return envHold?.envFingerprint?.() ?? null; } catch { return null; } };
   const missingTools = async (tools) => { if (typeof envHold?.missingTools !== "function") return null; try { const m = await envHold.missingTools(tools); return Array.isArray(m) ? m : null; } catch { return null; } };
@@ -569,7 +574,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       ...(requeueApplied.size ? { requeueApplied: [...requeueApplied], requeued: toObj(requeuedInfo) } : {}),
       ...(relabelled.size ? { relabelled: [...relabelled] } : {}), ...(cancelled ? { cancelled } : {}), ...(train ? { train: train.snapshot() } : {}),
       ...(estimate ? { estimates: toObj(estimates), enqueued: toObj(enqueued) } : {}), queueClock: queueClock.toJSON(), ...(heads.size ? { heads: [...heads] } : {}),
-      ...(engineSigs.size ? { engineSigs: toObj(engineSigs) } : {}), ...(heldSigs.size ? { heldSigs: toObj(heldSigs) } : {}), ...(deterministic.size ? { deterministicSigs: [...deterministic] } : {}), ...(toolReadmits.size ? { toolReadmits: [...toolReadmits] } : {}), ...(select ? { select } : {}), ...(readmit.size ? { readmit: toObj(readmit) } : {}), ...(envSigs.size ? { envSigs: toObj(envSigs) } : {}), ...(ledgers.size ? { attempts: toObj(ledgers) } : {}), ...(selMatched.size ? { selMatched: [...selMatched] } : {}), ...(engineAdmitted.size ? { engineAdmitted: [...engineAdmitted] } : {}) });
+      ...(engineSigs.size ? { engineSigs: toObj(engineSigs) } : {}), ...(skewPins.size ? { skewPins: toObj(skewPins), skewReadmits: toObj(skewReadmits) } : {}), ...(staleNow.length ? { staleAgents: staleNow } : {}), ...(heldSigs.size ? { heldSigs: toObj(heldSigs) } : {}), ...(deterministic.size ? { deterministicSigs: [...deterministic] } : {}), ...(toolReadmits.size ? { toolReadmits: [...toolReadmits] } : {}), ...(select ? { select } : {}), ...(readmit.size ? { readmit: toObj(readmit) } : {}), ...(envSigs.size ? { envSigs: toObj(envSigs) } : {}), ...(ledgers.size ? { attempts: toObj(ledgers) } : {}), ...(selMatched.size ? { selMatched: [...selMatched] } : {}), ...(engineAdmitted.size ? { engineAdmitted: [...engineAdmitted] } : {}) });
   };
   const update = (row) => { row = withParked(row); /* #6205: typed parked{reason, auto_clear} */ store?.log?.(row); onUpdate(row); };
   // #5978 R11: a merge into a staging lane branch does not fire `Closes`: the seam closes the issue and folds its post-deploy checks into the release rollup.
@@ -939,6 +944,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
 
   // #4687: a dependency skip is a waiting state while a blocker re-check can still re-admit it (`waiting`, cleared when the batch ends);
   // the log row names the triggering issue.
+  const heldChecked = new Set(); // #6426: issues whose forge:hold label the runner has read
   const skip = (n, detail, trigger = null) => {
     results.set(n, { issue: n, outcome: "skipped", pr: null, cost_usd: 0, minutes: 0, detail, ...(trigger !== null && dispatchCheck ? { waiting: true } : {}) });
     update({ ...results.get(n), ...(trigger !== null ? { trigger } : {}) });
@@ -1174,7 +1180,11 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     if (row.placement?.where === "remote" && ranVersion && vmm(curVersion()) && vmm(ranVersion) !== vmm(curVersion()) && ["needs-human", "failed", "invalid", "budget-exceeded"].includes(row.outcome)) {
       row.code = OUTCOME_CODES.ENV_ENGINE_SKEW;
       row.detail = `${OUTCOME_CODES.ENV_ENGINE_SKEW}: the sandbox ran engine v${ranVersion}, the host is v${curVersion()}; not a conformance result. Place it locally or upgrade the agent.\n${String(row.detail ?? "")}`;
-      if (ehOn) return holdEnv({ kind: "env", sig: `${OUTCOME_CODES.ENV_ENGINE_SKEW}|${ranVersion}|${curVersion()}`, why: `sandbox engine v${ranVersion} differs from the host v${curVersion()}` });
+      const skewSig = `${OUTCOME_CODES.ENV_ENGINE_SKEW}|${ranVersion}|${curVersion()}`;
+      if (ehOn && skewRepeats(skewReadmits.get(n), skewSig)) { // #6399: the same skew after a re-admit: reported once, not re-admitted again
+        skewReadmits.delete(n); skewPins.delete(n);
+        row.detail = `${OUTCOME_CODES.ENV_ENGINE_SKEW} repeated after a re-admit pinned to engine ${skewPin(curVersion())}; stale agent(s): ${staleText(staleNow)}. Upgrade the agent, then --requeue.\n${String(row.detail ?? "")}`;
+      } else if (ehOn) return holdEnv({ kind: "env", sig: skewSig, why: `sandbox engine v${ranVersion} differs from the host v${curVersion()}` });
     }
     if (row.outcome === "dependency-open" && depList.length) {
       // #4387: a parked dependency is not pulled in again (fail-open on an unreadable label).
@@ -1576,7 +1586,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       else if (pf?.parked) r = { terminalReason: pf.kind, cost_usd: 0, detail: `pre-filter: ${pf.detail}` };
       else {
         try {
-          r = await runOne(n, lane, { ...(signal ? { signal } : {}), remote: !!rec.remote, ...(rec.placement ? { placement: rec.placement } : {}), ...(plan ? { plan: true } : planned.has(n) ? { planned: planned.get(n) } : {}), ...(rec.stackedOn ? { stackedOn: rec.stackedOn } : {}), ...(recovering.has(n) ? { recover: { code: recovering.get(n).code, attempt: recovering.get(n).attempt, final: recovering.get(n).attempt >= (recovering.get(n).max ?? recoveryMax) } } : {}), onStart: (info) => {
+          r = await runOne(n, lane, { ...(signal ? { signal } : {}), remote: !!rec.remote, ...(skewPins.has(n) ? { minLaneEngine: skewPins.get(n) } : {}), ...(rec.placement ? { placement: rec.placement } : {}), ...(plan ? { plan: true } : planned.has(n) ? { planned: planned.get(n) } : {}), ...(rec.stackedOn ? { stackedOn: rec.stackedOn } : {}), ...(recovering.has(n) ? { recover: { code: recovering.get(n).code, attempt: recovering.get(n).attempt, final: recovering.get(n).attempt >= (recovering.get(n).max ?? recoveryMax) } } : {}), onStart: (info) => {
             Object.assign(rec, info ?? {}); save();
             if (rec.remote && remoteRun.has(n)) noteRemote(n, rec.handle);
             if (cancelled) stop(n, rec); // #4376: launched while the cancel arrived
@@ -1713,7 +1723,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       selFresh.push(...join);
       for (const n of leave) {
         pending.splice(pending.indexOf(n), 1);
-        skip(n, "left the selector: closed or moved");
+        skip(n, "left the selector: closed, moved or held (forge:hold)"); // #6426: parseSelected drops forge:hold issues
       }
       if (leave.length || selMatched.size > matchedBefore) save();
     }
@@ -1902,6 +1912,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     }
     if (next && !opPause) markKept([...keptBoxes.keys()], true, "paused");
     else if (!next && opPause) markKept([...keptBoxes.keys()].filter((n) => !opHeld.has(n)), false, "paused");
+    // #6447: a stale marker also sits on pending issues that are not (or no longer) in keptBoxes
+    if (!next && opPause) markKept(pending.filter((n) => !keptBoxes.has(n) && !running.has(n) && !opHeld.has(n)), false, "paused");
     opPause = next;
   }
   // #4592: re-read the hold set; one decision and one row when it changes.
@@ -2100,7 +2112,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         if (blocked.has(n)) { if (!blockedReadmitNoted.has(n)) { blockedReadmitNoted.add(n); decided({ issue: n, what: `not re-admitted #${n} (${why}): it carries the blocked label`, why: "orchestration.blocked_label stops dispatch on every admission path", alternative: "remove the label" }); } why = null; } // stays held: the expiry check below still applies
         else blockedReadmitNoted.delete(n);
       }
-      if (why) { if (!(await gateAdmit(n))) continue; engineSigs.delete(n); if (probeOrIssue) envReadmits.set(n, { sig: h.sig, count: envReadmits.get(n)?.sig === h.sig ? envReadmits.get(n).count : 0, at: now() }); releaseHeld(n, true, `re-admitted: ${why}`); continue; }
+      if (why) { if (!(await gateAdmit(n))) continue; engineSigs.delete(n); if (isSkewSig(h.sig) && skewPin(v)) { skewPins.set(n, skewPin(v)); skewReadmits.set(n, { sig: h.sig }); } if (probeOrIssue) envReadmits.set(n, { sig: h.sig, count: envReadmits.get(n)?.sig === h.sig ? envReadmits.get(n).count : 0, at: now() }); releaseHeld(n, true, `re-admitted: ${why}`); continue; }
       if (now() - (Number(h.since) || 0) >= ehMaxMs && !/no engine\/env change within/.test(r.detail ?? "")) { // the wait is over: the row stays held (resumable, --requeue), the batch may end
         const { waiting, ...rest } = r;
         const [head, ...tail] = String(rest.detail ?? "").split("\n");
@@ -2243,6 +2255,16 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         if (envWaiting() && !signal?.aborted) { await nap(ehWatchMs); continue; } // #5805: only engine/env holds remain: keep re-checking them
         if (reconcile && !signal?.aborted && !cancelled && !tripped) { await nap(reconcile.everyMs ?? RECONCILE_MS); continue; } // #5978: a standing order stays open: the next reconcile may bring issues
         break;
+      }
+      // #6426: an issue an operator labelled forge:hold is never launched; read once per issue (fail-open), skipped as `held`, not a stall.
+      if (typeof issueLabels === "function") {
+        for (let i = pending.length - 1; i >= 0; i--) {
+          const n = pending[i];
+          if (results.has(n) || heldChecked.has(n)) continue;
+          heldChecked.add(n);
+          let names = []; try { names = (await issueLabels(n)) ?? []; } catch { names = []; }
+          if (isHeld(names)) { pending.splice(i, 1); skip(n, "held (forge:hold): an operator is building it"); decided({ issue: n, what: `held #${n} (forge:hold): not launched`, why: "an operator reserved it; remove the label to release it" }); }
+        }
       }
       // Resolve skips first: a dependency that finished unsatisfied (or never can) skips its dependents.
       for (let again = true; again;) { // #4595: to a fixpoint, so a chain's tail is skipped on its blocker, not as a "cycle"

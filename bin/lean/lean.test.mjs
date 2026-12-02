@@ -10905,6 +10905,12 @@ describe("#6008 lease/hold/pause guard before push and merge (kept sandbox)", ()
       assert.match(r.detail, new RegExp(reason));
     }
   });
+  it("#6447 a suspend marker of another batch does not defer; the lane's own batch marker still does", async () => {
+    const foreign = await refused(() => ({ ...live(), suspend: { reason: "paused", batch: "old-batch" } }));
+    assert.equal(foreign.r.terminalReason, "merged");
+    const own = await refused(() => ({ ...live(), suspend: { reason: "paused", batch: "b1" } }));
+    assert.deepEqual([own.r.terminalReason, own.r.code], ["deferred", "lane.suspended"]);
+  });
   it("a lane without a batch id (interactive run-issue) is not guarded", async () => {
     const w = guarded(() => ({ v: 1, lease: null }));
     assert.equal((await run(w)).terminalReason, "merged");
@@ -10921,11 +10927,11 @@ describe("#6400 kept-for-adopt marker is satisfied by the lane's own batch, ages
     const r = await run(guarded(() => ({ ...live(), suspend: kept("b1", new Date(0).toISOString()) })), { batchId: "b1" });
     assert.equal(r.terminalReason, "merged");
   });
-  it("ttl: an old marker of another batch is ignored; a fresh one still refuses", async () => {
+  it("ttl: an old kept-for-adopt marker of another batch is ignored; an own-batch held marker still refuses", async () => {
     const old = await run(guarded(() => ({ ...live(), suspend: kept("other", "1960-01-01T00:00:00Z") })), { batchId: "b1" });
     assert.equal(old.terminalReason, "merged");
-    const fresh = await run(guarded(() => ({ ...live(), suspend: kept("other", new Date(0).toISOString()) })), { batchId: "b1" });
-    assert.deepEqual([fresh.terminalReason, fresh.code], ["deferred", "lane.suspended"]);
+    const held = await run(guarded(() => ({ ...live(), suspend: { reason: "held", batch: "b1", at: new Date(0).toISOString() } })), { batchId: "b1" }); // #6447 keeps another batch's marker non-binding; the own batch's held marker binds
+    assert.deepEqual([held.terminalReason, held.code], ["deferred", "lane.suspended"]);
   });
   it("no resurrection: a marker cleared from the issue is not re-written from the start-of-lane snapshot", async () => {
     const w = world(); w.leaseWrites = []; let reads = 0;

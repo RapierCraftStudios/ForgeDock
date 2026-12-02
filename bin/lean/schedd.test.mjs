@@ -1395,6 +1395,20 @@ describe("#5469: orphaned batches", () => {
   });
 });
 
+describe("#6447 gc-orphans daemon op", () => {
+  it("#6447 gc-orphans daemon op answers ok and cancels the orphaned batch", async () => {
+    const dir = tmpDir("schedd-gc-"), root = join(dir, "batches");
+    const b = openBatch(root, "ancient"); b.writePlan({ argv: [], repo: "o/r" }); b.store.save({ order: [1], pending: [1], results: {} });
+    const t = new Date(Date.now() - 10 * 86400000); utimesSync(join(b.dir, "state.json"), t, t);
+    const d = await startDaemon({ dir, root, runBatch: async () => ({}), log: () => {}, resumeOnStart: false });
+    try {
+      const r = await request(await connectDaemon({ dir, spawnDaemon: null }), { op: "gc-orphans" });
+      assert.equal(r.type, "ok");
+      assert.deepEqual(r.cancelled, ["ancient"]);
+    } finally { await d.close(); }
+  });
+});
+
 describe("schedd scans stay off the loop (#5531)", () => {
   const mk = (root, id, state, ageDays = 0) => {
     const b = openBatch(root, id);
