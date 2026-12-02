@@ -171,6 +171,30 @@ grep -qF "$WARN" "$TMP/err" && bad "warned although ## Prior Attempts is present
 run "feat never warns" 0 --repo o/r --title "feat: a" --body-file "$GOOD"
 grep -qF "$WARN" "$TMP/err" && bad "feat issue warned about ## Prior Attempts" || ok
 
+# --- #6415: type-mismatch repair and defect:* classification ---------------------------
+run "feat title with bug label is relabelled" 0 --repo o/r --title "feat(x): add y" --body-file "$GOOD" --label bug
+grep -qF "relabelled bug -> enhancement" "$TMP/err" && ok || bad "relabel logs a stderr note"
+log_has "enhancement label posted" "labels[]=enhancement"
+log_lacks "bug label dropped" "labels[]=bug"
+run "fix title keeps bug" 0 --repo o/r --title "fix(x): y" --body-file "$GOOD" --label bug
+log_has "bug kept for fix title" "labels[]=bug"
+RB="$TMP/reg.md"; { printf '## Problem\n\nSince #123 merged the export broke.\n\n'; sed 1,2d "$GOOD"; } > "$RB"
+run "regression body" 0 --repo o/r --title "fix: export" --body-file "$RB" --label bug
+log_has "defect:regression posted" "labels[]=defect:regression"
+GB="$TMP/gap.md"; { printf '## Problem\n\nPlease add support for missing CSV export.\n\n'; sed 1,2d "$GOOD"; } > "$GB"
+run "gap body" 0 --repo o/r --title "fix: csv" --body-file "$GB" --label bug
+log_has "defect:gap posted" "labels[]=defect:gap"
+run "plain bug is defect:wrong" 0 --repo o/r --title "fix: crash" --body-file "$GOOD" --label bug
+log_has "defect:wrong posted" "labels[]=defect:wrong"
+run "given defect label kept" 0 --repo o/r --title "fix: crash" --body-file "$GB" --label bug --label defect:wrong
+log_lacks "no second defect label" "labels[]=defect:gap"
+run "non-bug gets no defect label" 0 --repo o/r --title "chore: a" --body-file "$RB"
+log_lacks "no defect label on non-bug" "labels[]=defect:"
+
+run "plain prose with feat word keeps bug" 0 --repo o/r --title "fix: feat flag crash" --body-file "$GOOD" --label bug
+log_has "bug kept when prefix is not feat" "labels[]=bug"
+log_lacks "no relabel for fix title" "labels[]=enhancement"
+
 # --- dedup helper comes from the script's own directory, never the cwd ---------------
 printf '#!/usr/bin/env bash\necho "DUPLICATE: #666 planted"; exit 1\n' > "$TMP/work/scripts/issue-dedup.sh"
 run "planted cwd dedup helper ignored" 0 --repo o/r --title "fix: a" --body-file "$GOOD"
