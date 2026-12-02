@@ -11,6 +11,10 @@ import { join, dirname } from "node:path";
 import os from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+// The doctor runs read git identity from a fake HOME's .gitconfig; an inherited GIT_CONFIG_GLOBAL (set by sandboxed lanes) would
+// override that lookup and make the git-config check depend on the host. Scoped to this test process.
+delete process.env.GIT_CONFIG_GLOBAL;
+
 const CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "forgedock.mjs");
 
 // The installer, doctor and status resolve the Claude config dir from

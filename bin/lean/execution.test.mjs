@@ -1369,14 +1369,14 @@ describe("remote/pool credential resolver (#5131)", () => {
     const hit = recorder();
     const penv = {};
     const q = providerByName("remote", { batch: { id: "b5144e" }, repo: "o/r", exec: parseExecution({ mode: "remote", max_remote: "1", provider: "remote", endpoint: "https://runner.example.com", token_env: "COMPUTESHARE_TOKEN" }),
-      env: penv, poolConfigPath: join(dir, "router.json"), fetchFn: hit.fetchFn });
+      env: penv, poolConfigPath: join(dir, "router.json"), fetchFn: hit.fetchFn, keychain: () => null }); // never the test host's keychain token
     await q.capacity();
     assert.equal(hit.seen.at(-1).auth, null);
     penv.COMPUTESHARE_TOKEN = "env-late";
     await q.capacity();
     assert.equal(hit.seen.at(-1).auth, "Bearer env-late");
     const tenv = {};
-    const t = remoteTransportFor({ endpoint: "https://runner.example.com", tokenEnv: "COMPUTESHARE_TOKEN" }, { env: tenv, router: null, fetchFn: hit.fetchFn });
+    const t = remoteTransportFor({ endpoint: "https://runner.example.com", tokenEnv: "COMPUTESHARE_TOKEN" }, { env: tenv, router: null, fetchFn: hit.fetchFn, keychain: () => null });
     await t.capacity();
     assert.equal(hit.seen.at(-1).auth, null);
     tenv.COMPUTESHARE_TOKEN = "env-late-2";
