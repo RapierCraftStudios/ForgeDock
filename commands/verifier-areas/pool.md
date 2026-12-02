@@ -1,4 +1,5 @@
 ---
+user-invocable: false
 install: internal
 ---
 Worker pool, remote hosts and containers. Each question needs a file:line answer from the changed code.

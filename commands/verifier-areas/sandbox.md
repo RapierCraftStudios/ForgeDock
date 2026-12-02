@@ -1,4 +1,5 @@
 ---
+user-invocable: false
 install: internal
 ---
 Sandboxes and remote execution. Each question needs a file:line answer from the changed code.
