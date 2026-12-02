@@ -39,6 +39,7 @@ import { conformanceOutcomes, gatherConformanceOutcomes, joinedNumbers, renderCo
 import { conformanceVerdicts, readBatchRows } from "./query.mjs";
 import { gitProbes } from "./compounding.mjs";
 import { DATASET_HELP, readDatasetRows, writeDataset } from "./dataset.mjs";
+import { EXPORT_HELP, buildExport, writeExport } from "./export.mjs"; // #6416
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -61,6 +62,7 @@ export const HELP = `Usage: forgedock stats escapes [--days 14] [--repo <owner/r
        forgedock stats --efficiency [--batch <id>] [--window 7d,30d] [--compare <date|version>] [--offline] [--repo <owner/repo>] [--json]
        forgedock stats --card [--week|--month] [--include-repo-names] [--public-repo] [--out <dir>] [--repo <owner/repo>]
        forgedock stats --depth [--since <version|date>] [--min-n N] [--offline] [--repo <owner/repo>] [--json]
+       forgedock stats export --out <dir> [--repo <owner/repo>] [--since <date>] [--anonymize] [--no-local]   (versioned prs/issues/runs/releases JSONL)
        forgedock stats --export-dataset <path> [--repo <owner/repo>] [--since <date>]   (leak-safe run dataset, JSONL)
        forgedock stats --release-ledger [--repo <owner/repo>] [--since <date|21d>] [--baseline save|compare] [--baseline-file <path>]
                       [--deploy-workflow <name|file>] [--release-head <branch|any>] [--no-cache] [--json]
@@ -555,7 +557,38 @@ export async function buildReport(opts, deps = {}) {
   return { repo, sources: { github: { items: gh.items.length, records: gh.records.length, cached: gh.fromCache }, local: { runs: local.length } }, ...report, alerts };
 }
 
+/** #6416: `stats export`: its own flags, GitHub-sourced tables written under --out. */
+async function runExport(argv, deps) {
+  const o = { out: null, repo: null, since: null, anonymize: false, local: true, help: false };
+  try {
+    for (let i = 0; i < argv.length; i++) {
+      const a = argv[i], eq = a.startsWith("--") && a.includes("=") ? a.indexOf("=") : -1, name = eq > 0 ? a.slice(0, eq) : a;
+      const take = () => { const v = eq > 0 ? a.slice(eq + 1) : argv[++i]; if (v == null || v.startsWith("--")) throw new Error(`${name} needs a value`); return v; };
+      if (name === "--out") o.out = take();
+      else if (name === "--repo") o.repo = take();
+      else if (name === "--since") o.since = take();
+      else if (name === "--anonymize") o.anonymize = true;
+      else if (name === "--no-local") o.local = false;
+      else if (name === "--help" || name === "-h") o.help = true;
+      else throw new Error(`unknown argument: ${a}`);
+    }
+    if (o.help) { process.stdout.write(`${EXPORT_HELP}\n`); return 0; }
+    if (!o.out) throw new Error("export needs --out <dir>");
+    if (o.since && parseSince(o.since).sinceMs == null) throw new Error("export: --since must be a date (YYYY-MM-DD)");
+    const repo = resolveRepo(o.repo);
+    if (!repo || !isValidRepo(repo)) throw new Error("could not resolve a valid owner/repo (pass --repo owner/repo)");
+    const localRuns = o.local ? (deps.localRuns ?? readLocalRuns(deps.runsDir ?? runsDir(deps.env ?? process.env), { allSlices: false })) : [];
+    const { tables, stats } = await buildExport({ repo, gh: deps.gh ?? defaultGh, since: o.since, anonymize: o.anonymize, localRuns, now: deps.now?.() ?? Date.now(), env: deps.env ?? process.env });
+    writeExport(o.out, tables);
+    const flagged = tables.runs.filter((r) => r.flags.length).length;
+    process.stdout.write(`forgedock stats: exported ${tables.prs.length} PR(s), ${tables.issues.length} issue(s), ${tables.runs.length} run(s) (${flagged} flagged), ${tables.releases.length} release(s) to ${o.out}\n`);
+    if (stats.capped.length) process.stderr.write(`forgedock stats: ${stats.capped.length} one-second window(s) held over 1000 results; items may be missing\n`);
+    return 0;
+  } catch (err) { process.stderr.write(`forgedock stats: ${err.message}\n`); return err.message.startsWith("unknown argument") || err.message.includes("needs") ? 2 : 1; }
+}
+
 export async function runStats(argv, deps = {}) {
+  if (argv[0] === "export") return runExport(argv.slice(1), deps); // #6416
   if (argv[0] === "escapes") { // #6203; #6408 adds the blame signal, which needs local git for the repo of the cwd and stats.escapes.min_blamed_lines
     const { blameProbes, readEscapesConfig } = await import("./escapes-blame.mjs");
     return (await import("./escapes.mjs")).runEscapes(argv.slice(1), { ...deps, blameProbes, escapesConfig: deps.escapesConfig ?? readEscapesConfig(process.cwd()) });
