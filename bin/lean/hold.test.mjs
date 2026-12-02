@@ -47,16 +47,19 @@ describe("#6426 forge:hold", () => {
     assert.match(read("../hooks/session-start.mjs"), /\/issue --hold/);
     assert.match(read("../../commands/issue.md"), /`--hold`/);
   });
-  it("forgedock issue hold|release|pr-check exists", () => {
+  it("R7 R8: forgedock issue hold|release|pr-check exists", () => {
     const cli = read("../forgedock.mjs");
     assert.match(cli, /case "issue":/);
     assert.match(cli, /--add-label" : "--remove-label", HOLD_LABEL/);
+    assert.match(cli, /case "issue":[\s\S]*pr-check[\s\S]*closingRefs/); // R8: a PR linking a held issue releases it
   });
+  it("R10: pipeline-status reports stale holds", () => {
+    assert.match(read("../../commands/pipeline-status.md"), /stale forge:hold/);  });
   it("closingRefs finds closing keywords only", () => {
     assert.deepEqual(closingRefs("Closes #12, fixes #3.\nSee #99"), [12, 3]);
     assert.deepEqual(closingRefs("related to #5"), []);
   });
-  it("staleHolds reports old holds without an open PR", () => {
+  it("R10: staleHolds reports old holds without an open PR", () => {
     const now = Date.parse("2026-12-10T00:00:00Z");
     const mk = (n, labels, updatedAt) => ({ number: n, labels: labels.map((name) => ({ name })), updatedAt });
     const got = staleHolds([mk(1, [HOLD_LABEL], "2026-11-01T00:00:00Z"), mk(2, [HOLD_LABEL], "2026-11-01T00:00:00Z"), mk(3, [HOLD_LABEL], "2026-12-09T00:00:00Z"), mk(4, [], "2026-11-01T00:00:00Z")], { now, linkedPrIssues: [2] });
