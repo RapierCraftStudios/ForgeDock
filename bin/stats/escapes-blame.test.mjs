@@ -3,8 +3,8 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync, writeFileSync } from "node:fs";
+import { tmpDir } from "../tests/_tmp.mjs";
 import { join } from "node:path";
 import { blameEscapes, blameProbes, creditMap, excludedClass, fixLinks, isCarrier, parseEscapesConfig } from "./escapes-blame.mjs";
 
@@ -19,7 +19,7 @@ const base = (extra = {}) => ({ now: NOW, issues, minBlamedLines: 6, ...extra })
 describe("escapes-blame fixture repo (R1, R2)", () => {
   let shas;
   before(() => {
-    dir = mkdtempSync(join(tmpdir(), "escblame-"));
+    dir = tmpDir("escblame-");
     g("init", "-q", "-b", "main"); file("a", Array(10).fill("x")); g("add", "."); g("commit", "-qm", "base");
     g("checkout", "-qb", "staging");
     g("checkout", "-qb", "feat/issue-7-lean"); file("b", Array(10).fill("y")); g("commit", "-qam", "feat: thing (#999)");
