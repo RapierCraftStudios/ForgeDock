@@ -259,7 +259,8 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
         const r = await agentCall(a, "GET", "/capacity", undefined, 5000);
         if (r.ok && Number.isInteger(r.data?.lane_target)) reportedTarget.set(name, r.data.lane_target); else reportedTarget.delete(name);
         if (!r.ok) dropPending(name);
-        if (r.ok && !r.data?.pending_upgrade) upgradeHold.delete(name); // restarted (or never pending): the configured ceiling applies again
+        if (r.ok && r.data?.pending_upgrade) upgradeHold.add(name); // the agent says it drains: hold even after a router restart
+        else if (r.ok) upgradeHold.delete(name); // restarted (or never pending): the configured ceiling applies again
         out.push(r.ok ? { name, ok: true, ...(a.transport ? { transport: a.transport } : {}), ...r.data } : { name, ok: false, error: `HTTP ${r.status}` });
       } catch (e) { reportedTarget.delete(name); dropPending(name); out.push({ name, ok: false, ...(a.transport ? { transport: a.transport } : {}), error: String(e.message ?? e) }); }
     }

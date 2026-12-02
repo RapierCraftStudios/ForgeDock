@@ -2346,4 +2346,17 @@ describe("pool router upgrade drain hold (#6395)", () => {
       assert.equal(await ceiling(), 5, "the previous limit is back");
     } finally { server.closeAllConnections(); server.close(); }
   });
+
+  it("a fresh router holds a host whose /capacity reports pending_upgrade (survives a router restart)", async () => {
+    const [{ createRouter }, { createServer }] = await Promise.all([import("../pool/router.mjs"), import("node:http")]);
+    const fetchFn = async () => new Response(JSON.stringify({ active: 2, pending_upgrade: true }), { status: 200, headers: { "content-type": "application/json" } });
+    const router = createRouter({ state_dir: tmpDir("cs-router-"), lane: { cpus: 2, mem_gb: 3 }, enroll_token: "e", forgedock_token: "fd", repos: {} }, { fetchFn, now: () => 1 });
+    router.store.data.agents.a1 = { url: "http://a1:7711", token: "t", max_lanes: 5 };
+    const server = createServer(router.handle); await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const j = await (await fetch(`http://127.0.0.1:${server.address().port}/agents`, { headers: { authorization: "Bearer fd" } })).json();
+      assert.equal(j.agents[0].lanes.ceiling, 0);
+      assert.equal(router.store.data.agents.a1.max_lanes, 5);
+    } finally { server.closeAllConnections(); server.close(); }
+  });
 });
