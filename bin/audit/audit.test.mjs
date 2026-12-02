@@ -40,10 +40,16 @@ describe("forgedock audit: classification", () => {
 });
 
 describe("forgedock audit: m, interval and regime", () => {
-  it("rateCi is a Poisson normal interval, clamped at 0", () => {
+  it("rateCi is an exact Poisson interval", () => {
+    const near = (a, b) => Math.abs(a - b) < 2e-3;
     const [lo, hi] = rateCi(100, 100);
-    assert.ok(Math.abs(lo - 0.804) < 1e-3 && Math.abs(hi - 1.196) < 1e-3);
-    assert.equal(rateCi(1, 100)[0], 0);
+    assert.ok(near(lo, 0.814) && near(hi, 1.216), `${lo} ${hi}`);
+    const [l1, h1] = rateCi(1, 100);
+    assert.ok(near(l1, 0.00025) && near(h1, 0.0557), `${l1} ${h1}`);
+    const [l0, h0] = rateCi(0, 100);
+    assert.equal(l0, 0);
+    assert.ok(near(h0, 0.03689), `${h0}`);
+    assert.equal(regime(rateCi(0, 2)), "near-critical");
     assert.deepEqual(rateCi(5, 0), [null, null]);
   });
   it("regime: subcritical when the upper bound is below 1, supercritical when the lower bound is above 1", () => {

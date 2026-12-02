@@ -48,14 +48,34 @@ export function escapeCitation(issue, mergedAt, windowDays = 30) {
   return null;
 }
 
+/** P(X <= k) for X ~ Poisson(lambda). */
+function poissonCdf(k, lambda) {
+  let term = Math.exp(-lambda), sum = term;
+  for (let i = 1; i <= k; i++) { term *= lambda / i; sum += term; }
+  return sum;
+}
+
+/** Bisect for the lambda in [lo, hi] where f(lambda) crosses 0 (f increasing). */
+function solve(f, lo, hi) {
+  for (let i = 0; i < 100; i++) {
+    const mid = (lo + hi) / 2;
+    if (f(mid) < 0) lo = mid; else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
+
 /**
- * Normal-approximation 95% interval for a Poisson count S over a fixed denominator M. Inputs are counts, so a pilot with
- * few issues gets a wide interval. Lower bound clamped at 0.
+ * Exact (Garwood) 95% interval for a Poisson count S over a fixed denominator M. Inputs are counts, so a pilot with
+ * few issues gets a wide interval, and S = 0 still has a positive upper bound (about 3.69 / M).
  */
 export function rateCi(S, M) {
   if (!M) return [null, null];
-  const h = 1.96 * Math.sqrt(S);
-  return [Math.max(0, (S - h) / M), (S + h) / M];
+  const alpha = 0.025, cap = S + 10 * Math.sqrt(S + 1) + 10;
+  // lower: P(X >= S | lo) = alpha, i.e. P(X <= S-1 | lo) = 1 - alpha (decreasing in lambda)
+  const lo = S === 0 ? 0 : solve((l) => (1 - alpha) - poissonCdf(S - 1, l), 0, cap);
+  // upper: P(X <= S | hi) = alpha
+  const hi = solve((l) => alpha - poissonCdf(S, l), 0, cap);
+  return [lo / M, hi / M];
 }
 
 /** subcritical: upper < 1; supercritical: lower > 1; near-critical otherwise. */
