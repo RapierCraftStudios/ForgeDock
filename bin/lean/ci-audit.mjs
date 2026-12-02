@@ -38,23 +38,35 @@ export function aggregateJobs(runJobs) {
 /** Zero-catch jobs with enough runs to trust the zero. */
 export const proposeCuts = (rows, { minRuns = DEFAULT_MIN_RUNS } = {}) => rows.filter((r) => r.catches === 0 && r.runs >= minRuns);
 
-export function formatAudit({ rows, cuts, days, minRuns }) {
-  if (!rows.length) return `ci audit: no completed job runs in the last ${days} days`;
-  const lines = [`ci audit (last ${days} days): job  runs  catches  catch-rate  runner-min  queue-min`];
+export function formatAudit({ rows, cuts, days, minRuns, truncated = false, runs = 0 }) {
+  const span = truncated ? `first ${runs} runs of the last ${days} days, truncated` : `last ${days} days`;
+  if (!rows.length) return `ci audit: no completed job runs in the ${span}`;
+  const lines = [`ci audit (${span}): job  runs  catches  catch-rate  runner-min  queue-min`];
   for (const r of rows) lines.push(`  ${r.name}  ${r.runs}  ${r.catches}  ${(r.catchRate * 100).toFixed(1)}%  ${r.runnerMinutes}  ${r.queueMinutes}${r.flaky ? `  (${r.flaky} flaky excluded)` : ""}`);
   lines.push(cuts.length ? `propose cut (0 catches over >= ${minRuns} runs): ${cuts.map((c) => `${c.name} (${c.runnerMinutes} runner-min)`).join(", ")}` : `no zero-catch jobs with >= ${minRuns} runs`);
   return lines.join("\n");
 }
 
-/** Fetches completed runs and their jobs. @returns {runs, jobs: Job[][]} */
-export async function collectJobs({ gh, repo, days, now }) {
+/**
+ * Fetches completed runs (paged, 100 per page, at most `maxPages` pages) and their jobs.
+ * `truncated` is true when runs in the window were left unread (the page cap was hit with more runs reported).
+ * @returns {runs, truncated, jobs: Job[][]}
+ */
+export async function collectJobs({ gh, repo, days, now, maxPages = 10 }) {
   const since = new Date(now - days * 86400000).toISOString();
-  const runs = JSON.parse(String(await gh(["api", `repos/${repo}/actions/runs?per_page=100&status=completed&created=>=${since}`])) || "{}").workflow_runs ?? [];
+  const runs = []; let truncated = false;
+  for (let page = 1; ; page++) {
+    const body = JSON.parse(String(await gh(["api", `repos/${repo}/actions/runs?per_page=100&page=${page}&status=completed&created=>=${since}`])) || "{}");
+    const batch = body.workflow_runs ?? [];
+    runs.push(...batch);
+    if (batch.length < 100) break;
+    if (page >= maxPages) { truncated = Number.isFinite(body.total_count) ? body.total_count > runs.length : true; break; }
+  }
   const jobs = [];
   for (const r of runs) {
     try { jobs.push(JSON.parse(String(await gh(["api", `repos/${repo}/actions/runs/${r.id}/jobs?per_page=100&filter=all`]))).jobs ?? []); } catch { /* run's jobs unreadable: skipped */ }
   }
-  return { runs: runs.length, jobs };
+  return { runs: runs.length, truncated, jobs };
 }
 
 /** `forgedock ci audit ...`; @returns the exit code. `deps`: {gh, out, now}. */
@@ -72,8 +84,8 @@ export async function ciAuditFromCli(argv, deps = {}) {
     } else throw new Error(AUDIT_USAGE);
   }
   const repo = o.repo ?? JSON.parse(String(await deps.gh(["repo", "view", "--json", "nameWithOwner"]))).nameWithOwner;
-  const { runs, jobs } = await collectJobs({ gh: deps.gh, repo, days: o.days, now });
+  const { runs, truncated, jobs } = await collectJobs({ gh: deps.gh, repo, days: o.days, now });
   const rows = aggregateJobs(jobs), cuts = proposeCuts(rows, { minRuns: o.minRuns });
-  out(o.json ? JSON.stringify({ repo, days: o.days, minRuns: o.minRuns, runs, jobs: rows, proposeCut: cuts.map((c) => c.name) }, null, 2) : formatAudit({ rows, cuts, days: o.days, minRuns: o.minRuns }));
+  out(o.json ? JSON.stringify({ repo, days: o.days, minRuns: o.minRuns, runs, truncated, jobs: rows, proposeCut: cuts.map((c) => c.name) }, null, 2) : formatAudit({ rows, cuts, days: o.days, minRuns: o.minRuns, truncated, runs }));
   return 0;
 }
