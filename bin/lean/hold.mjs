@@ -37,3 +37,20 @@ export function staleHolds(issues, { now = 0, days = STALE_HOLD_DAYS, linkedPrIs
     return Number.isFinite(t) && now - t > days * 86400000;
   });
 }
+
+/** #6426: the issues a `gh pr create` command closes (its inline body, heredoc or title), or [] for any other command. */
+export const prCreateRefs = (command) => (/\bgh\s+pr\s+create\b/.test(String(command ?? "")) ? closingRefs(command) : []);
+
+/** Release the hold of every held issue among `refs` through the injected `gh(args)` (returns stdout); returns the numbers released. Best effort: a failing gh read or edit skips that issue. */
+export function releaseHeld(refs, gh, pr = null) {
+  const out = [];
+  for (const n of refs) {
+    try {
+      if (!isHeld(JSON.parse(gh(["issue", "view", String(n), "--json", "labels"])).labels ?? [])) continue;
+      gh(["issue", "edit", String(n), "--remove-label", HOLD_LABEL]);
+      gh(["issue", "comment", String(n), "--body", `${HOLD_LABEL} released: ${pr ? `PR #${pr}` : "a session's PR"} links this issue.`]);
+      out.push(n);
+    } catch { /* fail open: a hold that could not be released is released by `forgedock issue release` */ }
+  }
+  return out;
+}
