@@ -20,6 +20,7 @@ import { acquireLease } from "./release-ledger.mjs";
 import { releaseIssues } from "./release-verify.mjs";
 import { DESTRUCTIVE_SQL, MIGRATION_PATHS } from "./release-config.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 export const RUNGS = ["flag", "unit", "full", "stop"];
 export const ROLLBACK_TRIGGERS = ["smoke", "health", "livecheck", "sli", "crashloop", "human"];
 export const INCIDENT_MARKER = "FORGE:INCIDENT";
@@ -162,7 +163,7 @@ const ensureIssue = async (ctx, title, body, marker) => { // exactly one issue p
   const found = json(await io.gh(["issue", "list", "--repo", repo, "--state", "all", "--search", `"${marker}" in:body`, "--json", "number,body", "--limit", "20"])) ?? [];
   const hit = found.find((i) => String(i.body ?? "").includes(marker));
   if (hit) return { number: hit.number, created: false };
-  const url = String(await io.gh(["issue", "create", "--repo", repo, "--title", title, "--body", `${body}\n\n<!-- ${marker} -->`])).trim();
+  const url = String(await io.gh(["issue", "create", "--repo", repo, "--title", title, "--body", stampBody(`${body}\n\n<!-- ${marker} -->`, "release-rollback")])).trim();
   return { number: Number(/\/issues\/(\d+)/.exec(url)?.[1]) || url, created: true };
 };
 

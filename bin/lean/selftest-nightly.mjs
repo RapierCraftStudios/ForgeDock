@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { schedDir } from "./sched.mjs";
 import { neutralize, findMarked } from "./prodwatch-triage.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 export const NIGHTLY_MARKER = "<!-- FORGE:SELFTEST_NIGHTLY -->";
 /** One last-run file per repo: two repos on one host never share (and so never skip) each other's schedule. */
 const stateFile = (repo) => `selftest-nightly-${String(repo).replace(/[^\w.-]+/g, "_")}.json`;
@@ -59,7 +60,7 @@ export async function reportNightly({ repo, io, now = () => Date.now(), result }
     await io.gh(["issue", "edit", String(open.number), "-R", repo, "--title", title, "--body", body]);
     return { issue: open.number, action: "edit" };
   }
-  const out = await io.gh(["issue", "create", "-R", repo, "--title", title, "--body", body]);
+  const out = await io.gh(["issue", "create", "-R", repo, "--title", title, "--body", stampBody(body, "selftest-nightly")]);
   return { issue: Number(/(\d+)\s*$/.exec(String(out).trim())?.[1]) || null, action: "create" };
 }
 

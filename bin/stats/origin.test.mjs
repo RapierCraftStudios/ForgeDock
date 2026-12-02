@@ -32,7 +32,7 @@ describe("stats --origin (#5294)", () => {
   it("counts, cost share, unknown cost and window", () => {
     const r = originReport({ issues: ISSUES, runs: [run(1, 6), run(2, 2), run(3, 2, "failed")], since: "2026-10-01", repo: "o/r" });
     assert.equal(r.total, 5);
-    assert.deepEqual(Object.fromEntries(Object.entries(r.by_origin).map(([k, v]) => [k, v.count])), { requested: 1, production: 0, "review-finding": 2, "follow-up": 1, unknown: 1 });
+    assert.deepEqual(Object.fromEntries(Object.entries(r.by_origin).map(([k, v]) => [k, v.count])), { requested: 1, session: 0, production: 0, "review-finding": 2, "follow-up": 1, unknown: 1 });
     assert.equal(r.by_origin["review-finding"].cost_usd, 4);
     assert.equal(r.by_origin["review-finding"].outcomes["closed-invalid"], 1);
     assert.equal(r.by_origin["follow-up"].cost_unknown, 1);
@@ -54,6 +54,29 @@ describe("stats --origin (#5294)", () => {
     const rep = await buildReport({ ...o, cache: false, local: false }, { gh, env: {}, now: () => Date.parse("2026-11-10T00:00:00Z") });
     assert.equal(rep.query.origin.total, 5);
     assert.equal(rep.query.origin.since, "2026-10-01");
+  });
+});
+
+describe("FORGE:ORIGIN stamp (#6414)", () => {
+  const stamp = (by, phase = null) => `<!-- FORGE:ORIGIN {"v":1,"by":"${by}","phase":${phase ? `"${phase}"` : "null"},"parent":null,"run":null} -->`;
+  it("the stamp wins over labels and survives label edits", () => {
+    const s = iss(1, { body: stamp("human"), labels: ["review-finding"] });
+    assert.equal(originKind(s), "requested");
+    assert.equal(originKind({ ...s, labels: [] }), "requested");
+    assert.equal(originKind(iss(2, { body: stamp("session"), author: human })), "session");
+    assert.equal(originKind(iss(3, { body: stamp("pipeline", "decompose") })), "follow-up");
+    assert.equal(originKind(iss(4, { body: stamp("pipeline", "prodwatch") })), "production");
+  });
+  it("a malformed or unknown stamp falls back to labels (negative examples)", () => {
+    assert.equal(originKind(iss(5, { body: '<!-- FORGE:ORIGIN {"by":"alien"} -->', labels: ["review-finding"] })), "review-finding");
+    assert.equal(originKind(iss(6, { body: "<!-- FORGE:ORIGIN not-json -->", author: human })), "requested");
+    assert.equal(originKind(iss(7, { body: "mentions FORGE:ORIGIN in prose" })), "unknown");
+  });
+  it("reports how many issues fell back to labels", () => {
+    const r = originReport({ issues: [iss(1, { body: stamp("human") }), iss(2, { body: stamp("session") }), iss(3, { labels: ["review-finding"] }), iss(4)], runs: [] });
+    assert.equal(r.label_fallback, 2);
+    assert.equal(r.by_origin.session.count, 1);
+    assert.match(renderOrigin(r), /label fallback: 2/);
   });
 });
 
@@ -89,6 +112,12 @@ describe("originShare (#6409)", () => {
     assert.deepEqual(r.top, { origin: "follow-up", count: 3 });
     assert.equal(r.fired, true, "4/33 = 12% is above the 0.1 threshold");
     assert.equal(originShare({ issues: [old, pr, ...fu, ...mix(30, 1)], now: NOW }).fired, false);
+  });
+  it("a stamped session issue is counted, never NaN, and is not pipeline (#6414)", () => {
+    const sess = iss(1, { body: '<!-- FORGE:ORIGIN {"v":1,"by":"session","phase":null,"parent":null,"run":null} -->', createdAt: at(1) });
+    const r = originShare({ issues: [sess, ...mix(30, 0)], now: NOW });
+    assert.equal(r.counts.session, 1);
+    assert.equal(r.pipeline, 0);
   });
   it("negative: unlabelled bot issues and similar labels are not production", () => {
     assert.equal(originKind(iss(1, { labels: ["post-deploy-check"] })), "unknown");

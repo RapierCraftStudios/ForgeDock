@@ -231,6 +231,9 @@ if [ "$CLASSIFICATION" = "PRE_BROKEN" ] || [ "$CLASSIFICATION" = "FLAKY" ]; then
       FLAKY)      TITLE_PREFIX="flaky" ;;
     esac
 
+    # #6414: FORGE:ORIGIN provenance (pipeline phase flaky-quarantine; origin-stamp.mjs)
+    ISSUE_BODY="${ISSUE_BODY}
+$(node "$(dirname "${BASH_SOURCE[0]}")/../bin/lean/origin-stamp.mjs" marker flaky-quarantine 2>/dev/null)"
     gh issue create \
       --repo "$REPO" \
       --title "test(quarantine): ${TITLE_PREFIX} — ${TEST_JSON}" \

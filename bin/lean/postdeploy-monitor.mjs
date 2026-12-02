@@ -10,6 +10,7 @@
 import { readProbeConfig, resolveDefaultBranch, PROBE_MARKER, OUTPUT_TAIL } from "./probe.mjs";
 import { MONITORING_LABEL, checksAt, itemCheckIds, monitorRecord, runNamedChecks, CHECKS_FILE } from "./postdeploy-check.mjs";
 import { deferredFrom, isTrustedIssueComment } from "./prefilter.mjs";
+import { stampBody } from "./origin-stamp.mjs";
 
 export const REGRESSION_MARKER = "FORGE:REGRESSION";
 const fenced = (s) => { const f = "`".repeat(Math.max(3, ...[...String(s).matchAll(/`+/g)].map((m) => m[0].length + 1))); return `${f}\n${String(s).trim() || "(no output)"}\n${f}`; };
@@ -63,7 +64,7 @@ export async function monitorOne({ issue, repo, def, defaultSha, cwd, io, now, d
     `- Monitored follow-up: #${issue}${parent ? `; parent: #${parent}` : ""}`, "", ...bad.flatMap((r) => [`**${r.id}** (exit ${r.exit ?? "timeout"})`, fenced(r.output), ""]),
   ].join("\n").slice(0, OUTPUT_TAIL * 4);
   const existing = await findRegression(io, repo, issue, last.fix);
-  const created = existing ? "" : String(await io.gh(["issue", "create", "-R", repo, "--title", title, "--body", body]));
+  const created = existing ? "" : String(await io.gh(["issue", "create", "-R", repo, "--title", title, "--body", stampBody(body, "postdeploy-monitor")]));
   const num = existing ?? /\/issues\/(\d+)/.exec(created)?.[1] ?? null;
   await finish(`<!-- ${PROBE_MARKER} -->\n## Post-deploy check: fail\n${JSON.stringify({ ...rec, regression: num ? Number(num) : null, checks: sum })}\n\nRegression issue ${num ? `#${num}` : "filed"}; monitoring stops.`);
   return row("fail", `regression ${num ? `#${num}` : "filed"}: ${bad.map((r) => r.id).join(", ")} broke at ${short(defaultSha)} (fix ${short(last.fix)})`, { fix: last.fix, regression: num });

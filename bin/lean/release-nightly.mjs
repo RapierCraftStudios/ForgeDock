@@ -6,6 +6,7 @@
  * Only `lane: release` is ever blocked, and only by T0-T2 reds or unskippable classes; T3/T4, train and p0 never.
  * Pure functions plus `gh`-injected reads; no model call. forge.yaml `nightly:` block, used only when `release.managed`.
  */
+import { stampBody } from "./origin-stamp.mjs";
 export const NIGHTLY_LABEL = "nightly-red";
 const json = (s) => { try { return JSON.parse(String(s)); } catch { return null; } };
 const off = (v) => ["false", "off", "no", "0"].includes(String(v ?? "").trim().toLowerCase());
@@ -70,6 +71,6 @@ export async function fileNightlyRed({ gh, repo, reds, run }) {
   const body = `<!-- FORGE:NIGHTLY -->\nNightly run ${run ?? "?"} is red:\n${reds.map((r) => `- T${r.tier}: ${r.name} (run ${r.run})`).join("\n")}\n`;
   const open = json(await gh(["issue", "list", "--repo", repo, "--label", NIGHTLY_LABEL, "--state", "open", "--json", "number", "--limit", "1"])) ?? [];
   if (open[0]) { await gh(["issue", "edit", String(open[0].number), "--repo", repo, "--body", body]); return { issue: open[0].number, created: false }; }
-  const url = String(await gh(["issue", "create", "--repo", repo, "--label", NIGHTLY_LABEL, "--title", `nightly-red: ${reds.length} red job(s) on the integration branch`, "--body", body])).trim();
+  const url = String(await gh(["issue", "create", "--repo", repo, "--label", NIGHTLY_LABEL, "--title", `nightly-red: ${reds.length} red job(s) on the integration branch`, "--body", stampBody(body, "release-nightly")])).trim();
   return { issue: Number(/(\d+)$/.exec(url)?.[1]) || null, created: true };
 }

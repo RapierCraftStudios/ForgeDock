@@ -188,8 +188,12 @@ fi
 
 # --- REST create + create-token read-back (never gh issue create: it can swallow a 403) ---
 CREATE_TOKEN="forge-create-$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
+# #6414: durable FORGE:ORIGIN provenance (by human|session|pipeline from the environment), computed by the shared helper
+ORIGIN_MARKER=$(node "$SELF_DIR/../bin/lean/origin-stamp.mjs" marker 2>/dev/null) || ORIGIN_MARKER=""
+case "$ORIGIN_MARKER" in "<!-- FORGE:ORIGIN "*) ;; *) ORIGIN_MARKER='<!-- FORGE:ORIGIN {"v":1,"by":"human","phase":null,"parent":null,"run":null} -->' ;; esac
 CREATE_BODY="${BODY}
 
+${ORIGIN_MARKER}
 <!-- issue-create-token:${CREATE_TOKEN} -->"
 API_LABELS=()
 for l in ${LABELS[@]+"${LABELS[@]}"}; do API_LABELS+=(-f "labels[]=$l"); done

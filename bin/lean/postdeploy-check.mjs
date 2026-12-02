@@ -14,6 +14,7 @@ import { noComments } from "./render.mjs";
 import { MAX_TIMEOUT_S, OUTPUT_TAIL, PROBE_MARKER, probeEnv, probeResultOf, readProbeConfig, runProbe } from "./probe.mjs";
 import { parseMinAge } from "./prefilter.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 export const CHECKS_FILE = ".forge/post-deploy-checks.json";
 export const CHECK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const AWAITING_MEASUREMENT_LABEL = "awaiting-measurement";
@@ -172,7 +173,7 @@ async function fileFailureIssues({ bad, iss, repo, io, parent, def, fix }) {
   for (const r of bad) {
     const title = `Post-deploy check ${r.id} fails on ${def}${parent ? ` (fix of #${parent})` : ""}`;
     const body = `Post-deploy check \`${r.id}\` failed (exit ${r.exit ?? "timeout"}) for fix \`${fix.slice(0, 12)}\` on \`${def}\`. Follow-up: #${iss.number}.\n\n${fenced(r.output)}`.slice(0, OUTPUT_TAIL * 2);
-    const create = (extra) => io.gh(["issue", "create", "-R", repo, "--title", title, "--body", body, ...extra]);
+    const create = (extra) => io.gh(["issue", "create", "-R", repo, "--title", title, "--body", stampBody(body, "postdeploy-check"), ...extra]);
     try { await create(["--label", "followup:engineering"]); } catch { try { await create([]); } catch { /* the follow-up comment carries the output */ } }
   }
 }
