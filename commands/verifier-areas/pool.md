@@ -1,3 +1,6 @@
+---
+install: internal
+---
 Worker pool, remote hosts and containers. Each question needs a file:line answer from the changed code.
 
 1. Does every container, volume, worktree or host slot acquired have a cleanup on every exit, including error and kill?

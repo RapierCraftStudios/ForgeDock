@@ -30,7 +30,7 @@ describe("#6410 area property block", () => {
     assert.match(b, /<area_properties>/);
     assert.match(b, /## pool/);
     assert.match(b, /file:line/);
-    assert.doesNotMatch(b, /## orchestration|## sandbox/);
+    assert.doesNotMatch(b, /## orchestration|## sandbox|install: internal/);
   });
   it("is empty for no area, an unknown area or an unreadable spec", () => {
     assert.equal(areaPropsBlock([]), "");

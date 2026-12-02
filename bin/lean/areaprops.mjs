@@ -28,8 +28,9 @@ export function areasOf(files = []) {
 /** The `<area_properties>` block for `areas` ("" when none, or when no spec file is readable). */
 export function areaPropsBlock(areas = [], { dir = AREA_SPEC_DIR, read = (f) => readFileSync(f, "utf8") } = {}) {
   const parts = [];
+  // Spec files carry `install: internal` frontmatter (keeps them out of the command-docs drift check); it is not prompt text.
   for (const a of [...new Set(areas)].filter((x) => Object.hasOwn(AREA_PATHS, x)).sort()) {
-    try { parts.push(`## ${a}\n${String(read(`${dir}${a}.md`)).trim()}`); } catch { /* a missing spec adds nothing */ }
+    try { parts.push(`## ${a}\n${String(read(`${dir}${a}.md`)).replace(/^---\n[\s\S]*?\n---\n/, "").trim()}`); } catch { /* a missing spec adds nothing */ }
   }
   return parts.length ? `\n<area_properties>\nThe diff touches these areas. Answer each question below for the changed code with a file:line citation; report a defect only where the answer shows one.\n${parts.join("\n\n")}\n</area_properties>` : "";
 }

@@ -1,3 +1,6 @@
+---
+install: internal
+---
 Sandboxes and remote execution. Each question needs a file:line answer from the changed code.
 
 1. Is every sandbox created torn down on every exit (success, error, timeout, kill), and is the teardown safe to run twice?

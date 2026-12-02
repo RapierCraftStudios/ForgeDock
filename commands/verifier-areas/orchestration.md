@@ -1,3 +1,6 @@
+---
+install: internal
+---
 Orchestration, scheduling and admission. Each question needs a file:line answer from the changed code.
 
 1. Does every lease, slot, lock or reservation acquired have a release on every exit: success, thrown error, early return, timeout and process kill? Name the release line for each acquire.
