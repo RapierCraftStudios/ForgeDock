@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { originKind, outcomeOf, originReport, gatherOriginIssues, renderOrigin } from "./origin.mjs";
+import { originKind, outcomeOf, originReport, originShare, gatherOriginIssues, renderOrigin } from "./origin.mjs";
 import { buildReport, parseArgs } from "./index.mjs";
 
 const human = { login: "a", is_bot: false }, bot = { login: "forge", is_bot: true };
@@ -54,5 +54,44 @@ describe("stats --origin (#5294)", () => {
     const rep = await buildReport({ ...o, cache: false, local: false }, { gh, env: {}, now: () => Date.parse("2026-11-10T00:00:00Z") });
     assert.equal(rep.query.origin.total, 5);
     assert.equal(rep.query.origin.since, "2026-10-01");
+  });
+});
+
+describe("originShare (#6409)", () => {
+  const NOW = Date.parse("2026-11-10T00:00:00Z"), at = (d) => new Date(NOW - d * 3600000).toISOString();
+  const mix = (total, pipeline, extra = []) => [
+    ...Array.from({ length: pipeline }, (_, i) => iss(100 + i, { labels: ["review-finding"], createdAt: at(i + 1) })),
+    ...Array.from({ length: total - pipeline }, (_, i) => iss(500 + i, { author: human, createdAt: at(i + 1) })), ...extra];
+  it("50% review-finding of 40 fires; 30% does not; under 30 issues never fires", () => {
+    const hi = originShare({ issues: mix(40, 20), now: NOW });
+    assert.equal(hi.fired, true);
+    assert.equal(hi.share, 0.5);
+    assert.deepEqual(hi.top, { origin: "review-finding", count: 20 });
+    assert.equal(originShare({ issues: mix(40, 12), now: NOW }).fired, false);
+    assert.equal(originShare({ issues: mix(29, 20), now: NOW }).fired, false);
+    assert.equal(originShare({ issues: mix(30, 20), now: NOW }).fired, true);
+    assert.equal(originShare({ issues: [], now: NOW }).share, null);
+  });
+  it("post-deploy, monitoring and prod-watch issues are counted apart, out of the share", () => {
+    const prod = ["post-deploy", "monitoring", "prod-watch"].map((l, i) => iss(900 + i, { labels: [l], createdAt: at(2) }));
+    const r = originShare({ issues: mix(40, 12, prod), now: NOW });
+    assert.equal(r.production, 3);
+    assert.equal(r.n, 40);
+    assert.equal(r.share, 0.3);
+    assert.equal(r.fired, false);
+    assert.equal(originShare({ issues: [...mix(29, 20), ...Array.from({ length: 20 }, (_, i) => iss(950 + i, { labels: ["monitoring"], createdAt: at(1) }))], now: NOW }).fired, false);
+  });
+  it("only the trailing 7 days and no PRs; follow-up can be the top class; threshold is a parameter", () => {
+    const old = iss(1, { labels: ["review-finding"], createdAt: at(24 * 8) }), pr = iss(2, { labels: ["review-finding"], isPr: true, createdAt: at(1) });
+    const fu = Array.from({ length: 3 }, (_, i) => iss(20 + i, { body: "<!-- FORGE:DEFERRED_FROM: #1 -->", createdAt: at(1) }));
+    const r = originShare({ issues: [old, pr, ...fu, ...mix(30, 1)], now: NOW, threshold: 0.1 });
+    assert.equal(r.n, 33);
+    assert.deepEqual(r.top, { origin: "follow-up", count: 3 });
+    assert.equal(r.fired, true, "4/33 = 12% is above the 0.1 threshold");
+    assert.equal(originShare({ issues: [old, pr, ...fu, ...mix(30, 1)], now: NOW }).fired, false);
+  });
+  it("negative: unlabelled bot issues and similar labels are not production", () => {
+    assert.equal(originKind(iss(1, { labels: ["post-deploy-check"] })), "unknown");
+    assert.equal(originKind(iss(2, { labels: ["monitoring"], author: human })), "production");
   });
 });

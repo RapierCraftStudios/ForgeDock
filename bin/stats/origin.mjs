@@ -12,12 +12,13 @@ export const ORIGINS = Object.freeze(["requested", "production", "review-finding
 export const PIPELINE_ORIGINS = Object.freeze(["production", "review-finding", "follow-up"]);
 export const OUTCOMES = Object.freeze(["merged", "closed-invalid", "other-closed", "open"]);
 const PRODWATCH_RE = /<!--\s*FORGE:PRODWATCH\b/;
+const PRODUCTION_LABELS = new Set(["prod-watch", "post-deploy", "monitoring"]);
 const INVALID_LABELS = new Set(["invalid", "duplicate", "wontfix"]);
 const labelNames = (issue) => (issue?.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean);
 
 /** requested | production | review-finding | follow-up | unknown. Pipeline markers win; a human (non-bot) author is the requested evidence. */
 export function originKind(issue) {
-  if (PRODWATCH_RE.test(String(issue?.body ?? "")) || labelNames(issue).includes("prod-watch")) return "production";
+  if (PRODWATCH_RE.test(String(issue?.body ?? "")) || labelNames(issue).some((l) => PRODUCTION_LABELS.has(l))) return "production";
   const k = selfFiledKind(issue);
   if (k === "review-finding" || k === "staging-review") return "review-finding";
   if (k === "follow-up" || k === "rollup") return "follow-up";
@@ -55,6 +56,23 @@ export function originReport({ issues, runs = [], since = null, repo = null }) {
   const cost_usd = ORIGINS.reduce((a, k) => a + by_origin[k].cost_usd, 0);
   const pCount = PIPELINE_ORIGINS.reduce((a, k) => a + by_origin[k].count, 0), pCost = PIPELINE_ORIGINS.reduce((a, k) => a + by_origin[k].cost_usd, 0);
   return { repo, since, total: inWindow.length, by_origin, cost_usd, pipeline: { count: pCount, cost_usd: pCost, cost_share: cost_usd > 0 ? pCost / cost_usd : null } };
+}
+
+/**
+ * #6409: share of issues opened in the trailing `windowDays` that the pipeline filed against itself (review-finding + follow-up).
+ * Production/telemetry issues (post-deploy, monitoring, prod-watch) are real signals: counted apart, out of numerator and denominator.
+ * `fired` needs n (non-production issues) >= minN and share > threshold. `top` is the largest pipeline class, null when none.
+ */
+export function originShare({ issues, now = Date.now(), windowDays = 7, minN = 30, threshold = 0.4 } = {}) {
+  const sinceMs = now - windowDays * 86400000;
+  const inWindow = (issues ?? []).filter((i) => !i?.isPr && i?.createdAt && Date.parse(i.createdAt) >= sinceMs && Date.parse(i.createdAt) <= now);
+  const counts = { requested: 0, "review-finding": 0, "follow-up": 0, unknown: 0 };
+  let production = 0;
+  for (const i of inWindow) { const k = originKind(i); if (k === "production") production++; else counts[k]++; }
+  const n = inWindow.length - production, pipeline = counts["review-finding"] + counts["follow-up"];
+  const share = n > 0 ? pipeline / n : null;
+  const top = pipeline > 0 ? Object.entries({ "review-finding": counts["review-finding"], "follow-up": counts["follow-up"] }).sort((a, b) => b[1] - a[1])[0] : null;
+  return { windowDays, n, production, pipeline, share, threshold, minN, top: top ? { origin: top[0], count: top[1] } : null, counts, fired: n >= minN && share != null && share > threshold };
 }
 
 /** Issues created on/after `since` with state and close reason. gh: async (args) => stdout. Unreadable output throws. */
