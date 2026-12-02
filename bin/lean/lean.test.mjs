@@ -10905,6 +10905,12 @@ describe("#6008 lease/hold/pause guard before push and merge (kept sandbox)", ()
       assert.match(r.detail, new RegExp(reason));
     }
   });
+  it("#6447 a suspend marker of another batch does not defer; the lane's own batch marker still does", async () => {
+    const foreign = await refused(() => ({ ...live(), suspend: { reason: "paused", batch: "old-batch" } }));
+    assert.equal(foreign.r.terminalReason, "merged");
+    const own = await refused(() => ({ ...live(), suspend: { reason: "paused", batch: "b1" } }));
+    assert.deepEqual([own.r.terminalReason, own.r.code], ["deferred", "lane.suspended"]);
+  });
   it("a lane without a batch id (interactive run-issue) is not guarded", async () => {
     const w = guarded(() => ({ v: 1, lease: null }));
     assert.equal((await run(w)).terminalReason, "merged");

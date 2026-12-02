@@ -21,7 +21,10 @@ permissions:
 
 jobs:
   deploy:
+    # Production deploys come from main only, whatever ref workflow_dispatch was started on.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment:
       name: forgedock.io
       url: https://forgedock.io/

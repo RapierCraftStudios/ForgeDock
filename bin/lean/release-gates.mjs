@@ -16,6 +16,7 @@ import { load, JSON_SCHEMA } from "../vendor/js-yaml/js-yaml.mjs";
 import { isUnskippable } from "./release-flakes.mjs";
 import { readActive } from "./release-ledger.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 export const GATES_PATH = ".forge/gates.yaml";
 export const GATE_MODES = ["block", "skip", "rollback", "freeze", "warn", "red"];
 export const OUTCOMES = ["pass", "fail", "inconclusive", "skip"];
@@ -190,7 +191,7 @@ export async function applyDemotions({ io, repo, policy, records, now = Date.now
   for (const p of plan) {
     const why = `false-block rate ${p.rate}% (${p.fb} of the last ${p.runs} runs) exceeds ${cfg.demoteFbRate}%`;
     const url = String(await io.gh(["issue", "create", "--repo", repo, "--title", `gate ${p.gate} demoted to warn: ${why}`,
-      "--body", `Gate \`${p.gate}\` was demoted to warn for ${days}d by the false-block policy (#5583): ${why}.\nRe-promote with \`forgedock release promote ${p.gate} --fixture <ref> --reason <text>\` once a fixture reproduces the false block.`])).trim();
+      "--body", stampBody(`Gate \`${p.gate}\` was demoted to warn for ${days}d by the false-block policy (#5583): ${why}.\nRe-promote with \`forgedock release promote ${p.gate} --fixture <ref> --reason <text>\` once a fixture reproduces the false block.`, "release-gates")])).trim();
     const issue = /(\d+)$/.exec(url)?.[1];
     if (!issue) { out.push({ gate: p.gate, ok: false, error: "could not file the issue" }); continue; }
     const r = await runControl("demote", [p.gate, "--mode", "warn", "--issue", issue, "--until", `${days}d`, "--reason", why], { io, repo, policy, now });

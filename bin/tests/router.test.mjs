@@ -2344,3 +2344,44 @@ describe("#6399 min_lane_engine", () => {
     assert.deepEqual(b.posts, []);
   });
 });
+
+// #6395: a pending --wait upgrade holds the host at ceiling 0 until the agent stops reporting it pending; the stored limit is untouched.
+describe("pool router upgrade drain hold (#6395)", () => {
+  it("a pending upgrade zeroes the lane ceiling, then the configured limit applies again", async () => {
+    const [{ createRouter }, { createServer }] = await Promise.all([import("../pool/router.mjs"), import("node:http")]);
+    let pending = false;
+    const fetchFn = async (url) => {
+      const u = new URL(url);
+      const body = u.pathname === "/capacity" ? { active: 2, ...(pending ? { pending_upgrade: true } : {}) } : { ok: true, pending: true, draining: 2 };
+      return new Response(JSON.stringify(body), { status: u.pathname === "/admin/update" ? 202 : 200, headers: { "content-type": "application/json" } });
+    };
+    const router = createRouter({ state_dir: tmpDir("cs-router-"), lane: { cpus: 2, mem_gb: 3 }, enroll_token: "e", forgedock_token: "fd", repos: {} }, { fetchFn, now: () => 1 });
+    router.store.data.agents.a1 = { url: "http://a1:7711", token: "t", max_lanes: 5 };
+    const server = createServer(router.handle); await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const url = (p) => `http://127.0.0.1:${server.address().port}${p}`;
+    const ceiling = async () => (await (await fetch(url("/agents"), { headers: { authorization: "Bearer fd" } })).json()).agents[0].lanes.ceiling;
+    try {
+      assert.equal(await ceiling(), 5);
+      const r = await fetch(url("/agents/a1/upgrade"), { method: "POST", headers: { authorization: "Bearer fd", "content-type": "application/json" }, body: JSON.stringify({ wait: true }) });
+      assert.equal(r.status, 202);
+      pending = true;
+      assert.equal(await ceiling(), 0, "no new lane is admitted while the upgrade is pending");
+      assert.equal(router.store.data.agents.a1.max_lanes, 5, "the stored limit is untouched");
+      pending = false; // restarted: the agent no longer reports it pending
+      assert.equal(await ceiling(), 5, "the previous limit is back");
+    } finally { server.closeAllConnections(); server.close(); }
+  });
+
+  it("a fresh router holds a host whose /capacity reports pending_upgrade (survives a router restart)", async () => {
+    const [{ createRouter }, { createServer }] = await Promise.all([import("../pool/router.mjs"), import("node:http")]);
+    const fetchFn = async () => new Response(JSON.stringify({ active: 2, pending_upgrade: true }), { status: 200, headers: { "content-type": "application/json" } });
+    const router = createRouter({ state_dir: tmpDir("cs-router-"), lane: { cpus: 2, mem_gb: 3 }, enroll_token: "e", forgedock_token: "fd", repos: {} }, { fetchFn, now: () => 1 });
+    router.store.data.agents.a1 = { url: "http://a1:7711", token: "t", max_lanes: 5 };
+    const server = createServer(router.handle); await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const j = await (await fetch(`http://127.0.0.1:${server.address().port}/agents`, { headers: { authorization: "Bearer fd" } })).json();
+      assert.equal(j.agents[0].lanes.ceiling, 0);
+      assert.equal(router.store.data.agents.a1.max_lanes, 5);
+    } finally { server.closeAllConnections(); server.close(); }
+  });
+});

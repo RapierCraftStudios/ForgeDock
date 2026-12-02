@@ -1671,7 +1671,7 @@ async function gcOrphans({ root, viaDaemon = null, print = (l) => console.log(l)
  * null when none runs) or directly. Admission stops for every issue, later re-admissions, requeues and adds included; running lanes
  * are untouched. @returns {{ok, batch, pause}}
  */
-async function pauseBatch({ op, id, root, viaDaemon = null, meta = null, print = (l) => console.log(l) }) {
+async function pauseBatch({ op, id, root, viaDaemon = null, meta = null, projectorFor = null, print = (l) => console.log(l) }) {
   if (!id || String(id).startsWith("--")) throw new Error(ORCH_USAGE);
   if (op === "pause" && !meta?.reason) throw new Error("--pause needs --reason <text>");
   let res = viaDaemon ? await viaDaemon(op, meta) : null;
@@ -1679,6 +1679,13 @@ async function pauseBatch({ op, id, root, viaDaemon = null, meta = null, print =
     const b = (await import("./lean/batch.mjs")).openBatch(root, id);
     if (!b.exists()) throw new Error(`no batch ${id} in ${root}`);
     res = op === "pause" ? { pause: b.setPause(meta) } : { changed: b.clearPause() };
+  }
+  if (op === "unpause" && res.changed !== false && res.hosted !== true) { // #6447: an unpause also lifts the dispatcher's suspend marker on the batch's pending issues
+    try {
+      const b = (await import("./lean/batch.mjs")).openBatch(root, id), repo = b.readPlan()?.repo;
+      const projector = projectorFor ? projectorFor(repo) : (await import("./lean/effects.mjs")).makeLeanIo({ repo }).projector;
+      if (projector) for (const n of b.pendingIssues()) await suspendMarker(projector, id)(n, false);
+    } catch { /* best effort: the lane guard ignores a foreign marker */ }
   }
   print(op === "pause" ? `batch ${id}: paused (${meta.reason}, until ${res.pause?.expiresAt ?? "unpause"}); running lanes continue; forgedock orchestrate --unpause ${id} re-admits`
     : res.changed === false ? `batch ${id}: not paused` : `batch ${id}: unpaused`);

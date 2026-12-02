@@ -6,6 +6,7 @@
  * `release-blocker` issue per head and stops the job like a GATE_FAILURE; `--resume` re-runs it. The result is recorded in the
  * release state and in a FORGE:REHEARSAL section of the release PR body. No model call. Effects go through `ctx.io`.
  */
+import { stampBody } from "./origin-stamp.mjs";
 export const REHEARSAL_TIMEOUT_MS = 20 * 60_000;
 export const OUTPUT_TAIL_CHARS = 6000;
 export const BLOCKER_LABEL = "release-blocker";
@@ -44,7 +45,7 @@ export async function fileBlocker({ io, repo, pr, kind = "rehearsal" }, res) {
   const open = json(await io.gh(["issue", "list", "--repo", repo, "--label", BLOCKER_LABEL, "--state", "open", "--limit", "100", "--json", "number,body"])) ?? [];
   const found = open.find((i) => String(i.body ?? "").includes(marker(res.head, kind)));
   if (found) { await io.gh(["issue", "comment", String(found.number), "--repo", repo, "--body", text]); return found.number; }
-  const url = String(await io.gh(["issue", "create", "--repo", repo, "--label", BLOCKER_LABEL, "--title", `release-blocker: ${kind} failed at ${res.head.slice(0, 12)}`, "--body", `${marker(res.head, kind)}\n${text}`])).trim();
+  const url = String(await io.gh(["issue", "create", "--repo", repo, "--label", BLOCKER_LABEL, "--title", `release-blocker: ${kind} failed at ${res.head.slice(0, 12)}`, "--body", stampBody(`${marker(res.head, kind)}\n${text}`, "release-rehearsal")])).trim();
   return Number(/\/issues\/(\d+)/.exec(url)?.[1]) || null;
 }
 

@@ -6,6 +6,7 @@
 import { issueAssociation } from "./gh-assoc.mjs";
 import { isTrustedActor } from "../engine/phases.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 const DAY_MS = 86_400_000;
 export const REOPEN_WITHIN_MS = 30 * DAY_MS;
 const WAITERS_RE = /<!-- FORGE:WAITERS ([\d,]*) -->/;
@@ -103,7 +104,7 @@ async function ensureUnlocked({ ghc, repo, key, title, body, occurrence = "", re
   const hits = await findFiledIssues({ ghc, repo, key });
   const hit = hits.find(isOpen) ?? hits.find((h) => now - Date.parse(h.closedAt) < reopenWithinMs);
   if (!hit) {
-    const base = ["issue", "create", "-R", repo, "--title", String(title).slice(0, 120), "--body", body];
+    const base = ["issue", "create", "-R", repo, "--title", String(title).slice(0, 120), "--body", stampBody(body, "filed-issue")];
     let out;
     try { out = await ghc(labels.length ? [...base, ...labels.flatMap((l) => ["--label", l])] : base); } catch (e) { if (!labels.length) throw e; out = await ghc(base); } // a missing label never stops the issue
     return { number: numberOf(out), created: true, reopened: false };

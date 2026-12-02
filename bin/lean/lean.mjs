@@ -155,6 +155,7 @@ import { parseForgeYaml } from "../forge-utils.mjs";
 import { planStale, stackedBaseBlock, validStackedOn, cascadeDecision, invalidatedChecks } from "./stacking.mjs";
 import { runLightStep, runLightTests, lightBuildPrompt, upgradeNote, renderLiteReceipt } from "./lightlane.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 /**
  * #4267: what a recovery lane does per code. Codebase-agnostic: the repo's own checks and logs only. Keys stay in step
  * with RECOVERABLE_CODES (bin/engine/outcome-codes.mjs); recovery.test.mjs checks it (#4298).
@@ -1166,7 +1167,8 @@ export async function runCore(o) {
     try { st = await io.projector.readState(issue); } catch { return; /* unreadable: fail open like admission */ }
     if (!st) return; // no FORGE:STATE readable at all: unknown, fail open
     const l = st?.lease, mine = l && (l.by === agentId || l.batch === o.batchId);
-    const why = st?.suspend ? `the issue is ${st.suspend.reason ?? "held"} by the dispatcher (${st.suspend.batch ?? "batch"})`
+    const ownMarker = st?.suspend && (!st.suspend.batch || st.suspend.batch === o.batchId); // #6447: another batch's marker is stale for this lane
+    const why = ownMarker ? `the issue is ${st.suspend.reason ?? "held"} by the dispatcher (${st.suspend.batch ?? "batch"})`
       : !l ? "no dispatcher lease is current" : l.until <= now() ? "the dispatcher lease expired" : !mine && !gone(l) ? `the lease belongs to ${l.batch ?? l.by}, not batch ${o.batchId}` : null;
     if (!why) return;
     ev({ event: "LANE_SUSPENDED", what, reason: why });
@@ -1630,7 +1632,7 @@ export async function runCore(o) {
         for (const sub of b.subissues) {
           const lines = [`**Parent**: #${issue}`, ...sub.dependsOn.map((j) => `**Depends on**: #${filed[j]}`)];
           // #4153: the parent's milestone, so each sub-issue derives the parent's lane before any lane runs.
-          const out = String(await ghw(["issue", "create", "-R", repo, "--title", sub.title, "--body", `${sub.body.trim()}\n\n${lines.join("\n")}`, ...(milestone ? ["--milestone", milestone] : [])]));
+          const out = String(await ghw(["issue", "create", "-R", repo, "--title", sub.title, "--body", stampBody(`${sub.body.trim()}\n\n${lines.join("\n")}`, "decompose", { parent: issue }), ...(milestone ? ["--milestone", milestone] : [])]));
           const n = Number(/\/issues\/(\d+)/.exec(out)?.[1]);
           if (!Number.isSafeInteger(n)) throw new Error(`cannot parse the sub-issue number from: ${out.slice(0, 200)}`);
           filed.push(n);
@@ -5201,7 +5203,7 @@ export async function runCore(o) {
       const mod = o.refactorModule ?? (await import("./refactor.mjs"));
       const c = mod.renderChainIssue({ parent: issue, target: split.target, packageName: split.packageName, rest: split.rest, testCmd: mod.parseTestCmd(iss.body ?? "", []) });
       try {
-        const out = String(await ghw(["issue", "create", "-R", repo, "--title", c.title, "--body", c.body, ...c.labels.flatMap((l) => ["--label", l]), ...(milestone ? ["--milestone", milestone] : [])]));
+        const out = String(await ghw(["issue", "create", "-R", repo, "--title", c.title, "--body", stampBody(c.body, "refactor-chain", { parent: issue }), ...c.labels.flatMap((l) => ["--label", l]), ...(milestone ? ["--milestone", milestone] : [])]));
         T.decisions.push(`refactor:split chain: ${Object.keys(split.rest).length} module(s) left, filed ${/\/issues\/(\d+)/.exec(out)?.[1] ? `#${/\/issues\/(\d+)/.exec(out)[1]}` : out.trim().slice(0, 120)}`);
       } catch (e) { T.anomalies.push(`refactor:split chain issue not filed (the maintenance scan re-files the hotspot): ${String(e?.message ?? e).slice(0, 200)}`); }
     }

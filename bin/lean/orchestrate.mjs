@@ -1910,6 +1910,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     }
     if (next && !opPause) markKept([...keptBoxes.keys()], true, "paused");
     else if (!next && opPause) markKept([...keptBoxes.keys()].filter((n) => !opHeld.has(n)), false, "paused");
+    // #6447: a stale marker also sits on pending issues that are not (or no longer) in keptBoxes
+    if (!next && opPause) markKept(pending.filter((n) => !keptBoxes.has(n) && !running.has(n) && !opHeld.has(n)), false, "paused");
     opPause = next;
   }
   // #4592: re-read the hold set; one decision and one row when it changes.
