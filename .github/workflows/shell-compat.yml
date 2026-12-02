@@ -60,6 +60,10 @@ jobs:
         run: |
           command -v bash
           bash --version | head -1
+      # Ubuntu images ship PyYAML; macOS does not (scripts/analytics-history.py needs it).
+      - name: Install PyYAML (macOS)
+        if: runner.os == 'macOS'
+        run: python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet --break-system-packages pyyaml
       - name: Assert bash 3.2 compatibility (macOS system bash)
         if: runner.os == 'macOS'
         run: |
