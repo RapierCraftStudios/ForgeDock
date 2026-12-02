@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { classifyIssue, classifyPr, escapeCitation, rateCi, regime, auditReport } from "./metrics.mjs";
+import { classifyIssue, classifyPr, escapeCitation, rateCi, regime, auditReport, dayBlockCi, MIN_BOOT_DAYS } from "./metrics.mjs";
 import { makeRegistry, normLogin } from "./registry.mjs";
 import { crawlWindowed } from "./collect.mjs";
 import { parseArgs, runAudit, checkWritable } from "./index.mjs";
@@ -76,6 +76,46 @@ describe("forgedock audit: m, interval and regime", () => {
     assert.equal(r.overall.m, 0.5); assert.equal(r.overall.m_eff, 0.25); assert.equal(r.overall.W, 2); assert.equal(r.overall.W_eff, 1.333);
     assert.deepEqual(r.overall.origin, { self: 2, production: 0, requested: 1 });
     assert.equal(r.months.length, 1);
+  });
+});
+
+describe("forgedock audit: day-block bootstrap interval (#6460)", () => {
+  // 30 active days, 10 merges a day, 60 self-filed issues in total.
+  const merges = Array.from({ length: 30 }, () => 10);
+  const width = ([lo, hi]) => hi - lo;
+  it("bursty filing (all on one day) gives a wider interval than the same count spread evenly", () => {
+    const burst = merges.map((den, i) => ({ den, num: i === 0 ? 60 : 0 }));
+    const even = merges.map((den) => ({ den, num: 2 }));
+    const b = dayBlockCi(burst), e = dayBlockCi(even);
+    assert.equal(b.method, "day-block bootstrap");
+    assert.ok(width(b.ci) > 2 * width(e.ci), `burst ${b.ci} even ${e.ci}`);
+  });
+  it("even daily filing stays close to the Garwood interval and is never narrower", () => {
+    const even = merges.map((den) => ({ den, num: 2 }));
+    const { ci } = dayBlockCi(even), g = rateCi(60, 300);
+    assert.ok(ci[0] <= g[0] + 1e-12 && ci[1] >= g[1] - 1e-12, `boot ${ci} garwood ${g}`);
+    assert.ok(width(ci) < 1.3 * width(g), `boot ${ci} garwood ${g}`);
+  });
+  it("is seeded: the same data gives the same interval", () => {
+    const days = merges.map((den, i) => ({ den, num: i % 5 === 0 ? 7 : 0 }));
+    assert.deepEqual(dayBlockCi(days), dayBlockCi(days));
+  });
+  it("falls back to Garwood below the minimum number of active days, and reports the method", () => {
+    const few = Array.from({ length: MIN_BOOT_DAYS - 1 }, () => ({ den: 10, num: 3 }));
+    const r = dayBlockCi(few);
+    assert.equal(r.method, "garwood");
+    assert.deepEqual(r.ci, rateCi(3 * (MIN_BOOT_DAYS - 1), 10 * (MIN_BOOT_DAYS - 1)));
+  });
+  it("auditReport carries ci_method, and a bursty repo's m_eff interval widens enough to change the regime", () => {
+    // 20 days x 2 merges = 40 PRs; 36 completed self-filed issues, all filed on one day: m_eff = 0.9.
+    const prs = Array.from({ length: 40 }, (_, i) => ({ number: i + 1, mergedAt: D(`01-${String(1 + (i % 20)).padStart(2, "0")}`), author: "a", title: "t" }));
+    const issues = Array.from({ length: 36 }, (_, i) => ({ number: 100 + i, createdAt: D("01-05"), labels: ["review-finding"], closedAt: D("01-25"), stateReason: "COMPLETED" }));
+    const r = auditReport({ repo: "o/r", since: D("01-01"), until: D("02-01"), prs, issues, registry: reg });
+    assert.equal(r.overall.ci_method, "day-block bootstrap");
+    assert.equal(r.overall.m_eff, 0.9);
+    const g = rateCi(36, 40);
+    assert.ok(r.overall.m_eff_ci95[1] > g[1] + 0.3, `boot ${r.overall.m_eff_ci95} garwood ${g}`);
+    assert.equal(r.overall.regime, "near-critical");
   });
 });
 
