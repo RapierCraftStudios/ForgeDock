@@ -41,14 +41,21 @@ describe("stampBody / parseOrigin", () => {
 describe("R3: every pipeline issue-creation call site goes through the stamp", () => {
   const walk = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? (e.name === "node_modules" ? [] : walk(join(d, e.name))) : [join(d, e.name)]));
   const files = walk(join(ROOT, "bin")).filter((f) => /\.mjs$/.test(f) && !/\.test\.mjs$/.test(f));
-  it("no non-test bin file runs `issue create` without stampBody", () => {
+  it("every `issue create` statement carries stampBody, and no edit or comment does", () => {
     const bad = [];
     for (const f of files) {
-      const src = readFileSync(f, "utf8");
-      const creates = (src.match(/["']issue["'],\s*["']create["']/g) ?? []).length;
-      const stamps = (src.match(/stampBody\(/g) ?? []).length;
-      if (creates > stamps) bad.push(`${f.slice(ROOT.length + 1)}: ${creates} create vs ${stamps} stampBody`);
+      const src = readFileSync(f, "utf8"), name = f.slice(ROOT.length + 1);
+      for (const m of src.matchAll(/["']issue["'],\s*["'](create|edit|comment)["']/g)) {
+        const stmt = src.slice(m.index, m.index + 900).split(/;\s*\n|\n\s*\n/)[0];
+        const stamped = /stampBody\(/.test(stmt.split(/\]\)\)?[;,)]/)[0]);
+        if (m[1] === "create" && !stamped) bad.push(`${name}: create at offset ${m.index} is not stamped`);
+        if (m[1] !== "create" && stamped) bad.push(`${name}: ${m[1]} must not carry an origin stamp`);
+      }
     }
     assert.deepEqual(bad, []);
+  });
+  it("the guard catches a raw create and a stamped edit (negative examples)", () => {
+    assert.ok(!/stampBody\(/.test('gh(["issue", "create", "--body", body])'));
+    assert.ok(/stampBody\(/.test('gh(["issue", "edit", "1", "--body", stampBody(b, "x")])'));
   });
 });

@@ -132,12 +132,12 @@ export async function notifyConsumers({ rec, pr = null, repo, gh }) {
           try { await gh(["issue", "edit", String(n.issue), "-R", repo, "--remove-label", "workflow:merged"]); } catch { /* the label may not exist */ }
           out.push({ consumer: n.consumer, action: "reopened", issue: n.issue });
         } else out.push({ consumer: n.consumer, action: "notified", issue: n.issue });
-        if (!(v.comments ?? []).some((c) => String(c?.body ?? "").includes(marker))) await gh(["issue", "comment", String(n.issue), "-R", repo, "--body", stampBody(noticeBody(rec, n, { pr, tag }), "interfaces")]);
+        if (!(v.comments ?? []).some((c) => String(c?.body ?? "").includes(marker))) await gh(["issue", "comment", String(n.issue), "-R", repo, "--body", noticeBody(rec, n, { pr, tag })]);
         continue;
       }
       const found = JSON.parse(String(await gh(["issue", "list", "-R", repo, "--state", "all", "--search", `"${marker}" in:body`, "--json", "number", "--limit", "5"])) || "[]");
       if (found.length) { out.push({ consumer: n.consumer, action: "exists", issue: found[0].number }); continue; }
-      const url = String(await gh(["issue", "create", "-R", repo, "--title", `Adapt ${n.consumer} to interface change ${rec.id}`.slice(0, 120), "--body", noticeBody(rec, n, { pr, tag })])).trim();
+      const url = String(await gh(["issue", "create", "-R", repo, "--title", `Adapt ${n.consumer} to interface change ${rec.id}`.slice(0, 120), "--body", stampBody(noticeBody(rec, n, { pr, tag }), "interfaces")])).trim();
       out.push({ consumer: n.consumer, action: "filed", issue: Number(/\/issues\/(\d+)/.exec(url)?.[1]) || null });
     } catch (e) { out.push({ consumer: n.consumer, action: "failed", error: String(e?.message ?? e).slice(0, 160) }); }
   }

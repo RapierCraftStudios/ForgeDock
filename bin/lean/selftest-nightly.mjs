@@ -57,10 +57,10 @@ export async function reportNightly({ repo, io, now = () => Date.now(), result }
   const issues = JSON.parse(String(await io.gh(["issue", "list", "-R", repo, "--state", "open", "--search", `"FORGE:SELFTEST_NIGHTLY" in:body`, "--limit", "30", "--json", "number,body,author"])));
   const open = findMarked(issues, NIGHTLY_MARKER, (i) => me && String(i.author?.login ?? "").toLowerCase() === me);
   if (open) {
-    await io.gh(["issue", "edit", String(open.number), "-R", repo, "--title", title, "--body", stampBody(body, "selftest-nightly")]);
+    await io.gh(["issue", "edit", String(open.number), "-R", repo, "--title", title, "--body", body]);
     return { issue: open.number, action: "edit" };
   }
-  const out = await io.gh(["issue", "create", "-R", repo, "--title", title, "--body", body]);
+  const out = await io.gh(["issue", "create", "-R", repo, "--title", title, "--body", stampBody(body, "selftest-nightly")]);
   return { issue: Number(/(\d+)\s*$/.exec(String(out).trim())?.[1]) || null, action: "create" };
 }
 
