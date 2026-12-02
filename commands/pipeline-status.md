@@ -370,6 +370,8 @@ if [ "$BLOCKED" -gt 0 ]; then
         2>/dev/null || true
 fi
 
+npx forgedock issue stale-holds --repo "$GH_REPO" 2>/dev/null || true # #6426: stale forge:hold report
+
 if [ "$IN_REVIEW" -gt 3 ]; then
     echo ""
     echo "  ⚠  Review queue depth is $IN_REVIEW — consider running /review-pr or /orchestrate fast-lane"

@@ -2,6 +2,7 @@
 import { createRequire } from "module";
 import { existsSync } from "fs";
 import { spawnSync } from "child_process";
+import { prCreateRefs, releaseHeld } from "../lean/hold.mjs";
 import { dirname, join, resolve as resolvePath } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 const _require = createRequire(import.meta.url);
@@ -596,6 +597,16 @@ async function main() {
     // Advisory only when the operator opts out with FORGE_ENFORCE_MAIN_CHECKOUT_GIT=0 (#3873).
     process.stderr.write("WARNING (advisory, not blocked): " + mainCheckoutViolation.replace(/^BLOCKED: /, ""));
   }
+
+  // --- #6426: a session opening a PR that closes a forge:hold issue releases the hold (best effort, never blocks) ---
+  try {
+    const held = process.env.FORGE_HOLD_AUTORELEASE === "0" ? [] : prCreateRefs(command);
+    if (held.length) {
+      const gh = (args) => { const r = spawnSync("gh", args, { encoding: "utf-8", timeout: 8000 }); if (r.status !== 0) throw new Error("gh"); return r.stdout; };
+      const done = releaseHeld(held, gh);
+      if (done.length) process.stderr.write(`ForgeDock: released forge:hold on ${done.map((n) => `#${n}`).join(", ")} (this PR links it).\n`);
+    }
+  } catch { /* advisory */ }
 
   // Only enforce Rules 1-4 and 6 inside a ForgeDock-managed project — this hook
   // installs globally (~/.claude/settings.json), so without this guard those

@@ -128,6 +128,7 @@
  */
 import { decideClear, decideAutoReset } from "./clear-breaker.mjs";
 import { createQueueClock } from "./queuecause.mjs";
+import { isHeld } from "./hold.mjs";
 import { engineFiledReason, isHostCapabilityCode, DEFAULT_ENGINE_FILED_CAP } from "./engine-filed.mjs";
 import { RECONCILE_MS, BREAKER_COOLDOWN_MS, diffSelection, readmitDue, needsDecisionDigest, environmentalDetail, closesManually } from "./reconcile.mjs";
 import { parseDependsOn } from "../engine/phases.mjs";
@@ -943,6 +944,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
 
   // #4687: a dependency skip is a waiting state while a blocker re-check can still re-admit it (`waiting`, cleared when the batch ends);
   // the log row names the triggering issue.
+  const heldChecked = new Set(); // #6426: issues whose forge:hold label the runner has read
   const skip = (n, detail, trigger = null) => {
     results.set(n, { issue: n, outcome: "skipped", pr: null, cost_usd: 0, minutes: 0, detail, ...(trigger !== null && dispatchCheck ? { waiting: true } : {}) });
     update({ ...results.get(n), ...(trigger !== null ? { trigger } : {}) });
@@ -1721,7 +1723,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       selFresh.push(...join);
       for (const n of leave) {
         pending.splice(pending.indexOf(n), 1);
-        skip(n, "left the selector: closed or moved");
+        skip(n, "left the selector: closed, moved or held (forge:hold)"); // #6426: parseSelected drops forge:hold issues
       }
       if (leave.length || selMatched.size > matchedBefore) save();
     }
@@ -2253,6 +2255,16 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         if (envWaiting() && !signal?.aborted) { await nap(ehWatchMs); continue; } // #5805: only engine/env holds remain: keep re-checking them
         if (reconcile && !signal?.aborted && !cancelled && !tripped) { await nap(reconcile.everyMs ?? RECONCILE_MS); continue; } // #5978: a standing order stays open: the next reconcile may bring issues
         break;
+      }
+      // #6426: an issue an operator labelled forge:hold is never launched; read once per issue (fail-open), skipped as `held`, not a stall.
+      if (typeof issueLabels === "function") {
+        for (let i = pending.length - 1; i >= 0; i--) {
+          const n = pending[i];
+          if (results.has(n) || heldChecked.has(n)) continue;
+          heldChecked.add(n);
+          let names = []; try { names = (await issueLabels(n)) ?? []; } catch { names = []; }
+          if (isHeld(names)) { pending.splice(i, 1); skip(n, "held (forge:hold): an operator is building it"); decided({ issue: n, what: `held #${n} (forge:hold): not launched`, why: "an operator reserved it; remove the label to release it" }); }
+        }
       }
       // Resolve skips first: a dependency that finished unsatisfied (or never can) skips its dependents.
       for (let again = true; again;) { // #4595: to a fixpoint, so a chain's tail is skipped on its blocker, not as a "cycle"
