@@ -250,6 +250,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   const memReport = (c) => Number.isFinite(c.host_mem_free_gb) ? { host_mem_free_gb: c.host_mem_free_gb, ...(Array.isArray(c.vmmem) && c.vmmem.length ? { vmmem: c.vmmem } : {}), ...(c.host_mem_low === true ? { host_mem_low: true } : {}) } : {};
   const pending = new Map(); // agent -> Set of lane ids reserved by an in-flight launch or claim
   const dropPending = (name) => { pending.delete(name); }; // #6061: a worker that stopped answering must not hold batch slots
+  const upgradeHold = new Set(); // #6395: agents with a pending --wait upgrade: admit nothing new (ceiling 0) until the agent reports it is no longer pending
   const reportedTarget = new Map(); // #6061: agent -> lane_target from its last answered /capacity
   async function capacities() {
     const out = [];
@@ -258,6 +259,8 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
         const r = await agentCall(a, "GET", "/capacity", undefined, 5000);
         if (r.ok && Number.isInteger(r.data?.lane_target)) reportedTarget.set(name, r.data.lane_target); else reportedTarget.delete(name);
         if (!r.ok) dropPending(name);
+        if (r.ok && r.data?.pending_upgrade) upgradeHold.add(name); // the agent says it drains: hold even after a router restart
+        else if (r.ok) upgradeHold.delete(name); // restarted (or never pending): the configured ceiling applies again
         out.push(r.ok ? { name, ok: true, ...(a.transport ? { transport: a.transport } : {}), ...r.data } : { name, ok: false, error: `HTTP ${r.status}` });
       } catch (e) { reportedTarget.delete(name); dropPending(name); out.push({ name, ok: false, ...(a.transport ? { transport: a.transport } : {}), error: String(e.message ?? e) }); }
     }
@@ -323,6 +326,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   }
   // #6061: the lower of the configured ceiling and the agent's own lane_target (from its last /capacity).
   function ceilingOf(name) {
+    if (upgradeHold.has(name)) return 0;
     const c = configuredCeiling(name), t = reportedTarget.get(name);
     return t === undefined ? c : c === null ? t : Math.min(c, t);
   }
@@ -741,6 +745,7 @@ bash "$TMP/pool/install/install-agent-$OS.sh" "$@" --token "$CODE" --bundle "$TM
         if (g.action === "refuse") return { status: 409, body: { error: g.why, active: g.active } };
       }
       const r = await agentCall(a, "POST", "/admin/update", { force, wait });
+      if (r.data?.pending === true) { upgradeHold.add(name); log.info?.(`agent ${name}: upgrade pending, no new lanes admitted`); } // #6395: running lanes finish; only NEW launches are refused
       return { status: r.status, body: { ...(r.data ?? {}), target: versionOf(cfg.repo_root) } };
     })],
     [route("DELETE", "/agents/:name"), fd(async ({ name }) => {

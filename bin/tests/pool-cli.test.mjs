@@ -59,15 +59,18 @@ describe("forgedock pool (#4544)", () => {
       await assert.rejects(run(["upgrade", "a1"], s, agents(2)), /2 active sandbox/);
       assert.deepEqual(s.calls.filter((c) => c.method === "POST"), []);
     });
-    it("pool upgrade --wait polls until idle then upgrades, and times out", async () => {
+    it("pool upgrade --wait: drain starts before idle (#6395), then polls until idle, and times out", async () => {
       const s = setup(); let polls = 0, t = 0;
       const deps = { sleep: async (ms) => { t += ms; }, now: () => t, pollMs: 1000 };
-      await runDeps(["upgrade", "a1", "--wait"], s, (m, path) => (m === "GET" ? agents(++polls < 3 ? 1 : 0) : { ok: true, status: 200, data: {} }), deps);
-      assert.equal(polls, 3);
-      assert.deepEqual(s.calls.filter((c) => c.method === "POST").map((c) => c.path), ["/agents/a1/upgrade"]);
+      const reply = (m, path) => (m === "GET" ? agents(polls++ < 2 ? 1 : 0) : { ok: true, status: 202, data: { pending: true, draining: 1 } });
+      await runDeps(["upgrade", "a1", "--wait"], s, reply, deps);
+      const seq = s.calls.map((c) => `${c.method} ${c.path}`);
+      assert.equal(seq[1], "POST /agents/a1/upgrade", "the drain request precedes any idle poll");
+      assert.deepEqual(s.calls[1].body, { wait: true });
+      assert.ok(polls >= 3);
       const s2 = setup(); t = 0;
-      await assert.rejects(runDeps(["upgrade", "a1", "--wait", "--timeout", "3"], s2, agents(1), deps), /after 3s/);
-      assert.deepEqual(s2.calls.filter((c) => c.method === "POST"), []);
+      await assert.rejects(runDeps(["upgrade", "a1", "--wait", "--timeout", "3"], s2, (m) => (m === "GET" ? agents(1) : { ok: true, status: 202, data: { pending: true, draining: 1 } }), deps), /after 3s/);
+      assert.equal(s2.calls.filter((c) => c.method === "POST").length, 1);
     });
     it("pool upgrade --now posts force:true; idle or unreported active upgrades as before", async () => {
       const s = setup(); const bodies = [];
