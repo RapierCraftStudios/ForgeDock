@@ -157,6 +157,7 @@ import { planStale, stackedBaseBlock, validStackedOn, cascadeDecision, invalidat
 import { runLightStep, runLightTests, lightBuildPrompt, upgradeNote, renderLiteReceipt } from "./lightlane.mjs";
 
 import { stampBody } from "./origin-stamp.mjs";
+import { keptMarkerSatisfied, mergeLiveMarker } from "./suspend-marker.mjs"; // #6400
 /**
  * #4267: what a recovery lane does per code. Codebase-agnostic: the repo's own checks and logs only. Keys stay in step
  * with RECOVERABLE_CODES (bin/engine/outcome-codes.mjs); recovery.test.mjs checks it (#4298).
@@ -568,8 +569,16 @@ export async function runCore(o) {
   const gone = (l) => holderDead(l) || holderGone(l, { liveBatches: typeof o.liveBatches === "function" ? (() => { try { const ids = o.liveBatches(issue); return Array.isArray(ids) ? [...ids, o.batchId] : null; } catch { return null; } })() : null });
   const leaseTtlMs = o.leaseTtlMs ?? 25 * 60000; // below the projector's 30 min honour cap
   let leaseState = null, leaseTimer = null;
-  const writeLease = (lease, extra = {}) => io.projector.writeState(issue, { ...leaseState, ...extra, lease });
-  const renew = async () => { if (io.projector && leaseState && !finishing) { /* never re-take a lease a finish (or signal) released */ try { if (o.batchId && io.projector.readState && (await io.projector.readState(issue))?.suspend) return; /* #6008: the dispatcher's suspend marker stays; the lease is not renewed under it */ await writeLease(leaseObj()); } catch { /* best effort */ } } };
+  // #6400: suspend/parked come from the issue's current state, never the start-of-lane snapshot (a cleared marker must not resurrect); the first write reuses the admission read
+  let leaseWrote = false;
+  const markerOpts = () => ({ batchId: o.batchId, now: now(), ttlMs: o.suspendTtlMs });
+  const writeLease = async (lease, extra = {}) => {
+    let cur = leaseState;
+    if (leaseWrote && io.projector.readState) { try { cur = (await io.projector.readState(issue)) ?? leaseState; } catch { /* unreadable: the snapshot */ } }
+    leaseWrote = true;
+    return io.projector.writeState(issue, { ...mergeLiveMarker(leaseState, cur, markerOpts()), ...extra, lease });
+  };
+  const renew = async () => { if (io.projector && leaseState && !finishing) { /* never re-take a lease a finish (or signal) released */ try { if (o.batchId && io.projector.readState) { const m = (await io.projector.readState(issue))?.suspend; if (m && !keptMarkerSatisfied(m, markerOpts())) return; } /* #6008: the dispatcher's suspend marker stays; the lease is not renewed under it */ await writeLease(leaseObj()); } catch { /* best effort */ } } };
   async function releaseLease(reason, code = null, mergedTo = null) {
     if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; }
     if (!io.projector || !leaseState) return;
@@ -1169,7 +1178,7 @@ export async function runCore(o) {
     if (!st) return; // no FORGE:STATE readable at all: unknown, fail open
     const l = st?.lease, mine = l && (l.by === agentId || l.batch === o.batchId);
     const ownMarker = st?.suspend && (!st.suspend.batch || st.suspend.batch === o.batchId); // #6447: another batch's marker is stale for this lane
-    const why = ownMarker ? `the issue is ${st.suspend.reason ?? "held"} by the dispatcher (${st.suspend.batch ?? "batch"})`
+    const why = ownMarker && !keptMarkerSatisfied(st.suspend, markerOpts()) ? `the issue is ${st.suspend.reason ?? "held"} by the dispatcher (${st.suspend.batch ?? "batch"})` // #6400: a kept-for-adopt marker of this lane's own batch is satisfied by its own (re)launch
       : !l ? "no dispatcher lease is current" : l.until <= now() ? "the dispatcher lease expired" : !mine && !gone(l) ? `the lease belongs to ${l.batch ?? l.by}, not batch ${o.batchId}` : null;
     if (!why) return;
     ev({ event: "LANE_SUSPENDED", what, reason: why });

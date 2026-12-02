@@ -10917,6 +10917,33 @@ describe("#6008 lease/hold/pause guard before push and merge (kept sandbox)", ()
   });
 });
 
+describe("#6400 kept-for-adopt marker is satisfied by the lane's own batch, ages out, and never resurrects", () => {
+  // the test world clock starts at epoch 0, so marker ages are relative to it
+  const guarded = (scenario) => { const w = world(); w.leaseWrites = []; let reads = 0;
+    w.io.projector = { readState: async () => (++reads <= 2 ? null : scenario()), writeState: async (_i, st) => { w.leaseWrites.push(st); } }; return w; };
+  const live = () => ({ v: 1, lease: { by: "x", batch: "b1", until: Date.now() + 600000 } });
+  const kept = (batch, at) => ({ reason: "kept for adopt", batch, at });
+  it("own-batch marker (relaunch): the lane pushes and merges", async () => {
+    const r = await run(guarded(() => ({ ...live(), suspend: kept("b1", new Date(0).toISOString()) })), { batchId: "b1" });
+    assert.equal(r.terminalReason, "merged");
+  });
+  it("ttl: an old kept-for-adopt marker of another batch is ignored; an own-batch held marker still refuses", async () => {
+    const old = await run(guarded(() => ({ ...live(), suspend: kept("other", "1960-01-01T00:00:00Z") })), { batchId: "b1" });
+    assert.equal(old.terminalReason, "merged");
+    const held = await run(guarded(() => ({ ...live(), suspend: { reason: "held", batch: "b1", at: new Date(0).toISOString() } })), { batchId: "b1" }); // #6447 keeps another batch's marker non-binding; the own batch's held marker binds
+    assert.deepEqual([held.terminalReason, held.code], ["deferred", "lane.suspended"]);
+  });
+  it("no resurrection: a marker cleared from the issue is not re-written from the start-of-lane snapshot", async () => {
+    const w = world(); w.leaseWrites = []; let reads = 0;
+    const marker = { suspend: kept("other", "1960-01-01T00:00:00Z"), parked: { reason: "kept-for-adopt" } };
+    w.io.projector = { readState: async () => (++reads <= 2 ? { v: 1, ...marker } : live()), writeState: async (_i, st) => { w.leaseWrites.push(st); } };
+    const r = await run(w, { batchId: "b1" });
+    assert.equal(r.terminalReason, "merged");
+    assert.ok(w.leaseWrites.length > 1);
+    assert.ok(w.leaseWrites.every((st) => !st.suspend && !st.parked), "no write carries the cleared marker");
+  });
+});
+
 describe("gate cut (#6083): advisory by default, enforce re-promotes", () => {
   it("a reviewer unimplemented row without a failing assertion is recorded and the lane merges; enforce makes it block", async () => {
     const w = world({ reviews: [bad("still null-derefs")] });
