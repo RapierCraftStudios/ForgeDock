@@ -4,7 +4,7 @@
  * #6414: the durable provenance annotation every created issue carries,
  *   <!-- FORGE:ORIGIN {"v":1,"by":"human|session|pipeline","phase":..,"parent":..,"run":..} -->
  * `by` is "pipeline" when a run id or phase is known, "session" under an interactive agent CLI session, else "human".
- * Pipeline code calls stampBody(body, "<phase>", {parent}); issue-create.sh calls the CLI (`node origin-stamp.mjs marker`).
+ * Pipeline code calls stampBody(body, "<phase>", {parent}); issue-create.sh calls the CLI (`node origin-stamp.mjs marker [phase]`; a phase means pipeline code).
  */
 import { fileURLToPath } from "node:url";
 
@@ -36,4 +36,4 @@ export function parseOrigin(body) {
   try { const r = JSON.parse(m[1]); return r && ORIGIN_BY.includes(r.by) ? r : null; } catch { return null; }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv[2] === "marker") process.stdout.write(`${originMarker({})}\n`);
+if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv[2] === "marker") process.stdout.write(`${originMarker(process.argv[3] ? { by: "pipeline", phase: process.argv[3] } : {})}\n`);

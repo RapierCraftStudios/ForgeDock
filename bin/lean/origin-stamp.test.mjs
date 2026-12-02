@@ -54,6 +54,16 @@ describe("R3: every pipeline issue-creation call site goes through the stamp", (
     }
     assert.deepEqual(bad, []);
   });
+  it("scripts that open issues stamp them (origin-stamp.mjs), bar comments and dry-run echoes", () => {
+    const sfiles = readdirSync(join(ROOT, "scripts")).filter((f) => /\.(sh|mjs)$/.test(f) && !/\.test\./.test(f));
+    const bad = [];
+    for (const f of sfiles) {
+      const src = readFileSync(join(ROOT, "scripts", f), "utf8");
+      const code = src.split("\n").filter((l) => !/^\s*#/.test(l) && !/\b(echo|printf)\b/.test(l) && !/^\s*\/\//.test(l)).join("\n");
+      if (/gh issue create|["']issue["'],\s*["']create["']/.test(code) && !/origin-stamp/.test(src)) bad.push(f);
+    }
+    assert.deepEqual(bad, []);
+  });
   it("the guard catches a raw create and a stamped edit (negative examples)", () => {
     assert.ok(!/stampBody\(/.test('gh(["issue", "create", "--body", body])'));
     assert.ok(/stampBody\(/.test('gh(["issue", "edit", "1", "--body", stampBody(b, "x")])'));
