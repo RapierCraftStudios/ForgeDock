@@ -16,6 +16,7 @@ import {
   unlinkSync,
 } from "fs";
 import { gitignoreAdditions } from "./lean/toolstate.mjs";
+import { HOLD_LABEL, closingRefs, isHeld } from "./lean/hold.mjs";
 import { execSync, execFileSync, spawnSync } from "child_process";
 import { homedir } from "os";
 import https from "https";
@@ -4579,6 +4580,35 @@ switch (command) {
     } catch (err) {
       process.stderr.write(`${RED}${err.message}${RESET}
 `);
+      exitCode = 1;
+    }
+    break;
+  }
+  case "issue": { // #6426: `forgedock issue hold|release <n>` and `issue pr-check <pr>` (release the hold of every issue the PR closes)
+    const [, sub, num] = positional;
+    const ri = restArgs.indexOf("--repo");
+    const repoArgs = ri !== -1 && restArgs[ri + 1] ? ["-R", restArgs[ri + 1]] : [];
+    const gh = (args) => execFileSync("gh", [...args, ...repoArgs], { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] });
+    const ok = Number.isInteger(Number(num)) && Number(num) > 0;
+    try {
+      if ((sub === "hold" || sub === "release") && ok) {
+        gh(["issue", "edit", num, sub === "hold" ? "--add-label" : "--remove-label", HOLD_LABEL]);
+        console.log(`#${num}: ${sub === "hold" ? `held (${HOLD_LABEL}); ForgeDock will not claim it` : "hold released; eligible on the next poll"}`);
+      } else if (sub === "pr-check" && ok) {
+        const pr = JSON.parse(gh(["pr", "view", num, "--json", "body,title"]));
+        for (const n of closingRefs(`${pr.title}\n${pr.body}`)) {
+          const labels = JSON.parse(gh(["issue", "view", String(n), "--json", "labels"])).labels ?? [];
+          if (!isHeld(labels)) continue;
+          gh(["issue", "edit", String(n), "--remove-label", HOLD_LABEL]);
+          gh(["issue", "comment", String(n), "--body", `${HOLD_LABEL} released: PR #${num} links this issue.`]);
+          console.log(`#${n}: hold released (PR #${num} links it)`);
+        }
+      } else {
+        console.log(`Usage: ${CYAN}npx forgedock issue hold|release <n> [--repo owner/repo]${RESET} | ${CYAN}issue pr-check <pr>${RESET}`);
+        exitCode = 1;
+      }
+    } catch (err) {
+      process.stderr.write(`${RED}${String(err.stderr || err.message).trim()}${RESET}\n`);
       exitCode = 1;
     }
     break;

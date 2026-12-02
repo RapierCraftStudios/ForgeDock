@@ -60,6 +60,7 @@ import { cmpVersion } from "./pool/version.mjs";
 import * as _autoChildren from "./lean/autochildren.mjs";
 import { ensureFiledIssueDetailed, updateWaiters, withIssueLock, withWaiters } from "./lean/filed-issue.mjs";
 import { ENV_ISSUE_LABEL, DEFAULT_ENGINE_FILED_CAP } from "./lean/engine-filed.mjs";
+import { HOLD_LABEL } from "./lean/hold.mjs";
 
 /**
  * Workflow labels that mark an issue as "in the pipeline" (not yet terminal).
@@ -2332,7 +2333,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       for (const it of Array.isArray(listed) ? listed : []) {
         const names = (it.labels ?? []).map((x) => x.name);
         if (!labelsOf.has(it.number)) labelsOf.set(it.number, names);
-        if (!names.includes("needs-human") && !issues.includes(it.number)) issues.push(it.number);
+        if (!names.includes("needs-human") && !names.includes(HOLD_LABEL) && !issues.includes(it.number)) issues.push(it.number);
       }
     }
     const classify = async (n) => {

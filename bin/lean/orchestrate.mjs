@@ -1713,7 +1713,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       selFresh.push(...join);
       for (const n of leave) {
         pending.splice(pending.indexOf(n), 1);
-        skip(n, "left the selector: closed or moved");
+        skip(n, "left the selector: closed, moved or held (forge:hold)"); // #6426: parseSelected drops forge:hold issues
       }
       if (leave.length || selMatched.size > matchedBefore) save();
     }

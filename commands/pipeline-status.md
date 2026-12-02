@@ -370,6 +370,16 @@ if [ "$BLOCKED" -gt 0 ]; then
         2>/dev/null || true
 fi
 
+# #6426: stale holds: forge:hold older than 7 days with no open PR linking the issue (so a forgotten hold cannot block it forever)
+HOLD_PRS=$(gh pr list $GH_FLAG --state open --limit 100 --json body --jq '[.[].body // "" | scan("(?i)(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?) #([0-9]+)") | .[0] | tonumber]' 2>/dev/null || echo '[]')
+STALE_HOLDS=$(gh issue list $GH_FLAG --state open --label "forge:hold" --limit 100 --json number,title,updatedAt 2>/dev/null \
+    | jq -r --argjson linked "$HOLD_PRS" '.[] | select((.updatedAt | fromdateiso8601) < (now - 7*86400) and ([.number] | inside($linked) | not)) | "    #\(.number) \(.title[:70])"' 2>/dev/null || true)
+if [ -n "$STALE_HOLDS" ]; then
+    echo ""
+    echo "  ⚠  stale forge:hold (older than 7 days, no open PR) - release with: forgedock issue release <n>"
+    echo "$STALE_HOLDS"
+fi
+
 if [ "$IN_REVIEW" -gt 3 ]; then
     echo ""
     echo "  ⚠  Review queue depth is $IN_REVIEW — consider running /review-pr or /orchestrate fast-lane"
