@@ -31,7 +31,7 @@ import { ciAwarenessReport, readCiLogs, renderCiAwareness } from "./ci-awareness
 import { gatherIssues, selfFiledReport, renderSelfFiled } from "./selffiled.mjs";
 import { firstReviewReport, renderFirstReview } from "./first-review.mjs";
 import { firstMergeReport, gatherFirstRunIssues, medianMinutes, renderFirstMerge } from "./firstmerge.mjs";
-import { gatherOriginIssues, originReport, renderOrigin } from "./origin.mjs";
+import { gatherOriginIssues, originReport, originShare, renderOrigin } from "./origin.mjs";
 import { buildDepth, renderDepth } from "./depth.mjs";
 import { gatherScoreboard, renderScoreboard } from "./scoreboard.mjs";
 import { batchRoot } from "../lean/batch.mjs";
@@ -93,7 +93,8 @@ Per-release regression rule (forge#4628):
   --post-metrics <pr>   post (or update) the <!-- FORGE:METRICS v1 --> snapshot comment on that release PR
 
 ALERTS (forge#4354; local run logs only, skipped with --no-local): fail-soft rates over the last 50 lanes of the repo
-(DEPS_PREPARED failed per ecosystem, deferred-to-ci, repeated TOOLCHAIN_WARNING, outcome codes whose share doubled);
+(DEPS_PREPARED failed per ecosystem, deferred-to-ci, repeated TOOLCHAIN_WARNING, outcome codes whose share doubled) plus
+origin_share (GitHub issues: pipeline-filed share of the last 7 days above stats.alerts.origin_share, default 0.40, n >= 30);
 thresholds under forge.yaml stats.alerts.*. Nothing is printed when none fired or under 10 lanes.
 
 Audit queries (forge#4165; JSON, from structure_delta / run_terminal telemetry, no comment bodies read):
@@ -363,7 +364,7 @@ export function resolveRepo(explicit, cwd = process.cwd()) {
 }
 
 const ALERT_KEYS = { window: "window", min_lanes: "minLanes", deps_failed_pct: "depsFailedPct", deferred_to_ci_pct: "deferredPct",
-  toolchain_warning_pct: "toolchainWarningPct", outcome_share_factor: "outcomeShareFactor" };
+  toolchain_warning_pct: "toolchainWarningPct", outcome_share_factor: "outcomeShareFactor", origin_share: "originShare" };
 
 /**
  * forge.yaml `stats.alerts.*` (forge#4354). The one-level parser flattens a nested `alerts:` block under `stats:` to
@@ -542,7 +543,15 @@ export async function buildReport(opts, deps = {}) {
   }
   if (opts.by) return { repo, sources: { github: { items: gh.items.length, records: gh.records.length, cached: gh.fromCache }, local: { runs: local.length } }, query: { release_metrics: releaseMetrics(report.groups, { minN: opts.minN, repo }) } };
   // forge#4354: fail-soft alerts from the local run logs only (no gh call)
-  const alerts = opts.local ? computeAlerts(deps.localLanes ?? readLanes(runsDir(env)), { repo, ...(deps.alertConfig ?? readAlertConfig()) }) : [];
+  const alertConfig = deps.alertConfig ?? readAlertConfig();
+  const alerts = opts.local ? computeAlerts(deps.localLanes ?? readLanes(runsDir(env)), { repo, ...alertConfig }) : [];
+  if (opts.local && !opts.offline) { // #6409: pipeline-originated issue share of the trailing 7 days; fail-soft, no model
+    try {
+      const now = deps.now?.() ?? Date.now(), since = new Date(now - 7 * 86400000).toISOString().slice(0, 10);
+      const share = originShare({ issues: await gatherOriginIssues({ gh: deps.gh ?? defaultGh, repo, since }), now, threshold: alertConfig.originShare ?? DEFAULT_ALERTS.originShare });
+      if (share.fired) alerts.push({ event: "origin_share", kind: "origin_share", rate: share.share, count: share.pipeline, sample: share.n, threshold: share.threshold, example: null, top: share.top, production: share.production });
+    } catch { /* gh unreadable: no origin alert */ }
+  }
   return { repo, sources: { github: { items: gh.items.length, records: gh.records.length, cached: gh.fromCache }, local: { runs: local.length } }, ...report, alerts };
 }
 
