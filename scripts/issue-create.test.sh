@@ -158,6 +158,18 @@ log_lacks "no milestone after failed read-back" "--milestone"
 MOCK_READBACK=missing-sections run "post-create repair is not fatal" 0 --repo o/r --title "fix: a" --body-file "$GOOD"
 log_has "missing section appended after create" "|issue|edit|901|-R|o/r|--body|"
 
+# --- #6414: FORGE:ORIGIN provenance stamp ----------------------------------------------
+( unset FORGE_RUN FORGE_PHASE FORGE_ISSUE CLAUDE_CODE_SESSION_ID CLAUDE_SESSION_ID CLAUDECODE CODEX_THREAD_ID OPENCODE_SESSION_ID
+  FORGE_RUN=r9 FORGE_PHASE=decompose bash "$S" --repo o/r --title "fix: a" --body-file "$GOOD" >/dev/null 2>&1 )
+grep -q 'FORGE:ORIGIN {"v":1,"by":"pipeline","phase":"decompose","parent":null,"run":"r9"}' "$TMP/state/body" && ok || bad "run id in env stamps by pipeline with the phase"
+( unset FORGE_RUN FORGE_PHASE FORGE_ISSUE CODEX_THREAD_ID OPENCODE_SESSION_ID CLAUDE_SESSION_ID
+  CLAUDE_CODE_SESSION_ID=s1 bash "$S" --repo o/r --title "fix: a" --body-file "$GOOD" >/dev/null 2>&1 )
+grep -q 'FORGE:ORIGIN {"v":1,"by":"session"' "$TMP/state/body" && ok || bad "agent session marker stamps by session"
+( unset FORGE_RUN FORGE_PHASE FORGE_ISSUE CLAUDE_CODE_SESSION_ID CLAUDE_SESSION_ID CLAUDECODE CODEX_THREAD_ID OPENCODE_SESSION_ID
+  bash "$S" --repo o/r --title "fix: a" --body-file "$GOOD" >/dev/null 2>&1 )
+grep -q 'FORGE:ORIGIN {"v":1,"by":"human"' "$TMP/state/body" && ok || bad "no run and no session stamps by human"
+[ "$(grep -c 'FORGE:ORIGIN' "$TMP/state/body")" = 1 ] && ok || bad "exactly one origin stamp"
+
 # --- #5085: bug/fix issues without ## Prior Attempts warn, never block ---------------
 WARN="no ## Prior Attempts section"
 run "fix title without prior attempts still creates" 0 --repo o/r --title "fix(api): a" --body-file "$GOOD"

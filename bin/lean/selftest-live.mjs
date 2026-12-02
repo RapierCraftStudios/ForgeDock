@@ -15,6 +15,7 @@ import { postMarker } from "./selftest-gate.mjs";
 import { reportNightly } from "./selftest-nightly.mjs";
 import { parseForgeYaml } from "../forge-utils.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 const BATCH_WAIT_TRIES = 60, BATCH_WAIT_MS = 1000;
 const DEFAULT_TIMEOUT_MS = 45 * 60 * 1000, DEFAULT_POLL_MS = 5000, GH_MAX_BUFFER = 64 * 1024 * 1024;
 
@@ -79,7 +80,7 @@ export const STEPS = [
       await io.gh(["api", "-X", "PUT", `repos/${repo}/contents/${path}`, "-f", `message=selftest fixture ${path}`, "-f", `content=${Buffer.from(content).toString("base64")}`]).catch(() => { /* already present */ });
     }
     // Tracked the moment it exists: if B's create fails, A is still cleaned up.
-    const mk = async (t, body) => { const n = num(await io.gh(["issue", "create", "-R", repo, "--title", t, "--body", body])); ctx.created.push(n); return n; };
+    const mk = async (t, body) => { const n = num(await io.gh(["issue", "create", "-R", repo, "--title", t, "--body", stampBody(body, "selftest")])); ctx.created.push(n); return n; };
     const a = await mk(fx.a.title, fx.a.body);
     const b = await mk(fx.b.title, `${fx.b.body}\n\n**Depends on**: #${a}`);
     ctx.issues = { A: a, B: b };
@@ -129,7 +130,7 @@ export const STEPS = [
   { name: "remote", run: async (ctx) => {
     const { io } = ctx;
     if (!io.remote) { ctx.notes.push("remote: skipped (pool not configured)"); return; }
-    const c = num(await io.gh(["issue", "create", "-R", ctx.repo, "--title", `${ctx.fx.a.title.replace("A:", "C:")}`, "--body", ctx.fx.a.body]));
+    const c = num(await io.gh(["issue", "create", "-R", ctx.repo, "--title", `${ctx.fx.a.title.replace("A:", "C:")}`, "--body", stampBody(ctx.fx.a.body, "selftest")]));
     ctx.created.push(c);
     const r = await io.remote.run({ repo: ctx.repo, issue: c, timeoutMs: ctx.timeoutMs, pollMs: ctx.pollMs });
     if (r.where !== "remote") fail("remote", `#${c} ran ${r.where ?? "unknown"}, not in the pool`);

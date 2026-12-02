@@ -1,5 +1,6 @@
 // Gap audit of an active pipeline/env/pool failure (#6078): opt-in (forge.yaml orchestrate.lane_audit.file_gaps, default off) engine-gap issue per signature with a count and the affected lanes.
 import { findFiledIssues, REOPEN_WITHIN_MS } from "./filed-issue.mjs";
+import { stampBody } from "./origin-stamp.mjs";
 export const GAP_CLASSES = Object.freeze(["pipeline", "env", "pool"]);
 export const DEFAULT_GAP = Object.freeze({ fileGaps: false, repo: "RapierCraftStudios/ForgeDock", label: "engine-gap" });
 
@@ -55,7 +56,7 @@ export function makeGapAuditor({ gh, cfg = DEFAULT_GAP, repo = "" } = {}) {
         await gh(["issue", "edit", String(found.number), "--repo", cfg.repo, "--body", render({ sig, c, count: lanes.length, lanes, version, repo })]);
         return { issue: found.number, count: lanes.length, action: "update" };
       }
-      const out = String(await gh(["issue", "create", "--repo", cfg.repo, "--label", cfg.label, "--title", `engine-gap: ${redactGap(sig, { repo })} (${c.class})`, "--body", render({ sig, c, count: 1, lanes: [lane], version, repo })]));
+      const out = String(await gh(["issue", "create", "--repo", cfg.repo, "--label", cfg.label, "--title", `engine-gap: ${redactGap(sig, { repo })} (${c.class})`, "--body", stampBody(render({ sig, c, count: 1, lanes: [lane], version, repo }), "lane-audit-gap")]));
       const n = Number(out.match(/(\d+)\s*$/)?.[1]);
       return Number.isSafeInteger(n) ? { issue: n, count: 1, action: "create" } : null;
     } catch { return null; }

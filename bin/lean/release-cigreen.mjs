@@ -18,6 +18,7 @@ import { attemptGuard, classifyFailure } from "./release-flakes.mjs";
 
 export const CI_GREEN_POLL_MS = 30_000;
 import { filingKeys } from "./release-subcritical.mjs";
+import { stampBody } from "./origin-stamp.mjs";
 export const CI_GREEN_MAX_WAIT_MIN = 40;
 const SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
 const json = (s) => JSON.parse(String(s || "null"));
@@ -106,7 +107,7 @@ export function realCiSeam(ctx) {
       const body = [`Required check \`${check}\` failed on release PR #${pr} at ${String(sha).slice(0, 7)} and passed on one rerun, so the release treated it as green and went on.`, test ? `Test: \`${test}\`` : "The log did not show a test name.", signature ? `Failure signature: ${signature}` : "", "", "```", String(tail ?? "").slice(-1200), "```"].filter((l) => l !== "").join("\n");
       try { await gh(["label", "create", "flaky-test", "--repo", repo, "--color", "FBCA04", "--description", "A test that fails and then passes on rerun", "--force"]); } catch { /* the label is best effort */ }
       for (const labels of [["--label", "flaky-test"], []]) {
-        try { return Number(/\/issues\/(\d+)/.exec(String(await gh(["issue", "create", "--repo", repo, "--title", title, "--body", body, ...labels])))?.[1]) || null; } catch { /* retry without the label */ }
+        try { return Number(/\/issues\/(\d+)/.exec(String(await gh(["issue", "create", "--repo", repo, "--title", title, "--body", stampBody(body, "release-cigreen"), ...labels])))?.[1]) || null; } catch { /* retry without the label */ }
       }
       return null;
     },

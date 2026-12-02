@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { interfaceDecisions, interfaceRows, parseDecisionComment, renderDecision, readDecisionIndex, writeDecisionIndex } from "./decisions.mjs";
 import { renderSeamTest } from "./seam.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 export const INTERFACES_SECTION = "Interfaces";
 export const INTERFACE_CHANGED_MARKER = "FORGE:INTERFACE_CHANGED";
 const SEAM_CHECK = fileURLToPath(new URL("../../templates/contracts/seam-check.mjs", import.meta.url));
@@ -131,7 +132,7 @@ export async function notifyConsumers({ rec, pr = null, repo, gh }) {
           try { await gh(["issue", "edit", String(n.issue), "-R", repo, "--remove-label", "workflow:merged"]); } catch { /* the label may not exist */ }
           out.push({ consumer: n.consumer, action: "reopened", issue: n.issue });
         } else out.push({ consumer: n.consumer, action: "notified", issue: n.issue });
-        if (!(v.comments ?? []).some((c) => String(c?.body ?? "").includes(marker))) await gh(["issue", "comment", String(n.issue), "-R", repo, "--body", noticeBody(rec, n, { pr, tag })]);
+        if (!(v.comments ?? []).some((c) => String(c?.body ?? "").includes(marker))) await gh(["issue", "comment", String(n.issue), "-R", repo, "--body", stampBody(noticeBody(rec, n, { pr, tag }), "interfaces")]);
         continue;
       }
       const found = JSON.parse(String(await gh(["issue", "list", "-R", repo, "--state", "all", "--search", `"${marker}" in:body`, "--json", "number", "--limit", "5"])) || "[]");

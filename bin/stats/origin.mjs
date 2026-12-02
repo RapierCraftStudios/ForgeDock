@@ -7,8 +7,9 @@
  * cost share, from the trusted FORGE:TELEMETRY runs (an issue with no recorded cost is counted apart, never as $0).
  */
 import { selfFiledKind } from "./selffiled.mjs";
+import { parseOrigin } from "../lean/origin-stamp.mjs";
 
-export const ORIGINS = Object.freeze(["requested", "production", "review-finding", "follow-up", "unknown"]);
+export const ORIGINS = Object.freeze(["requested", "session", "production", "review-finding", "follow-up", "unknown"]);
 export const PIPELINE_ORIGINS = Object.freeze(["production", "review-finding", "follow-up"]);
 export const OUTCOMES = Object.freeze(["merged", "closed-invalid", "other-closed", "open"]);
 const PRODWATCH_RE = /<!--\s*FORGE:PRODWATCH\b/;
@@ -16,7 +17,21 @@ const INVALID_LABELS = new Set(["invalid", "duplicate", "wontfix"]);
 const labelNames = (issue) => (issue?.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean);
 
 /** requested | production | review-finding | follow-up | unknown. Pipeline markers win; a human (non-bot) author is the requested evidence. */
-export function originKind(issue) {
+export function originKind(issue) { return originClass(issue).kind; }
+
+/** {kind, stamped}: the FORGE:ORIGIN stamp (#6414) is read first (human->requested, session, pipeline by phase); else the label/marker fallback. */
+export function originClass(issue) {
+  const o = parseOrigin(issue?.body);
+  if (o) {
+    if (o.by === "human") return { kind: "requested", stamped: true };
+    if (o.by === "session") return { kind: "session", stamped: true };
+    const k = o.phase === "prodwatch" ? "production" : labelKind(issue);
+    return { kind: k === "requested" || k === "unknown" ? "follow-up" : k, stamped: true };
+  }
+  return { kind: labelKind(issue), stamped: false };
+}
+
+function labelKind(issue) {
   if (PRODWATCH_RE.test(String(issue?.body ?? "")) || labelNames(issue).includes("prod-watch")) return "production";
   const k = selfFiledKind(issue);
   if (k === "review-finding" || k === "staging-review") return "review-finding";
@@ -45,16 +60,17 @@ export function originReport({ issues, runs = [], since = null, repo = null }) {
   const inWindow = (issues ?? []).filter((i) => !i?.isPr && (Number.isNaN(sinceMs) || !i?.createdAt || Date.parse(i.createdAt) >= sinceMs));
   const runOf = new Map((runs ?? []).filter((r) => r?.issue != null).map((r) => [Number(r.issue), r]));
   const by_origin = Object.fromEntries(ORIGINS.map((o) => [o, { count: 0, cost_usd: 0, cost_unknown: 0, outcomes: Object.fromEntries(OUTCOMES.map((x) => [x, 0])) }]));
+  let label_fallback = 0;
   for (const i of inWindow) {
-    const o = by_origin[originKind(i)], run = runOf.get(Number(i.number));
-    o.count++;
+    const cls = originClass(i), o = by_origin[cls.kind], run = runOf.get(Number(i.number));
+    o.count++; if (!cls.stamped) label_fallback++;
     o.outcomes[outcomeOf(i, run)]++;
     const usd = runUsd(run);
     if (usd == null) o.cost_unknown++; else o.cost_usd += usd;
   }
   const cost_usd = ORIGINS.reduce((a, k) => a + by_origin[k].cost_usd, 0);
   const pCount = PIPELINE_ORIGINS.reduce((a, k) => a + by_origin[k].count, 0), pCost = PIPELINE_ORIGINS.reduce((a, k) => a + by_origin[k].cost_usd, 0);
-  return { repo, since, total: inWindow.length, by_origin, cost_usd, pipeline: { count: pCount, cost_usd: pCost, cost_share: cost_usd > 0 ? pCost / cost_usd : null } };
+  return { repo, since, total: inWindow.length, label_fallback, by_origin, cost_usd, pipeline: { count: pCount, cost_usd: pCost, cost_share: cost_usd > 0 ? pCost / cost_usd : null } };
 }
 
 /** Issues created on/after `since` with state and close reason. gh: async (args) => stdout. Unreadable output throws. */
@@ -76,5 +92,6 @@ export function renderOrigin(r) {
     lines.push(`  ${k.padEnd(15)} ${String(o.count).padStart(5)} ${usd(o.cost_usd).padStart(9)} ${String(o.cost_unknown).padStart(7)}  ${OUTCOMES.map((x) => o.outcomes[x]).join("/")}`);
   }
   lines.push(`  pipeline-originated: ${r.pipeline.count} issue${r.pipeline.count === 1 ? "" : "s"}, ${usd(r.pipeline.cost_usd)} of ${usd(r.cost_usd)} (${pct(r.pipeline.cost_share)} of recorded cost)`);
+  lines.push(`  classified from the FORGE:ORIGIN stamp: ${r.total - (r.label_fallback ?? 0)}; label fallback: ${r.label_fallback ?? 0}`);
   return lines.join("\n");
 }
