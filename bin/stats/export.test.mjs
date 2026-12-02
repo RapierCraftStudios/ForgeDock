@@ -3,6 +3,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { buildExport, writeExport, EXPORT_SCHEMA_VERSION, EXPORT_TABLES } from "./export.mjs";
@@ -106,5 +107,22 @@ describe("stats export CLI", () => {
     assert.equal(await run(["export", "--repo", "o/r"]), 2);
     assert.equal(await run(["export", "--repo", "o/r", "--out", join(dir, "c"), "--bogus"]), 2);
     assert.equal(await run(["export", "--repo", "o/r", "--out", join(dir, "c"), "--since", "1.2.3"]), 1);
+  });
+});
+
+describe("docs and run columns", () => {
+  it("R4: docs/STATS-EXPORT.md documents every table and the schema version", () => {
+    const doc = readFileSync(fileURLToPath(new URL("../../docs/STATS-EXPORT.md", import.meta.url)), "utf8");
+    for (const t of EXPORT_TABLES) assert.ok(doc.includes(`\`${t}\``), t);
+    assert.match(doc, /schema_version/);
+    assert.match(doc, /--anonymize/);
+  });
+  it("R8: runs rows carry version, outcome, tokens, cost, phases and needs-human", async () => {
+    const { gh } = fakeGh({ perDay: 1, days: 1, comments: { 1: telemetry(1, "1.2.3") } });
+    const { tables } = await buildExport({ repo: "o/r", gh, since: "2026-01-01", now: NOW });
+    const r = tables.runs[0];
+    for (const k of ["version", "outcome", "tokens", "cost_usd", "phases", "needs_human"]) assert.ok(k in r, k);
+    assert.equal(r.needs_human, false);
+    assert.equal(r.tokens.output, 10);
   });
 });
