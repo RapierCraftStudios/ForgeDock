@@ -42,7 +42,7 @@ import { DATASET_HELP, readDatasetRows, writeDataset } from "./dataset.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-export const HELP = `Usage: forgedock stats escapes [--days 14] [--repo <owner/repo>] [--json]   (lane PRs later fixed/reverted/reopened)
+export const HELP = `Usage: forgedock stats escapes [--days 14] [--repo <owner/repo>] [--json]   (lane PRs later fixed/reverted/reopened, plus a blame signal per 10k lines)
        forgedock stats scorecard --weekly [--repo <owner/repo>] [--json]   (by week and engine version)
        forgedock stats [--since <version|date>] [--repo <owner/repo>] [--json] [--refresh]
                       [--compact] [--no-local] [--no-cache] [--min-n N] [--release-times FILE]
@@ -556,7 +556,10 @@ export async function buildReport(opts, deps = {}) {
 }
 
 export async function runStats(argv, deps = {}) {
-  if (argv[0] === "escapes") return (await import("./escapes.mjs")).runEscapes(argv.slice(1), deps); // #6203
+  if (argv[0] === "escapes") { // #6203; #6408 adds the blame signal, which needs local git for the repo of the cwd and stats.escapes.min_blamed_lines
+    const { blameProbes, readEscapesConfig } = await import("./escapes-blame.mjs");
+    return (await import("./escapes.mjs")).runEscapes(argv.slice(1), { ...deps, blameProbes, escapesConfig: deps.escapesConfig ?? readEscapesConfig(process.cwd()) });
+  }
   if (argv[0] === "scorecard" && argv.includes("--weekly")) return (await import("./weekly.mjs")).runWeekly(argv.slice(1), deps); // #6203
   let opts;
   try { opts = parseArgs(argv); } catch (err) {
