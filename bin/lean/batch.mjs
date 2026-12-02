@@ -285,11 +285,12 @@ export function openBatch(root, id) {
     readAdded: () => readAdded(f("add")),
     /**
      * Merge `list` into the `add` file. Not a plain positive integer: skipped `not an integer`; already in state.json
-     * `order`, in the file or earlier in `list`: skipped `already in batch`. @returns {{added:number[], skipped:Array<{issue, reason}>}}
+     * `order` or earlier in `list`: skipped `already in batch`; in the file but never in `order` (#6370): added again. @returns {{added:number[], skipped:Array<{issue, reason}>}}
      */
     addIssues: (list) => {
       const st = readJson(f("state.json")) ?? {};
-      const have = new Set([...(st.order ?? []), ...readAdded(f("add"))]);
+      // #6370: an add-file entry the batch never took into `order` is not "in batch" (--requeue refuses it too): re-admit it
+      const have = new Set(st.order ?? []);
       const added = [], skipped = [], requeued = [];
       for (const x of Array.isArray(list) ? list : []) {
         const n = typeof x === "number" ? x : typeof x === "string" && /^#?\d+$/.test(x.trim()) ? parseInt(x.trim().replace("#", ""), 10) : NaN;
