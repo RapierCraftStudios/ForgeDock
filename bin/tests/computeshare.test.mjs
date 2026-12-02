@@ -749,7 +749,8 @@ test("transport.stop through router and agent signals the lane; it exits interru
   const res = await transport.result("i1"); // #6091: the placed agent's lane engine is recorded on the result
   assert.equal(typeof res.engineVersion, "string");
   delete res.engineVersion;
-  assert.deepEqual(res, { outcome: "deferred", reason: "run.interrupted", checkpoint: "kept" });
+  const { imageVersion: _iv, ...core } = res; // #6476: the transport also reports the lane image version
+  assert.deepEqual(core, { outcome: "deferred", reason: "run.interrupted", checkpoint: "kept" });
   assert.ok(agent.store.data.sandboxes.i1, "stop keeps the sandbox (checkpoint) until the dispatcher destroys it");
   assert.equal(await transport.destroy("i1"), true);
 });
