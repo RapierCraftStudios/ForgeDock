@@ -138,9 +138,12 @@ export function gitProbes(cwd) {
       }
       return out;
     },
-    blame: (rev, file, start, end) => {
-      const o = tryGit(cwd, ["blame", "--porcelain", "-L", `${start},${end}`, rev, "--", file]);
-      return o == null ? null : [...new Set(o.split("\n").filter((l) => /^[0-9a-f]{40} \d+ \d+/.test(l)).map((l) => l.slice(0, 40)))];
+    // opts.w ignores whitespace (-w); opts.lines returns one sha per blamed line (repeats kept) instead of the unique shas
+    blame: (rev, file, start, end, opts = {}) => {
+      const o = tryGit(cwd, ["blame", "--porcelain", ...(opts.w ? ["-w"] : []), "-L", `${start},${end}`, rev, "--", file]);
+      if (o == null) return null;
+      const shas = o.split("\n").filter((l) => /^[0-9a-f]{40} \d+ \d+/.test(l)).map((l) => l.slice(0, 40));
+      return opts.lines ? shas : [...new Set(shas)];
     },
   };
 }

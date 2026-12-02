@@ -4,7 +4,7 @@ on:
   push:
     # Deploy only on main — docs.forgedock.io has a single production endpoint.
     # Staging pushes must not overwrite the live site with WIP content.
-    # Use workflow_dispatch below to manually validate docs from a staging build.
+    # workflow_dispatch below is a manual re-deploy of main; the deploy job skips any other ref.
     branches: [main]
     paths:
       - 'docs/site/**'
@@ -25,7 +25,10 @@ permissions:
 
 jobs:
   deploy:
+    # Production deploys come from main only, whatever ref workflow_dispatch was started on.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     environment:
       name: docs.forgedock.io
