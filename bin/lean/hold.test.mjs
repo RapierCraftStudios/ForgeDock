@@ -54,7 +54,9 @@ describe("#6426 forge:hold", () => {
     assert.match(cli, /case "issue":[\s\S]*pr-check[\s\S]*closingRefs/); // R8: a PR linking a held issue releases it
   });
   it("R10: pipeline-status reports stale holds", () => {
-    assert.match(read("../../commands/pipeline-status.md"), /stale forge:hold/);  });
+    assert.match(read("../../commands/pipeline-status.md"), /stale forge:hold/);
+    assert.match(read("../forgedock.mjs"), /sub === "stale-holds"/);
+  });
   it("closingRefs finds closing keywords only", () => {
     assert.deepEqual(closingRefs("Closes #12, fixes #3.\nSee #99"), [12, 3]);
     assert.deepEqual(closingRefs("related to #5"), []);

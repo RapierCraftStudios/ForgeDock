@@ -16,7 +16,7 @@ import {
   unlinkSync,
 } from "fs";
 import { gitignoreAdditions } from "./lean/toolstate.mjs";
-import { HOLD_LABEL, closingRefs, isHeld } from "./lean/hold.mjs";
+import { HOLD_LABEL, closingRefs, isHeld, staleHolds, STALE_HOLD_DAYS } from "./lean/hold.mjs";
 import { execSync, execFileSync, spawnSync } from "child_process";
 import { homedir } from "os";
 import https from "https";
@@ -4602,6 +4602,15 @@ switch (command) {
           gh(["issue", "edit", String(n), "--remove-label", HOLD_LABEL]);
           gh(["issue", "comment", String(n), "--body", `${HOLD_LABEL} released: PR #${num} links this issue.`]);
           console.log(`#${n}: hold released (PR #${num} links it)`);
+        }
+      } else if (sub === "stale-holds") { // R10: holds older than STALE_HOLD_DAYS with no open PR closing the issue
+        const prs = JSON.parse(gh(["pr", "list", "--state", "open", "--limit", "100", "--json", "title,body"]));
+        const linkedPrIssues = prs.flatMap((p) => closingRefs(`${p.title}\n${p.body}`));
+        const held = JSON.parse(gh(["issue", "list", "--state", "open", "--label", HOLD_LABEL, "--limit", "100", "--json", "number,title,labels,updatedAt"]));
+        const stale = staleHolds(held, { now: new Date().getTime(), linkedPrIssues });
+        if (stale.length) {
+          console.log(`\n  stale ${HOLD_LABEL} (older than ${STALE_HOLD_DAYS} days, no open PR) - release with: forgedock issue release <n>`);
+          for (const i of stale) console.log(`    #${i.number} ${String(i.title).slice(0, 70)}`);
         }
       } else {
         console.log(`Usage: ${CYAN}npx forgedock issue hold|release <n> [--repo owner/repo]${RESET} | ${CYAN}issue pr-check <pr>${RESET}`);
