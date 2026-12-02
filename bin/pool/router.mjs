@@ -280,6 +280,8 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   /** Lane-engine version: the agent's /capacity version against the router's own target. Unknown (older agent) never skews or refuses. */
   const targetVersion = () => { try { return versionOf(cfg.repo_root).version; } catch { return undefined; } };
   const engineOf = (c) => (typeof c?.version === "string" ? c.version : undefined);
+  /** #6476: the lane image the agent serves and where it came from, passed beside engine_version. */
+  const imageOf = (c) => ({ ...(typeof c?.image_version === "string" ? { image_version: c.image_version } : {}), ...(typeof c?.image_source === "string" ? { image_source: c.image_source } : {}) });
   const engineBelow = (c, want) => { const d = cmpVersion(engineOf(c), want); return d !== null && d < 0; };
   const engineRank = (c, target) => (engineBelow(c, target) ? 1 : 0); // 0 = on (or above) the orchestrator's engine, 1 = behind it
   const byEngine = (target) => (a, b) => engineRank(a, target) - engineRank(b, target);
@@ -289,7 +291,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   /** Agent liveness for the scheduler (#4547): an agent is online when it answers and is not paused. */
   async function status(repo) {
     const caps = (await capacities()).filter((c) => placeable(c, repo ? { repo: { slug: repo } } : null));
-    const agentsView = caps.map((c) => ({ name: c.name, ok: c.ok, paused: Boolean(c.paused), transport: c.transport ?? "direct", ...(engineOf(c) ? { engine_version: engineOf(c), engine_skew: engineBelow(c, targetVersion()) } : {}), ...(typeof c.upgrading === "string" ? { upgrading: c.upgrading } : {}), ...(typeof c.upgrade_error === "string" ? { upgrade_error: c.upgrade_error } : {}), ...diskReport(c), ...memReport(c) }));
+    const agentsView = caps.map((c) => ({ name: c.name, ok: c.ok, paused: Boolean(c.paused), transport: c.transport ?? "direct", ...(engineOf(c) ? { engine_version: engineOf(c), engine_skew: engineBelow(c, targetVersion()) } : {}), ...imageOf(c), ...(typeof c.upgrading === "string" ? { upgrading: c.upgrading } : {}), ...(typeof c.upgrade_error === "string" ? { upgrade_error: c.upgrade_error } : {}), ...diskReport(c), ...memReport(c) }));
     return { online: agentsView.filter((a) => a.ok && !a.paused).length, total: agentsView.length, agents: agentsView };
   }
 
@@ -452,7 +454,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
         } else if (r.ok) imageMarks.delete(imgKey(c.name));
         if (r.status === 503) { busy = { r, name: c.name }; continue; } // raced with another launch, or still building; try the next host
         if (r.ok) { sbx()[spec.id] = { agent: c.name, issue: spec.issue ?? null, batch: spec.batch ?? null, createdAt: now(), touched: now() }; store.save(); }
-        return { status: r.status, body: { ...agentBody(r, c.name), agent: c.name, ...(engineOf(c) ? { engine_version: engineOf(c) } : {}) } };
+        return { status: r.status, body: { ...agentBody(r, c.name), agent: c.name, ...(engineOf(c) ? { engine_version: engineOf(c) } : {}), ...imageOf(c) } };
       } finally { if (laneId) release(c.name, spec.id); }
     }
     if (laneCapped.length && !busy) return { status: 503, body: { error: "pool.host_lane_ceiling", code: "pool.host_lane_ceiling", agents: laneCapped }, retryAfter: cfg.retry_after_s ?? 60 };

@@ -1176,6 +1176,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     // #5931: a remote lane that ran another engine version than the host is an environment outcome, never conformance (gates fixed in the host version still fire there)
     const ranVersion = r?.engineVersion ?? /ForgeDock\s*[·-]\s*v?(\d+\.\d+(?:\.\d+)?)/.exec(String(r?.banner ?? row.detail ?? ""))?.[1] ?? null;
     if (ranVersion && row.placement?.where === "remote") row.engineVersion = String(ranVersion); // R3: the engine that actually ran stays on the row
+    if (row.placement?.where === "remote") { if (r?.imageVersion) row.imageVersion = String(r.imageVersion); if (r?.imageSource) row.imageSource = String(r.imageSource); } // #6476: and the lane image it ran
     const vmm = (v) => (/^v?(\d+\.\d+)/.exec(String(v ?? "")) ?? [])[1] ?? null;
     if (row.placement?.where === "remote" && ranVersion && vmm(curVersion()) && vmm(ranVersion) !== vmm(curVersion()) && ["needs-human", "failed", "invalid", "budget-exceeded"].includes(row.outcome)) {
       row.code = OUTCOME_CODES.ENV_ENGINE_SKEW;
