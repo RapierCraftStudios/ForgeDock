@@ -52,6 +52,13 @@ describe("forgedock audit: m, interval and regime", () => {
     assert.equal(regime(rateCi(0, 2)), "near-critical");
     assert.deepEqual(rateCi(5, 0), [null, null]);
   });
+  it("auditReport: zero self issues over few merged PRs is near-critical, not subcritical", () => {
+    const prs = [1, 2].map((n) => ({ number: n, mergedAt: D("01-10"), author: "a", title: "t" }));
+    const r = auditReport({ repo: "o/r", since: D("01-01"), until: D("02-01"), prs, issues: [], registry: reg });
+    assert.equal(r.overall.m, 0);
+    assert.ok(r.overall.m_ci95[1] > 1, String(r.overall.m_ci95));
+    assert.equal(r.overall.regime, "near-critical");
+  });
   it("regime: subcritical when the upper bound is below 1, supercritical when the lower bound is above 1", () => {
     assert.equal(regime([0.1, 0.3]), "subcritical");
     assert.equal(regime([0.9, 1.2]), "near-critical");
