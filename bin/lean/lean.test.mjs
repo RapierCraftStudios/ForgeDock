@@ -3902,7 +3902,7 @@ describe("orchestrate", () => {
       issueLabels: async (n) => { asked.push(n); return n === 9 ? ["bug", "needs-human"] : []; },
       runOne: async (n) => { log.push(n); return n === 1 ? { terminalReason: "dependency-open", dependencies: [9], detail: "depends on #9" } : { terminalReason: "merged" }; } });
     assert.deepEqual(log, [1], "no lane for #9 and none for the dependent #2");
-    assert.deepEqual(asked, [9]);
+    assert.ok(asked.includes(9), "the out-of-set dependency's labels are read"); // #6426: the runner also reads each in-set issue's labels once (forge:hold)
     assert.deepEqual(rows.map((r) => [r.issue, r.outcome]), [[1, "skipped"], [2, "skipped"]]);
     assert.equal(rows[0].detail, "dependency #9 needs-human");
     assert.match(rows[1].detail, /#1/);

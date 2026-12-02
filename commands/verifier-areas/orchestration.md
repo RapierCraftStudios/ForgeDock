@@ -1,4 +1,5 @@
 ---
+user-invocable: false
 install: internal
 ---
 Orchestration, scheduling and admission. Each question needs a file:line answer from the changed code.
