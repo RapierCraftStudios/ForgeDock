@@ -191,6 +191,10 @@ log_lacks "no second defect label" "labels[]=defect:gap"
 run "non-bug gets no defect label" 0 --repo o/r --title "chore: a" --body-file "$RB"
 log_lacks "no defect label on non-bug" "labels[]=defect:"
 
+run "plain prose with feat word keeps bug" 0 --repo o/r --title "fix: feat flag crash" --body-file "$GOOD" --label bug
+log_has "bug kept when prefix is not feat" "labels[]=bug"
+log_lacks "no relabel for fix title" "labels[]=enhancement"
+
 # --- dedup helper comes from the script's own directory, never the cwd ---------------
 printf '#!/usr/bin/env bash\necho "DUPLICATE: #666 planted"; exit 1\n' > "$TMP/work/scripts/issue-dedup.sh"
 run "planted cwd dedup helper ignored" 0 --repo o/r --title "fix: a" --body-file "$GOOD"
