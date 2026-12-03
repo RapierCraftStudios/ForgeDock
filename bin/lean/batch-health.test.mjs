@@ -9,7 +9,7 @@ import { openBatch } from "./batch.mjs";
 import { DEFAULT_HEALTH, parseHealthConfig, rootsOf, evaluateHealth, formatAlert, runCheck, scheduleChecks, scheduleLine, runNotify, deliverAlert,
   resolvedOnGithub, recordRefusal, readRefusals, statusLines, REFUSAL_KEEP,
   evaluateDispatchStall, firstHourReport, writeFirstHour, readFirstHour, recordStallAlert, summaryLines, statelessNeedsHuman, statelessOnGithub,
-  DEFAULT_STALL_MIN, MAX_STALL_RECOVERIES, decideStallAction, recordStallRecovery, readHealth, runningSplit, clearStaleStall, batchVerdict } from "./batch-health.mjs";
+  DEFAULT_STALL_MIN, MAX_STALL_RECOVERIES, decideStallAction, diagnoseIdleAdmission, recordStallRecovery, readHealth, runningSplit, clearStaleStall, batchVerdict } from "./batch-health.mjs";
 
 // #1 and #3 are roots; #2 depends on #1, #4 on #3.
 const base = (results, extra = {}) => ({ order: [1, 2, 3, 4], deps: { 2: [1], 4: [3] }, results, running: {}, pending: [], ...extra });
@@ -279,7 +279,7 @@ describe("#5806 setup/dispatch stall: 3-min threshold, one auto-recovery, then a
   it("first stall of a ready set: resume an unhosted batch, restart the daemon for a wedged hosted one", () => {
     const s = at(4);
     assert.deepEqual(decideStallAction(s, { hosted: false }), { action: "resume", sig: "1,2,3,4", cause: null });
-    assert.equal(decideStallAction(s, { hosted: true, probe: { ok: true, detail: "batch env PATH resolves gh, git, node" } }).action, "restart-daemon");
+    assert.equal(decideStallAction(s, { hosted: true, probe: { ok: true, detail: "batch env PATH resolves gh, git, node" } }).action, "rehost");
   });
 
   it("a broken batch env alerts at once with the probed cause (no futile recovery)", () => {
@@ -301,7 +301,7 @@ describe("#5806 setup/dispatch stall: 3-min threshold, one auto-recovery, then a
     const early = decideStallAction(s, { recovery: rec, hosted: true, probe: ok, now: NOW + 60_000 });
     assert.equal(early.action, "wait", "inside the backoff nothing acts and nothing alerts");
     const later = decideStallAction(s, { recovery: rec, hosted: true, probe: ok, now: NOW + 4 * 60_000 });
-    assert.equal(later.action, "restart-daemon", "the same stall persisting past the backoff is healed again, no operator");
+    assert.equal(later.action, "rehost", "the same stall persisting past the backoff is healed again, no operator");
     assert.equal(decideStallAction(s, { recovery: { ...rec, count: 3 }, hosted: false, now: NOW + 3 * 3600_000 }).action, "resume");
   });
 
@@ -423,14 +423,14 @@ describe("#5988: a second restart for the same stall cause is refused", () => {
     mkdirSync(join(root, "b1"), { recursive: true });
     const batch = { id: "b1", dir: join(root, "b1") };
     const first = decideStallAction(stall([1, 2], ["base.red"]), { recovery: null, hosted: true });
-    assert.equal(first.action, "restart-daemon");
+    assert.equal(first.action, "rehost");
     recordStallRecovery(batch, stall([1, 2], ["base.red"]), { action: first.action, sig: first.sig });
     const rec = readHealth(batch.dir).stallRecovery;
     assert.equal(rec.cause, "dispatch-stalled[base.red]");
     assert.deepEqual(rec.gates, ["base.red"]);
     const again = decideStallAction(stall([3], ["base.red"]), { recovery: rec, hosted: true });
     assert.equal(again.action, "wait", "#6082: inside the backoff");
-    assert.equal(decideStallAction(stall([3], ["base.red"]), { recovery: rec, hosted: true, now: Date.now() + 3600_000 }).action, "restart-daemon", "#6082: after it, healed again");
+    assert.equal(decideStallAction(stall([3], ["base.red"]), { recovery: rec, hosted: true, now: Date.now() + 3600_000 }).action, "rehost", "#6082: after it, healed again");
     assert.equal(decideStallAction(stall([3], []), { recovery: rec, hosted: true }).action, "wait", "backoff is per batch");
   });
 });
@@ -448,5 +448,19 @@ describe("#5987 efficiency status line", () => {
     assert.ok(statusLines(root, { batch: "b1" }).includes("  efficiency: 3/12 lanes (25%) - limiter sandbox.capacity pool.host_load"));
     writeEfficiency(b.dir, { ...eff, breaches: [{ issue: 6001 }, { issue: 6001 }] });
     assert.ok(statusLines(root, { batch: "b1" }).includes("  efficiency: 3/12 lanes (25%) - limiter sandbox.capacity pool.host_load; 2 SLO breaches -> FD#6001"));
+  });
+});
+
+describe("#6471: diagnoseIdleAdmission", () => {
+  const now = 1_000_000_000_000;
+  it("names an expired retry-at, a pool reason, a gate, or an idle re-adopted runner", () => {
+    const base = { v: 1, parallel: 6, pending: [1, 2], running: {}, results: {} };
+    const stall = { ready: [1, 2] };
+    assert.equal(diagnoseIdleAdmission({ ...base, notBefore: { 1: now - 5 } }, { stall, now }).cause, "retry-at expired but the admission loop did not dispatch");
+    assert.match(diagnoseIdleAdmission({ ...base, capReasons: { 1: "lanes ceiling" } }, { stall, now }).cause, /pool capacity/);
+    assert.match(diagnoseIdleAdmission(base, { stall: { ...stall, gates: ["base.red"] }, now }).cause, /gate base\.red/);
+    const d = diagnoseIdleAdmission({ ...base, running: { 9: { remote: true } } }, { stall, now, hostedSinceMs: now - 5 * 60000 });
+    assert.equal(d.cause, "runner re-adopted lanes but admits nothing");
+    assert.equal(d.facts.running, 1); assert.equal(d.facts.hostedMin, 5);
   });
 });
