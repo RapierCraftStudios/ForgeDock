@@ -310,3 +310,18 @@ describe("#6037 provided() skips image-manifest command probes", () => {
     assert.ok(needs(c).some((p) => p[1] === "shellcheck"));
   });
 });
+
+describe("#6480 declaredEnv and envProbeCommand", () => {
+  it("#6480 declaredEnv and envProbeCommand: check ids are not host tools", () => {
+    assert.deepEqual(declaredEnv({ test_plan: { env: ["pytest", "listing-official-canary", "waiter-check"] }, requirements: [{ id: "R1", check: "waiter-check" }] }, [], { checkIds: ["listing-official-canary"] }), ["pytest"]);
+    assert.deepEqual(declaredEnv({ test_plan: { env: ["psql"] } }, [], { checkIds: ["x"] }), ["psql"]);
+  });
+  it("#6480 declaredEnv and envProbeCommand: stdlib modules resolve, unknown names do not", async () => {
+    const { envProbeCommand } = await import("./preflight.mjs");
+    const { spawnSync } = await import("node:child_process");
+    const run = (t) => spawnSync("bash", ["-c", envProbeCommand(t)], { encoding: "utf8" }).status;
+    assert.equal(run("tracemalloc"), 0);
+    assert.equal(run("json"), 0);
+    assert.notEqual(run("no-such-tool-6480"), 0);
+  });
+});
