@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { classifyBaseRed, baseRedPaths, issueOf, attribute, runOnBase, reportBaseRed, reportParityGaps, probeBase, bypassesGuard, cachedBaseVerdict, recordBaseVerdict, clearBaseVerdicts, BASE_PROBE_TTL_MS } from "./basered.mjs";
+import { classifyBaseRed, baseRedPaths, issueOf, attribute, runOnBase, reportBaseRed, reportParityGaps, splitParityGaps, probeBase, bypassesGuard, cachedBaseVerdict, recordBaseVerdict, clearBaseVerdicts, BASE_PROBE_TTL_MS } from "./basered.mjs";
 
 const SHA = "13834f1c51".padEnd(40, "0");
 
@@ -245,6 +245,30 @@ describe("#6238 engine-filed issue dedupe", () => {
     assert.deepEqual(await reportParityGaps({ ghc: t.ghc, repo: "o/r", release: "main", gaps }), []);
     assert.equal(t.issues.length, 1);
     assert.equal(t.issues[0].state, "OPEN");
+  });
+  it("#6481 parity gap acknowledgment: closed not-planned plus config-acknowledged gap, two runs, zero new issues", async () => {
+    const t = tracker();
+    const gaps = [{ context: "CI", reason: "no job" }, { context: "Shadow-Database Migration Dry Run", reason: "no job" }];
+    assert.deepEqual(await reportParityGaps({ ghc: t.ghc, repo: "o/r", release: "main", gaps: [gaps[0]] }), [1]);
+    t.issues[0].state = "CLOSED"; t.issues[0].stateReason = "NOT_PLANNED"; t.issues[0].closedAt = new Date().toISOString();
+    const split = splitParityGaps({ gaps, accepted: [{ context: "Shadow-Database Migration Dry Run" }] });
+    assert.deepEqual(split.remaining.map((g) => g.context), ["CI"]);
+    assert.deepEqual(split.acknowledged.map((g) => g.context), ["Shadow-Database Migration Dry Run"]);
+    for (let i = 0; i < 2; i++) assert.deepEqual(await reportParityGaps({ ghc: t.ghc, repo: "o/r", release: "main", gaps: split.remaining }), []);
+    assert.equal(t.issues.length, 1);
+    assert.equal(t.issues[0].state, "CLOSED");
+  });
+  it("#6481 a changed reason re-arms a closed not-planned gap", async () => {
+    const t = tracker();
+    await reportParityGaps({ ghc: t.ghc, repo: "o/r", release: "main", gaps: [{ context: "CI", reason: "no job" }] });
+    t.issues[0].state = "CLOSED"; t.issues[0].stateReason = "NOT_PLANNED"; t.issues[0].closedAt = new Date().toISOString();
+    assert.deepEqual(await reportParityGaps({ ghc: t.ghc, repo: "o/r", release: "main", gaps: [{ context: "CI", reason: "job skipped: heavy" }] }), [2]);
+    assert.deepEqual(await reportParityGaps({ ghc: t.ghc, repo: "o/r", release: "main", gaps: [{ context: "CI", reason: "job skipped: heavy" }] }), []);
+  });
+  it("#6481 the no-local-CI opt-out acknowledges every gap; an unlisted gap stays", () => {
+    const gaps = [{ context: "A" }, { context: "B" }];
+    assert.deepEqual(splitParityGaps({ gaps, noLocalCi: true }).remaining, []);
+    assert.deepEqual(splitParityGaps({ gaps, accepted: ["A"] }).remaining, [{ context: "B" }]);
   });
   it("base-red reported repeatedly for one base sha is one issue", async () => {
     const t = tracker();

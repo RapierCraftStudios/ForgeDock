@@ -18,7 +18,7 @@ export const TOP_LEVEL = [
 
 /** Sections whose direct children are a closed set: another child is an unknown key. */
 export const CLOSED = {
-  "verification.ci_local": ["mode", "exclude_jobs", "include_jobs", "extra_commands", "services", "budget_minutes", "max_parallel"],
+  "verification.ci_local": ["mode", "exclude_jobs", "include_jobs", "accepted_parity_gaps", "extra_commands", "services", "budget_minutes", "max_parallel"],
   "env.snapshots": ["enabled", "store", "keep", "max_age_days", "ready", "base_image", "image"],
   "env.proxies": ["npm", "pypi", "apt", "git"],
   // #5710 test engine. The one-level parser flattens these under `ci`, so every name is unique within `ci`.
@@ -42,6 +42,7 @@ export const TYPES = {
   "verification.ci_local.services": { enum: ["auto", "off"] },
   "verification.ci_local.exclude_jobs": "list",
   "verification.ci_local.include_jobs": "list",
+  "verification.ci_local.accepted_parity_gaps": "list",
   "verification.ci_local.extra_commands": "list",
   "verification.ci_local.budget_minutes": "number",
   "verification.ci_local.max_parallel": "number",

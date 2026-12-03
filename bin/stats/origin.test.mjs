@@ -67,6 +67,13 @@ describe("FORGE:ORIGIN stamp (#6414)", () => {
     assert.equal(originKind(iss(3, { body: stamp("pipeline", "decompose") })), "follow-up");
     assert.equal(originKind(iss(4, { body: stamp("pipeline", "prodwatch") })), "production");
   });
+  it("stamped postdeploy-check and postdeploy-monitor issues are production (#6492)", () => {
+    assert.equal(originKind(iss(8, { body: stamp("pipeline", "postdeploy-check") })), "production");
+    assert.equal(originKind(iss(9, { body: stamp("pipeline", "postdeploy-monitor") })), "production");
+    const s = originShare({ issues: [iss(8, { body: stamp("pipeline", "postdeploy-check") }), iss(9, { body: stamp("pipeline", "postdeploy-monitor") })], now: Date.parse("2026-11-02T00:00:00Z") });
+    assert.equal(s.production, 2);
+    assert.equal(s.pipeline, 0);
+  });
   it("a malformed or unknown stamp falls back to labels (negative examples)", () => {
     assert.equal(originKind(iss(5, { body: '<!-- FORGE:ORIGIN {"by":"alien"} -->', labels: ["review-finding"] })), "review-finding");
     assert.equal(originKind(iss(6, { body: "<!-- FORGE:ORIGIN not-json -->", author: human })), "requested");
