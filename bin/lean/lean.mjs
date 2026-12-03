@@ -116,7 +116,7 @@ import { classifyCiFailure } from "./ci-classify.mjs";
 import { parseVerify, runCiVerify, collectFailedLogs, capLogs, VERIFY_MODES, VERIFY_CHECK_NAME, verifyReport, ciGate, rerunFailedOnce, rerunTarget, splitFlaky, cancelSuperseded } from "./verify.mjs";
 import { realInfraAdvisories, addRealInfraRow } from "./realinfra.mjs";
 import { e2eSpecs, e2eWanted, uiInteractiveChanged, ownFailures, runE2eGate, fakedPaths, NO_TRIGGER } from "./e2e.mjs";
-import { transferToEpic, shipGuard, closeGuard } from "./acceptance.mjs";
+import { transferToEpic, AWAITING_LABEL, shipGuard, closeGuard } from "./acceptance.mjs";
 import { laneBackendId } from "./limits.mjs";
 import { openRotator, rotatorRetry } from "./rotator.mjs";
 import { poolExhausted, exhaustedDeferral, quotaFacts } from "./quota.mjs"; // #5236
@@ -4494,7 +4494,7 @@ export async function runCore(o) {
         await upsertStage("implementation"); // the published note follows the code after every resume
       }
       // Deferrals the reviewer accepted are filed now, before any PR: the batched follow-up must exist and be linked.
-      const toFile = pendingTracking(effective);
+      const toFile = pendingTracking(effective, { title: iss.title, labels: iss.labels }); // #6495: outcome rows of an outcome-purpose issue are transferred to the epic, never filed to a rollup
       if (toFile.length) await track(toFile, "accepted by the conformance review");
       degradedReq = degraded ? { id: "REVIEW", quote: `conformance review ${degraded.state}: re-run the review`, disposition: "defer", class: "ops", why: `${REVIEW_DEGRADED_LABEL}: rows still missing for ${degraded.missing.join(", ") || "the verdict"}` } : null;
       if (degradedReq) await track([degradedReq], "the conformance review stayed incomplete");
@@ -4525,8 +4525,8 @@ export async function runCore(o) {
     const modes = rcfg ? rolloutModes(rcfg, files, (f) => readFileSync(join(wt, f), "utf8")) : [];
     const inert = modes.filter((m) => !m.live);
     const liveBlocks = liveDeferralBlocks(effective, modes); // #5285
-    const closing = closePlan(effective, { title: iss.title, review, issueText, liveBlocks, wouldBlock: Boolean(shadowWould) && shadowWould !== "conforms" });
-    if (closing.held) T.decisions.push(`Issue kept open as partial (${closing.held === "would-block" ? "the enforced gate would block" : "more than a third of the binding requirements are deferred"}); the PR uses Refs, not Closes (#6332)`);
+    const closing = closePlan(effective, { title: iss.title, labels: iss.labels, review, issueText, liveBlocks, wouldBlock: Boolean(shadowWould) && shadowWould !== "conforms" });
+    if (closing.held) T.decisions.push(`Issue kept open as partial (${closing.held === "would-block" ? "the enforced gate would block" : closing.held === "outcome-purpose" ? "an acceptance/benchmark/outcome issue with a deferred outcome requirement" : "more than a third of the binding requirements are deferred"}); the PR uses Refs, not Closes (#6332, #6495)`);
     const closesIssue = !(closing.held || closing.checklist || closing.liveBlocked || closing.transferred); // #6332: only a PR that settles the issue auto-closes it
     if (closing.liveBlocked) T.decisions.push(`Default-on rollout with live acceptance deferred (${liveBlocks.map((b) => `${b.id} on ${b.flag}`).join(", ")}): issue left open as partial (#5285)`);
     if (inert.length) T.decisions.push(`Inert in production: the change touches rollout ${inert.map((m) => `${m.flag} (mode ${m.mode})`).join(", ")}; the issue's production outcome is not claimed (#5240)`);
@@ -4535,6 +4535,7 @@ export async function runCore(o) {
       let epicNo = null;
       try { epicNo = await transferToEpic({ io: { gh: ghc }, repo, milestoneTitle: milestone, issue, reqs: xfer }); } catch (e) { T.anomalies.push(`transfer to the epic failed: ${String(e?.message ?? e).slice(0, 120)}`); }
       for (const r of xfer) r.transferred = epicNo ?? false;
+      if (closing.held === "outcome-purpose") { try { await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", AWAITING_LABEL]); } catch { /* label may not exist */ } } // #6495
       T.decisions.push(epicNo ? `Requirements ${xfer.map((r) => r.id).join(", ")} transferred to epic #${epicNo} (post-deploy journey): not met, issue left open as partial (#5339)` : `Requirements ${xfer.map((r) => r.id).join(", ")} need a real run and no epic exists to take them: issue left open as partial (#5339)`);
     }
     verifiedLane = !closing.transferred && !closing.liveBlocked && !closing.checklist;
