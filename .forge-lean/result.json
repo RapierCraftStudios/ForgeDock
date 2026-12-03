@@ -1,0 +1,161 @@
+{
+ "status": "fixed",
+ "summary": "CHECK constraint facts in repo-facts.json, plan-prompt preserve rule, enum literal lane gate flagging HandsTask(execution=\"cloud\"); conformance still reports R1/R2 without a linked test deliverable (frozen contract links none); precheck spec-markers fails only on ts-morph missing in this environment (symbol-move-ts.test.sh), unrelated to the diff",
+ "requirements": [
+  {
+   "id": "R1",
+   "status": "implemented",
+   "evidence": "bin/lean/prompts.mjs:249"
+  },
+  {
+   "id": "R2",
+   "status": "implemented",
+   "evidence": "bin/lean/prompts.mjs:249"
+  },
+  {
+   "id": "R3",
+   "status": "implemented",
+   "evidence": "bin/lean/enumconstraints.mjs:81"
+  },
+  {
+   "id": "R4",
+   "status": "implemented",
+   "evidence": "scripts/repo-facts.sh:139"
+  },
+  {
+   "id": "R5",
+   "status": "implemented",
+   "evidence": "bin/lean/enumconstraints.test.mjs:25"
+  }
+ ],
+ "validation": [
+  {
+   "id": "V1",
+   "command": "node --test bin/lean/enumconstraints.test.mjs",
+   "exit": 0
+  },
+  {
+   "id": "V2",
+   "command": "bash scripts/repo-facts.test.sh",
+   "exit": 0
+  },
+  {
+   "id": "V3",
+   "command": "node --test bin/lean/testmap.test.mjs bin/lean/context.test.mjs",
+   "exit": 0
+  },
+  {
+   "id": "V4",
+   "command": "node --test --test-name-pattern=plan.prompt|facts|exec bin/lean/lean.test.mjs",
+   "exit": 0
+  }
+ ],
+ "tests": [
+  {
+   "command": "node --test bin/lean/enumconstraints.test.mjs",
+   "result": "pass",
+   "fails_without_fix": true
+  }
+ ],
+ "self_review": [
+  {
+   "question": "1",
+   "answer": "yes",
+   "evidence": "R1-R5 mapped in implementation.md"
+  },
+  {
+   "question": "2",
+   "answer": "yes",
+   "evidence": "execbit, fixround, lean.test.mjs filtered runs pass"
+  },
+  {
+   "question": "3",
+   "answer": "no",
+   "evidence": "conformance check: R1/R2 have no linked test deliverable in the frozen contract; amendments cannot add links"
+  },
+  {
+   "question": "4",
+   "answer": "yes",
+   "evidence": "extra files amended in"
+  }
+ ],
+ "amendments": [
+  {
+   "kind": "note",
+   "path": "scripts/symbol-move-ts.test.sh",
+   "why": "precheck failure is environmental: requires ts-morph (installed by CI in RUNNER_TEMP), absent on this host; unrelated to this branch"
+  },
+  {
+   "kind": "add-deliverable",
+   "path": "bin/lean/fixround.mjs",
+   "why": "TRIGGERS and REWORK_TRIGGERS must list the new enum_literals fix-round trigger"
+  },
+  {
+   "kind": "add-deliverable",
+   "path": "bin/lean/fixtures/enum-literals/0597_hands_task_execution.sql",
+   "why": "AlterLab fixture migration with the CHECK set"
+  },
+  {
+   "kind": "add-deliverable",
+   "path": "bin/lean/fixtures/enum-literals/hands_protocol.py",
+   "why": "AlterLab fixture protocol constants"
+  },
+  {
+   "kind": "add-deliverable",
+   "path": "bin/lean/lean.test.mjs",
+   "why": "asserts the plan prompt's preserve-constraints rule; raises the plan token cap by the rule"
+  }
+ ],
+ "not_members": [
+  {
+   "symbol": "enumconstraints",
+   "test": "bin/lean/batch.test.mjs",
+   "why": "the flagged lines are unrelated test bodies (stub lanes, fixtures, per-feature cases), not a list of bin/lean modules or symbols; execbit, the sibling gate module, is not named there either"
+  },
+  {
+   "symbol": "enumconstraints",
+   "test": "bin/lean/checks.test.mjs",
+   "why": "the flagged lines are unrelated test bodies (stub lanes, fixtures, per-feature cases), not a list of bin/lean modules or symbols; execbit, the sibling gate module, is not named there either"
+  },
+  {
+   "symbol": "enumconstraints",
+   "test": "bin/lean/ci-budget.test.mjs",
+   "why": "the flagged lines are unrelated test bodies (stub lanes, fixtures, per-feature cases), not a list of bin/lean modules or symbols; execbit, the sibling gate module, is not named there either"
+  },
+  {
+   "symbol": "enumconstraints",
+   "test": "bin/lean/conformance.test.mjs",
+   "why": "the flagged lines are unrelated test bodies (stub lanes, fixtures, per-feature cases), not a list of bin/lean modules or symbols; execbit, the sibling gate module, is not named there either"
+  },
+  {
+   "symbol": "enumconstraints",
+   "test": "bin/lean/context.test.mjs",
+   "why": "the flagged lines are unrelated test bodies (stub lanes, fixtures, per-feature cases), not a list of bin/lean modules or symbols; execbit, the sibling gate module, is not named there either"
+  },
+  {
+   "symbol": "enumconstraints",
+   "test": "bin/lean/execution.e2e.test.mjs",
+   "why": "the flagged lines are unrelated test bodies (stub lanes, fixtures, per-feature cases), not a list of bin/lean modules or symbols; execbit, the sibling gate module, is not named there either"
+  },
+  {
+   "symbol": "enumconstraints",
+   "test": "bin/lean/execution.test.mjs",
+   "why": "the flagged lines are unrelated test bodies (stub lanes, fixtures, per-feature cases), not a list of bin/lean modules or symbols; execbit, the sibling gate module, is not named there either"
+  },
+  {
+   "symbol": "enumconstraints",
+   "test": "bin/lean/fixround.test.mjs",
+   "why": "the flagged lines are unrelated test bodies (stub lanes, fixtures, per-feature cases), not a list of bin/lean modules or symbols; execbit, the sibling gate module, is not named there either"
+  },
+  {
+   "symbol": "enumconstraints",
+   "test": "bin/lean/guardgate.test.mjs",
+   "why": "the flagged lines are unrelated test bodies (stub lanes, fixtures, per-feature cases), not a list of bin/lean modules or symbols; execbit, the sibling gate module, is not named there either"
+  },
+  {
+   "symbol": "enumconstraints",
+   "test": "bin/lean/ledger.test.mjs",
+   "why": "the flagged lines are unrelated test bodies (stub lanes, fixtures, per-feature cases), not a list of bin/lean modules or symbols; execbit, the sibling gate module, is not named there either"
+  }
+ ]
+}
