@@ -114,7 +114,7 @@ import { claimWarm, refillWarm, warmTreeCount, NO_HOOKS } from "./warmtree.mjs";
 import { ciSignal, cancelDecision, eventLog } from "./ci-watch.mjs";
 import { classifyCiFailure } from "./ci-classify.mjs";
 import { parseVerify, runCiVerify, collectFailedLogs, capLogs, VERIFY_MODES, VERIFY_CHECK_NAME, verifyReport, ciGate, rerunFailedOnce, rerunTarget, splitFlaky, cancelSuperseded } from "./verify.mjs";
-import { realInfraAdvisories } from "./realinfra.mjs";
+import { realInfraAdvisories, addRealInfraRow } from "./realinfra.mjs";
 import { e2eSpecs, e2eWanted, uiInteractiveChanged, ownFailures, runE2eGate, fakedPaths, NO_TRIGGER } from "./e2e.mjs";
 import { transferToEpic } from "./acceptance.mjs";
 import { laneBackendId } from "./limits.mjs";
@@ -2945,6 +2945,7 @@ export async function runCore(o) {
           return sq.contract;
         };
         contract = snapContract(contract);
+        { const ri = addRealInfraRow(contract, Object.keys(vcfg.sandboxes ?? {})); if (ri !== contract) { contract = ri; T.decisions.push("Real-infra V-row added at freeze (#6494): seam deliverables rerun on a test sandbox"); } }
         await classifyStage(sessionId ? (problems) => builder(++attemptN, `${contractCorrectionPrompt(problems)}\nThis concerns .forge-lean/classification.json: fix only the invalid fields.`, sessionId, false, planPrompt, { trigger: "contract_correction" }) : null);
         const wtRead = (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } }; // #5585: noindex pages are not public
         const freezeBase = pagesConfig ? String(await git(["ls-tree", "-r", "-z", "--name-only", base]).catch(() => "")).split("\0").filter(Boolean) : null; // #5648

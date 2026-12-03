@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { realInfraClasses, realInfraAdvisories, runtimeVerb, fakeOnlyRuntimeRows } from "./realinfra.mjs";
+import { addRealInfraRow, realInfraClasses, realInfraAdvisories, runtimeVerb, fakeOnlyRuntimeRows } from "./realinfra.mjs";
 import { validateContract, decide } from "./conformance.mjs";
 
 describe("#6494 real-infra classes", () => {
@@ -45,5 +45,15 @@ describe("#6494 replay of AlterLab #39822", () => {
     const ctx = { contract: fake, changedFiles: ["db/migrations/0597_hands.sql", "app/hands/runner.py"], issueText: Q, pathExists: () => true, e2e: { faked: ["tests/test_runs_fake.py"], sandboxes: ["postgres"] } };
     const d = decide(review, ctx);
     assert.ok((d.failures ?? []).some((f) => f.kind === "runtime_fake_only" && f.code === "conformance.e2e_unverified"), JSON.stringify(d.failures));
+  });
+  it("freeze adds a sandbox V-row when a sandbox is configured, and only then", () => {
+    const out = addRealInfraRow(fake, ["postgres"]);
+    const row = out.validate.find((v) => v.real_infra);
+    assert.deepEqual([row.id, row.env, row.command], ["VRI", ["postgres"], "pytest tests/test_runs_fake.py"]);
+    assert.equal(realInfraAdvisories(out).length, 0);
+    assert.equal(addRealInfraRow(fake, []), fake);
+    assert.equal(addRealInfraRow(real, ["postgres"]), real);
+    const plain = { ...fake, deliverables: [{ id: "D1", path: "src/util.mjs" }] };
+    assert.equal(addRealInfraRow(plain, ["postgres"]), plain);
   });
 });

@@ -55,3 +55,17 @@ export function fakeOnlyRuntimeRows(contract, rows, faked = [], sandboxes = []) 
   }
   return out;
 }
+
+/**
+ * #6494 R1: the mandatory real-infra V-row. When seam deliverables have no sandbox validate and a #5450 sandbox is configured, append a
+ * row that reruns the contract's own first validate command against it (`env: [<sandbox>]`). Returns the contract unchanged when
+ * nothing is needed or no sandbox is configured (the advisory then stays the only signal).
+ */
+export function addRealInfraRow(contract, sandboxes = []) {
+  if (!realInfraAdvisories(contract).length || !sandboxes.length) return contract;
+  const base = (contract.validate ?? []).find((v) => v?.command);
+  if (!base) return contract;
+  const used = new Set((contract.validate ?? []).map((v) => v?.id));
+  let id = "VRI"; for (let i = 2; used.has(id); i++) id = `VRI${i}`;
+  return { ...contract, validate: [...contract.validate, { id, command: base.command, env: [sandboxes[0]], real_infra: true }] };
+}
