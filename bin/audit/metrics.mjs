@@ -48,11 +48,17 @@ export function escapeCitation(issue, mergedAt, windowDays = 30) {
   return null;
 }
 
-/** P(X <= k) for X ~ Poisson(lambda). */
+/** P(X <= k) for X ~ Poisson(lambda), summed in log space so large lambda does not underflow exp(-lambda) to 0. */
 function poissonCdf(k, lambda) {
-  let term = Math.exp(-lambda), sum = term;
-  for (let i = 1; i <= k; i++) { term *= lambda / i; sum += term; }
-  return sum;
+  if (lambda <= 0) return 1;
+  const logL = Math.log(lambda);
+  let logTerm = -lambda, logSum = logTerm;
+  for (let i = 1; i <= k; i++) {
+    logTerm += logL - Math.log(i);
+    const hi = Math.max(logSum, logTerm);
+    logSum = hi + Math.log(Math.exp(logSum - hi) + Math.exp(logTerm - hi));
+  }
+  return Math.min(1, Math.exp(logSum));
 }
 
 /** Bisect for the lambda in [lo, hi] where f(lambda) crosses 0 (f increasing). */

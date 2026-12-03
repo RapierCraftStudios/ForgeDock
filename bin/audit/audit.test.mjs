@@ -52,6 +52,15 @@ describe("forgedock audit: m, interval and regime", () => {
     assert.equal(regime(rateCi(0, 2)), "near-critical");
     assert.deepEqual(rateCi(5, 0), [null, null]);
   });
+  it("rateCi large counts", () => {
+    for (const S of [1000, 5000]) {
+      const [lo, hi] = rateCi(S, S);
+      const half = 1.96 * Math.sqrt(S) / S;
+      assert.ok(Number.isFinite(lo) && Number.isFinite(hi) && lo < 1 && 1 < hi, `${S}: ${lo} ${hi}`);
+      assert.ok(Math.abs(lo - (1 - half)) < 0.01 && Math.abs(hi - (1 + half)) < 0.01, `${S}: ${lo} ${hi}`);
+    }
+    assert.equal(regime(rateCi(1000, 1000)), "near-critical");
+  });
   it("auditReport: zero self issues over few merged PRs is near-critical, not subcritical", () => {
     const prs = [1, 2].map((n) => ({ number: n, mergedAt: D("01-10"), author: "a", title: "t" }));
     const r = auditReport({ repo: "o/r", since: D("01-01"), until: D("02-01"), prs, issues: [], registry: reg });
