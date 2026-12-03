@@ -1,0 +1,3 @@
+MODE_WRITE = "write"
+EXECUTION_REMOTE = "remote"
+EXECUTION_LOCAL = "local"

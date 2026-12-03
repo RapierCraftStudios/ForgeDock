@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /** Core work-on prompts: a plan call that writes the contract, an implement call in the same session, and the conformance reviewer. */
+import { describeViolation } from "./enumconstraints.mjs";
 import { fileURLToPath } from "node:url";
 
 import { reviewSkeleton } from "./conformance.mjs";
@@ -80,6 +81,12 @@ export function duplicateExportsPrompt(findings, mode = "local") {
 export function execBitsPrompt(findings, mode = "local") {
   const rows = findings.slice(0, 30).map((f) => `- ${f.path}: ${f.why}`).join("\n");
   return `These files have the wrong git mode (the repo's executable-bit check rejects them):\n${rows}\n\nRun \`git update-index --chmod=+x -- <path>\` and \`chmod +x <path>\` for each (unless the file is meant to be non-executable), then verify with \`git ls-files -s <path>\` (100755). ${rerun(mode)}, commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub.`;
+}
+
+/** #6496: string literals assigned to CHECK-constrained columns that the migration does not allow. */
+export function enumLiteralsPrompt(findings, mode = "local") {
+  const rows = findings.slice(0, 30).map((f) => `- ${describeViolation(f)}`).join("\n");
+  return `These calls assign a value the database CHECK constraint rejects, so the write fails at runtime:\n${rows}\n\nReplace each literal with an allowed value, taken from the repo's protocol constants module when one is listed (import it, do not copy the string), then rerun the tests for the changed files and commit.${mode === "remote" ? " Do not push." : ""}`;
 }
 
 /** #4596: new keys the lane copied from the source-locale catalog into another locale's catalog. */
@@ -238,6 +245,8 @@ Scope is enforced by the engine: it checks the changed files against the deliver
 A new dependency between workspace packages (a workspace package added to a package.json dependencies, devDependencies or peerDependencies) must be a deliverable on that package.json whose change names the package and gives the reason, citing the architecture doc where there is one; "the lint allows it" or "there is a precedent" is not a reason on its own. Record each non-obvious choice in "decisions" with where its justification comes from (doc, lint, precedent or spec); omit the field when none. Before you stop, run \`node ${FORGEDOCK_CLI} check contract --issue-file <the issue text saved to a file>\` (add \`--test-plan\` for a bug issue); it runs the engine's own contract validator and prints each problem with the field and shape it expects. Fix every problem it prints in this session: the engine fixes mechanical slips itself, but each problem it still finds costs a separate correction attempt. The engine's validation stays authoritative. Then stop. Finish your reply with "Build reads:", the files (with line ranges) and searches the build needs; the build opens by issuing them all in one turn.
 
 Blast radius: list neighbours (callers, shared modules, sibling configs) from the code graph; add \`"regression":[{"id":"G1","command":"","covers":""}]\` (engine runs it as validate). A post-deploy row needs \`local_infeasible_why\` and a \`check\` id from .forge/post-deploy-checks.json on the base, or a deliverable adding it there. Never narrow a requirement that needs another open issue's code: block {"kind":"dependency","issues":[N]}. developing or fixing the signal is never post-deploy.
+
+Constraints (#6496): for every table a deliverable writes, copy its CHECK/enum constraints and protocol constants (repo-facts \`constraints\`, else the migration) into a preserve row; assign only those values, never an invented literal.
 
 An added route needs its production ingress rule, and a touched topology.prod_parity surface its check or parity entry, cited in ${INVESTIGATION_FILE}. No decision may swap e2e for mocked tests without a forge-probe.
 
