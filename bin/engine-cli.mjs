@@ -1515,6 +1515,8 @@ async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
     version: () => `${ENGINE_VERSION}|${process.env.FORGE_LANE_IMAGE ?? ""}`,
     base: async () => { try { return String(await leanIo.gh(["api", `repos/${repo}/commits/${lane || flag(argv, "--lane") || "staging"}`, "--jq", ".sha"])).trim() || null; } catch { return null; } },
     closeIssue: async (n, { lane: l }) => {
+      const acc = await (await import("./lean/acceptance.mjs")).closeGuard({ io: leanIo, repo, issue: n }); // #6493
+      if (!acc.ok) throw new Error(`feature acceptance holds epic #${n} open: ${acc.reasons.join("; ")}`);
       await leanIo.gh(["issue", "close", String(n), "-R", repo, "--comment", `Merged into \`${l}\`; closed by the batch (\`Closes\` does not fire on a lane branch).`]);
       if (rollup) await leanIo.gh(["issue", "comment", String(rollup), "-R", repo, "--body", `#${n} merged into \`${l}\`: its post-deploy checks are folded into this release checklist.`]);
     },
@@ -2865,6 +2867,8 @@ export function makeEnvIssue({ gh, repo }) {
       const r = await updateWaiters({ ghc: gh, repo, number, remove: [issue], locked: true });
       if (r.hadBlock && r.waiters.length === 0 && r.state === "OPEN") {
         await gh(["issue", "comment", String(number), "-R", repo, "--body", `No issue waits on this any more (last: #${issue} closed, delivered or released). Closing; it reopens if the defect recurs.`]);
+        const acc = await (await import("./lean/acceptance.mjs")).closeGuard({ io: { gh }, repo, issue: number }); // #6493
+        if (!acc.ok) return false;
         await gh(["issue", "close", String(number), "-R", repo]);
         return true;
       }

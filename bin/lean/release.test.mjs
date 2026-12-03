@@ -31,7 +31,7 @@ function fakeIo(world = {}) {
       if (a[0] === "pr" && a[1] === "list" && a.includes("--state") && a[a.indexOf("--state") + 1] === "open") return JSON.stringify(a.includes("--head") ? w.releasePr : w.openStaging);
       if (a[0] === "pr" && a[1] === "list") return JSON.stringify([]);
       if (a[0] === "pr" && a[1] === "create") return "https://github.com/o/r/pull/9";
-      if (a[0] === "pr" && a[1] === "view" && j.includes("--json state,mergeCommit,headRefOid")) return JSON.stringify({ state: w.prState ?? "OPEN", mergeCommit: w.prState === "MERGED" ? { oid: "m".repeat(40) } : null, headRefOid: HEAD });
+      if (a[0] === "pr" && a[1] === "view" && j.includes("--json state,mergeCommit,headRefOid")) return JSON.stringify({ state: w.prState ?? "OPEN", mergeCommit: w.prState === "MERGED" ? { oid: "m".repeat(40) } : null, headRefOid: HEAD, headRefName: "release/x" });
       if (j.includes("--json headRefOid")) return JSON.stringify({ headRefOid: HEAD });
       if (j.includes("--json comments")) return JSON.stringify({ comments: w.comments });
       if (a[0] === "api" && /\/commits\/[^/]+\/status$/.test(a[1])) return JSON.stringify(io.reran && w.afterRerun ? [{ name: "forge/deploy-gate", conclusion: w.afterRerun }] : w.statusGate ? [{ name: "forge/deploy-gate", conclusion: w.statusGate }] : []);
@@ -558,21 +558,21 @@ describe("managed merge (#5561)", () => {
   it("merge carries --match-head-commit, Forge-Release and Forge-Epoch trailers", async () => {
     const { ctx, merges } = mk();
     const { managedPromotion } = await import("./release.mjs");
-    assert.deepEqual(await managedPromotion(ctx, { pr: 7, head: HEAD }), { merged: true, head: HEAD });
+    assert.deepEqual(await managedPromotion(ctx, { pr: 7, head: HEAD, headRef: "release/x" }), { merged: true, head: HEAD });
     assert.deepEqual(merges[0], ["pr", "merge", "7", "--repo", REPO, "--merge", "--match-head-commit", HEAD, "--body", "Forge-Release: r20240101-000000-1\nForge-Epoch: 3"]);
   });
   it("merge.method picks the gh flag", async () => {
     const { managedPromotion } = await import("./release.mjs");
     for (const [m, flag] of [["squash", "--squash"], ["rebase", "--rebase"]]) {
       const { ctx, merges } = mk({}, m);
-      await managedPromotion(ctx, { pr: 7, head: HEAD });
+      await managedPromotion(ctx, { pr: 7, head: HEAD, headRef: "release/x" });
       assert.ok(merges[0].includes(flag), m);
     }
   });
   it("a refused guard (moved head, stale approval, no gate status, unreadable gate) merges nothing", async () => {
     const { managedPromotion } = await import("./release.mjs");
     const { ctx, merges } = mk({ mergeGuard: async () => ({ ok: false, why: "no forge/release-gate on x" }) });
-    const r = await managedPromotion(ctx, { pr: 7, head: HEAD });
+    const r = await managedPromotion(ctx, { pr: 7, head: HEAD, headRef: "release/x" });
     assert.match(r.why, /merge guard: no forge\/release-gate/);
     assert.equal(merges.length, 0);
   });
@@ -580,7 +580,7 @@ describe("managed merge (#5561)", () => {
     const { managedPromotion } = await import("./release.mjs");
     const { ctx, merges } = mk();
     ctx.fence = fence("lane");
-    assert.match((await managedPromotion(ctx, { pr: 7, head: HEAD })).refused, /role lane may not merge/);
+    assert.match((await managedPromotion(ctx, { pr: 7, head: HEAD, headRef: "release/x" })).refused, /role lane may not merge/);
     assert.equal(merges.length, 0);
   });
 });
