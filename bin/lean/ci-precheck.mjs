@@ -217,6 +217,19 @@ function invariantSplit(job) {
 /** The first line of `output` starting with `prefix`, without it; "" when none. */
 const lineAfter = (output, prefix) => (String(output ?? "").split("\n").find((l) => l.startsWith(prefix)) ?? "").slice(prefix.length).trim();
 
+/** A require-flag guard (`FAIL: <tool> required (X_REQUIRE_Y=1) but ...`): the repo's own "this tool must be installed" check. */
+const REQUIRE_GUARD = /^\W*FAIL:\s*(.*\((?:[A-Z0-9_]*REQUIRE[A-Z0-9_]*)=1\) but .*)$/;
+/** Other failure evidence (a test runner's own failures, an exception): never an environment gap. */
+const OTHER_FAILURE = /(?:^|\s)(?:not ok\b|FAILED\b|AssertionError|Error:|VIOLATION)|^\W*FAIL:(?!.*\b[A-Z0-9_]*REQUIRE[A-Z0-9_]*=1\) but )/m;
+/** #6482: the guard's message when it is the ONLY failure evidence in `output` (the tool is missing in this worktree, not broken code), else "". */
+export function missingToolOnly(output) {
+  const lines = String(output ?? "").split("\n");
+  const hit = lines.map((l) => REQUIRE_GUARD.exec(l)?.[1]).find(Boolean);
+  if (!hit) return "";
+  const rest = lines.filter((l) => !REQUIRE_GUARD.test(l) && !/^\W*CI_LOCAL_/.test(l) && !/\b\d+ failed\b|failed=\d+/.test(l)).join("\n");
+  return OTHER_FAILURE.test(rest) ? "" : hit.trim();
+}
+
 /**
  * One derived command's result -> {status: pass|fail|unrunnable|deferred, reason}. Exit 1 is a real failure; exit 2
  * (ci-local DEGRADED: budget, job timeout, missing yq), 124 (killed by the engine's timeout) and 127 (no bash/node) are
@@ -224,6 +237,8 @@ const lineAfter = (output, prefix) => (String(output ?? "").split("\n").find((l)
  */
 export function ciPrecheckOutcome(r) {
   const rc = Number(r?.rc), out = String(r?.output ?? "");
+  const missing = missingToolOnly(out);
+  if (rc === 1 && missing) return { status: "unrunnable", reason: `required tool absent here (CI installs it in a step ci-local does not run): ${missing}`.slice(0, 200) };
   if (rc === 1) return { status: "fail", reason: lineAfter(out, "CI_LOCAL_FAIL:") || "exit 1" };
   if (rc === 0) { const d = lineAfter(out, "CI_LOCAL_DEFERRED:"); return d ? { status: "deferred", reason: d.split(" | ").slice(2).join(" | ") || d } : { status: "pass", reason: "" }; }
   if (rc === 124) return { status: "unrunnable", reason: "timed out (host load or a long suite); left to CI" };

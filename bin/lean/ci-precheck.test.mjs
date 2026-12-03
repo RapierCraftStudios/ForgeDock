@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
-import { parseCiPrecheckConfig, classifyJob, requiredFor, selectCiPrecheck, deriveCiPrecheck, ciPrecheckCommand, ciPrecheckOutcome, CI_PRECHECK_DIR, DEFAULT_MAX_JOBS } from "./ci-precheck.mjs";
+import { parseCiPrecheckConfig, classifyJob, requiredFor, selectCiPrecheck, deriveCiPrecheck, ciPrecheckCommand, ciPrecheckOutcome, missingToolOnly, CI_PRECHECK_DIR, DEFAULT_MAX_JOBS } from "./ci-precheck.mjs";
 
 const step = (command, extra = {}) => ({ name: command, command, cwd: ".", kind: "check", ...extra });
 const job = (key, name, cmds, extra = {}) => ({ id: `gha:ci:${key}`, source: "github-actions", name, workflow: ".github/workflows/ci.yml", steps: [step("pnpm install --frozen-lockfile", { kind: "install" }), ...cmds.map((c) => step(c))], services: [], needs: [], ...extra });
@@ -151,6 +151,19 @@ describe("#5820 derive + outcome", () => {
       const d = await deriveCiPrecheck({ buildPlan: async () => ({ version: 1, repo: "/wt", jobs: [job("unit", "Unit tests", cmds)] }), required: ["Unit tests"], cfg: parseCiPrecheckConfig(null), wt: "/wt", base: "b", lane: "l", writeFile: async () => {} });
       assert.deepEqual(d.commands.map((c) => c.job), ["gha:ci:unit"]);
     }
+  });
+  it("#6482: a require-flag guard naming a missing tool is unrunnable, never a precheck fail; real failures still fail", () => {
+    const guard = "  | FAIL: ts-morph required (SYMBOL_MOVE_REQUIRE_TS_MORPH=1) but SYMBOL_MOVE_TS_NODE_MODULES has no ts-morph\n  | symbol-move-ts.test.sh: 12 passed, 1 failed\nCI_LOCAL_FAIL: job | step | exit 1";
+    const o = ciPrecheckOutcome({ rc: 1, output: guard });
+    assert.equal(o.status, "unrunnable");
+    assert.match(o.reason, /ts-morph required/);
+    // negatives: the guard plus any other failure evidence, a plain FAIL line, a test failure, or no guard at all
+    for (const extra of ["  | FAIL: tmp-cleanup VIOLATION in a.test.mjs", "not ok 3 - something", "AssertionError: x", "FAILED tests/test_a.py::t"]) {
+      assert.equal(ciPrecheckOutcome({ rc: 1, output: `${guard}\n${extra}` }).status, "fail", extra);
+    }
+    assert.equal(ciPrecheckOutcome({ rc: 1, output: "FAIL: something required but missing" }).status, "fail");
+    assert.equal(missingToolOnly("all good"), "");
+    assert.equal(ciPrecheckOutcome({ rc: 0, output: guard }).status, "pass");
   });
   it("starts the plan build and the required-check lookups together; promises are accepted; a rejected lookup is null", async () => {
     const order = []; let release;
