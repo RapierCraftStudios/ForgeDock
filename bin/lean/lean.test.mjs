@@ -2812,6 +2812,14 @@ describe("structure delta (forge#4159): undeclared package edges block, import g
   });
 });
 
+describe("#6496 CHECK constraints reach the contract's preserve list", () => {
+  it("the plan prompt tells the investigation to copy written tables' CHECK sets and constants into a preserve row", () => {
+    const plan = builderPlanPrompt(7);
+    assert.match(plan, /for every table a deliverable writes, copy its CHECK\/enum constraints and protocol constants/);
+    assert.match(plan, /into a preserve row; assign only those values, never an invented literal/);
+  });
+});
+
 describe("hotspot prevention (forge#4195): plan facts, build rule, unexempted growth blocks", () => {
   const facts = (files, o = {}) => ({ enabled: true, file_lines: 2000, growth_lines: 150, files, ...o });
   const HOT = { path: "src/foo.js", lines: 2400, commits_90d: 40, hotspot: 96000, over: true, excluded: false, base_lines: null, growth: null };
