@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { liveOverload } from "./hostload.mjs";
 import { ensureFiledIssueDetailed, findFiledIssues } from "./filed-issue.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 const TIMEOUT_RC = 124, MISSING_RC = 127;
 const FILE_RE = /(?:^|[\s"'`(=:])((?:\.{0,2}\/)?[\w.-]+(?:\/[\w.-]+)+\.(?:py|mjs|cjs|js|jsx|ts|tsx|go|rs|rb|sh|ya?ml|json))\b/g;
 const ENV_RE = /ModuleNotFoundError|ImportError|fail(?:s|ed)? closed|unknown revision|bad revision|not a valid ref|Needed a single revision|failed to open file [`'\"]?[^\n]*[\\/]hostconfig[\\/]/i;
@@ -156,7 +157,7 @@ async function fileBaseRed({ ghc, repo, att, body, title, key, commitDate }) {
         return Number(hit.number);
       }
     }
-    const url = String(await ghc(["issue", "create", "-R", repo, "--title", title.slice(0, 120), "--body", body])).trim();
+    const url = String(await ghc(["issue", "create", "-R", repo, "--title", title.slice(0, 120), "--body", stampBody(body, "basered")])).trim();
     const n = url.match(/\/issues\/(\d+)/);
     return n ? Number(n[1]) : null;
   } catch { return null; }

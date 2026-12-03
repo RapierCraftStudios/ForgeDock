@@ -352,12 +352,14 @@ export function testRunSummary({ contract, failures = [], repro = null } = {}) {
  * strings, comma lists or {tool}; [] when absent. #5753: a directory the repo tracks (`files`: tracked paths, e.g. `shared`)
  * is never a host tool. Pure.
  */
+/** #6447: `env: none` and friends say "no requirement"; they are not host tools. */
+const NO_ENV = new Set(["none", "n/a", "na", "-"]);
 export function declaredEnv(contract, files = []) {
   const plan = contract?.test_plan;
   const raw = Array.isArray(plan) ? plan.map((r) => r?.env) : [plan?.env];
   const names = raw.flatMap((e) => (Array.isArray(e) ? e : typeof e === "string" ? e.split(",") : [])).map((e) => String(typeof e === "string" ? e : e?.tool ?? "").trim());
   const dirs = trackedDirs(files);
-  return [...new Set(names.filter((t) => /^[\w.+-]+$/.test(t) && isExecutableName(t) && !dirs.has(t)))];
+  return [...new Set(names.filter((t) => !NO_ENV.has(t.toLowerCase()) && /^[\w.+-]+$/.test(t) && isExecutableName(t) && !dirs.has(t)))];
 }
 /** #5753: every directory name a tracked path runs through (`shared/detection/x.py` -> shared, detection). */
 function trackedDirs(files) {

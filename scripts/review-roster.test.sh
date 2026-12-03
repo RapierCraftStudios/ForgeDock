@@ -208,7 +208,7 @@ run "bin/engine/a.mjs
 .github/workflows/a.yml" --scores "$SC_BUSY" --changed-lines 300 --spec-cli true
 n=$(printf '%s' "$SEL" | tr ' ' '\n' | grep -c .); u=$(printf '%s' "$SEL" | tr ' ' '\n' | sort -u | grep -c .)
 if [ "$n" -eq "$u" ]; then ok; else bad "duplicate roster entries in '$SEL'"; fi
-case "$SEL" in *[A-Z]*) bad "non-canonical roster '$SEL'" ;; *) ok ;; esac
+case "$SEL" in *[[:upper:]]*) bad "non-canonical roster '$SEL'" ;; *) ok ;; esac
 
 # Unknown flag fails (callers fall back to the full union)
 if bash "$SCRIPT" --bogus 1 >/dev/null 2>&1; then bad "unknown flag accepted"; else ok; fi

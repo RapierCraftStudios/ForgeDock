@@ -6,6 +6,7 @@
 // existing add/requeue seams (the query is issue-watch's `search` selector, handed to gh unchanged, K2; no import, so batch.mjs can use this module), so the DAG, priority and lane rules are the ones a `--add` already gets (K1).
 
 import { isEngineFiled } from "./engine-filed.mjs";
+import { isHeld } from "./hold.mjs";
 
 /** How often the runner re-reads the selector ("every few minutes"). */
 export const RECONCILE_MS = 3 * 60 * 1000;
@@ -26,7 +27,7 @@ export function parseSelected(text, { skipLabels } = {}) {
   try { v = JSON.parse(text); } catch { return null; }
   if (!Array.isArray(v)) return null;
   // #6299 / #6278: a selector never matches an engine-filed issue (env issue, host-task tracker, external prerequisite): by label, FORGE:ENVSIG / FORGE:WAITERS marker or env title.
-  return v.filter((x) => Number.isSafeInteger(x?.number) && x.number > 0 && !isEngineFiled(x, skipLabels)).map((x) => ({ number: x.number, labels: (x.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean) }));
+  return v.filter((x) => Number.isSafeInteger(x?.number) && x.number > 0 && !isEngineFiled(x, skipLabels) && !isHeld(x)).map((x) => ({ number: x.number, labels: (x.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean) }));
 }
 
 /**

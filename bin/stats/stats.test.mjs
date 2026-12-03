@@ -14,6 +14,7 @@ import { fetchGithubRecords, parseTelemetryComments, runsFromRecords, toModel } 
 import { buildReport, makeProgressPrinter, parseArgs, parseSince, readAlertConfig, runStats, sinceToTimestamp } from "./index.mjs";
 import { lanesOfLog, readLanes, readLocalLaneRuns, readLocalRuns, summariseLog } from "./local-source.mjs";
 import { ciAwarenessReport, lanesOf, readCiLogs, renderCiAwareness } from "./ci-awareness.mjs";
+import { originShareLine } from "./weekly.mjs";
 import { renderAlerts, renderCompact, renderJson, renderMarkdown } from "./render.mjs";
 import { edgeQuery, parseEdge, verdictMix, contextPackAb, renderContextAb, builderTierReport, renderTiers, exploreAb, renderExploreAb, laneProfileReport, renderLaneProfiles } from "./query.mjs";
 
@@ -1047,6 +1048,35 @@ describe("fail-soft alerts (#4354)", () => {
     assert.equal(computeAlerts(l, { repo: "o/r", ...c, depsFailedPct: 20 }).length, 1);
   });
 
+  it("origin_share: forge.yaml stats.alerts.origin_share, default 0.40, invalid keeps it (#6409)", () => {
+    assert.equal(DEFAULT_ALERTS.originShare, 0.4);
+    assert.equal(readAlertConfig(join(td, "none")).originShare, 0.4);
+    writeFileSync(join(td, "forge.yaml"), "stats:\n  alerts:\n    origin_share: 0.25\n");
+    assert.equal(readAlertConfig(td).originShare, 0.25);
+    writeFileSync(join(td, "forge.yaml"), "stats:\n  alerts:\n    origin_share: lots\n");
+    assert.equal(readAlertConfig(td).originShare, 0.4);
+  });
+  it("origin_share alert reaches the report, renders one line naming the top class, and is fail-soft (#6409)", async () => {
+    const now = Date.parse("2026-11-10T00:00:00Z");
+    const mk = (n, labels, author) => ({ number: n, title: `t${n}`, body: "", labels, createdAt: new Date(now - 3600000).toISOString(), state: "OPEN", author });
+    const list = [...Array.from({ length: 20 }, (_, i) => mk(i + 1, ["review-finding"], { is_bot: true })), ...Array.from({ length: 20 }, (_, i) => mk(100 + i, [], { is_bot: false })), mk(300, ["post-deploy"], { is_bot: true })];
+    const { gh } = fakeGh();
+    const base = { repo: "o/r", local: true, cache: false, minN: 10 }, dep = { env: { ...ENV, FORGE_RUNS_DIR: join(td, "none") }, releaseTimes: [], localRuns: [], localLanes: [], now: () => now };
+    const rep = await buildReport(base, { ...dep, gh: (a) => (a[0] === "issue" ? JSON.stringify(list) : gh(a)), alertConfig: {} });
+    const a = rep.alerts.find((x) => x.kind === "origin_share");
+    assert.deepEqual([a.count, a.sample, a.production, a.top], [20, 40, 1, { origin: "review-finding", count: 20 }]);
+    assert.match(renderMarkdown(rep), /- origin_share: 50% of 40 issues .*threshold 40%\); top class review-finding 20; 1 production issue excluded/);
+    const strict = await buildReport(base, { ...dep, gh: (a) => (a[0] === "issue" ? JSON.stringify(list) : gh(a)), alertConfig: { originShare: 0.6 } });
+    assert.equal(strict.alerts.some((x) => x.kind === "origin_share"), false);
+    const broken = await buildReport(base, { ...dep, gh: (a) => { if (a[0] === "issue") throw new Error("boom"); return gh(a); }, alertConfig: {} });
+    assert.equal(broken.alerts.some((x) => x.kind === "origin_share"), false);
+    const off = await buildReport({ ...base, local: false }, { ...dep, gh: (a) => (a[0] === "issue" ? JSON.stringify(list) : gh(a)) });
+    assert.deepEqual(off.alerts, []);
+  });
+  it("weekly scorecard line carries the same number (#6409)", () => {
+    assert.match(originShareLine({ share: 0.5, n: 40, production: 1, threshold: 0.4, minN: 30, fired: true, top: { origin: "review-finding", count: 20 } }), /50\.0% pipeline-originated of 40 issues \(alert > 40% at n >= 30, FIRING\); top class review-finding 20; 1 production excluded/);
+    assert.match(originShareLine(null), /n\/a/);
+  });
   it("stats report carries alerts and renders an ALERTS section only when one fired; --no-local skips them; no gh call for alerts", async () => {
     const { gh } = fakeGh();
     const localLanes = lanes(10, () => [deps("pnpm", "failed", "spawn pnpm ENOENT")]);

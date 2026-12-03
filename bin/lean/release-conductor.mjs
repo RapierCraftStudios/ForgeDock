@@ -16,6 +16,7 @@ import { deployStep } from "./release-deploy.mjs";
 import { runRollback, takeFence } from "./release-rollback.mjs";
 import { riskClass } from "./release-verify.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 export const CONDUCTOR_TTL_S = 900;
 export const CONDUCTOR_WORKFLOW_PATH = ".github/workflows/forge-conductor.yml";
 export const CONDUCTOR_MARKER = "FORGE:CONDUCTOR";
@@ -90,7 +91,7 @@ async function fileNeedsAgent(ctx, why) {
   const found = JSON.parse(String(await io.gh(["issue", "list", "--repo", repo, "--state", "open", "--search", `"${marker}" in:body`, "--json", "number,body", "--limit", "20"])) || "[]");
   const hit = found.find((i) => String(i.body ?? "").includes(marker));
   if (hit) return hit.number;
-  const url = String(await io.gh(["issue", "create", "--repo", repo, "--label", "needs-agent", "--title", `release ${state.id}: conductor stopped at last healthy state`, "--body", `${why}\n\nA host driver must finish this release (\`forgedock release --resume ${state.id}\`).\n\n<!-- ${marker} -->`])).trim();
+  const url = String(await io.gh(["issue", "create", "--repo", repo, "--label", "needs-agent", "--title", `release ${state.id}: conductor stopped at last healthy state`, "--body", stampBody(`${why}\n\nA host driver must finish this release (\`forgedock release --resume ${state.id}\`).\n\n<!-- ${marker} -->`, "release-conductor")])).trim();
   return Number(/\/issues\/(\d+)/.exec(url)?.[1]) || url;
 }
 

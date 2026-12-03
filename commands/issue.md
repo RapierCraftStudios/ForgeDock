@@ -27,6 +27,7 @@ You create GitHub issues with the structure the `/work-on` pipeline expects. Eve
 | `--title "..."` | **The sole programmatic-mode trigger.** Final title; skips drafting. |
 | `--body "..."` / `--body-file <path>` | Final body; exactly one is required with `--title`. |
 | `--label "..."` | One label; repeatable. |
+| `--hold` | `forge:hold`: watchers skip it; `forgedock issue release <n>`. |
 | `--milestone "..."` | Milestone title (optional). |
 | `--exclude "N,N,..."` | Issue numbers removed from the dedup candidate set (a deliberate supersede, e.g. a P3 batch issue restating its members). Narrows the set; NOT a `--force` equivalent. |
 

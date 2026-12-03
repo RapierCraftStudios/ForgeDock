@@ -91,6 +91,12 @@ describe("engine telemetry seam", () => {
     assert.deepEqual(p2, { reason: "merged", wall_ms: 0, milestone: "M", conformance_mode: "shadow", shadow_would: "conforms" });
     assert.equal(mapRecord({ event: "RUN_TERMINAL", reason: "merged", pr: 0 }, 1).pr, undefined, "no pr 0 in ctx");
   });
+  it("#6442: run_terminal carries experiment_p from the experiment decision, omitted otherwise", () => {
+    const decisions = [{ decision: "builder_tier", arm: "mid", p: 0.3 }, { decision: "experiment:e", arm: "a", p: 0.8 }];
+    assert.equal(mapRecord({ event: "RUN_TERMINAL", reason: "merged", decisions }, 1).payload.experiment_p, 0.8);
+    assert.equal("experiment_p" in mapRecord({ event: "RUN_TERMINAL", reason: "merged", decisions: [decisions[0]] }, 1).payload, false);
+    assert.equal("experiment_p" in mapRecord({ event: "RUN_TERMINAL", reason: "merged" }, 1).payload, false);
+  });
   it("#4705: RUN_TERMINAL carries the guard gate's added wall time beside wall_ms", () => {
     const m = mapRecord({ event: "RUN_TERMINAL", reason: "merged", wall_ms: 1000, guard_added_ms: 40 }, 1);
     assert.equal(m.payload.guard_added_ms, 40);

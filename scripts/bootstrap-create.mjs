@@ -32,6 +32,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { validatePlan, formatErrors, resolvePlaceholders, isNeedsHuman, isSkeleton } from "./bootstrap-validate.mjs";
+import { stampBody } from "../bin/lean/origin-stamp.mjs";
 import { milestoneSlug } from "../bin/lean/lane.mjs";
 import { checkInterfaces, seedDecisions, INTERFACES_SECTION } from "../bin/lean/interfaces.mjs";
 
@@ -260,7 +261,7 @@ export function createBacklog(plan, { io, repo, config = {}, base, spikeText = n
     const args = ["issue", "create", "-R", repo, "--title", it.title, "--body-file", "-", "--milestone", milestoneTitle.get(it.milestone)];
     for (const l of new Set(issueLabels(it))) args.push("--label", l);
     const body = finalBody(it);
-    const out = gh(args, body);
+    const out = gh(args, stampBody(body, "bootstrap"));
     const number = parseIssueNumber(out);
     numbers.set(it.key, number);
     records.set(it.key, { number, url: String(out).trim().split("\n").pop(), body, labels: [], reused: false });

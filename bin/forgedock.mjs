@@ -16,6 +16,7 @@ import {
   unlinkSync,
 } from "fs";
 import { gitignoreAdditions } from "./lean/toolstate.mjs";
+import { HOLD_LABEL, closingRefs, releaseHeld, staleHolds, STALE_HOLD_DAYS } from "./lean/hold.mjs";
 import { execSync, execFileSync, spawnSync } from "child_process";
 import { homedir } from "os";
 import https from "https";
@@ -4579,6 +4580,38 @@ switch (command) {
     } catch (err) {
       process.stderr.write(`${RED}${err.message}${RESET}
 `);
+      exitCode = 1;
+    }
+    break;
+  }
+  case "issue": { // #6426: `forgedock issue hold|release <n>` and `issue pr-check <pr>` (release the hold of every issue the PR closes)
+    const [, sub, num] = positional;
+    const ri = restArgs.indexOf("--repo");
+    const repoArgs = ri !== -1 && restArgs[ri + 1] ? ["-R", restArgs[ri + 1]] : [];
+    const gh = (args) => execFileSync("gh", [...args, ...repoArgs], { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] });
+    const ok = Number.isInteger(Number(num)) && Number(num) > 0;
+    try {
+      if ((sub === "hold" || sub === "release") && ok) {
+        gh(["issue", "edit", num, sub === "hold" ? "--add-label" : "--remove-label", HOLD_LABEL]);
+        console.log(`#${num}: ${sub === "hold" ? `held (${HOLD_LABEL}); ForgeDock will not claim it` : "hold released; eligible on the next poll"}`);
+      } else if (sub === "pr-check" && ok) {
+        const pr = JSON.parse(gh(["pr", "view", num, "--json", "body,title"]));
+        for (const n of releaseHeld(closingRefs(`${pr.title}\n${pr.body}`), gh, num)) console.log(`#${n}: hold released (PR #${num} links it)`);
+      } else if (sub === "stale-holds") { // R10: holds older than STALE_HOLD_DAYS with no open PR closing the issue
+        const prs = JSON.parse(gh(["pr", "list", "--state", "open", "--limit", "100", "--json", "title,body"]));
+        const linkedPrIssues = prs.flatMap((p) => closingRefs(`${p.title}\n${p.body}`));
+        const held = JSON.parse(gh(["issue", "list", "--state", "open", "--label", HOLD_LABEL, "--limit", "100", "--json", "number,title,labels,updatedAt"]));
+        const stale = staleHolds(held, { now: new Date().getTime(), linkedPrIssues });
+        if (stale.length) {
+          console.log(`\n  stale ${HOLD_LABEL} (older than ${STALE_HOLD_DAYS} days, no open PR) - release with: forgedock issue release <n>`);
+          for (const i of stale) console.log(`    #${i.number} ${String(i.title).slice(0, 70)}`);
+        }
+      } else {
+        console.log(`Usage: ${CYAN}npx forgedock issue hold|release <n> [--repo owner/repo]${RESET} | ${CYAN}issue pr-check <pr>${RESET}`);
+        exitCode = 1;
+      }
+    } catch (err) {
+      process.stderr.write(`${RED}${String(err.stderr || err.message).trim()}${RESET}\n`);
       exitCode = 1;
     }
     break;

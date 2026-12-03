@@ -7,6 +7,7 @@
  * Deterministic, no model call. Each open PR whose issue is closed is classified, in order:
  *   backport-pending (kept) > not_planned > duplicate > superseded > undelivered.
  */
+import { stampBody } from "./origin-stamp.mjs";
 export const BACKPORT_LABEL = "backport-pending";
 export const ALERT_AGE_MS = 24 * 3600 * 1000;
 const MARK = (n) => `<!-- FORGE:ISSUE_PR issue=${n} -->`;
@@ -85,7 +86,7 @@ export async function sweepOrphanPrs({ repo, cwd = process.cwd(), io, base = "st
             const marker = `FORGE:ORPHAN_PR pr=${pr.number}`;
             const found = await json(io, ["issue", "list", "-R", repo, "--state", "all", "--search", `"${marker}" in:body`, "--json", "number"]);
             let ref = found?.[0]?.number ? `#${found[0].number}` : null;
-            if (!ref) { const out = String(await io.gh(["issue", "create", "-R", repo, "--title", `Follow-up: undelivered work from PR #${pr.number} (issue #${issue})`, "--body", `PR #${pr.number} (branch \`${pr.headRefName}\`) was never merged and issue #${issue} is closed. Its change is not on \`${base}\`.\n\n<!-- ${marker} -->`])).trim(); ref = /(\d+)$/.test(out) ? `#${/(\d+)$/.exec(out)[1]}` : out; }
+            if (!ref) { const out = String(await io.gh(["issue", "create", "-R", repo, "--title", `Follow-up: undelivered work from PR #${pr.number} (issue #${issue})`, "--body", stampBody(`PR #${pr.number} (branch \`${pr.headRefName}\`) was never merged and issue #${issue} is closed. Its change is not on \`${base}\`.\n\n<!-- ${marker} -->`, "orphan-pr")])).trim(); ref = /(\d+)$/.test(out) ? `#${/(\d+)$/.exec(out)[1]}` : out; }
             row.followup = ref;
             note += ` Follow-up filed: ${ref} (branch \`${pr.headRefName}\` is kept).`;
           }

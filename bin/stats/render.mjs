@@ -102,6 +102,7 @@ export function renderCompact(report) {
  */
 export function renderAlerts(alerts) {
   return (alerts ?? []).map((a) => {
+    if (a.kind === "origin_share") return `origin_share: ${pct(a.rate)} of ${a.sample} issues opened in the last 7 days were pipeline-originated (threshold ${pct(a.threshold)}); top class ${a.top?.origin ?? "none"} ${a.top?.count ?? 0}; ${a.production ?? 0} production issue${a.production === 1 ? "" : "s"} excluded`;
     const limit = isNum(a.prevRate) ? `previous window ${pct(a.prevRate)}, threshold ${a.threshold}x` : `threshold ${pct(a.threshold)}`;
     const ex = a.example ? `, e.g. ${JSON.stringify(String(a.example).slice(0, 200))}` : "";
     return `${a.event}: ${pct(a.rate)} (${a.count}/${a.sample} lanes, ${limit})${ex}`;

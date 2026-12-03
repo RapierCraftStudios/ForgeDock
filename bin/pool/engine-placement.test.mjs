@@ -14,10 +14,11 @@ const spec = (id, extra = {}) => ({ id, issue: 1, batch: "b", repo: { slug: "o/x
 const TARGET = JSON.parse((await import("node:fs")).readFileSync("package.json", "utf8")).version; // the router's own target: this repo's package.json version (asserted below)
 
 // `old` has more free cpus, so capacity order alone would pick it.
-function fixture({ oldFree = true, newFree = true } = {}) {
+function fixture({ oldFree = true, newFree = true, oldExtra = {} } = {}) {
   const posts = [];
   const caps = { old: { version: "1.66.0", cpus_free: 8, mem_free_gb: 16 }, new: { version: TARGET, cpus_free: newFree ? 2 : 0, mem_free_gb: newFree ? 16 : 0 } };
   if (!oldFree) caps.old = { version: "1.66.0", cpus_free: 0, mem_free_gb: 0 };
+  Object.assign(caps.old, oldExtra);
   const fetchFn = async (url, init) => {
     const u = new URL(url), h = u.hostname;
     if (u.pathname === "/capacity") return json(caps[h]);
@@ -154,4 +155,26 @@ test("all hosts failed the image: the 422 build_failed is returned", async () =>
   const { router } = imgFixture({ a: failed, b: failed });
   const r = await router.launch(spec("i9", { lane_tools: ["python"] }));
   assert.equal(r.status, 422); assert.equal(r.body.code, "lane_tools.build_failed");
+});
+
+test("#6399 min_lane_engine pin: the new agent only, or a typed deferral while only the old one is free", async () => {
+  const pin = TARGET.split(".").slice(0, 2).join(".") + ".0";
+  const both = fixture();
+  const r1 = await both.router.launch(spec("p1", { min_lane_engine: pin }));
+  assert.equal(r1.status, 201);
+  assert.equal(r1.body.agent, "new");
+  const onlyOld = fixture({ newFree: false });
+  const r2 = await onlyOld.router.launch(spec("p2", { min_lane_engine: pin }));
+  assert.equal(r2.status, 503);
+  assert.equal(r2.body.code, "pool.engine_old");
+  assert.deepEqual(onlyOld.posts, []);
+});
+
+test("#6399 status forwards an agent's upgrade state and error", async () => {
+  const { router } = fixture({ oldExtra: { upgrading: "failed", upgrade_error: "apt-get update exit 6" } });
+  const s = await router.status();
+  const old = s.agents.find((a) => a.name === "old"), neu = s.agents.find((a) => a.name === "new");
+  assert.equal(old.upgrading, "failed");
+  assert.equal(old.upgrade_error, "apt-get update exit 6");
+  assert.equal(neu.upgrading, undefined);
 });

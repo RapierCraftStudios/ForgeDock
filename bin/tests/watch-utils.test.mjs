@@ -122,16 +122,16 @@ repos:
     staging_branch: "staging"
   satellites:
     - prefix: "platform"
-      repo: "RapierCraftStudios/forgedock-platform"
+      repo: "example-org/satellite-app"
       staging_branch: "staging"
     - prefix: "docs"
-      repo: "RapierCraftStudios/forgedock-docs"
+      repo: "example-org/satellite-docs"
 
 project_board:
   owner: "RapierCraftStudios"
 `;
   const repos = parseSatelliteRepos(yaml);
-  assert.deepEqual(repos, ["RapierCraftStudios/forgedock-platform", "RapierCraftStudios/forgedock-docs"]);
+  assert.deepEqual(repos, ["example-org/satellite-app", "example-org/satellite-docs"]);
 });
 
 test("parseSatelliteRepos returns [] when no satellites section exists", () => {
@@ -148,12 +148,12 @@ test("parseSatelliteRepos does not leak a repo: field from a later unrelated sec
 repos:
   satellites:
     - prefix: "platform"
-      repo: "RapierCraftStudios/forgedock-platform"
+      repo: "example-org/satellite-app"
 
 review:
   repo: "should-not-be-picked-up"
 `;
-  assert.deepEqual(parseSatelliteRepos(yaml), ["RapierCraftStudios/forgedock-platform"]);
+  assert.deepEqual(parseSatelliteRepos(yaml), ["example-org/satellite-app"]);
 });
 
 // ---------------------------------------------------------------------------
@@ -169,9 +169,9 @@ repos:
   satellites:
     - prefix: "platform"
       staging_repo: "should-not-be-picked-up"
-      repo: "RapierCraftStudios/forgedock-platform"
+      repo: "example-org/satellite-app"
 `;
-  assert.deepEqual(parseSatelliteRepos(yaml), ["RapierCraftStudios/forgedock-platform"]);
+  assert.deepEqual(parseSatelliteRepos(yaml), ["example-org/satellite-app"]);
 });
 
 // ---------------------------------------------------------------------------

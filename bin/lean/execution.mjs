@@ -859,7 +859,7 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
       led?.register("sandbox", base.id, { provider: provider.name, handle: base }); // before it exists
       let h = base, r, started = false;
       try {
-        h = { ...base, ...(await provider.start({ issue: n, args: laneArgs(n, lane), env, secrets })) };
+        h = { ...base, ...(await provider.start({ issue: n, args: laneArgs(n, lane), env, secrets, ...(ctx.minLaneEngine ? { minLaneEngine: ctx.minLaneEngine } : {}) })) };
         if (!Number.isFinite(h.startedAt)) h.startedAt = base.startedAt;
         started = true;
         ctx.onStart?.({ ...(Number.isInteger(h.pid) ? { pid: h.pid } : {}), handle: h, remote: true });

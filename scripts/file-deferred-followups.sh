@@ -300,6 +300,8 @@ file_rollup() { # items in $ITEMS_F, aggregate $CLS (post-deploy: the release-la
       args+=(--label "$l")
     done
     [ -n "$MS_TITLE" ] && args+=(--milestone "$MS_TITLE")
+    # #6414: FORGE:ORIGIN provenance (pipeline phase deferred-followups; origin-stamp.mjs)
+    printf '\n%s\n' "$(node "$(dirname "${BASH_SOURCE[0]}")/../bin/lean/origin-stamp.mjs" marker deferred-followups 2>/dev/null)" >> "$TMP/newissue"
     URL=$(gh issue create -R "$REPO" --title "$title" --body-file "$TMP/newissue" "${args[@]}" 2>/dev/null) || URL=""
     NUM=$(printf '%s' "$URL" | grep -oE '[0-9]+$' | tail -n 1)
     [ -n "$NUM" ] || { echo "DEFERRED_FILE=FAILED"; exit 4; }

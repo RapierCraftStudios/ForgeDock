@@ -18,7 +18,7 @@ ForgeDock uses a strict two-repo model:
 | Repository | License | Contains |
 |---|---|---|
 | [`RapierCraftStudios/ForgeDock`](https://github.com/RapierCraftStudios/ForgeDock) | AGPL-3.0 | CLI, pipeline commands, installer, scripts, `forge.yaml` schema |
-| [`RapierCraftStudios/forgedock-platform`](https://github.com/RapierCraftStudios/forgedock-platform) | Proprietary | Web dashboard, backend API, billing, team management, observability |
+| Commercial platform (private repo) | Proprietary | Web dashboard, backend API, billing, team management, observability |
 
 ### Boundary Rules
 

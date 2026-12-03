@@ -80,6 +80,11 @@
     "description": "Pipeline stalled — requires human intervention. Managed by ForgeDock."
   },
   {
+    "name": "forge:hold",
+    "color": "5319E7",
+    "description": "Held by an operator; ForgeDock will not claim it"
+  },
+  {
     "name": "needs-human:external",
     "color": "E4E669",
     "description": "Waiting on an external prerequisite (credential, account, sign-off). Comment names the owner and unblock condition. Managed by ForgeDock."

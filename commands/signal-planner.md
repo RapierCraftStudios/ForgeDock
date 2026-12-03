@@ -184,6 +184,8 @@ gh issue list -R {GH_REPO} --state open --limit 200 --json number,title,labels \
   --jq '.[] | "\(.number) \(.title)"'
 ```
 
+Issues labelled `forge:hold` are an operator's: never claim, plan over or add them to a DAG (#6426).
+
 For each candidate work unit, check if an open issue already covers it. If yes — record it as `EXISTING_ISSUE` and use it in the DAG instead of creating a new one.
 
 ### 2B: Cluster signal into work units

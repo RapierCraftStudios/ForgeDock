@@ -188,6 +188,7 @@ The router ships agents only `AGENT_BUNDLE_PATHS` (`package.json`, `bin/pool`, `
 - `bin/pool/lane-image.mjs` `provideLaneImage` (self-update and `ensureImage`): present locally, else `docker pull` + retag to `forgedock-lane:<version>` after checking the `forgedock.recipe` label equals `versionOf().image`, else the local build (today's path). Mismatched pulls are removed.
 - Pull and build are retried once under temporary `/etc/hosts` IPv4 pins on an IPv6 dial error (`cannot assign requested address`, `network is unreachable`); pins are marked `# forgedock-ipv4-pin` and removed afterwards.
 - Seed a host by hand: `docker pull ghcr.io/rapiercraftstudios/forgedock-lane:<version> && docker tag ... forgedock-lane:<version>`. Decision: `devdocs/decisions/6166-prebuilt-lane-image.md`.
+- Telemetry (#6476): `capacity()` and the launch answer report `image_tag`, `image_version` (the running version for the default tag; none for a custom `cfg.image`) and `image_source` (`present|pulled|built`, from `provideLaneImage`; a self-update's result is kept in `state.json` `image_source` across the restart). Lanes get `FORGE_IMAGE_TAG`/`FORGE_IMAGE_VERSION`/`FORGE_IMAGE_SOURCE` (read by the lane-audit stamp); the router passes `image_version`/`image_source` beside `engine_version`; `sandbox-remote` `result()` returns `imageVersion`/`imageSource`. Decision: `devdocs/decisions/6476-lane-image-telemetry.md`.
 
 ## Entry 2026-11-28 — WSL-aware host memory, max pause, bounded heavy wait (#6270)
 

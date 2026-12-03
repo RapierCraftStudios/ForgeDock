@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { listMilestones } from "./lane.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 export const SUMMARY_MARKER = "FORGE:DRIFT";
 const SUMMARY_RE = /<!-- FORGE:DRIFT (\{[\s\S]*?\}) -->/;
 // The summary keeps the largest growth entries only, so the description stays small.
@@ -117,7 +118,7 @@ export async function fileCrossings({ gh, repo, milestone, issues, seen = new Se
   const filed = [], skipped = [];
   for (const it of issues) {
     if (seen.has(it.marker) || bodies.some((b) => b.includes(`<!-- ${it.marker} -->`))) { skipped.push(it.marker); continue; }
-    const out = String(await gh(["issue", "create", "-R", repo, "--title", it.title, "--body", it.body, "--milestone", milestone]));
+    const out = String(await gh(["issue", "create", "-R", repo, "--title", it.title, "--body", stampBody(it.body, "drift"), "--milestone", milestone]));
     seen.add(it.marker);
     filed.push({ marker: it.marker, number: Number(/\/issues\/(\d+)/.exec(out)?.[1]) || null });
   }

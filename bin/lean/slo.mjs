@@ -7,6 +7,7 @@
  * The filer takes an injected `gh(args) -> stdout`, appends a counter comment on a re-breach at most once per 6 h, and closes the
  * issue after 24 h green. Its state lives in efficiency.json (`slo.sigs`), so a daemon restart neither re-files nor re-comments.
  */
+import { stampBody } from "./origin-stamp.mjs";
 export const DEFAULT_SLO = Object.freeze({ concurrencyMin: 0.6, concurrencyMinutes: 30, repeatMax: 3, attemptsMax: 2, commentsMax: 20, interventionsMax: 6,
   phaseRatioMax: 1.5, capacityRefusalsMax: 20, idleShareMax: 0.2, fileIssues: false, repo: "RapierCraftStudios/ForgeDock", label: "engine-gap" });
 export const SLO_UPDATE_MS = 6 * 3_600_000;
@@ -66,7 +67,7 @@ export async function fileSloIssues({ eff, breaches, gh, cfg = DEFAULT_SLO, now 
         let found = null;
         try { found = JSON.parse(String(await gh(["issue", "list", "--repo", cfg.repo, "--label", cfg.label, "--state", "open", "--search", `"${b.sig}" in:body`, "--json", "number,body"])) || "[]").find((i) => String(i.body ?? "").includes(b.sig)); } catch { found = null; }
         if (found) { sigs[b.sig] = { issue: found.number, count: 1, openedAt: now, updatedAt: now, greenSince: null }; actions.push({ op: "adopt", sig: b.sig, issue: found.number }); continue; }
-        const out = String(await gh(["issue", "create", "--repo", cfg.repo, "--label", cfg.label, "--title", `engine-gap: ${b.code} SLO breach (${eff.repo})`, "--body", body(eff, b, { reportPath })]));
+        const out = String(await gh(["issue", "create", "--repo", cfg.repo, "--label", cfg.label, "--title", `engine-gap: ${b.code} SLO breach (${eff.repo})`, "--body", stampBody(body(eff, b, { reportPath }), "slo")]));
         const n = Number(out.match(/(\d+)\s*$/)?.[1]);
         if (Number.isSafeInteger(n)) { sigs[b.sig] = { issue: n, count: 1, openedAt: now, updatedAt: now, greenSince: null }; actions.push({ op: "create", sig: b.sig, issue: n }); }
         continue;
@@ -120,7 +121,7 @@ export async function fileIntrospect({ report, scope, gh, cfg = DEFAULT_SLO, pri
       await gh(["issue", "comment", String(n), "--repo", cfg.repo, "--body", body]);
       return { action: "comment", issue: n, hash };
     }
-    const out = String(await gh(["issue", "create", "--repo", cfg.repo, "--label", cfg.label, "--title", `engine-gap: fd-introspect findings (${scope})`, "--body", body]));
+    const out = String(await gh(["issue", "create", "--repo", cfg.repo, "--label", cfg.label, "--title", `engine-gap: fd-introspect findings (${scope})`, "--body", stampBody(body, "slo")]));
     return { action: "create", issue: Number(out.match(/(\d+)\s*$/)?.[1]) || null, hash };
   } catch { return { action: "failed", hash }; }
 }

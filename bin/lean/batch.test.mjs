@@ -653,6 +653,19 @@ describe("#4408: issues added to a running batch (forgedock orchestrate --add)",
     assert.deepEqual(b.readAdded(), []);
   });
 
+  it("#6370 --add re-admits an add-file issue the batch never took into order", () => {
+    const root = tmpDir("batch-add-unrun-");
+    const b = openBatch(root, "b1");
+    b.writePlan({ argv: ["1"], repo: "o/r" });
+    b.store.save({ order: [1] });
+    assert.deepEqual(b.addIssues([7]).added, [7]);
+    const r = b.addIssues([7, 1, 7]);
+    assert.deepEqual(r.added, [7]);
+    assert.deepEqual(r.skipped.map((x) => [x.issue, x.reason]), [[1, "already in batch"], [7, "already in batch"]]);
+    assert.deepEqual(b.readAdded(), [7]);
+    assert.deepEqual(b.requeue([7]).refused.map((x) => x.reason), ["not in batch"]);
+  });
+
   it("the add file: integers only, no issue twice, cumulative; --add through the CLI skips closed and unreadable issues", async () => {
     const root = tmpDir("batch-add-");
     const b = openBatch(root, "b1");
@@ -668,8 +681,8 @@ describe("#4408: issues added to a running batch (forgedock orchestrate --add)",
     const views = [];
     const io = { gh: async (a) => { if (a[0] === "api") return "OWNER\n"; views.push(a); if (a[2] === "8") throw new Error("gh down"); return JSON.stringify({ state: a[2] === "7" ? "CLOSED" : "OPEN" }); } };
     const res = await queued(quiet(() => orchestrateFromCli(["--add", "b1", "6", "7", "8", "3", "x"], { batchRoot: root, io })));
-    assert.deepEqual(res.added, [6]);
-    assert.deepEqual(res.skipped.map((x) => [x.issue, x.reason]).sort(), [[3, "already in batch"], [7, "closed"], [8, "unreadable"], ["x", "not an integer"]]);
+    assert.deepEqual(res.added, [6, 3]);
+    assert.deepEqual(res.skipped.map((x) => [x.issue, x.reason]).sort(), [[7, "closed"], [8, "unreadable"], ["x", "not an integer"]]);
     assert.ok(views.every((a) => a.includes("-R") && a.includes("o/r")), "state read against the batch's repo");
     assert.deepEqual(b.readAdded(), [2, 3, 5, 6]);
     await assert.rejects(orchestrateFromCli(["--add", "nope", "2"], { batchRoot: root, io }), /no batch nope/);

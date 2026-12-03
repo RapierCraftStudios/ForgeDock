@@ -8,6 +8,7 @@
 import { createHash } from "node:crypto";
 import { readActive, updateActive } from "./release-ledger.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 export const FLAKE_LABEL = "flake";
 export const FLAKE_MARKER = "FORGE:FLAKE";
 export const UNSKIPPABLE_CLASSES = ["migration", "security", "rollback", "backup-restore", "secrets"];
@@ -202,7 +203,7 @@ export async function fileFlakeIssue({ gh, repo, target, evidence = [], count = 
   const found = open.find((i) => String(i.body ?? "").includes(mark));
   if (found) return { issue: found.number, created: false };
   const body = `${mark}\nRepeated flake: \`${target}\` flipped ${count} time(s) inside the window.${owner ? `\nOwner: ${owner}` : ""}\nRuns: ${evidence.join(", ") || "none"}\n`;
-  const url = String(await gh(["issue", "create", "--repo", repo, "--label", FLAKE_LABEL, "--title", `flake: ${target} is flaky`, "--body", body])).trim();
+  const url = String(await gh(["issue", "create", "--repo", repo, "--label", FLAKE_LABEL, "--title", `flake: ${target} is flaky`, "--body", stampBody(body, "release-flakes")])).trim();
   return { issue: Number(/(\d+)$/.exec(url)?.[1]) || null, created: true };
 }
 

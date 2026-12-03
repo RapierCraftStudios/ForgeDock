@@ -5,6 +5,7 @@
 // Pure and deterministic: no LLM call. The amendment lane writes the per-child dispositions; the engine only applies them.
 import { parentOf } from "./context.mjs";
 import { selectChildren, readChildList } from "./autochildren.mjs";
+import { stampBody } from "./origin-stamp.mjs";
 
 export const REPLAN_MARKER = "FORGE:REPLAN";
 export const CHILD_DISPOSITIONS = Object.freeze(["unchanged", "re-scoped", "dropped"]);
@@ -124,7 +125,7 @@ export async function fileAmendment({ gh, create, repo, issue, inv, epic, milest
   const children = affectedChildren({ list, epic, self: issue, paths: inv.paths });
   let amendment = findAmendment(list, epic), created = false;
   if (!amendment) {
-    const out = String(await create(["issue", "create", "-R", repo, "--title", amendmentTitle(inv, epic), "--body", amendmentBody({ inv, epic, from: issue, children }), ...(milestone ? ["--milestone", milestone] : [])]));
+    const out = String(await create(["issue", "create", "-R", repo, "--title", amendmentTitle(inv, epic), "--body", stampBody(amendmentBody({ inv, epic, from: issue, children }), "replan", { parent: issue }), ...(milestone ? ["--milestone", milestone] : [])]));
     amendment = issueNo(/\/issues\/(\d+)/.exec(out)?.[1]);
     if (!amendment) throw new Error(`cannot parse the amendment issue number from: ${out.slice(0, 200)}`);
     created = true;

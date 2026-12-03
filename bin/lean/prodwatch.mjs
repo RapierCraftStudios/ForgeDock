@@ -20,6 +20,7 @@ import { outcomeMarker } from "./probe.mjs";
 import { admit } from "./prodwatch-governor.mjs";
 import { computeMetrics, sourceMode, emitMetrics } from "./prodwatch-metrics.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 const KEYS = ["poll_minutes", "sources", "deployed_probe", "governor", "target_watch", "kill_switch", "alert_channel"];
 const GOV_KEYS = ["max_issues_per_hour", "max_open_prod_issues", "max_cost_usd_per_round", "cost_per_issue_usd"];
 export const DEFAULT_LABEL = "prod-watch";
@@ -181,7 +182,7 @@ export async function roundOnce({ cfg, io, state = {}, dryRun = false, label = D
     }
     const entry = { fp: c.fingerprint, title: issueTitle(c), body: issueBody(c, text, c.source) };
     if (dryRun) { rep.would_file.push(entry); continue; }
-    const out = await write(`file ${c.fingerprint}`, () => io.gh(["issue", "create", "--title", entry.title, "--body", entry.body, "--label", label]));
+    const out = await write(`file ${c.fingerprint}`, () => io.gh(["issue", "create", "--title", entry.title, "--body", stampBody(entry.body, "prodwatch"), "--label", label]));
     if (out == null) continue;
     const n = issueNumber(out);
     state.filed.push({ at: nowMs, fp: c.fingerprint, issue: n }); rep.filed.push({ ...entry, issue: n });
@@ -195,7 +196,7 @@ export async function roundOnce({ cfg, io, state = {}, dryRun = false, label = D
     rep.summary = summary;
     const body = `${neutralize(summary.body)}\n\n${SUMMARY_TAG}\n`;
     if (openSummary) await write("storm summary edit", () => io.gh(["issue", "edit", String(openSummary.number), "--title", summary.title, "--body", body]));
-    else await write("storm summary", () => io.gh(["issue", "create", "--title", summary.title, "--body", body, "--label", label]));
+    else await write("storm summary", () => io.gh(["issue", "create", "--title", summary.title, "--body", stampBody(body, "prodwatch"), "--label", label]));
   } else if (openSummary && !rep.deferred.length) {
     await write("storm summary close", () => io.gh(["issue", "close", String(openSummary.number), "--comment", "prod-watch: the governor admitted every cluster this round; the storm is over."]));
   }
@@ -220,7 +221,7 @@ async function digest({ rep, state, io, label, nowMs, write, dryRun }) {
   if (d.issue) {
     if (await write("digest edit", () => io.gh(["issue", "edit", String(d.issue), "--body", body])) !== null) state.digest = { date: day, issue: d.issue, items };
   } else {
-    const out = await write("digest create", () => io.gh(["issue", "create", "--title", title, "--body", body, "--label", label]));
+    const out = await write("digest create", () => io.gh(["issue", "create", "--title", title, "--body", stampBody(body, "prodwatch"), "--label", label]));
     if (out !== null) state.digest = { date: day, issue: issueNumber(out), items };
   }
 }

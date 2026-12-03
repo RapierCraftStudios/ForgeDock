@@ -445,7 +445,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
       return send({ type: "ok", ...res, hosted: hosted.has(req.id) }, true);
     }
     if (req.op === "gc-orphans") { // #5469: cancel every orphaned batch (unhosted, pending issues, idle past the threshold)
-      const { orphaned } = unhostedBatches(Date.now(), Number.isFinite(req.minAgeMs) ? req.minAgeMs : ORPHAN_AGE_MS);
+      const { orphaned } = await unhostedBatches(Date.now(), Number.isFinite(req.minAgeMs) ? req.minAgeMs : ORPHAN_AGE_MS);
       for (const o of orphaned) openBatch(root, o.id).requestCancel({ reason: "gc-orphans" });
       return send({ type: "ok", cancelled: orphaned.map((o) => o.id) }, true);
     }

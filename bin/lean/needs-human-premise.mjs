@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { isTrustedIssueComment } from "./prefilter.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 export const PREMISE_MARKER = "FORGE:PREMISE";
 export const ASK_MARKER = "FORGE:ASK";
 const PREMISE_RE = /^\s*Premise:\s*(issue-closed|date-after|pkg-version):(\S+)\s*$/im;
@@ -167,7 +168,7 @@ export async function fileRemainder({ repo, io, issue, items, milestone = null }
     } catch { /* fail-open: file it */ }
     if (n == null) {
       const body = `${it.body.trim()}\n\n**Parent**: #${issue}\n${mark}`;
-      const res = String(await io.create(["issue", "create", "-R", repo, "--title", it.title, "--body", body, ...(milestone ? ["--milestone", milestone] : [])]));
+      const res = String(await io.create(["issue", "create", "-R", repo, "--title", it.title, "--body", stampBody(body, "needs-human-premise"), ...(milestone ? ["--milestone", milestone] : [])]));
       n = Number(/\/issues\/(\d+)/.exec(res)?.[1]);
       if (!Number.isSafeInteger(n)) throw new Error(`cannot parse the remainder issue number from: ${res.slice(0, 200)}`);
     }

@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { interfaceDecisions, interfaceRows, parseDecisionComment, renderDecision, readDecisionIndex, writeDecisionIndex } from "./decisions.mjs";
 import { renderSeamTest } from "./seam.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 export const INTERFACES_SECTION = "Interfaces";
 export const INTERFACE_CHANGED_MARKER = "FORGE:INTERFACE_CHANGED";
 const SEAM_CHECK = fileURLToPath(new URL("../../templates/contracts/seam-check.mjs", import.meta.url));
@@ -136,7 +137,7 @@ export async function notifyConsumers({ rec, pr = null, repo, gh }) {
       }
       const found = JSON.parse(String(await gh(["issue", "list", "-R", repo, "--state", "all", "--search", `"${marker}" in:body`, "--json", "number", "--limit", "5"])) || "[]");
       if (found.length) { out.push({ consumer: n.consumer, action: "exists", issue: found[0].number }); continue; }
-      const url = String(await gh(["issue", "create", "-R", repo, "--title", `Adapt ${n.consumer} to interface change ${rec.id}`.slice(0, 120), "--body", noticeBody(rec, n, { pr, tag })])).trim();
+      const url = String(await gh(["issue", "create", "-R", repo, "--title", `Adapt ${n.consumer} to interface change ${rec.id}`.slice(0, 120), "--body", stampBody(noticeBody(rec, n, { pr, tag }), "interfaces")])).trim();
       out.push({ consumer: n.consumer, action: "filed", issue: Number(/\/issues\/(\d+)/.exec(url)?.[1]) || null });
     } catch (e) { out.push({ consumer: n.consumer, action: "failed", error: String(e?.message ?? e).slice(0, 160) }); }
   }

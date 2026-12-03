@@ -27,7 +27,7 @@ function fixture(opts = {}) {
     async builderPrune() { calls.push("builderPrune"); if (st.pruneFrees) st.free += st.pruneFrees; }, async pruneImages() { calls.push("pruneImages"); }, async pruneCaches(n) { calls.push(`pruneCaches ${n}`); },
   };
   const agent = createAgent({ name: "a1", listen: { host: "127.0.0.1", port: 7711 }, router_url: "http://router:7710", state_dir: tmpDir("cs-pressure-"), allow_cpus: 32, allow_mem_gb: 64, lease_ttl_s: 600, token: "t", host_disk_floor_gb: 25, ...opts },
-    { docker, now: () => st.t, log: quiet, live: () => ({ ok: true }), hostDisk: () => ({ gb: st.free, path: "/mnt/c" }) });
+    { docker, now: () => st.t, log: quiet, live: () => ({ ok: true }), hostDisk: () => ({ gb: st.free, path: "/mnt/c" }), trim: async () => { calls.push("fstrim"); return { ok: true, out: "" }; } }); // never a real `sudo -n fstrim` on the test host
   const go = async (...ids) => { for (const id of ids) assert.equal((await agent.launch({ spec: spec(id), cpus: 1, mem_gb: 1 })).status, 201, id); };
   return { agent, docker, st, calls, go, rec: (id) => agent.store.data.sandboxes[id] };
 }

@@ -21,6 +21,7 @@ import { parseForgeYaml } from "../forge-utils.mjs";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { stampBody } from "./origin-stamp.mjs";
 export const STATE_MARKER = "FORGE:INTEGRATION";
 export const RED_LABEL = "integration-red";
 const STATE_RE = /<!-- FORGE:INTEGRATION (\{[\s\S]*?\}) -->/;
@@ -137,7 +138,7 @@ async function findRed({ gh, repo, milestone, marker }) {
 export async function fileOrUpdateRed({ gh, repo, issue }) {
   const n = await findRed({ gh, repo, milestone: issue.milestone, marker: issue.marker });
   if (n) { await gh(["issue", "edit", String(n), "-R", repo, "--title", issue.title, "--body", issue.body]); return { number: n, created: false }; }
-  const base = ["issue", "create", "-R", repo, "--title", issue.title, "--body", issue.body, "--milestone", issue.milestone];
+  const base = ["issue", "create", "-R", repo, "--title", issue.title, "--body", stampBody(issue.body, "integration"), "--milestone", issue.milestone];
   let out;
   try { out = String(await gh([...base, "--label", RED_LABEL])); } catch { out = String(await gh(base)); } // the label may not exist in the repo yet
   return { number: Number(/\/issues\/(\d+)/.exec(out)?.[1]) || null, created: true };

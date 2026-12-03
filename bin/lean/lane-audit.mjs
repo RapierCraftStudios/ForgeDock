@@ -26,13 +26,15 @@ export function forgeYamlHash(dir) {
   try { return createHash("sha256").update(readFileSync(join(dir, "forge.yaml"))).digest("hex").slice(0, 12); } catch { return null; }
 }
 
-/** The version stamp: engine version + build sha, agent version, image tag, forge.yaml hash, batch id, attempt. */
-export function buildStamp({ engineVersion = null, buildSha = null, agentVersion = null, imageTag = null, forgeYamlHash: fy = null, batchId = null, attempt = null, env = process.env } = {}) {
+/** The version stamp: engine version + build sha, agent version, image tag/version/source (#6476: the agent sets FORGE_IMAGE_* in a remote lane), forge.yaml hash, batch id, attempt. */
+export function buildStamp({ engineVersion = null, buildSha = null, agentVersion = null, imageTag = null, imageVersion = null, imageSource = null, forgeYamlHash: fy = null, batchId = null, attempt = null, env = process.env } = {}) {
   return {
     engine_version: engineVersion ?? null,
     build_sha: buildSha ?? env.FORGE_BUILD_SHA ?? null,
     agent_version: agentVersion ?? env.FORGE_AGENT_VERSION ?? null,
     image_tag: imageTag ?? env.FORGE_IMAGE_TAG ?? null,
+    image_version: imageVersion ?? env.FORGE_IMAGE_VERSION ?? null,
+    image_source: imageSource ?? env.FORGE_IMAGE_SOURCE ?? null,
     forge_yaml_hash: fy ?? null,
     batch_id: batchId ?? null,
     attempt: attempt ?? null,

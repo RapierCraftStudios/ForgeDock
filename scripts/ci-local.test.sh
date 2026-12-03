@@ -1185,11 +1185,31 @@ jobs:
       T: ${{ github.event.pull_request.bogus }}
     steps:
       - run: "true"
+  act:
+    runs-on: ubuntu-latest
+    env:
+      A: ${{ github.event.action }}
+    steps:
+      - run: "true"
+  num:
+    runs-on: ubuntu-latest
+    if: github.event.number > 0
+    steps:
+      - run: "true"
+  iss:
+    runs-on: ubuntu-latest
+    env:
+      I: ${{ github.event.issue.number || github.event.inputs.x }}
+    steps:
+      - run: "true"
 YML
 echo s > "$r/s.txt"; commit_base "$r"; echo x >> "$r/s.txt"
 P=$(plan "$r")
 eq "merge_group base_ref env maps jobs" runnable "$(state "$P" gha:ci:lint)"
 eq "unknown pull_request subpath still defers" deferred "$(state "$P" gha:ci:odd)"
+eq "github.event.action (on pull_request events, unknown locally) defers (#6417)" deferred "$(state "$P" gha:ci:act)"
+eq "github.event.number in if: defers (#6417)" deferred "$(state "$P" gha:ci:num)"
+eq "other-event roots (issue, inputs) still read as null" runnable "$(state "$P" gha:ci:iss)"
 run_ "$r"
 eq "CI_BASE_REF takes the lane base" 0 "$RC"
 

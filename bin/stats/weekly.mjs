@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { runLogKey } from "../engine/runlog.mjs";
 import { percentile } from "./aggregate.mjs";
+import { gatherOriginIssues, originShare } from "./origin.mjs";
 
 const isNum = (x) => typeof x === "number" && Number.isFinite(x);
 const MIN = 60000;
@@ -207,7 +208,14 @@ export function weeklyScorecard(recs, { escapes = null } = {}) {
 }
 
 const f = (v, d = 1, suf = "") => (v == null ? "n/a" : `${v.toFixed(d)}${suf}`);
-export function renderWeekly(rows, { repo = null } = {}) {
+/** #6409: the origin-share line (same originShare as the stats alert); n/a when the number could not be read. */
+export function originShareLine(s) {
+  if (!s) return "Origin share, trailing 7 days: n/a";
+  const pc = s.share == null ? "n/a" : `${(s.share * 100).toFixed(1)}%`;
+  return `Origin share, trailing 7 days: ${pc} pipeline-originated of ${s.n} issues (alert > ${Math.round(s.threshold * 100)}% at n >= ${s.minN}${s.fired ? ", FIRING" : ""})${s.top ? `; top class ${s.top.origin} ${s.top.count}` : ""}; ${s.production} production excluded`;
+}
+
+export function renderWeekly(rows, { repo = null, origin } = {}) {
   if (!rows.length) return "No batch data found.\n";
   const lines = [`Weekly scorecard${repo ? ` (${repo})` : ""}: by ISO week (Monday, UTC) and engine version. n/a = the source has no such field.`, ""];
   const head = ["week", "engine", "merges", "zero-rework", "$/merge", "i2m med", "i2m p90", "1st-pass", "escape", "touch/m", "nonmerged$"];
@@ -220,6 +228,7 @@ export function renderWeekly(rows, { repo = null } = {}) {
   const qw = qh.map((h, i) => Math.max(h.length, ...qb.map((b) => b[i].length)));
   const ql = (c) => c.map((x, i) => x.padEnd(qw[i])).join("  ").trimEnd();
   lines.push(ql(qh), ql(qw.map((n) => "-".repeat(n))), ...qb.map(ql));
+  if (origin !== undefined) lines.push("", originShareLine(origin));
   return `${lines.join("\n")}\n`;
 }
 
@@ -231,6 +240,15 @@ export async function runWeekly(argv, deps = {}) {
   const recs = mergeRecords(batches, deps.ledgers ?? readMergeLedgers({ home }));
   const { readEscapeCache } = await import("./escapes.mjs");
   const rows = weeklyScorecard(recs, { escapes: deps.escapes ?? readEscapeCache({ home, repo }) });
-  (deps.out ?? ((s) => process.stdout.write(s)))(json ? `${JSON.stringify(rows, null, 2)}\n` : renderWeekly(rows, { repo }));
+  let origin = null; // #6409: fail-soft, needs a repo and gh
+  if (repo) {
+    try {
+      const { readAlertConfig } = await import("./index.mjs");
+      const now = deps.now?.() ?? Date.now();
+      const gh = deps.gh ?? (await import("./github-source.mjs")).defaultGh;
+      origin = originShare({ issues: await gatherOriginIssues({ gh, repo, since: new Date(now - 7 * 86400000).toISOString().slice(0, 10) }), now, threshold: (deps.alertConfig ?? readAlertConfig()).originShare });
+    } catch { origin = null; }
+  }
+  (deps.out ?? ((s) => process.stdout.write(s)))(json ? `${JSON.stringify(rows, null, 2)}\n` : renderWeekly(rows, { repo, origin: repo ? origin : undefined }));
   return 0;
 }

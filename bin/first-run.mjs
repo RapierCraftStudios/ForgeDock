@@ -9,6 +9,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 
+import { stampBody } from "./lean/origin-stamp.mjs";
 export const MAX_PROPOSALS = 3;
 export const FIRST_RUN_MARKER = "FORGE:FIRST_RUN";
 const MARKER_RE = /<!--\s*FORGE:FIRST_RUN\s+(\{.*?\})\s*-->/;
@@ -86,7 +87,7 @@ export function fileIssues({ exec, repo, proposals, startedMs }) {
   const filed = [];
   for (const p of proposals) {
     const body = `${p.body}\n\n${markerLine(startedMs)}`;
-    const number = issueNumber(exec("gh", ["issue", "create", "-R", repo, "--title", p.title, "--body", body]));
+    const number = issueNumber(exec("gh", ["issue", "create", "-R", repo, "--title", p.title, "--body", stampBody(body, "first-run")]));
     if (!number) throw new Error(`could not read the issue number for "${p.title}" from gh output`);
     filed.push({ number, title: p.title });
   }

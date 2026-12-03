@@ -176,6 +176,15 @@ describe("#5447 unrunnable tests: install classification and the Tests summary",
   });
 });
 
+describe("#6447 declaredEnv none", () => {
+  it("#6447 declaredEnv none: none, -, None, n/a mean no requirement", () => {
+    for (const env of ["none", "-", "None", "n/a", "NA", ""]) assert.deepEqual(declaredEnv({ test_plan: { env } }), [], env);
+    assert.deepEqual(declaredEnv({ test_plan: [{ requirement: "R1", env: "none" }, { requirement: "R2", env: "-" }] }), []);
+    assert.deepEqual(declaredEnv({ test_plan: { env: "none, pytest" } }), ["pytest"]);
+    assert.deepEqual(declaredEnv({ test_plan: { env: "nonexistent-tool" } }), ["nonexistent-tool"], "only the whole word is a sentinel");
+  });
+});
+
 describe("#5447 declaredEnv", () => {
   it("reads test_plan.env tool names", async () => {
     const { declaredEnv } = await import("./preflight.mjs");

@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { dirname, join } from "node:path";
 import { defaultGh, isValidRepo, parsePages } from "./github-source.mjs";
 import { resolveRepo } from "./index.mjs";
+import { blameEscapes, renderBlame } from "./escapes-blame.mjs";
 import { forgeHome } from "./weekly.mjs";
 
 export const WINDOW_DAYS = 14;
@@ -26,6 +27,8 @@ export function laneIssueOf(pr) {
 }
 export const isFixPr = (p) => /^(revert|fix|hotfix)\b/i.test(p.title ?? "") || /^(fix|revert|hotfix)\//i.test(p.headRefName ?? "");
 export const isBugIssue = (i) => labelsOf(i).some((l) => /^(bug|regression|revert|type:bug)$/.test(l) || l.includes("regression"));
+/** #6415: a bug that was never built (defect:gap) is not a bug-introducing escape; it is reported separately. */
+export const isGapIssue = (i) => labelsOf(i).includes("defect:gap");
 const CAUSAL = /regress|introduc|broke|breaks|caused|revert|follow.?up|fallout|missed|incomplete|hotfix|left behind|undid/i;
 /** A citation of #n that blames it: the number sits within 100 chars of a causal word (a bare mention in a tracker does not count). */
 export const blames = (text, n) => {
@@ -48,9 +51,10 @@ export function linkEscapes({ lanePrs, candPrs, candIssues, reopens = new Map(),
       if (direct || blamed) links.push({ kind, number: x.number });
     };
     for (const x of candPrs) if (isFixPr(x)) hit(x, /^revert/i.test(x.title ?? "") ? "revert_pr" : "fix_pr");
-    for (const x of candIssues) if (isBugIssue(x)) hit(x, "bug_issue");
+    const gapLinks = [];
+    for (const x of candIssues) if (isBugIssue(x)) { if (isGapIssue(x)) { const n = links.length; hit(x, "bug_issue"); if (links.length > n) { links.pop(); gapLinks.push(x.number); } } else hit(x, "bug_issue"); }
     const reopened = issue ? (reopens.get(issue) ?? 0) : 0;
-    return { pr: p.number, issue, mergedAt: p.mergedAt, links, reopened, escaped: links.length > 0 || reopened > 0 };
+    return { pr: p.number, issue, mergedAt: p.mergedAt, links, gaps: gapLinks, reopened, escaped: links.length > 0 || reopened > 0 };
   });
 }
 
@@ -67,11 +71,11 @@ export function readEscapeCache({ home = forgeHome(), repo = null } = {}) {
   return m.size ? m : null;
 }
 
-export async function gatherEscapes({ repo, days = WINDOW_DAYS, gh = defaultGh, now = Date.now(), windowDays = WINDOW_DAYS } = {}) {
+export async function gatherEscapes({ repo, days = WINDOW_DAYS, gh = defaultGh, now = Date.now(), windowDays = WINDOW_DAYS, git = null, minBlamedLines } = {}) {
   const day = (ms) => new Date(ms).toISOString().slice(0, 10);
   const from = day(now - days * DAY), upto = day(now - 0);
   const j = async (args) => JSON.parse(await gh(args) || "[]");
-  const merged = await j(["pr", "list", "-R", repo, "--state", "merged", "--search", `merged:>=${from}`, "--limit", "1000", "--json", "number,title,body,headRefName,mergedAt"]);
+  const merged = await j(["pr", "list", "-R", repo, "--state", "merged", "--search", `merged:>=${from}`, "--limit", "1000", "--json", "number,title,body,headRefName,mergedAt,mergeCommit,additions,deletions,closingIssuesReferences"]);
   const lanePrs = merged.filter((p) => laneIssueOf(p) != null && /^feat\/issue-\d+/.test(p.headRefName ?? ""));
   const candFrom = from;
   const candPrs = await j(["pr", "list", "-R", repo, "--state", "all", "--search", `created:>=${candFrom}`, "--limit", "1000", "--json", "number,title,body,headRefName,createdAt"]);
@@ -88,30 +92,37 @@ export async function gatherEscapes({ repo, days = WINDOW_DAYS, gh = defaultGh, 
       } catch { /* a missing events read is not a reopen */ }
     }
   }));
-  return { upto, records: linkEscapes({ lanePrs, candPrs, candIssues, reopens, windowDays }) };
+  let blame = null; // #6408: needs a local clone; null renders as n/a and leaves the citation fields untouched
+  if (git) {
+    const bugIssues = await j(["issue", "list", "-R", repo, "--state", "all", "--search", `created:>=${day(now - (days + 90) * DAY)}`, "--limit", "1000", "--json", "number,title,labels,state,stateReason,createdAt"]);
+    blame = blameEscapes({ prs: merged, issues: bugIssues, git, now, minBlamedLines, isBug: isBugIssue, isGap: isGapIssue });
+  }
+  return { upto, blame, records: linkEscapes({ lanePrs, candPrs, candIssues, reopens, windowDays }) };
 }
 
 export function summarise(records) {
   const done = records.filter((r) => Date.parse(r.mergedAt) <= Date.now() - WINDOW_DAYS * DAY), esc = (rs) => rs.filter((r) => r.escaped).length;
   return { lane_prs: records.length, escaped: esc(records), escape_pct: records.length ? esc(records) / records.length : null,
     matured_prs: done.length, matured_escaped: esc(done), matured_escape_pct: done.length ? esc(done) / done.length : null,
-    by_kind: records.flatMap((r) => r.links.map((l) => l.kind)).reduce((a, k) => ({ ...a, [k]: (a[k] ?? 0) + 1 }), {}), reopened: records.filter((r) => r.reopened > 0).length };
+    by_kind: records.flatMap((r) => r.links.map((l) => l.kind)).reduce((a, k) => ({ ...a, [k]: (a[k] ?? 0) + 1 }), {}), reopened: records.filter((r) => r.reopened > 0).length, gaps_excluded: records.reduce((n, r) => n + (r.gaps?.length ?? 0), 0) };
 }
 
-export function renderEscapes(records, repo, days) {
+export function renderEscapes(records, repo, days, blame) {
   const s = summarise(records), p = (v) => (v == null ? "n/a" : `${(v * 100).toFixed(1)}%`);
   const lines = [`Escapes for ${repo}: lane PRs merged in the last ${days}d, linked to fix/revert PRs and bug issues citing the PR or its issue within ${WINDOW_DAYS}d, plus reopens.`,
     `lane PRs ${s.lane_prs}  escaped ${s.escaped}  escape ${p(s.escape_pct)}  (matured ${WINDOW_DAYS}d+: ${s.matured_escaped}/${s.matured_prs} = ${p(s.matured_escape_pct)})  reopened ${s.reopened}`,
     `links by kind: ${Object.entries(s.by_kind).map(([k, n]) => `${k} ${n}`).join(", ") || "none"}. Citation-based, so a lower bound.`];
+  lines.push(`defect:gap excluded from attribution: ${s.gaps_excluded}`);
   for (const r of records.filter((x) => x.escaped)) lines.push(`  PR #${r.pr} (issue ${r.issue ?? "?"}): ${r.links.map((l) => `${l.kind} #${l.number}`).join(", ")}${r.reopened ? ` reopened x${r.reopened}` : ""}`);
-  return `${lines.join("\n")}\n`;
+  return `${lines.join("\n")}\n${blame === undefined ? "" : renderBlame(blame)}`;
 }
 
 export async function runEscapes(argv, deps = {}) {
   const val = (n) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : null; };
   const days = Number(val("--days") ?? WINDOW_DAYS), repo = resolveRepo(val("--repo"));
   if (!isValidRepo(repo) || !(days > 0)) { process.stderr.write("forgedock stats escapes [--days N] [--repo owner/repo] [--json]\n"); return 2; }
-  const { records } = await gatherEscapes({ repo, days, gh: deps.gh ?? defaultGh, now: deps.now?.() ?? Date.now() });
+  const git = deps.git !== undefined ? deps.git : deps.blameProbes && resolveRepo(null)?.toLowerCase() === repo.toLowerCase() ? deps.blameProbes(process.cwd()) : null;
+  const { records, blame } = await gatherEscapes({ repo, days, gh: deps.gh ?? defaultGh, now: deps.now?.() ?? Date.now(), git, minBlamedLines: deps.escapesConfig?.minBlamedLines });
   if (!deps.noCache) { // merge into the cache: a re-run replaces the PRs it covers (the linker is deterministic) and keeps older ones
     const home = deps.home ?? forgeHome(), file = cachePath(home, repo);
     let prs = {}; try { prs = JSON.parse(readFileSync(file, "utf8")).prs ?? {}; } catch { /* new cache */ }
@@ -119,6 +130,6 @@ export async function runEscapes(argv, deps = {}) {
     if (!existsSync(dirname(file))) mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, JSON.stringify({ repo, updated: new Date().toISOString(), prs }));
   }
-  (deps.out ?? ((s) => process.stdout.write(s)))(argv.includes("--json") ? `${JSON.stringify({ repo, days, ...summarise(records), records }, null, 2)}\n` : renderEscapes(records, repo, days));
+  (deps.out ?? ((s) => process.stdout.write(s)))(argv.includes("--json") ? `${JSON.stringify({ repo, days, ...summarise(records), blame, records }, null, 2)}\n` : renderEscapes(records, repo, days, blame));
   return 0;
 }

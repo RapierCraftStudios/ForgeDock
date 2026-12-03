@@ -31,7 +31,7 @@ import { ciAwarenessReport, readCiLogs, renderCiAwareness } from "./ci-awareness
 import { gatherIssues, selfFiledReport, renderSelfFiled } from "./selffiled.mjs";
 import { firstReviewReport, renderFirstReview } from "./first-review.mjs";
 import { firstMergeReport, gatherFirstRunIssues, medianMinutes, renderFirstMerge } from "./firstmerge.mjs";
-import { gatherOriginIssues, originReport, renderOrigin } from "./origin.mjs";
+import { gatherOriginIssues, originReport, originShare, renderOrigin } from "./origin.mjs";
 import { buildDepth, renderDepth } from "./depth.mjs";
 import { gatherScoreboard, renderScoreboard } from "./scoreboard.mjs";
 import { batchRoot } from "../lean/batch.mjs";
@@ -39,10 +39,11 @@ import { conformanceOutcomes, gatherConformanceOutcomes, joinedNumbers, renderCo
 import { conformanceVerdicts, readBatchRows } from "./query.mjs";
 import { gitProbes } from "./compounding.mjs";
 import { DATASET_HELP, readDatasetRows, writeDataset } from "./dataset.mjs";
+import { EXPORT_HELP, buildExport, writeExport } from "./export.mjs"; // #6416
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-export const HELP = `Usage: forgedock stats escapes [--days 14] [--repo <owner/repo>] [--json]   (lane PRs later fixed/reverted/reopened)
+export const HELP = `Usage: forgedock stats escapes [--days 14] [--repo <owner/repo>] [--json]   (lane PRs later fixed/reverted/reopened, plus a blame signal per 10k lines)
        forgedock stats scorecard --weekly [--repo <owner/repo>] [--json]   (by week and engine version)
        forgedock stats [--since <version|date>] [--repo <owner/repo>] [--json] [--refresh]
                       [--compact] [--no-local] [--no-cache] [--min-n N] [--release-times FILE]
@@ -61,6 +62,7 @@ export const HELP = `Usage: forgedock stats escapes [--days 14] [--repo <owner/r
        forgedock stats --efficiency [--batch <id>] [--window 7d,30d] [--compare <date|version>] [--offline] [--repo <owner/repo>] [--json]
        forgedock stats --card [--week|--month] [--include-repo-names] [--public-repo] [--out <dir>] [--repo <owner/repo>]
        forgedock stats --depth [--since <version|date>] [--min-n N] [--offline] [--repo <owner/repo>] [--json]
+       forgedock stats export --out <dir> [--repo <owner/repo>] [--since <date>] [--anonymize] [--no-local]   (versioned prs/issues/runs/releases JSONL)
        forgedock stats --export-dataset <path> [--repo <owner/repo>] [--since <date>]   (leak-safe run dataset, JSONL)
        forgedock stats --release-ledger [--repo <owner/repo>] [--since <date|21d>] [--baseline save|compare] [--baseline-file <path>]
                       [--deploy-workflow <name|file>] [--release-head <branch|any>] [--no-cache] [--json]
@@ -93,7 +95,8 @@ Per-release regression rule (forge#4628):
   --post-metrics <pr>   post (or update) the <!-- FORGE:METRICS v1 --> snapshot comment on that release PR
 
 ALERTS (forge#4354; local run logs only, skipped with --no-local): fail-soft rates over the last 50 lanes of the repo
-(DEPS_PREPARED failed per ecosystem, deferred-to-ci, repeated TOOLCHAIN_WARNING, outcome codes whose share doubled);
+(DEPS_PREPARED failed per ecosystem, deferred-to-ci, repeated TOOLCHAIN_WARNING, outcome codes whose share doubled) plus
+origin_share (GitHub issues: pipeline-filed share of the last 7 days above stats.alerts.origin_share, default 0.40, n >= 30);
 thresholds under forge.yaml stats.alerts.*. Nothing is printed when none fired or under 10 lanes.
 
 Audit queries (forge#4165; JSON, from structure_delta / run_terminal telemetry, no comment bodies read):
@@ -363,7 +366,7 @@ export function resolveRepo(explicit, cwd = process.cwd()) {
 }
 
 const ALERT_KEYS = { window: "window", min_lanes: "minLanes", deps_failed_pct: "depsFailedPct", deferred_to_ci_pct: "deferredPct",
-  toolchain_warning_pct: "toolchainWarningPct", outcome_share_factor: "outcomeShareFactor" };
+  toolchain_warning_pct: "toolchainWarningPct", outcome_share_factor: "outcomeShareFactor", origin_share: "originShare" };
 
 /**
  * forge.yaml `stats.alerts.*` (forge#4354). The one-level parser flattens a nested `alerts:` block under `stats:` to
@@ -542,12 +545,54 @@ export async function buildReport(opts, deps = {}) {
   }
   if (opts.by) return { repo, sources: { github: { items: gh.items.length, records: gh.records.length, cached: gh.fromCache }, local: { runs: local.length } }, query: { release_metrics: releaseMetrics(report.groups, { minN: opts.minN, repo }) } };
   // forge#4354: fail-soft alerts from the local run logs only (no gh call)
-  const alerts = opts.local ? computeAlerts(deps.localLanes ?? readLanes(runsDir(env)), { repo, ...(deps.alertConfig ?? readAlertConfig()) }) : [];
+  const alertConfig = deps.alertConfig ?? readAlertConfig();
+  const alerts = opts.local ? computeAlerts(deps.localLanes ?? readLanes(runsDir(env)), { repo, ...alertConfig }) : [];
+  if (opts.local && !opts.offline) { // #6409: pipeline-originated issue share of the trailing 7 days; fail-soft, no model
+    try {
+      const now = deps.now?.() ?? Date.now(), since = new Date(now - 7 * 86400000).toISOString().slice(0, 10);
+      const share = originShare({ issues: await gatherOriginIssues({ gh: deps.gh ?? defaultGh, repo, since }), now, threshold: alertConfig.originShare ?? DEFAULT_ALERTS.originShare });
+      if (share.fired) alerts.push({ event: "origin_share", kind: "origin_share", rate: share.share, count: share.pipeline, sample: share.n, threshold: share.threshold, example: null, top: share.top, production: share.production });
+    } catch { /* gh unreadable: no origin alert */ }
+  }
   return { repo, sources: { github: { items: gh.items.length, records: gh.records.length, cached: gh.fromCache }, local: { runs: local.length } }, ...report, alerts };
 }
 
+/** #6416: `stats export`: its own flags, GitHub-sourced tables written under --out. */
+async function runExport(argv, deps) {
+  const o = { out: null, repo: null, since: null, anonymize: false, local: true, help: false };
+  try {
+    for (let i = 0; i < argv.length; i++) {
+      const a = argv[i], eq = a.startsWith("--") && a.includes("=") ? a.indexOf("=") : -1, name = eq > 0 ? a.slice(0, eq) : a;
+      const take = () => { const v = eq > 0 ? a.slice(eq + 1) : argv[++i]; if (v == null || v.startsWith("--")) throw new Error(`${name} needs a value`); return v; };
+      if (name === "--out") o.out = take();
+      else if (name === "--repo") o.repo = take();
+      else if (name === "--since") o.since = take();
+      else if (name === "--anonymize") o.anonymize = true;
+      else if (name === "--no-local") o.local = false;
+      else if (name === "--help" || name === "-h") o.help = true;
+      else throw new Error(`unknown argument: ${a}`);
+    }
+    if (o.help) { process.stdout.write(`${EXPORT_HELP}\n`); return 0; }
+    if (!o.out) throw new Error("export needs --out <dir>");
+    if (o.since && parseSince(o.since).sinceMs == null) throw new Error("export: --since must be a date (YYYY-MM-DD)");
+    const repo = resolveRepo(o.repo);
+    if (!repo || !isValidRepo(repo)) throw new Error("could not resolve a valid owner/repo (pass --repo owner/repo)");
+    const localRuns = o.local ? (deps.localRuns ?? readLocalRuns(deps.runsDir ?? runsDir(deps.env ?? process.env), { allSlices: false })) : [];
+    const { tables, stats } = await buildExport({ repo, gh: deps.gh ?? defaultGh, since: o.since, anonymize: o.anonymize, localRuns, now: deps.now?.() ?? Date.now(), env: deps.env ?? process.env });
+    writeExport(o.out, tables);
+    const flagged = tables.runs.filter((r) => r.flags.length).length;
+    process.stdout.write(`forgedock stats: exported ${tables.prs.length} PR(s), ${tables.issues.length} issue(s), ${tables.runs.length} run(s) (${flagged} flagged), ${tables.releases.length} release(s) to ${o.out}\n`);
+    if (stats.capped.length) process.stderr.write(`forgedock stats: ${stats.capped.length} one-second window(s) held over 1000 results; items may be missing\n`);
+    return 0;
+  } catch (err) { process.stderr.write(`forgedock stats: ${err.message}\n`); return err.message.startsWith("unknown argument") || err.message.includes("needs") ? 2 : 1; }
+}
+
 export async function runStats(argv, deps = {}) {
-  if (argv[0] === "escapes") return (await import("./escapes.mjs")).runEscapes(argv.slice(1), deps); // #6203
+  if (argv[0] === "export") return runExport(argv.slice(1), deps); // #6416
+  if (argv[0] === "escapes") { // #6203; #6408 adds the blame signal, which needs local git for the repo of the cwd and stats.escapes.min_blamed_lines
+    const { blameProbes, readEscapesConfig } = await import("./escapes-blame.mjs");
+    return (await import("./escapes.mjs")).runEscapes(argv.slice(1), { ...deps, blameProbes, escapesConfig: deps.escapesConfig ?? readEscapesConfig(process.cwd()) });
+  }
   if (argv[0] === "scorecard" && argv.includes("--weekly")) return (await import("./weekly.mjs")).runWeekly(argv.slice(1), deps); // #6203
   let opts;
   try { opts = parseArgs(argv); } catch (err) {

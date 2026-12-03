@@ -65,6 +65,15 @@ describe("#5986 attempts ledger in the batch runner", () => {
     assert.match(rows[0].detail, /env\.engine_skew/);
     assert.equal(rows[0].outcome, "held");
   });
+  it("#6476 a remote lane keeps the lane image version and source it ran on its row", async () => {
+    const rows = await orchestrate({ issues: [1], parallel: 1, pollMs: 5, store: memStore(), version: "1.63.0",
+      runOne: async () => ({ ...MERGED, engineVersion: "1.63.0", imageVersion: "1.63.0", imageSource: "pulled" }),
+      remote: { max: 2, isRemote: () => true, admit: () => ({ ok: true }), onBudget: "stop", costPerMinute: 0 } });
+    assert.equal(rows[0].imageVersion, "1.63.0");
+    assert.equal(rows[0].imageSource, "pulled");
+    const local = await orchestrate({ issues: [1], parallel: 1, pollMs: 5, store: memStore(), version: "1.63.0", runOne: async () => ({ ...MERGED, imageVersion: "1.63.0" }) });
+    assert.equal("imageVersion" in local[0], false); // a local lane ran no pool image
+  });
   it("an engine-error that breaches the lifetime attempts cap ends needs-human (escalated)", async () => {
     const store = memStore(), h = { v: "H1" }, a = seam(h, { cfg: { maxAttempts: 1, maxIdentical: 5 } });
     const r = await run(store, a, async () => ({ terminalReason: "engine-error", detail: "boom" }));

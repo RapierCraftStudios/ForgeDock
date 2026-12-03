@@ -53,13 +53,17 @@ jobs:
         # NOTE: the fixtures run under whichever `bash` resolves first on PATH (system or
         # Homebrew); the "Show resolved bash" step logs which one. Keep the script free of
         # bash-4+ constructs so it also works under the older system bash 3.2.
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","macos-14"]') }}
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","macos-15"]') }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Show resolved bash
         run: |
           command -v bash
           bash --version | head -1
+      # Ubuntu images ship PyYAML; macOS does not (scripts/analytics-history.py needs it).
+      - name: Install PyYAML (macOS)
+        if: runner.os == 'macOS'
+        run: python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet --break-system-packages pyyaml
       - name: Assert bash 3.2 compatibility (macOS system bash)
         if: runner.os == 'macOS'
         run: |
@@ -280,7 +284,7 @@ jobs:
   macos-portability:
     name: macOS portability smoke
     if: github.event_name != 'pull_request'
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

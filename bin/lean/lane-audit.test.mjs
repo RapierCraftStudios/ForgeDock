@@ -51,7 +51,11 @@ describe("lane audit run", () => {
     const a = parseAudit(`<!-- ${LANE_AUDIT_MARKER} -->\n${w.posts[0][1]}`);
     assert.equal(a.status, "proposed");
     assert.equal(a.signature, "gh-network-text");
-    assert.deepEqual(Object.keys(a.stamp).sort(), ["agent_version", "attempt", "batch_id", "build_sha", "engine_version", "forge_yaml_hash", "image_tag"]);
+    assert.deepEqual(Object.keys(a.stamp).sort(), ["agent_version", "attempt", "batch_id", "build_sha", "engine_version", "forge_yaml_hash", "image_source", "image_tag", "image_version"]);
+    assert.deepEqual([buildStamp({ env: {} }).image_version, buildStamp({ env: {} }).image_source], [null, null]); // #6476: unknown outside a pool lane
+    assert.deepEqual([buildStamp({ imageVersion: "1.2.0", imageSource: "built", env: {} }).image_version, buildStamp({ imageVersion: "1.2.0", imageSource: "built", env: {} }).image_source], ["1.2.0", "built"]);
+    const fromEnv = buildStamp({ env: { FORGE_IMAGE_VERSION: "1.3.0", FORGE_IMAGE_SOURCE: "pulled", FORGE_IMAGE_TAG: "forgedock-lane:1.3.0" } }); // the agent sets these in a remote lane
+    assert.deepEqual([fromEnv.image_version, fromEnv.image_source, fromEnv.image_tag], ["1.3.0", "pulled", "forgedock-lane:1.3.0"]);
     assert.equal(a.stamp.batch_id, "b1");
     const again = await runLaneAudit({ ...w.o, detail: FIXTURES["gh-network-text"] });
     assert.equal(again.posted, false);

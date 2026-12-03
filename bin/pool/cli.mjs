@@ -299,15 +299,9 @@ export async function runPoolCli(argv, deps = {}) {
       for (const a of list.filter((x) => !only || x.name === only)) {
         // #6290: every host, shared or not: upgrading restarts the agent under live sandboxes, so refuse unless asked (--wait drains, --now forces).
         // An unreported count is posted as is: the router and the agent re-check it (upgradeGate) and refuse when they cannot tell.
-        let active = a.active;
-        if (Number(active) > 0 && wait && !now) {
-          const deadline = clock() + timeoutS * 1000;
-          while (Number(active) > 0) {
-            if (clock() >= deadline) throw new Error(`${a.name}: still ${active} active sandbox(es) after ${timeoutS}s; not upgraded`);
-            await sleep(deps.pollMs ?? 10000);
-            active = (await agentsNow()).find((x) => x.name === a.name)?.active;
-          }
-        } else if (Number(active) > 0 && !now) {
+        const active = a.active;
+        // #6395: with --wait the POST goes first (no pre-poll): the host stops admitting while it drains, and the pending branch below waits for idle
+        if (Number(active) > 0 && !now && !wait) {
           throw new Error(`${a.name}: ${active} active sandbox(es); not upgraded. Use --wait to wait for idle, or --now to force.`);
         }
         const r = await call(base, "POST", `/agents/${encodeURIComponent(a.name)}/upgrade`, { body: now ? { force: true } : wait ? { wait: true } : undefined, token: cfg.forgedock_token, timeoutMs: 30000 });
