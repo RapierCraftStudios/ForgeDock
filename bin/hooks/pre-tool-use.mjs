@@ -2,7 +2,7 @@
 import { createRequire } from "module";
 import { existsSync } from "fs";
 import { spawnSync } from "child_process";
-import { prCreateRefs, releaseHeld } from "../lean/hold.mjs";
+import { releaseOnPrCreate } from "../lean/hold.mjs";
 import { dirname, join, resolve as resolvePath } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 const _require = createRequire(import.meta.url);
@@ -598,20 +598,11 @@ async function main() {
     process.stderr.write("WARNING (advisory, not blocked): " + mainCheckoutViolation.replace(/^BLOCKED: /, ""));
   }
 
-  // --- #6426: a session opening a PR that closes a forge:hold issue releases the hold (best effort, never blocks) ---
-  try {
-    const held = process.env.FORGE_HOLD_AUTORELEASE === "0" ? [] : prCreateRefs(command);
-    if (held.length) {
-      const gh = (args) => { const r = spawnSync("gh", args, { encoding: "utf-8", timeout: 8000 }); if (r.status !== 0) throw new Error("gh"); return r.stdout; };
-      const done = releaseHeld(held, gh);
-      if (done.length) process.stderr.write(`ForgeDock: released forge:hold on ${done.map((n) => `#${n}`).join(", ")} (this PR links it).\n`);
-    }
-  } catch { /* advisory */ }
-
   // Only enforce Rules 1-4 and 6 inside a ForgeDock-managed project — this hook
   // installs globally (~/.claude/settings.json), so without this guard those
   // rules would fire in every unrelated repo on the machine (issue #1591).
-  if (!(await isForgeDockManagedCwd())) { process.exit(0); return; }
+  // #6486: the forge:hold release runs only on an allow path, after every rule above had its chance to block.
+  if (!(await isForgeDockManagedCwd())) { releaseOnPrCreate(command); process.exit(0); return; }
 
   // --- Rule 1: PR branch target validation ---
   const prViolation = await checkPrTarget(command);
@@ -653,6 +644,7 @@ async function main() {
     return;
   }
 
+  releaseOnPrCreate(command);
   process.exit(0);
 }
 

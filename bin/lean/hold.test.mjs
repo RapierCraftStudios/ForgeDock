@@ -3,8 +3,11 @@
 // #6426: forge:hold is skipped by every intake path, in every mode, and documented where operators look.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { HOLD_LABEL, HOLD_DESCRIPTION, isHeld, heldReason, closingRefs, staleHolds, prCreateRefs, releaseHeld } from "./hold.mjs";
+import { readFileSync, mkdtempSync, writeFileSync, chmodSync, existsSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { HOLD_LABEL, HOLD_DESCRIPTION, isHeld, heldReason, closingRefs, staleHolds, prCreateRefs, releaseHeld, releaseOnPrCreate } from "./hold.mjs";
 import { parityMiss } from "./issuewatch.mjs";
 import { parseSelected } from "./reconcile.mjs";
 import { DEFAULT_SKIP_LABELS } from "./issuewatch-parity.mjs";
@@ -83,6 +86,50 @@ describe("#6426 forge:hold", () => {
     assert.ok(calls.includes(`issue edit 7 --remove-label ${HOLD_LABEL}`));
     assert.ok(!calls.some((c) => c.startsWith("issue edit 8")));
     assert.deepEqual(releaseHeld([7], () => { throw new Error("gh down"); }), []); // fail open
-    assert.match(read("../hooks/pre-tool-use.mjs"), /prCreateRefs\(command\)/);
+    assert.match(read("../hooks/pre-tool-use.mjs"), /releaseOnPrCreate\(command\)/);
+  });
+
+  it("#6486 releaseOnPrCreate releases held issues, honours the opt-out and never throws", () => {
+    const calls = [];
+    const gh = (a) => { calls.push(a.join(" ")); return a[1] === "view" ? JSON.stringify({ labels: [{ name: HOLD_LABEL }] }) : ""; };
+    const logs = [];
+    assert.deepEqual(releaseOnPrCreate('gh pr create --body "Closes #7"', { env: {}, gh, log: (s) => logs.push(s) }), [7]);
+    assert.match(logs[0], /released forge:hold on #7/);
+    assert.deepEqual(releaseOnPrCreate('gh pr create --body "Closes #7"', { env: { FORGE_HOLD_AUTORELEASE: "0" }, gh }), []);
+    assert.deepEqual(releaseOnPrCreate('git status', { env: {}, gh }), []);
+    assert.deepEqual(releaseOnPrCreate('gh pr create --body "Closes #7"', { env: {}, gh: () => { throw new Error("down"); } }), []);
+  });
+  describe("#6486 hook release happens only on an allow path", () => {
+    const hook = new URL("../hooks/pre-tool-use.mjs", import.meta.url).pathname;
+    const run = (command, managed) => {
+      const dir = mkdtempSync(join(tmpdir(), "hold6486-"));
+      try {
+        const log = join(dir, "gh.log");
+        const stub = join(dir, "gh");
+        writeFileSync(stub, `#!/bin/sh\necho "$@" >> "${log}"\nif [ "$2" = view ]; then echo '{"labels":[{"name":"forge:hold"}]}'; fi\n`);
+        chmodSync(stub, 0o755);
+        const cwd = join(dir, "proj");
+        spawnSync("mkdir", ["-p", cwd]);
+        if (managed) writeFileSync(join(cwd, "forge.yaml"), "project:\n  owner: test\n  repo: test\n");
+        const r = spawnSync(process.execPath, [hook], {
+          input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command } }),
+          encoding: "utf-8", timeout: 10000, cwd,
+          env: { ...process.env, NODE_OPTIONS: "", PATH: `${dir}:${process.env.PATH}`, FORGE_HOLD_AUTORELEASE: "", FORGE_LANE_WORKTREE: "" },
+        });
+        return { code: r.status, calls: existsSync(log) ? readFileSync(log, "utf8") : "" };
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    };
+    it("#6486 blocked gh pr create does not release the hold", () => {
+      const r = run('gh pr create --base main --title t --body "Closes #7"', true);
+      assert.equal(r.code, 2);
+      assert.ok(!/issue edit/.test(r.calls), r.calls);
+    });
+    it("#6486 an allowed gh pr create releases the hold (managed and unmanaged cwd)", () => {
+      for (const managed of [true, false]) {
+        const r = run('gh pr create --base staging --title t --body "Closes #7"', managed);
+        assert.equal(r.code, 0, `managed=${managed}`);
+        assert.match(r.calls, /issue edit 7 --remove-label forge:hold/, `managed=${managed}`);
+      }
+    });
   });
 });
