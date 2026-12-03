@@ -354,12 +354,19 @@ export function testRunSummary({ contract, failures = [], repro = null } = {}) {
  */
 /** #6447: `env: none` and friends say "no requirement"; they are not host tools. */
 const NO_ENV = new Set(["none", "n/a", "na", "-"]);
-export function declaredEnv(contract, files = []) {
+export function declaredEnv(contract, files = [], { checkIds = [] } = {}) {
   const plan = contract?.test_plan;
   const raw = Array.isArray(plan) ? plan.map((r) => r?.env) : [plan?.env];
   const names = raw.flatMap((e) => (Array.isArray(e) ? e : typeof e === "string" ? e.split(",") : [])).map((e) => String(typeof e === "string" ? e : e?.tool ?? "").trim());
   const dirs = trackedDirs(files);
-  return [...new Set(names.filter((t) => !NO_ENV.has(t.toLowerCase()) && /^[\w.+-]+$/.test(t) && isExecutableName(t) && !dirs.has(t)))];
+  // #6480: a post-deploy / contract check id names a check, not an executable
+  const checks = new Set([...(Array.isArray(checkIds) ? checkIds : []), ...(Array.isArray(contract?.requirements) ? contract.requirements.map((r) => r?.check) : [])].filter((x) => typeof x === "string" && x));
+  return [...new Set(names.filter((t) => !NO_ENV.has(t.toLowerCase()) && !checks.has(t) && /^[\w.+-]+$/.test(t) && isExecutableName(t) && !dirs.has(t)))];
+}
+/** #6480: the shell probe for one declared env tool: an executable, a node or venv package, or an importable Python module (stdlib included). */
+export function envProbeCommand(t) {
+  if (t === "pytest") return "python3 -m pytest --version";
+  return `command -v ${t} >/dev/null || { test -d node_modules/${t} && ! test -e node_modules/.bin/${t}; } || ls -d .venv/lib/python*/site-packages/${t} >/dev/null 2>&1 || python3 -c ${sq(PY_PROBE)} ${sq(t)} >/dev/null 2>&1`;
 }
 /** #5753: every directory name a tracked path runs through (`shared/detection/x.py` -> shared, detection). */
 function trackedDirs(files) {
