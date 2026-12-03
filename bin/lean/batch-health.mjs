@@ -352,10 +352,10 @@ export function evaluateDispatchStall(state, { held = [], parallel = null, hoste
  * #5806: what the schedd does about a stall. `recovery` is `health.json` `stallRecovery` ({sig, at, action, count}), kept across
  * daemon restarts so a restart never re-arms it; `probe` is the batch env probe (lanecheck `probeBatchEnv`), null when the
  * batch pins no env. A broken env alerts at once (a resume would stall or fail the same way); the first stall of a ready set
- * is recovered once (`resume` an unhosted batch, `restart-daemon` when its runner is alive but wedged); the same ready set
+ * is recovered once (`resume` an unhosted batch, `rehost` (stop and resume that one batch, #6471) when its runner is alive but wedged); the same ready set
  * stalling again is recovered again after a doubling backoff (#6082), a batch past `maxRecoveries` alerts with the probed cause,
  * and a `pool-capacity` stall only waits. Pure.
- * @returns {{action: "resume"|"restart-daemon"|"alert"|"wait", sig: string, cause: string|null}}
+ * @returns {{action: "resume"|"rehost"|"alert"|"wait", sig: string, cause: string|null}}
  */
 /** #5988: the diagnosis a stall recovery acts on: the `dispatch-stalled` cause plus the gates in force. */
 export const stallCause = (stall) => `${stall.code ?? "dispatch-stalled"}${stall.gates?.length ? `[${[...stall.gates].sort().join(",")}]` : ""}`;
@@ -369,13 +369,13 @@ export function decideStallAction(stall, { recovery = null, probe = null, hosted
   // #6082: a repeat stall is recovered again once the backoff (one window, doubling per recovery, capped at an hour) has passed
   const at = Date.parse(recovery?.at ?? ""), cooldownMs = Math.min(60, windowMin * 2 ** Math.max(0, count - 1)) * 60000;
   if (recovery && Number.isFinite(at) && now - at < cooldownMs) return { action: "wait", sig, cause: `recovered ${recovery.action} at ${recovery.at}; next attempt after the backoff` };
-  return { action: hosted ? "restart-daemon" : "resume", sig, cause: null };
+  return { action: hosted ? "rehost" : "resume", sig, cause: null };
 }
 
 /** #5806: persist one auto-recovery (`health.json` `stallRecovery`) and its decision line in `batch.log`. @returns the decision text */
 export function recordStallRecovery(batch, stall, { action, sig = stall.ready.join(","), now = Date.now() } = {}) {
   const prev = readHealth(batch.dir) ?? {}, at = new Date(now).toISOString();
-  const what = action === "restart-daemon" ? "restart the hosting schedd (its runner is alive but not progressing)" : "resume the batch (no runner hosts it)";
+  const what = action === "rehost" ? "re-host the batch alone (its runner is alive but not progressing; other batches are untouched, #6471)" : "resume the batch (no runner hosts it)";
   const text = `FORGE:DECISION batch ${batch.id} stall-recovery: ${what}; why: ${stall.detail}; alternative: alert only (a repeat of this stall is recovered again after a backoff, #6082)`;
   try { writeHealth(batch.dir, { ...prev, stallRecovery: { sig, at, action, cause: stallCause(stall), gates: stall.gates ?? [], count: (Number(prev.stallRecovery?.count) || 0) + 1, detail: stall.detail } }); } catch { /* advisory */ }
   appendBatchLog(batch.dir, `${at} ${text}`);

@@ -232,7 +232,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
   root = batchRoot(), log = (m) => console.log(m), pid = process.pid, alive = pidAlive, resumeOnStart = true, stopMs = STOP_MS,
   lockCheckMs = LOCK_CHECK_MS, admitMs = Number(process.env.FORGEDOCK_SCHEDD_ADMIT_MS) || ADMIT_MS, lagMs = LAG_MS, stallCheckMs = Number(process.env.FORGEDOCK_SCHEDD_STALL_CHECK_MS) || 60_000, stallMin = Number(process.env.FORGEDOCK_SCHEDD_STALL_MIN) || DEFAULT_STALL_MIN, unrunStaleMs = UNRUN_STALE_MS, due = null, dueMs = Number(process.env.FORGEDOCK_SCHEDD_DUE_MS) || DUE_MS, preflight = null,
   abandonMs = (Number(process.env.FORGEDOCK_SCHEDD_ABANDON_DAYS) > 0 ? Number(process.env.FORGEDOCK_SCHEDD_ABANDON_DAYS) * 24 * 3600 * 1000 : ABANDON_AGE_MS), killChildren = killTrackedChildren,
-  hostLoad = liveOverload(), installedVersion = readInstalledVersion, respawn = undefined, probeEnv = (env) => probeBatchEnv(env), restartForStall = undefined,
+  hostLoad = liveOverload(), installedVersion = readInstalledVersion, respawn = undefined, probeEnv = (env) => probeBatchEnv(env),
   exit = null, hardExitMs = HARD_EXIT_MS, unit = unitState, probe = undefined, successorMs = SUCCESSOR_MS, successorPollMs = 200, rehost = undefined, sloGh = undefined, introspect = undefined,
   liveRemote = undefined, upgradeDeferMs = Number(process.env.FORGEDOCK_SCHEDD_UPGRADE_DEFER_MS) || UPGRADE_DEFER_MS } = {}) {
   const startOpts = arguments[0] ?? {};
@@ -268,7 +268,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
   const host = ({ argv, cwd, env, keepBreaker = false }, first = null) => new Promise((resolve, reject) => {
     if (closing) return reject(new Error("schedd is shutting down"));
     const ac = new AbortController();
-    const ent = { id: null, dir: null, subs: new Set(first ? [first] : []) };
+    const ent = { id: null, dir: null, ac, run: null, subs: new Set(first ? [first] : []) };
     const emit = (m) => { for (const s of ent.subs) s(m); };
     let started = false, endedClean = false;
     const sink = {
@@ -286,6 +286,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
       if (e?.code === "batch.stopped") { log(`schedd: batch ${ent.id ?? argv.join(" ")} stopped (lanes keep running; resumed by the next daemon)`); if (!started) reject(new Error(message)); return; }
       if (!started) reject(new Error(message)); else { log(`schedd: batch ${ent.id} failed: ${message}`); emit({ type: "error", message }); }
     }).finally(() => { if (ent.id) hosted.delete(ent.id); ent.subs.clear(); runs.delete(run); touch(); if (ent.id && endedClean) rehostUnrun(ent.id); });
+    ent.run = run;
     runs.set(run, ac);
   });
 
@@ -639,11 +640,27 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
   // #5314: a batch with ready issues, free lanes and no dispatch for `stallMin` is re-hosted once per ready set, else one needs-you
   // alert is recorded (health.json, status, sched show); every batch also gets its first-hour report once, without operator action.
   const rehostedStall = new Map();
-  // #5806: a hosted batch whose runner is alive but makes no progress (a wedged setup read, a hung child) is recovered by the
-  // upgrade handover path (#5204): close() aborts every runner and kills the daemon's own children (lanes keep running), then a
-  // fresh daemon resumes every batch. Once per batch and ready set (recorded in health.json before the restart).
-  const restartStall = restartForStall !== undefined ? (id) => restartForStall(id)
-    : (id) => { log(`schedd: restarting to recover stalled batch ${id}`); selfStop(); };
+  // #5806: a hosted batch whose runner is alive but makes no progress (a wedged setup read, a hung child) is recovered per batch (#6471).
+  const rehostAt = new Map(); // #6471: in-memory floor between two re-hosts of one batch, held even when health.json cannot be written
+  // #6471: a wedged runner is stopped and resumed alone (its lanes keep running and are re-adopted); no other batch is interrupted.
+  const rehostBatch = async (id, stall, b) => {
+    const ent = hosted.get(id);
+    try {
+      const st = b.store.peek(), nb = Object.entries(st?.notBefore ?? {}).filter(([, t]) => Number(t) > Date.now()).length;
+      log(`schedd: batch ${id} stall diagnosis: pending ${(st?.pending ?? []).length}, running ${Object.keys(st?.running ?? {}).length}, retry-waiting ${nb}, gates ${(stall.gates ?? []).join(",") || "none"}, runner hosted since ${ent?.since ? new Date(ent.since).toISOString() : "unknown"}`);
+    } catch { /* advisory */ }
+    if (ent) {
+      ent.ac.abort();
+      let timer;
+      await Promise.race([ent.run?.catch(() => {}), new Promise((r) => { timer = setTimeout(r, stopMs); })]);
+      clearTimeout(timer);
+      if (hosted.get(id) === ent) hosted.delete(id);
+    }
+    if (closing) return;
+    const started = host({ argv: ["--resume", id], cwd: process.cwd(), env: {}, keepBreaker: true });
+    starting.set(id, started);
+    started.catch((e) => { log(`schedd: re-host ${id} failed: ${e?.message ?? e}`); recordStallAlert(b, stall, { cause: `resume failed: ${String(e?.message ?? e).slice(0, 300)}` }); }).finally(() => starting.delete(id));
+  };
   let watching = false;
   const watchBatches = async () => {
     if (closing || watching) return;
@@ -733,10 +750,12 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
           continue;
         }
         // #5806: a runner this daemon (re)started less than a window ago is not restarted yet (its first save may still be due)
-        if (decision.action === "restart-daemon" && now - (hosted.get(id)?.since ?? now) < stallMin * 60_000) continue;
+        if (decision.action === "rehost" && now - (hosted.get(id)?.since ?? now) < stallMin * 60_000) continue;
+        if (decision.action === "rehost" && now - (rehostAt.get(id) ?? 0) < stallMin * 60_000) continue;
+        if (decision.action === "rehost") rehostAt.set(id, now);
         rehostedStall.set(id, sig);
         log(`schedd: ${recordStallRecovery(b, stall, { action: decision.action, sig })}`);
-        if (decision.action === "restart-daemon") { restartStall(id); return; }
+        if (decision.action === "rehost") { rehostBatch(id, stall, b).catch((e) => log(`schedd: re-host ${id} failed: ${e?.message ?? e}`)); continue; }
         log(`schedd: re-hosting batch ${id} (${stall.detail})`);
         if (last !== null && now - last > abandonMs) lateReport.rehosted.push(id); // #5531
         const started = host({ argv: ["--resume", id], cwd: process.cwd(), env: {}, keepBreaker: true });

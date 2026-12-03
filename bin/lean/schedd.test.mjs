@@ -582,25 +582,50 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
     } finally { await d.close(); }
   });
 
-  it("#5806: a hosted runner wedged in setup restarts the daemon (decision logged); the same stall again is healed again after the backoff, no alert (#6082)", async () => {
+  it("#5806: a hosted runner wedged in setup is re-hosted alone (decision logged, no daemon restart); the same stall again is healed again after the backoff, no alert (#6082)", async () => {
     const dir = tmpDir("schedd-stall-setup-"), root = join(dir, "batches"), id = "b20261121-000000-5806";
     const b = openBatch(root, id);
     b.writePlan({ daemon: true, repo: "o/r", created: new Date().toISOString() });
     b.store.save({ v: 1, phase: "setup", setup: { read: 0, total: 2 }, order: [1, 2], deps: {}, results: {}, running: {}, pending: [1, 2], parallel: 2 });
     const old = new Date(Date.now() - 10 * 60000);
     utimesSync(join(b.dir, "state.json"), old, old);
-    const runBatch = async ({ sink }) => { sink.batch({ id, dir: b.dir }); return await new Promise(() => {}); }; // wedged in setup
+    const runBatch = async ({ sink, signal }) => { sink.batch({ id, dir: b.dir }); return await new Promise((_, rej) => signal.addEventListener("abort", () => rej(Object.assign(new Error("stopped"), { code: "batch.stopped" })))); }; // wedged in setup, ends when aborted
     const restarts = [], lines = [];
-    const d = await startDaemon({ dir, root, runBatch, log: (m) => lines.push(m), stallCheckMs: 50, stallMin: 0.001, restartForStall: (bid) => restarts.push(bid) });
+    const d = await startDaemon({ dir, root, runBatch: (a) => { restarts.push(id); return runBatch(a); }, log: (m) => lines.push(m), stallCheckMs: 50, stallMin: 0.001 });
     try {
-      await until(() => restarts.length === 1, 8000);
-      assert.deepEqual(restarts, [id]);
-      assert.ok(lines.some((l) => /FORGE:DECISION batch .+ stall-recovery: restart the hosting schedd/.test(l)), lines.join("\n"));
-      assert.equal(JSON.parse(readFileSync(join(b.dir, "health.json"), "utf8")).stallRecovery.action, "restart-daemon");
+      await until(() => restarts.length === 2, 8000); // the start-up host, then the per-batch re-host
+      assert.deepEqual(restarts, [id, id]);
+      assert.ok(lines.some((l) => /FORGE:DECISION batch .+ stall-recovery: re-host the batch alone/.test(l)), lines.join("\n"));
+      assert.equal(JSON.parse(readFileSync(join(b.dir, "health.json"), "utf8")).stallRecovery.action, "rehost");
       utimesSync(join(b.dir, "state.json"), old, old);
-      await until(() => restarts.length >= 2, 8000);
+      await until(() => restarts.length >= 3, 8000);
       assert.equal(JSON.parse(readFileSync(join(b.dir, "health.json"), "utf8")).stallRecovery.count >= 2, true, "a second recovery is recorded");
       assert.doesNotMatch(readFileSync(join(b.dir, "batch.log"), "utf8"), /BATCH UNHEALTHY/, "no operator alert while self-heal has attempts left");
+    } finally { await d.close(); }
+  });
+
+  it("#6471: a stalled hosted batch is re-hosted alone", async () => {
+    const dir = tmpDir("schedd-stall-alone-"), root = join(dir, "batches"), ids = ["b20261121-000000-6471", "b20261121-000001-6471"];
+    const old = new Date(Date.now() - 10 * 60000), signals = {}, hosts = {};
+    for (const id of ids) {
+      const b = openBatch(root, id);
+      b.writePlan({ daemon: true, repo: "o/r", created: new Date().toISOString() });
+      b.store.save({ v: 1, phase: "setup", setup: { read: 0, total: 2 }, order: [1, 2], deps: {}, results: {}, running: {}, pending: [1, 2], parallel: 2 });
+      if (id === ids[0]) utimesSync(join(b.dir, "state.json"), old, old); // only the first batch is wedged
+    }
+    const runBatch = async ({ argv, sink, signal }) => {
+      const id = argv.includes("--resume") ? argv[argv.indexOf("--resume") + 1] : ids[0];
+      hosts[id] = (hosts[id] ?? 0) + 1; signals[id] = signal;
+      sink.batch({ id, dir: openBatch(root, id).dir });
+      return await new Promise((_, rej) => signal.addEventListener("abort", () => rej(Object.assign(new Error("stopped"), { code: "batch.stopped" }))));
+    };
+    const lines = [], d = await startDaemon({ dir, root, runBatch, log: (m) => lines.push(m), stallCheckMs: 50, stallMin: 0.001 });
+    try {
+      await until(() => hosts[ids[0]] >= 2, 8000);
+      assert.ok(lines.some((l) => /stall diagnosis/.test(l)), "the re-host logs why the runner was idle");
+      assert.ok(!signals[ids[1]].aborted, "the unrelated batch's runner is never aborted");
+      assert.equal(hosts[ids[1]], 1, "the unrelated batch is not re-hosted");
+      assert.ok(!lines.some((l) => /restarting to recover/.test(l)), "the daemon is not restarted");
     } finally { await d.close(); }
   });
 
