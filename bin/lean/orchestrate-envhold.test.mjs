@@ -413,6 +413,14 @@ describe("#6238 env issue lifecycle", () => {
     assert.equal(issues.length, 1);
     assert.match(issues[0].body, /FORGE:WAITERS 1,2 -->/);
   });
+  it("#6499 concurrent detections of one signature file one env issue and merge waiters", async () => {
+    const { issues, seam } = await live();
+    const a = { sig: "env.tool_missing|xvfb", code: "env.tool_missing", evidence: "x" };
+    const [n1, n2] = await Promise.all([seam.ensure({ ...a, issues: [1] }), seam.ensure({ ...a, issues: [2] })]);
+    assert.equal(n1, n2);
+    assert.equal(issues.filter((i) => i.state === "OPEN").length, 1);
+    assert.match(issues[0].body, /FORGE:WAITERS 1,2 -->/);
+  });
   it("closes the env issue with a note when its last waiter is released, and never orphans it", async () => {
     const { issues, comments, seam } = await live();
     const a = { sig: "env.capability_remote|sops", code: "env.capability_remote", evidence: "x" };
@@ -460,5 +468,26 @@ describe("#6302 capability signature dedups env issues", () => {
     const r = await harness({ script: { 1: [cap("needs sops -d .secrets/a.enc.yaml, blocked (credentials): run 11")], 2: [cap("Builder stuck: sops --decrypt .secrets/b.enc.yaml unavailable here")] }, envHold: null, extra: { envIssue: e } });
     assert.equal(calls.length, 0, "no env issue for a host-only capability");
     assert.ok(r.calls.filter((c) => c.n === 1).length >= 2 && r.calls.filter((c) => c.n === 2).length >= 2, "each lane is relaunched (on the host) instead of held");
+  });
+});
+
+describe("#6483 engine-filed issues in a batch", () => {
+  const needsEnv = (tool) => ({ terminalReason: "needs-human", code: "env.capability_docker", detail: `capability ${tool} is missing` });
+  it("engine-filed env issue is never dispatched", async () => {
+    let polls = 0;
+    const ac = new AbortController();
+    const e = { ensure: async ({ number }) => number ?? 901, isClosed: async () => false };
+    const r = await harness({ script: { 1: [needsEnv("sops")], 2: [needsEnv("sops")] }, envHold: null,
+      extra: { envIssue: e, select: "no:milestone", signal: ac.signal, reconcile: { everyMs: 1000, list: async () => { if (++polls > 10) ac.abort(); return []; } } } });
+    assert.equal(r.calls.some((c) => c.n === 901), false);
+  });
+  it("invalid engine-filed issue is retired and waiters requeued", async () => {
+    const retired = [];
+    let open = true;
+    const e = { ensure: async () => 900, isClosed: async () => !open, retire: async ({ number }) => { retired.push(number); open = false; return true; } };
+    const { byIssue } = await harness({ issues: [900], script: { 900: [{ terminalReason: "invalid", detail: "not a defect" }] }, envHold: null,
+      extra: { envIssue: e, issueLabels: async () => ["forge:env"] } });
+    assert.deepEqual(retired, [900]);
+    assert.equal(byIssue[900].outcome, "invalid");
   });
 });

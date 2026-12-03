@@ -3898,3 +3898,18 @@ Freeze also appends the mandatory V-row itself (`addRealInfraRow`): it reruns th
 #### Outcome-purpose close and out-of-band artifacts (#6495)
 
 An out-of-band `deliver` row counts as satisfied only with a non-blank `artifact` on its result/review row (run output tail, `FORGE:ACCEPTANCE` or probe result); naming a command or `instrumented: true` alone is `conformance.unimplemented` (`decide`, review path, `checkCompleteness`). `outcomePurpose({title, labels})` marks acceptance/benchmark/outcome issues; for those, `closePlan` returns `partial` with `held: "outcome-purpose"`, `transferred` and `transfer` for every deferred or post-deploy row that is not in-lane engineering (`outcomeRows`). `lean.mjs` then uses `Refs`, keeps the issue open, labels it `awaiting-measurement`, transfers the rows to the epic (`transferToEpic`), and `pendingTracking(contract, meta)` leaves them out of the follow-up rollup/aggregate filing. The existing deferred-share hold (#6332) is unchanged.
+
+#### Production-disabled dependencies (#6497)
+
+`proddefault.mjs` (pure, no model call): `detectDisabledDefaults` reads production compose/`.env`/Helm values files (not test/dev/local/example/staging names) for `${VAR:-disabled|off|false|0|none|no}` and `VAR: off` style defaults; `dependenciesOf` keeps the variables a changed non-config, non-test file names; `disabledDepReqs` makes one `PD-<VAR>` requirement each. `lean.mjs` (after `closePlan`) transfers them with `transferToEpic`, so the epic close gate needs a post-deploy journey `#<issue> PD-<VAR>` (and its readiness/health entry) to pass; the issue is left open with `awaiting-measurement`. With no epic the decision is only logged. The investigation prompt asks the planner to name such dependencies.
+
+## Entry 2026-12-03 — CHECK constraint facts and the enum literal gate (#6496)
+
+Builders invented `HandsTask(execution="cloud")` although the migration's `CHECK (execution IN ('remote','local'))` and the
+protocol constants were in the repo. `bin/lean/enumconstraints.mjs` (pure, no LLM) extracts `CHECK (col IN (...))` sets from
+SQL and alembic files and the `NAME = "value"` constants carrying those values. `scripts/repo-facts.sh` writes them under
+`constraints` in `.forge/repo-facts.json`; the plan prompt (`prompts.mjs`) tells the investigation to copy the constraints
+of every written table into a preserve row. `enumLiteralGate` (`lean.mjs`, next to `execBitGate`) runs the same module over
+files changed `base...HEAD`: a string literal outside the allowed set in a model constructor or `.update(...)` call gets one
+builder round (trigger `enum_literals`), then an anomaly; it never blocks. Off when
+`vcfg.enumLiterals === false`. Literals inside the set are never flagged. Fixture: `bin/lean/fixtures/enum-literals/`.

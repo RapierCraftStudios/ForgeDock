@@ -39,11 +39,12 @@ import { baseHealth, fetchBaseChecks, fetchRecentPrChecks, baseRedComment, hasAd
 import { checksAt, mergeCheckEntries, CHECKS_FILE } from "./postdeploy-check.mjs";
 import { matchBaselines, baselineFailures, foldRegression, classifyFailingRuns, baselineEnvFailures } from "./baselines.mjs";
 import { readRollouts, detectNewOffKeys, rolloutModes, liveDeferralBlocks } from "./activation.mjs";
+import { scanProdDisabled, disabledDepReqs } from "./proddefault.mjs"; // #6497
 import { toolMisses } from "./toolplace.mjs";
 import { loadImageManifest, manifestProvides } from "../pool/image-manifest.mjs";
 import { hasRecipe, installLaneTools, genericInstallCommands, missingPythonModules, RECIPES } from "../pool/lane-tools.mjs";
 import { probeValidateTools, toolProbeEvent } from "./toolprobe.mjs"; // #6269
-import { testRunnerProblems, hostOnlyProblems, preflightProbes, preflightProblems, hostEnvDefects, unsetEnvVars, runPreflight, knownToContract, declaredEnv, depInstallFailures, toolMissingInstalls, testRunSummary, projectBinDirs, withLocalBins, manifestDepOwner, collectOnlyCommand, collectImportMiss, contractCommands } from "./preflight.mjs";
+import { testRunnerProblems, hostOnlyProblems, preflightProbes, preflightProblems, hostEnvDefects, unsetEnvVars, runPreflight, knownToContract, declaredEnv, envProbeCommand, depInstallFailures, toolMissingInstalls, testRunSummary, projectBinDirs, withLocalBins, manifestDepOwner, collectOnlyCommand, collectImportMiss, contractCommands } from "./preflight.mjs";
 import { resolveLane, isDefaultLane, isShippedLane, DEFAULT_STAGING_BRANCH } from "./lane.mjs";
 import { splitGate, rationaleLine } from "./decompose.mjs";
 import { ceilingFor, ceilingInfo, modelInfo, restartDecision, DEFAULT_CEILING, WINDOW_SHARE, RESTART_COST_USD, CACHE_READ_USD, REAL_LIMIT_SHARE, predictRestart, handoffFacts, routeHandoff, buildReadsOf, NARROW_NOTE } from "./ceiling.mjs";
@@ -80,7 +81,8 @@ export function missingToolBlock(summary) { return MISSING_TOOL_RE.test(String(s
 import { reserveForBuild, revalidate } from "./seqreserve.mjs";
 import { patchEcho, mutationsOf, runReproMutations, classifyRepro } from "./reproquality.mjs";
 import { writeDigest } from "./lane-digest.mjs";
-import { CHECKS_CLI, FORGEDOCK_CLI, REVIEWER_SYSTEM, LEAN_DIR, RESULT_FILE, INVESTIGATION_FILE, IMPLEMENTATION_FILE, CONTRACT_FILE, builderPlanPrompt, builderImplementPrompt, contractCorrectionPrompt, contractCorrectionApiPrompt, CONTRACT_CORRECTION_SYSTEM, apiEditPrompt, API_EDIT_SYSTEM, conformanceResumePrompt, reviewerPrompt, investigationVerdict, decisionNote, reviewerRepairPrompt, REVIEW_DIFF_MAX_BYTES, blockCorrectionPrompt, HUMAN_BLOCK_REASONS, structurePrompt, hotspotPlanNote, hotspotBuildRule, reproPlanNote, unrunnableValidateNote, pagePlanNote, contextPackNote, buildOpeningNote, sequenceBuildRule, ciFailurePrompt, ciUnavailablePrompt, precheckFailurePrompt, contextRestartPrompt, routeDigestPrompt, turnBudgetWrapupPrompt, syncChecks, GROUPING_SYSTEM, enumeratingPlanNote, enumeratingBuildRule, invariantsPlanNote, invariantsBuildRule, missingEntriesPrompt, sequencePrompt, sequenceSyncNote, sequenceSyncPrompt, fixSessionPrompt, postMergeFailurePrompt, duplicateExportsPrompt, execBitsPrompt, migrationGeneratorPrompt, i18nCopiesPrompt, narrowFixPrompt } from "./prompts.mjs";
+import { enumLiteralFindings, describeViolation } from "./enumconstraints.mjs";
+import { CHECKS_CLI, FORGEDOCK_CLI, REVIEWER_SYSTEM, LEAN_DIR, RESULT_FILE, INVESTIGATION_FILE, IMPLEMENTATION_FILE, CONTRACT_FILE, builderPlanPrompt, builderImplementPrompt, contractCorrectionPrompt, contractCorrectionApiPrompt, CONTRACT_CORRECTION_SYSTEM, apiEditPrompt, API_EDIT_SYSTEM, conformanceResumePrompt, reviewerPrompt, investigationVerdict, decisionNote, reviewerRepairPrompt, REVIEW_DIFF_MAX_BYTES, blockCorrectionPrompt, HUMAN_BLOCK_REASONS, structurePrompt, hotspotPlanNote, hotspotBuildRule, reproPlanNote, unrunnableValidateNote, pagePlanNote, contextPackNote, buildOpeningNote, sequenceBuildRule, ciFailurePrompt, ciUnavailablePrompt, precheckFailurePrompt, contextRestartPrompt, routeDigestPrompt, turnBudgetWrapupPrompt, syncChecks, GROUPING_SYSTEM, enumeratingPlanNote, enumeratingBuildRule, invariantsPlanNote, invariantsBuildRule, missingEntriesPrompt, sequencePrompt, sequenceSyncNote, sequenceSyncPrompt, fixSessionPrompt, postMergeFailurePrompt, duplicateExportsPrompt, execBitsPrompt, migrationGeneratorPrompt, i18nCopiesPrompt, enumLiteralsPrompt, narrowFixPrompt } from "./prompts.mjs";
 import { autoRepairContract } from "./contract-repair.mjs";
 import { postMergeCommands } from "./postmerge.mjs";
 import { reportParityGaps, splitParityGaps, classifyBaseRed, diffTouchesGuard, attribute as attributeBaseRed, runOnBase, reportBaseRed, recordBaseVerdict, bypassesGuard } from "./basered.mjs"; // #5239
@@ -3046,8 +3048,9 @@ export async function runCore(o) {
       }
       { // #5447: the test plan's declared env is checked on the host the lane runs on before building; a missing runner is provisioned once, else the lane ends env.tool_missing (the orchestrator re-places it on a host that has it)
         const deps5683 = await depOwnerOf(), projEnv = () => { const e = laneEnv(); const d = projectBinDirs(wt, deps5683.files); if (d.length) e.PATH = withLocalBins(e.PATH ?? process.env.PATH ?? "", d); return e; };
-        const projDeps = declaredEnv(frozen, deps5683.files).filter((t) => deps5683.owner(t) !== null); // #5683: a sub-project's declared dependency is prepared and resolved through its bin dirs, never a host tool
-        const probeEnv = async () => { const miss = []; for (const t of declaredEnv(frozen, deps5683.files)) { if (deps5683.owner(t) !== null) continue; const r = io.runCommand ? await io.runCommand({ command: t === "pytest" ? "python3 -m pytest --version" : `command -v ${t} >/dev/null || { test -d node_modules/${t} && ! test -e node_modules/.bin/${t}; } || ls -d .venv/lib/python*/site-packages/${t} >/dev/null 2>&1`, cwd: wt, timeoutMs: 30000, env: projEnv() }).catch(() => ({ rc: 1 })) : { rc: 0 }; if ((r?.rc ?? 0) !== 0) miss.push(t); } return miss; };
+        let checkIds6480 = []; try { checkIds6480 = Object.keys(JSON.parse(readFileSync(join(wt, ".forge/post-deploy-checks.json"), "utf8"))); } catch { /* none */ } // #6480
+        const projDeps = declaredEnv(frozen, deps5683.files, { checkIds: checkIds6480 }).filter((t) => deps5683.owner(t) !== null); // #5683: a sub-project's declared dependency is prepared and resolved through its bin dirs, never a host tool
+        const probeEnv = async () => { const miss = []; for (const t of declaredEnv(frozen, deps5683.files, { checkIds: checkIds6480 })) { if (deps5683.owner(t) !== null) continue; const r = io.runCommand ? await io.runCommand({ command: envProbeCommand(t), cwd: wt, timeoutMs: 30000, env: projEnv() }).catch(() => ({ rc: 1 })) : { rc: 0 }; if ((r?.rc ?? 0) !== 0) miss.push(t); } return miss; };
         let envMiss = await probeEnv();
         if (projDeps.length && io.deps?.prepare) { try { await io.deps.prepare({ wt, repoKey: depcacheNamespace({ repo, fallback: repoKey(cwd) }), env: toolchain?.env ?? undefined }); ev({ event: "TESTPLAN_ENV_PROJECT_DEPS", names: projDeps }); } catch { /* the install gate reports failures */ } }
         if (envMiss.length) {
@@ -3649,6 +3652,23 @@ export async function runCore(o) {
       if (bad.length) T.anomalies.push(`Exec-bit problem(s) remain (${trigger}): ${bad.slice(0, 5).map((f) => `${f.path} (${f.why})`).join("; ")}`);
     }
     await execBitGate("hand-off");
+    /** #6496: string literals outside a CHECK-constrained column's allowed set in changed files: one builder round, then an anomaly. Never blocks. */
+    async function enumLiteralGate(trigger) {
+      if (isSplit || vcfg.enumLiterals === false) return;
+      const found = async () => (await (io.enumLiterals ?? enumLiteralFindings)({ cwd: wt, base })) ?? [];
+      let bad = await Promise.resolve(found()).catch(() => []);
+      if (!bad.length) return;
+      ev({ event: "ENUM_LITERAL_FINDINGS", trigger, count: bad.length });
+      T.decisions.push(`Enum literal finding(s) (${trigger}): ${bad.slice(0, 5).map((f) => `${f.path}:${f.line}`).join(", ")}`);
+      if (sessionId) {
+        await fixRound("enum_literals", enumLiteralsPrompt(bad, vcfg.mode), [], "enum_literals", bad.map((f) => describeViolation(f)).join("\n"), { files: [...new Set(bad.map((f) => f.path))] });
+        result = (await readResult()) ?? result;
+        files = await changedFiles();
+        bad = await Promise.resolve(found()).catch(() => []);
+      }
+      if (bad.length) T.anomalies.push(`Enum literal problem(s) remain (${trigger}): ${bad.slice(0, 5).map((f) => describeViolation(f)).join("; ")}`);
+    }
+    await enumLiteralGate("hand-off");
     /** #4591: lane-added migrations the repo's generator did not produce: one builder round (stage "sequence"), then an anomaly. */
     async function migrationGate(trigger) {
       if (!io.migrationGenerator || isSplit) return;
@@ -4533,7 +4553,15 @@ export async function runCore(o) {
     const liveBlocks = liveDeferralBlocks(effective, modes); // #5285
     const closing = closePlan(effective, { title: iss.title, labels: iss.labels, review, issueText, liveBlocks, wouldBlock: Boolean(shadowWould) && shadowWould !== "conforms" });
     if (closing.held) T.decisions.push(`Issue kept open as partial (${closing.held === "would-block" ? "the enforced gate would block" : closing.held === "outcome-purpose" ? "an acceptance/benchmark/outcome issue with a deferred outcome requirement" : "more than a third of the binding requirements are deferred"}); the PR uses Refs, not Closes (#6332, #6495)`);
-    const closesIssue = !(closing.held || closing.checklist || closing.liveBlocked || closing.transferred); // #6332: only a PR that settles the issue auto-closes it
+    // #6497: code reading a flag/backend that production config defaults to disabled ships dead: the epic's post-deploy journey proves it live
+    let pdEpic = null;
+    const pdDeps = scanProdDisabled({ tracked: String(await git(["ls-files"]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean), changed: files.filter((f) => !/\.(?:test|spec)\.|(?:^|\/)(?:tests?|__tests__)\//.test(f)), read: (f) => readFileSync(join(wt, f), "utf8") });
+    if (pdDeps.length) {
+      try { pdEpic = await transferToEpic({ io: { gh: ghc }, repo, milestoneTitle: milestone, issue, reqs: disabledDepReqs(pdDeps) }); } catch (e) { T.anomalies.push(`production-disabled dependency transfer failed: ${String(e?.message ?? e).slice(0, 120)}`); }
+      T.decisions.push(`Reads production-disabled ${pdDeps.map((d) => `${d.var} (${d.file}:${d.line})`).join(", ")}: ${pdEpic ? `post-deploy journey on epic #${pdEpic}, issue left open as partial (#6497)` : "no epic to hold open; prove it live after deploy (#6497)"}`);
+      if (pdEpic) { try { await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", AWAITING_LABEL]); } catch { /* label may not exist */ } }
+    }
+    const closesIssue = !(closing.held || closing.checklist || closing.liveBlocked || closing.transferred || pdEpic); // #6332: only a PR that settles the issue auto-closes it
     if (closing.liveBlocked) T.decisions.push(`Default-on rollout with live acceptance deferred (${liveBlocks.map((b) => `${b.id} on ${b.flag}`).join(", ")}): issue left open as partial (#5285)`);
     if (inert.length) T.decisions.push(`Inert in production: the change touches rollout ${inert.map((m) => `${m.flag} (mode ${m.mode})`).join(", ")}; the issue's production outcome is not claimed (#5240)`);
     const xfer = closing.transfer ?? closing.open; // #5382: a liveBlocked plan carries its transferred rows apart from the live-blocked ones

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { disabledDepReqs } from "./proddefault.mjs";
 import { parseAcceptance, validateEpic, declaredAcceptance, renderAcceptanceComment, acceptanceResultOf, gateMilestone, gateByRef, transferToEpic, transferOf, transferName, runMilestoneJourneys, makeJourneyRunner, acceptanceFromCli, shipGuard, closeGuard } from "./acceptance.mjs";
 import { makeIntegration } from "./integration.mjs";
 
@@ -238,5 +239,21 @@ describe("#6493 guards: the engine refuses the merge and the close", () => {
     assert.equal((await closeGuard({ io: withIssue(world(), { labels: [{ name: "bug" }], milestone: { title: "M One" } }).io, repo: "o/r", issue: 7 })).ok, true);
     assert.equal((await closeGuard({ io: withIssue(world(), { labels: [{ name: "epic" }], milestone: null }).io, repo: "o/r", issue: 7 })).ok, true);
     assert.equal((await closeGuard({ io: { gh: async () => { throw new Error("x"); } }, repo: "o/r", issue: 7 })).ok, false);
+  });
+  it("a production-disabled dependency (#6497) is transferred as PD-<VAR> and holds the epic until its post-deploy journey passes", async () => {
+    const posted = [];
+    const gh = async (a) => {
+      const u = a.join(" ");
+      if (u.includes("/milestones")) return JSON.stringify([{ number: 3, title: "Feature X", state: "open" }]);
+      if (u.includes("issues?milestone=")) return JSON.stringify([{ number: 7, state: "open", body: "", user: owner.user, author_association: "OWNER" }]);
+      if (u.includes("/comments")) return "";
+      if (a[0] === "issue" && a[1] === "comment") { posted.push(a[a.indexOf("--body") + 1]); return ""; }
+      return "[]";
+    };
+    const reqs = disabledDepReqs([{ var: "ARTIFACT_STORAGE_BACKEND", value: "disabled", file: "docker-compose.prod.yml", line: 4, readBy: "src/a.py" }]);
+    assert.equal(await transferToEpic({ io: { gh }, repo: "o/r", milestoneTitle: "Feature X", issue: 39817, reqs }), 7);
+    const t = transferOf(posted[0]);
+    assert.deepEqual([t.issue, t.req], [39817, "PD-ARTIFACT_STORAGE_BACKEND"]);
+    assert.equal(transferName(t.issue, t.req), "#39817 PD-ARTIFACT_STORAGE_BACKEND");
   });
 });

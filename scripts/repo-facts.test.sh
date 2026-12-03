@@ -98,6 +98,19 @@ OUT="$(bash "$S" --stdout)"; eq "paths rc" "$?" 0
 eq "big boundary config in a non-ASCII dir" "$(q '.layer_rules.boundary_configs')" '["apps/ü/eslint.config.js"]'
 eq "spaced non-ASCII package dir" "$(q '.layer_rules.packages')" '[{"name":"@x/c","dir":"packages/é b"}]'
 
+# ---- 4c. #6496: CHECK constraints and the constants carrying their values ----
+new_repo cons
+mkdir -p db app
+echo "ALTER TABLE hands_tasks ADD CONSTRAINT c CHECK (execution IN ('remote','local'));" > db/0597.sql
+printf 'EXECUTION_REMOTE = "remote"\nOTHER = "zzz"\n' > app/proto.py
+commit init
+OUT="$(bash "$S" --stdout)"; eq "constraints rc" "$?" 0
+eq "constraint tables" "$(q '[.constraints.tables[] | [.table, .column, .allowed]]')" '[["hands_tasks","execution",["remote","local"]]]'
+eq "constants carrying allowed values" "$(q '[.constraints.constants[].name]')" '["EXECUTION_REMOTE"]'
+new_repo bare2
+echo hi > README.md; commit init
+OUT="$(bash "$S" --stdout)"; eq "no constraints" "$(q '.constraints')" '{"tables":[],"constants":[]}'
+
 # ---- 5. usage ----
 bash "$S" --repo-path "$TMP/missing" >/dev/null 2>&1; eq "bad repo path" "$?" 2
 bash "$S" --bogus >/dev/null 2>&1; eq "unknown option" "$?" 2

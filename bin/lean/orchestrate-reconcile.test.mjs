@@ -108,11 +108,11 @@ describe("re-admission policy (R5, R6, R8, R14)", () => {
     assert.ok(r.updates.some((u) => u.issue === 1 && u.outcome === "requeued"));
     assert.equal(r.rows[0].outcome, "merged");
   });
-  it("the env.* issue the engine filed joins the order", async () => {
+  it("the env.* issue the engine filed never joins the order (#6483)", async () => {
     const ac = new AbortController(); let polls = 0;
     const r = await harness({ issues: [], reconcile: { everyMs: 1000, list: async () => { if (++polls > 3) ac.abort(); return []; } },
       extra: { signal: ac.signal, store: seeded({}, { envSigs: { "env.tool:x": { issues: [1, 2], number: 77 } } }) } });
-    assert.deepEqual(r.calls, [77]);
+    assert.deepEqual(r.calls, []);
   });
 });
 
