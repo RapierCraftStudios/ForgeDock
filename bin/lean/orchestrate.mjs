@@ -288,6 +288,7 @@ const posNum = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 
  */
 export function deferPolicy(r, { now, deferrals = 0, maxDeferrals = DEFAULT_MAX_DEFERRALS }) {
   const code = r?.code ?? null;
+  if (r?.uncapped === true) return { delayMs: (posNum(r?.retryInSeconds) ?? HOST_BUSY_RETRY_S) * 1000, host: true }; // #5990: a lane read that could not reach GitHub waits; run-level gh.unavailable stays capped
   if (UNCAPPED_DEFERRALS.has(code)) return { delayMs: (posNum(r?.retryInSeconds) ?? HOST_BUSY_RETRY_S) * 1000, host: true };
   // #4784: a usage limit is a known-time wait gated by the account hold, never capped.
   if (code === "rate_limited" || code === "quota.exhausted") { // #5236: no account has capacity: held until the earliest reset
@@ -1536,12 +1537,15 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     postRuns.add(p);
   };
   const track = (n, p) => { running.set(n, p.catch((e) => settle(n, { terminalReason: "engine-error", detail: e?.message ?? String(e) }, runRecs.get(n), null))); };
+  const ghWait = new Set(); // #5990: issues whose lane read waited on an unreachable GitHub (their resolved re-read is not a lane.unresolved row)
   const laneRetries = new Map(); // #4791: transient lane-resolution failures per issue; never counted in `deferrals`
   // A transient refusal (gh/git failed) re-resolves; the settled `deferred` frees the slot and requeues with backoff.
   const retryLane = (n, rec) => track(n, (async () => {
     let l; try { l = await resolveLane(n); } catch (e) { l = { ok: false, code: "lane.unresolved", detail: e?.message ?? String(e), transient: true }; }
     lanes.set(n, l);
-    if (l.ok || !l.transient) { laneRetries.delete(n); return { terminalReason: "deferred", code: "lane.unresolved", retryInSeconds: 1, cost_usd: 0, detail: l.ok ? "lane resolved" : `${l.code}: ${l.detail}` }; }
+    // #5990: GitHub unreachable: wait the uncapped 60 s, no lane failure, no backoff growth; the admission stays queued
+    if (!l.ok && l.code === "gh.unavailable") { ghWait.add(n); return { terminalReason: "deferred", code: "gh.unavailable", uncapped: true, retryInSeconds: 60, cost_usd: 0, detail: l.detail }; }
+    if (l.ok || !l.transient) { laneRetries.delete(n); return { terminalReason: "deferred", code: ghWait.delete(n) ? "gh.unavailable" : "lane.unresolved", uncapped: true, retryInSeconds: 1, cost_usd: 0, detail: l.ok ? "lane resolved" : `${l.code}: ${l.detail}` }; }
     const k = laneRetries.get(n) ?? 0; laneRetries.set(n, k + 1);
     return { terminalReason: "deferred", code: "lane.unresolved", retryInSeconds: Math.min(DEFER_BACKOFF_S * 2 ** k, DEFER_BACKOFF_MAX_S), cost_usd: 0, detail: l.detail };
   })().then((x) => settle(n, x, rec, null)));
