@@ -35,6 +35,7 @@ describe("proddefault (#6497)", () => {
     assert.equal(reqs.length, 1);
     assert.equal(reqs[0].id, "PD-ARTIFACT_STORAGE_BACKEND");
     assert.match(reqs[0].quote, /docker-compose\.prod\.yml:4/);
+    assert.match(reqs[0].quote, /post-deploy journey plus a readiness\/health entry/);
     assert.deepEqual(scanProdDisabled({ tracked: [prod.path], changed: ["src/none.py"], read: () => { throw new Error("x"); } }), []);
   });
 });
