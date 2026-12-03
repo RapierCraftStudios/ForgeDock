@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// forge:suite-invariant: reads README/commands/ repo-wide, so the lane precheck always runs it (scripts/ci-local/scoping.mjs)
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

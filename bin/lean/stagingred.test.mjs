@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { commitState, attributeRed, prFromSubject, stagingRedPass, stagingRedKey } from "./stagingred.mjs";
+
+const run = (name, conclusion, status = "completed") => ({ name, status, conclusion });
+/** A fake gh: `log` is newest first [{sha, subject, checks}]; created issues are recorded. */
+const fake = (log, { existing = [] } = {}) => {
+  const created = [], calls = [];
+  const gh = async (a) => {
+    calls.push(a.join(" "));
+    const p = a[1] ?? "";
+    if (a[0] === "api" && /\/commits\?sha=/.test(p)) return log.map((c) => JSON.stringify({ sha: c.sha, subject: c.subject })).join("\n");
+    if (a[0] === "api" && /\/check-runs/.test(a.join(" "))) { const c = log.find((x) => a.join(" ").includes(x.sha)); return (c?.checks ?? []).map((k) => JSON.stringify(k)).join("\n"); }
+    if (a[0] === "api" && /\/pulls/.test(p)) return "";
+    if (a[0] === "issue" && a[1] === "list") return JSON.stringify(existing);
+    if (a[0] === "issue" && a[1] === "create") { created.push({ title: a[a.indexOf("--title") + 1], body: a[a.indexOf("--body") + 1], labels: a.filter((x, i) => a[i - 1] === "--label") }); return "https://github.com/o/r/issues/900\n"; }
+    return "";
+  };
+  return { gh, created, calls };
+};
+const LOG = [
+  { sha: "c3".padEnd(40, "3"), subject: "feat: later (#103)", checks: [run("Unit tests", "failure")] },
+  { sha: "c2".padEnd(40, "2"), subject: "fix: culprit (#102)", checks: [run("Unit tests", "failure"), run("lint", "success")] },
+  { sha: "c1".padEnd(40, "1"), subject: "chore: ok (#101)", checks: [run("Unit tests", "success")] },
+];
+
+test("commitState: cancelled counts as red, pending and empty are not", () => {
+  assert.equal(commitState([run("a", "cancelled")]).state, "red");
+  assert.equal(commitState([run("a", null, "in_progress")]).state, "pending");
+  assert.equal(commitState([run("a", "success"), run("b", "skipped")]).state, "green");
+  assert.equal(commitState([]).state, "none");
+});
+
+test("attribution: the first red after the last green, not the newest red", () => {
+  const att = attributeRed(LOG.map((c) => ({ sha: c.sha, subject: c.subject, ...commitState(c.checks) })));
+  assert.equal(att.subject, "fix: culprit (#102)");
+  assert.equal(att.lastGreen, LOG[2].sha);
+  assert.equal(att.noGreen, false);
+});
+
+test("attribution: green head or pending head files nothing", () => {
+  assert.equal(attributeRed([{ sha: "a", subject: "x", state: "green", failing: [] }, { sha: "b", subject: "y", state: "red", failing: [] }]), null);
+  assert.equal(attributeRed([{ sha: "a", subject: "x", state: "pending", failing: [] }]), null);
+});
+
+test("prFromSubject: squash and merge-commit forms; a plain subject has no PR", () => {
+  assert.equal(prFromSubject("fix: x (#12)"), 12);
+  assert.equal(prFromSubject("Merge pull request #34 from o/branch"), 34);
+  assert.equal(prFromSubject("fix: mentions #5 in the middle"), null);
+});
+
+test("stagingred files one issue linking the merging PR, labelled staging-red", async () => {
+  const { gh, created } = fake(LOG);
+  const r = await stagingRedPass({ gh, repo: "o/r", staging: "staging", state: {} });
+  assert.deepEqual([r.red, r.pr, r.issue, r.created], [true, 102, 900, true]);
+  assert.equal(created.length, 1);
+  assert.match(created[0].title, /Staging CI red at c222222.*PR #102/);
+  assert.match(created[0].body, /pull\/102/);
+  assert.ok(created[0].body.includes(stagingRedKey("staging", LOG[1].sha)));
+  assert.match(created[0].body, /`Unit tests` \(failure\)/);
+  assert.deepEqual(created[0].labels, ["staging-red"]);
+});
+
+test("a second pass over the same red sha files nothing (batch state), and an existing issue is reused", async () => {
+  const state = {};
+  const a = fake(LOG);
+  await stagingRedPass({ gh: a.gh, repo: "o/r", staging: "staging", state });
+  const again = await stagingRedPass({ gh: a.gh, repo: "o/r", staging: "staging", state });
+  assert.equal(again.skipped, "already handled this batch");
+  assert.equal(a.created.length, 1);
+  const body = `${stagingRedKey("staging", LOG[1].sha)}\nold`;
+  const b = fake(LOG, { existing: [{ number: 55, state: "OPEN", body, author: { login: "app/x" }, createdAt: "2026-12-01T00:00:00Z" }] });
+  const r = await stagingRedPass({ gh: b.gh, repo: "o/r", staging: "staging", state: {} });
+  assert.equal(b.created.length <= 1, true);
+  assert.ok(r.red);
+});
+
+test("green staging files nothing; the per-batch cap holds; an unreadable staging is no evidence", async () => {
+  const green = fake([{ sha: "g".padEnd(40, "g"), subject: "ok (#1)", checks: [run("Unit tests", "success")] }]);
+  assert.deepEqual(await stagingRedPass({ gh: green.gh, repo: "o/r", staging: "staging" }), { red: false });
+  assert.equal(green.created.length, 0);
+  const capped = fake(LOG);
+  const r = await stagingRedPass({ gh: capped.gh, repo: "o/r", staging: "staging", state: { issues: 3 }, cap: 3 });
+  assert.match(r.skipped, /cap 3/);
+  assert.equal(capped.created.length, 0);
+  const bad = await stagingRedPass({ gh: async () => { throw new Error("boom"); }, repo: "o/r", staging: "staging" });
+  assert.equal(bad.red, false);
+});

@@ -163,6 +163,15 @@ describe("staging-health gate (#6013)", () => {
     assert.match(r.refused, /suite \(runner\)/);
     assert.equal(r.failed.length, 2);
   });
+  it("#6482: a cancelled 0-step macOS job is refused with its annotation, as runner, not an unexplained regression", async () => {
+    const list = [{ id: 77, name: "Shell Compatibility (macos-14)", status: "completed", conclusion: "cancelled", text: "" }];
+    const io = { ...fakeIo(), gh: async (a) => (a[1].includes("/annotations") ? "The configuration 'macos-14-arm64-us-default' is not supported" : a[1].includes("/check-runs") ? JSON.stringify(list) : `${HEAD}\n`) };
+    const r = await stagingHealthStep(ctxOf(io));
+    assert.match(r.refused, /macos-14\) \(runner: The configuration 'macos-14-arm64-us-default' is not supported\)/);
+    assert.equal(r.failed[0].cause, "runner");
+    const plain = await stagingHealthStep(ctxOf({ ...fakeIo(), gh: async (a) => (a[1].includes("/annotations") ? "" : a[1].includes("/check-runs") ? JSON.stringify([{ id: 5, name: "t", status: "completed", conclusion: "failure", text: "assertion failed" }]) : `${HEAD}\n`) }));
+    assert.doesNotMatch(plain.refused, /t \(regression:/, "no annotation read for a plain failure");
+  });
   it("R3: names failed checks that lane merges do not require as a parity gap", async () => {
     const io = { ...fakeIo(), gh: async (a) => (a[1].includes("/check-runs") ? JSON.stringify(red) : a[1].includes("required_status_checks") ? JSON.stringify(["suite"]) : `${HEAD}\n`) };
     const r = await stagingHealthStep(ctxOf(io));
