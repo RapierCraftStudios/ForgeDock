@@ -15,3 +15,6 @@ No env vars. No formatter configured in repo; conformance check run with full su
 
 ## Precheck rerun
 spec-markers failed only in scripts/ci-local.test.sh budget/timeout cases (negative duration_ms, 5s timeout under shared-host load). This branch does not touch ci-local; rerun alone: 348 passed, 0 failed. No code change needed.
+
+## Precheck rerun 2
+spec-markers failed in scripts/symbol-move-ts.test.sh only: SYMBOL_MOVE_REQUIRE_TS_MORPH=1 with no ts-morph installed on the host. Unrelated to this branch (no scripts/ changes); without the require flag it passes 12/0. No code change; recorded as an amendment.
