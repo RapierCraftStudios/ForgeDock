@@ -2812,7 +2812,7 @@ describe("structure delta (forge#4159): undeclared package edges block, import g
   });
 });
 
-describe("#6496 CHECK constraints reach the contract's preserve list", () => {
+describe("plan prompt facts: #6496 CHECK constraints reach the contract preserve list", () => {
   it("the plan prompt tells the investigation to copy written tables' CHECK sets and constants into a preserve row", () => {
     const plan = builderPlanPrompt(7);
     assert.match(plan, /for every table a deliverable writes, copy its CHECK\/enum constraints and protocol constants/);
