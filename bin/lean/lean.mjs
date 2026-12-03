@@ -116,7 +116,7 @@ import { classifyCiFailure } from "./ci-classify.mjs";
 import { parseVerify, runCiVerify, collectFailedLogs, capLogs, VERIFY_MODES, VERIFY_CHECK_NAME, verifyReport, ciGate, rerunFailedOnce, rerunTarget, splitFlaky, cancelSuperseded } from "./verify.mjs";
 import { realInfraAdvisories, addRealInfraRow } from "./realinfra.mjs";
 import { e2eSpecs, e2eWanted, uiInteractiveChanged, ownFailures, runE2eGate, fakedPaths, NO_TRIGGER } from "./e2e.mjs";
-import { transferToEpic } from "./acceptance.mjs";
+import { transferToEpic, shipGuard, closeGuard } from "./acceptance.mjs";
 import { laneBackendId } from "./limits.mjs";
 import { openRotator, rotatorRetry } from "./rotator.mjs";
 import { poolExhausted, exhaustedDeferral, quotaFacts } from "./quota.mjs"; // #5236
@@ -378,6 +378,8 @@ const defaultCredExec = (args) => {
  */
 /** #5836: the post-merge steps shared by the lane and the merge train: close the issue as completed, then (label) `workflow:merged` and (branch) delete the lane branch on origin. All best effort. */
 export async function closeMergedIssue({ gh, repo, issue, label = true, branch = null }) {
+  const acc = await closeGuard({ io: { gh }, repo, issue }); // #6493: an epic of a gated milestone stays open until its journeys pass
+  if (!acc.ok) return { closed: false, reasons: acc.reasons };
   try { await gh(["issue", "close", String(issue), "-R", repo, "--reason", "completed"]); } catch { /* the issue stays open for the sweep */ }
   if (label) {
     await clearPipelineLabels({ gh, repo, issue });
@@ -5136,6 +5138,10 @@ export async function runCore(o) {
       T.merge = [policyText, `merged at ${localHead.slice(0, 12)}`];
       laneGuard(resumed?.base ?? lane, "merge");
       await suspensionGuard("merge"); // #6008
+      { // #6493 engine guard merge.acceptance: a milestone/* head never merges past a red or undeclared feature-acceptance journey
+        const acc = await shipGuard({ io: { gh: ghc }, repo, pr, headRef: branch, pattern: branches?.featurePattern ?? undefined });
+        if (!acc.ok) { T.merge = [policyText, "merge.acceptance"]; T.decisions.push(`merge.acceptance: ${acc.reasons.join("; ")}; PR #${pr} not merged`); return await finish("deferred", `feature acceptance blocked PR #${pr}: ${acc.reasons.join("; ")}`, { pr, code: "merge.acceptance" }); }
+      }
       try {
         phaseLedger.enter("merge");
         await ghc(["pr", "merge", String(pr), "-R", repo, "--merge", "--match-head-commit", localHead]);
