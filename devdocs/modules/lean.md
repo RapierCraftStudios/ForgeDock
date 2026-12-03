@@ -3902,3 +3902,14 @@ An out-of-band `deliver` row counts as satisfied only with a non-blank `artifact
 #### Production-disabled dependencies (#6497)
 
 `proddefault.mjs` (pure, no model call): `detectDisabledDefaults` reads production compose/`.env`/Helm values files (not test/dev/local/example/staging names) for `${VAR:-disabled|off|false|0|none|no}` and `VAR: off` style defaults; `dependenciesOf` keeps the variables a changed non-config, non-test file names; `disabledDepReqs` makes one `PD-<VAR>` requirement each. `lean.mjs` (after `closePlan`) transfers them with `transferToEpic`, so the epic close gate needs a post-deploy journey `#<issue> PD-<VAR>` (and its readiness/health entry) to pass; the issue is left open with `awaiting-measurement`. With no epic the decision is only logged. The investigation prompt asks the planner to name such dependencies.
+
+## Entry 2026-12-03 — CHECK constraint facts and the enum literal gate (#6496)
+
+Builders invented `HandsTask(execution="cloud")` although the migration's `CHECK (execution IN ('remote','local'))` and the
+protocol constants were in the repo. `bin/lean/enumconstraints.mjs` (pure, no LLM) extracts `CHECK (col IN (...))` sets from
+SQL and alembic files and the `NAME = "value"` constants carrying those values. `scripts/repo-facts.sh` writes them under
+`constraints` in `.forge/repo-facts.json`; the plan prompt (`prompts.mjs`) tells the investigation to copy the constraints
+of every written table into a preserve row. `enumLiteralGate` (`lean.mjs`, next to `execBitGate`) runs the same module over
+files changed `base...HEAD`: a string literal outside the allowed set in a model constructor or `.update(...)` call gets one
+builder round (trigger `enum_literals`), then an anomaly; it never blocks. Off when
+`vcfg.enumLiterals === false`. Literals inside the set are never flagged. Fixture: `bin/lean/fixtures/enum-literals/`.

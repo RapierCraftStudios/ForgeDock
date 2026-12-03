@@ -81,7 +81,8 @@ export function missingToolBlock(summary) { return MISSING_TOOL_RE.test(String(s
 import { reserveForBuild, revalidate } from "./seqreserve.mjs";
 import { patchEcho, mutationsOf, runReproMutations, classifyRepro } from "./reproquality.mjs";
 import { writeDigest } from "./lane-digest.mjs";
-import { CHECKS_CLI, FORGEDOCK_CLI, REVIEWER_SYSTEM, LEAN_DIR, RESULT_FILE, INVESTIGATION_FILE, IMPLEMENTATION_FILE, CONTRACT_FILE, builderPlanPrompt, builderImplementPrompt, contractCorrectionPrompt, contractCorrectionApiPrompt, CONTRACT_CORRECTION_SYSTEM, apiEditPrompt, API_EDIT_SYSTEM, conformanceResumePrompt, reviewerPrompt, investigationVerdict, decisionNote, reviewerRepairPrompt, REVIEW_DIFF_MAX_BYTES, blockCorrectionPrompt, HUMAN_BLOCK_REASONS, structurePrompt, hotspotPlanNote, hotspotBuildRule, reproPlanNote, unrunnableValidateNote, pagePlanNote, contextPackNote, buildOpeningNote, sequenceBuildRule, ciFailurePrompt, ciUnavailablePrompt, precheckFailurePrompt, contextRestartPrompt, routeDigestPrompt, turnBudgetWrapupPrompt, syncChecks, GROUPING_SYSTEM, enumeratingPlanNote, enumeratingBuildRule, invariantsPlanNote, invariantsBuildRule, missingEntriesPrompt, sequencePrompt, sequenceSyncNote, sequenceSyncPrompt, fixSessionPrompt, postMergeFailurePrompt, duplicateExportsPrompt, execBitsPrompt, migrationGeneratorPrompt, i18nCopiesPrompt, narrowFixPrompt } from "./prompts.mjs";
+import { enumLiteralFindings, describeViolation } from "./enumconstraints.mjs";
+import { CHECKS_CLI, FORGEDOCK_CLI, REVIEWER_SYSTEM, LEAN_DIR, RESULT_FILE, INVESTIGATION_FILE, IMPLEMENTATION_FILE, CONTRACT_FILE, builderPlanPrompt, builderImplementPrompt, contractCorrectionPrompt, contractCorrectionApiPrompt, CONTRACT_CORRECTION_SYSTEM, apiEditPrompt, API_EDIT_SYSTEM, conformanceResumePrompt, reviewerPrompt, investigationVerdict, decisionNote, reviewerRepairPrompt, REVIEW_DIFF_MAX_BYTES, blockCorrectionPrompt, HUMAN_BLOCK_REASONS, structurePrompt, hotspotPlanNote, hotspotBuildRule, reproPlanNote, unrunnableValidateNote, pagePlanNote, contextPackNote, buildOpeningNote, sequenceBuildRule, ciFailurePrompt, ciUnavailablePrompt, precheckFailurePrompt, contextRestartPrompt, routeDigestPrompt, turnBudgetWrapupPrompt, syncChecks, GROUPING_SYSTEM, enumeratingPlanNote, enumeratingBuildRule, invariantsPlanNote, invariantsBuildRule, missingEntriesPrompt, sequencePrompt, sequenceSyncNote, sequenceSyncPrompt, fixSessionPrompt, postMergeFailurePrompt, duplicateExportsPrompt, execBitsPrompt, migrationGeneratorPrompt, i18nCopiesPrompt, enumLiteralsPrompt, narrowFixPrompt } from "./prompts.mjs";
 import { autoRepairContract } from "./contract-repair.mjs";
 import { postMergeCommands } from "./postmerge.mjs";
 import { reportParityGaps, splitParityGaps, classifyBaseRed, diffTouchesGuard, attribute as attributeBaseRed, runOnBase, reportBaseRed, recordBaseVerdict, bypassesGuard } from "./basered.mjs"; // #5239
@@ -3651,6 +3652,23 @@ export async function runCore(o) {
       if (bad.length) T.anomalies.push(`Exec-bit problem(s) remain (${trigger}): ${bad.slice(0, 5).map((f) => `${f.path} (${f.why})`).join("; ")}`);
     }
     await execBitGate("hand-off");
+    /** #6496: string literals outside a CHECK-constrained column's allowed set in changed files: one builder round, then an anomaly. Never blocks. */
+    async function enumLiteralGate(trigger) {
+      if (isSplit || vcfg.enumLiterals === false) return;
+      const found = async () => (await (io.enumLiterals ?? enumLiteralFindings)({ cwd: wt, base })) ?? [];
+      let bad = await Promise.resolve(found()).catch(() => []);
+      if (!bad.length) return;
+      ev({ event: "ENUM_LITERAL_FINDINGS", trigger, count: bad.length });
+      T.decisions.push(`Enum literal finding(s) (${trigger}): ${bad.slice(0, 5).map((f) => `${f.path}:${f.line}`).join(", ")}`);
+      if (sessionId) {
+        await fixRound("enum_literals", enumLiteralsPrompt(bad, vcfg.mode), [], "enum_literals", bad.map((f) => describeViolation(f)).join("\n"), { files: [...new Set(bad.map((f) => f.path))] });
+        result = (await readResult()) ?? result;
+        files = await changedFiles();
+        bad = await Promise.resolve(found()).catch(() => []);
+      }
+      if (bad.length) T.anomalies.push(`Enum literal problem(s) remain (${trigger}): ${bad.slice(0, 5).map((f) => describeViolation(f)).join("; ")}`);
+    }
+    await enumLiteralGate("hand-off");
     /** #4591: lane-added migrations the repo's generator did not produce: one builder round (stage "sequence"), then an anomaly. */
     async function migrationGate(trigger) {
       if (!io.migrationGenerator || isSplit) return;
