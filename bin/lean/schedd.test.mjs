@@ -622,7 +622,8 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
     const lines = [], d = await startDaemon({ dir, root, runBatch, log: (m) => lines.push(m), stallCheckMs: 50, stallMin: 0.001 });
     try {
       await until(() => hosts[ids[0]] >= 2, 8000);
-      assert.ok(lines.some((l) => /stall diagnosis/.test(l)), "the re-host logs why the runner was idle");
+      assert.ok(lines.some((l) => /stall-recovery: re-host the batch alone.*diagnosis: /.test(l)), "the re-host logs why the admission loop was idle");
+      assert.ok(JSON.parse(readFileSync(join(openBatch(root, ids[0]).dir, "health.json"), "utf8")).stallRecovery.diagnosis.cause, "the diagnosis is persisted");
       assert.ok(!signals[ids[1]].aborted, "the unrelated batch's runner is never aborted");
       assert.equal(hosts[ids[1]], 1, "the unrelated batch is not re-hosted");
       assert.ok(!lines.some((l) => /restarting to recover/.test(l)), "the daemon is not restarted");

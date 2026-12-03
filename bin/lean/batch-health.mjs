@@ -372,12 +372,27 @@ export function decideStallAction(stall, { recovery = null, probe = null, hosted
   return { action: hosted ? "rehost" : "resume", sig, cause: null };
 }
 
+/**
+ * #6471: why a re-adopted runner's admission loop is idle. Reads the saved state: the lanes it re-adopted (running, remote), the ready
+ * issues whose retry-at already expired (nothing left to wait for), the pool's capacity reasons, the failing gates, the runner's age.
+ * `cause` is the most specific explanation found. Pure. @returns {{cause: string, text: string, facts: object}}
+ */
+export function diagnoseIdleAdmission(state, { stall = null, hostedSinceMs = null, now = Date.now(), lanesAliveMs = null } = {}) {
+  const ready = (stall?.ready ?? []).map(Number), nb = state?.notBefore ?? {}, split = runningSplit(state, state?.parallel);
+  const expired = ready.filter((n) => Number(nb[n]) > 0 && Number(nb[n]) <= now), waiting = ready.filter((n) => Number(nb[n]) > now);
+  const capReasons = [...new Set(ready.map((n) => state?.capReasons?.[n]).filter(Boolean).map(String))];
+  const gates = (stall?.gates ?? []).map(String), age = Number.isFinite(hostedSinceMs) ? Math.max(0, Math.floor((now - hostedSinceMs) / 60000)) : null;
+  const cause = gates.length ? `admission held by gate ${gates.join(",")}` : capReasons.length ? "pool capacity reason recorded for some ready issues" : expired.length ? "retry-at expired but the admission loop did not dispatch" : split.running ? "runner re-adopted lanes but admits nothing" : "runner hosted with nothing running and nothing admitted";
+  const facts = { ready: ready.length, running: split.running, remote: split.remote, retryExpired: expired.length, retryWaiting: waiting.length, capReasons, gates, hostedMin: age, lanesAliveMin: Number.isFinite(lanesAliveMs) ? Math.max(0, Math.floor((now - lanesAliveMs) / 60000)) : null };
+  return { cause, facts, text: `${cause}; ready ${ready.length} (retry expired ${expired.length}, waiting ${waiting.length}), ${split.text}${capReasons.length ? `, pool: ${capReasons[0].slice(0, 120)}` : ""}${age !== null ? `, runner hosted ${age} min` : ""}` };
+}
+
 /** #5806: persist one auto-recovery (`health.json` `stallRecovery`) and its decision line in `batch.log`. @returns the decision text */
-export function recordStallRecovery(batch, stall, { action, sig = stall.ready.join(","), now = Date.now() } = {}) {
+export function recordStallRecovery(batch, stall, { action, sig = stall.ready.join(","), now = Date.now(), diagnosis = null } = {}) {
   const prev = readHealth(batch.dir) ?? {}, at = new Date(now).toISOString();
   const what = action === "rehost" ? "re-host the batch alone (its runner is alive but not progressing; other batches are untouched, #6471)" : "resume the batch (no runner hosts it)";
-  const text = `FORGE:DECISION batch ${batch.id} stall-recovery: ${what}; why: ${stall.detail}; alternative: alert only (a repeat of this stall is recovered again after a backoff, #6082)`;
-  try { writeHealth(batch.dir, { ...prev, stallRecovery: { sig, at, action, cause: stallCause(stall), gates: stall.gates ?? [], count: (Number(prev.stallRecovery?.count) || 0) + 1, detail: stall.detail } }); } catch { /* advisory */ }
+  const text = `FORGE:DECISION batch ${batch.id} stall-recovery: ${what}; why: ${stall.detail}; alternative: alert only (a repeat of this stall is recovered again after a backoff, #6082)${diagnosis ? `; diagnosis: ${diagnosis.text}` : ""}`;
+  try { writeHealth(batch.dir, { ...prev, stallRecovery: { ...(diagnosis ? { diagnosis: { cause: diagnosis.cause, ...diagnosis.facts } } : {}), sig, at, action, cause: stallCause(stall), gates: stall.gates ?? [], count: (Number(prev.stallRecovery?.count) || 0) + 1, detail: stall.detail } }); } catch { /* advisory */ }
   appendBatchLog(batch.dir, `${at} ${text}`);
   return text;
 }

@@ -9,7 +9,7 @@ import { openBatch } from "./batch.mjs";
 import { DEFAULT_HEALTH, parseHealthConfig, rootsOf, evaluateHealth, formatAlert, runCheck, scheduleChecks, scheduleLine, runNotify, deliverAlert,
   resolvedOnGithub, recordRefusal, readRefusals, statusLines, REFUSAL_KEEP,
   evaluateDispatchStall, firstHourReport, writeFirstHour, readFirstHour, recordStallAlert, summaryLines, statelessNeedsHuman, statelessOnGithub,
-  DEFAULT_STALL_MIN, MAX_STALL_RECOVERIES, decideStallAction, recordStallRecovery, readHealth, runningSplit, clearStaleStall, batchVerdict } from "./batch-health.mjs";
+  DEFAULT_STALL_MIN, MAX_STALL_RECOVERIES, decideStallAction, diagnoseIdleAdmission, recordStallRecovery, readHealth, runningSplit, clearStaleStall, batchVerdict } from "./batch-health.mjs";
 
 // #1 and #3 are roots; #2 depends on #1, #4 on #3.
 const base = (results, extra = {}) => ({ order: [1, 2, 3, 4], deps: { 2: [1], 4: [3] }, results, running: {}, pending: [], ...extra });
@@ -448,5 +448,19 @@ describe("#5987 efficiency status line", () => {
     assert.ok(statusLines(root, { batch: "b1" }).includes("  efficiency: 3/12 lanes (25%) - limiter sandbox.capacity pool.host_load"));
     writeEfficiency(b.dir, { ...eff, breaches: [{ issue: 6001 }, { issue: 6001 }] });
     assert.ok(statusLines(root, { batch: "b1" }).includes("  efficiency: 3/12 lanes (25%) - limiter sandbox.capacity pool.host_load; 2 SLO breaches -> FD#6001"));
+  });
+});
+
+describe("#6471: diagnoseIdleAdmission", () => {
+  const now = 1_000_000_000_000;
+  it("names an expired retry-at, a pool reason, a gate, or an idle re-adopted runner", () => {
+    const base = { v: 1, parallel: 6, pending: [1, 2], running: {}, results: {} };
+    const stall = { ready: [1, 2] };
+    assert.equal(diagnoseIdleAdmission({ ...base, notBefore: { 1: now - 5 } }, { stall, now }).cause, "retry-at expired but the admission loop did not dispatch");
+    assert.match(diagnoseIdleAdmission({ ...base, capReasons: { 1: "lanes ceiling" } }, { stall, now }).cause, /pool capacity/);
+    assert.match(diagnoseIdleAdmission(base, { stall: { ...stall, gates: ["base.red"] }, now }).cause, /gate base\.red/);
+    const d = diagnoseIdleAdmission({ ...base, running: { 9: { remote: true } } }, { stall, now, hostedSinceMs: now - 5 * 60000 });
+    assert.equal(d.cause, "runner re-adopted lanes but admits nothing");
+    assert.equal(d.facts.running, 1); assert.equal(d.facts.hostedMin, 5);
   });
 });

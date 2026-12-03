@@ -54,7 +54,7 @@ import { createHash } from "node:crypto";
 import { delimiter, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { schedDir, pidAlive } from "./sched.mjs";
-import { DEFAULT_STALL_MIN, FIRST_HOUR_FILE, FIRST_HOUR_MIN, batchVerdict, clearStaleStall, decideStallAction, evaluateDispatchStall, firstHourReport, readHealth, recordStallAlert, recordStallRecovery, runningSplit, writeFirstHour } from "./batch-health.mjs";
+import { DEFAULT_STALL_MIN, FIRST_HOUR_FILE, FIRST_HOUR_MIN, batchVerdict, clearStaleStall, decideStallAction, evaluateDispatchStall, firstHourReport, readHealth, recordStallAlert, diagnoseIdleAdmission, recordStallRecovery, runningSplit, writeFirstHour } from "./batch-health.mjs";
 import { probeBatchEnv } from "./lanecheck.mjs";
 import { computeEfficiency, idleCause, operatorEvents, readEfficiency, writeEfficiency } from "./efficiency.mjs";
 import { ledgerPass, parseSloConfig } from "./slo.mjs";
@@ -645,10 +645,6 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
   // #6471: a wedged runner is stopped and resumed alone (its lanes keep running and are re-adopted); no other batch is interrupted.
   const rehostBatch = async (id, stall, b) => {
     const ent = hosted.get(id);
-    try {
-      const st = b.store.peek(), nb = Object.entries(st?.notBefore ?? {}).filter(([, t]) => Number(t) > Date.now()).length;
-      log(`schedd: batch ${id} stall diagnosis: pending ${(st?.pending ?? []).length}, running ${Object.keys(st?.running ?? {}).length}, retry-waiting ${nb}, gates ${(stall.gates ?? []).join(",") || "none"}, runner hosted since ${ent?.since ? new Date(ent.since).toISOString() : "unknown"}`);
-    } catch { /* advisory */ }
     if (ent) {
       ent.ac.abort();
       let timer;
@@ -754,7 +750,8 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
         if (decision.action === "rehost" && now - (rehostAt.get(id) ?? 0) < stallMin * 60_000) continue;
         if (decision.action === "rehost") rehostAt.set(id, now);
         rehostedStall.set(id, sig);
-        log(`schedd: ${recordStallRecovery(b, stall, { action: decision.action, sig })}`);
+        const diagnosis = diagnoseIdleAdmission(state, { stall, hostedSinceMs: hosted.get(id)?.since ?? null, now, lanesAliveMs: stallOpts.lanesAliveMs });
+        log(`schedd: ${recordStallRecovery(b, stall, { action: decision.action, sig, diagnosis })}`);
         if (decision.action === "rehost") { rehostBatch(id, stall, b).catch((e) => log(`schedd: re-host ${id} failed: ${e?.message ?? e}`)); continue; }
         log(`schedd: re-hosting batch ${id} (${stall.detail})`);
         if (last !== null && now - last > abandonMs) lateReport.rehosted.push(id); // #5531
