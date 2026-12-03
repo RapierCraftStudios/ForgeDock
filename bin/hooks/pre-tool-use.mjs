@@ -2,6 +2,7 @@
 import { createRequire } from "module";
 import { existsSync } from "fs";
 import { spawnSync } from "child_process";
+import { releaseOnPrCreate } from "../lean/hold.mjs";
 import { dirname, join, resolve as resolvePath } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 const _require = createRequire(import.meta.url);
@@ -600,7 +601,8 @@ async function main() {
   // Only enforce Rules 1-4 and 6 inside a ForgeDock-managed project — this hook
   // installs globally (~/.claude/settings.json), so without this guard those
   // rules would fire in every unrelated repo on the machine (issue #1591).
-  if (!(await isForgeDockManagedCwd())) { process.exit(0); return; }
+  // #6486: the forge:hold release runs only on an allow path, after every rule above had its chance to block.
+  if (!(await isForgeDockManagedCwd())) { releaseOnPrCreate(command); process.exit(0); return; }
 
   // --- Rule 1: PR branch target validation ---
   const prViolation = await checkPrTarget(command);
@@ -642,6 +644,7 @@ async function main() {
     return;
   }
 
+  releaseOnPrCreate(command);
   process.exit(0);
 }
 

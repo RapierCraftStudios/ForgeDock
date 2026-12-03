@@ -1636,6 +1636,14 @@ for enforce: a seeded-defect replay in shadow where it catches what the reviewer
 0.10. Cost: 0 LLM calls when off (default); one read-only call per reviewed head when on. ADR
 `decisions/4397-independent-verifier.md`.
 
+**Area properties (#6410, `areaprops.mjs`).** `areasOf(files)` maps the changed non-test paths to `orchestration`
+(sched/schedd/seq*/admission/lease/lane/train and `bin/engine/admission|reconcile|state|projector|phases`), `pool`
+(`bin/pool/`) or `sandbox` (`bin/lean/sandbox-*`): deterministic, 0 LLM calls. `areaPropsBlock` reads
+`commands/verifier-areas/<area>.md` (falsifiable questions, each answered with file:line; budgeted by
+`check-spec-size.sh`, new spec ≤ 4096 B) into an `<area_properties>` block that `verifierPrompt({areaProps})` appends after
+the relaxation block. Other diffs get a byte-identical prompt. Cost: prompt tokens on matching diffs only. The before/after
+bug-introducing-rate comparison (2 weeks, blame metric) is deferred.
+
 ## Entry 2026-10-23 — Structured FORGE:FACTS for later lanes on the same files (#4401)
 
 `facts.mjs` (pure) defines the record. The implement prompt asks the builder for an optional result.json `facts` key:

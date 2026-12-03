@@ -144,6 +144,32 @@ if [ -n "$APPEND" ]; then
   BODY="${BODY}${APPEND}"
   echo "WARNING: body was missing mandatory sections; placeholders added before creation" >&2
 fi
+# #6415: repair a type mismatch (feat|perf|epic|refactor title + bug label), then classify bugs as defect:regression|wrong|gap
+if printf '%s' "$TITLE" | grep -qE '^(feat|perf|epic|refactor)(\(|:|!)'; then
+  FIXED=(); REPAIRED=false
+  for l in ${LABELS[@]+"${LABELS[@]}"}; do
+    if [ "$l" = bug ]; then REPAIRED=true; else FIXED+=("$l"); fi
+  done
+  if [ "$REPAIRED" = true ]; then
+    LABELS=(${FIXED[@]+"${FIXED[@]}"} enhancement)
+    echo "NOTE: relabelled bug -> enhancement: title prefix says this is not a defect (#6415)" >&2
+  fi
+fi
+HAS_BUG=false; HAS_DEFECT=false
+for l in ${LABELS[@]+"${LABELS[@]}"}; do
+  [ "$l" = bug ] && HAS_BUG=true
+  case "$l" in defect:*) HAS_DEFECT=true ;; esac
+done
+if [ "$HAS_BUG" = true ] && [ "$HAS_DEFECT" = false ]; then
+  if printf '%s\n' "$BODY" | grep -qiE '(since|after|by|from|regress[a-z]*|broke|broken by|introduced (in|by)|merged)[^.]{0,40}#[0-9]+|#[0-9]+[^.]{0,40}(regress|broke|broken)|worked before|used to work|regression'; then
+    LABELS+=("defect:regression")
+  elif printf '%s\n' "$BODY" | grep -qiE '(add|adds|support|supports|implement|missing|lacks?|no support|not implemented|never (built|implemented))[^.]{0,30}(support|missing|feature|option|flag|export|import)|missing [a-z]|not (yet )?(implemented|supported)'; then
+    LABELS+=("defect:gap")
+  else
+    LABELS+=("defect:wrong")
+  fi
+  echo "NOTE: classified as ${LABELS[${#LABELS[@]}-1]}" >&2
+fi
 # #5085: a bug/fix issue should carry a ## Prior Attempts table (prior-attempts.mjs); warn only, never block
 IS_BUG=false
 for l in ${LABELS[@]+"${LABELS[@]}"}; do [ "$l" = bug ] && IS_BUG=true; done
@@ -162,8 +188,12 @@ fi
 
 # --- REST create + create-token read-back (never gh issue create: it can swallow a 403) ---
 CREATE_TOKEN="forge-create-$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
+# #6414: durable FORGE:ORIGIN provenance (by human|session|pipeline from the environment), computed by the shared helper
+ORIGIN_MARKER=$(node "$SELF_DIR/../bin/lean/origin-stamp.mjs" marker 2>/dev/null) || ORIGIN_MARKER=""
+case "$ORIGIN_MARKER" in "<!-- FORGE:ORIGIN "*) ;; *) ORIGIN_MARKER='<!-- FORGE:ORIGIN {"v":1,"by":"human","phase":null,"parent":null,"run":null} -->' ;; esac
 CREATE_BODY="${BODY}
 
+${ORIGIN_MARKER}
 <!-- issue-create-token:${CREATE_TOKEN} -->"
 API_LABELS=()
 for l in ${LABELS[@]+"${LABELS[@]}"}; do API_LABELS+=(-f "labels[]=$l"); done

@@ -17,6 +17,7 @@ import { INFRA_SIGNATURES, classifyFailedStep } from "./release-flakes.mjs";
 import { BLOCKER_LABEL } from "./release-rehearsal.mjs";
 import { verifyStep, verifyConfigured } from "./release-verify.mjs";
 import { engineOn, runStages } from "./deploy-stages.mjs";
+import { stampBody } from "./origin-stamp.mjs";
 
 export const BOUNDS = { pollMs: 10_000, runPollMs: 20_000, defaultStageS: 3600, rerunMax: 2, maxAttempts: 3, failureMax: 2 };
 const json = (s) => JSON.parse(String(s || "null"));
@@ -117,7 +118,7 @@ async function recordDeployIssue(ctx, fails, latest) {
   if (st.issue) {
     if (st.issueCommented !== latest.runId + ":" + latest.rerunsAt) await io.gh(["issue", "comment", st.issue, "--repo", repo, "--body", `Deploy failure ${fails.length}:\n${line(latest, fails.length - 1)}`]);
   } else {
-    st.issue = String(await io.gh(["issue", "create", "--repo", repo, "--label", BLOCKER_LABEL, "--title", `release-blocker: deploy failed at ${String(st.merge ?? "").slice(0, 12)}`, "--body", `${mark}\nProduction deploy failed; the engine reruns only a transient class once and stops after 2 failures.\n\n${fails.map(line).join("\n\n")}\n`])).trim();
+    st.issue = String(await io.gh(["issue", "create", "--repo", repo, "--label", BLOCKER_LABEL, "--title", `release-blocker: deploy failed at ${String(st.merge ?? "").slice(0, 12)}`, "--body", stampBody(`${mark}\nProduction deploy failed; the engine reruns only a transient class once and stops after 2 failures.\n\n${fails.map(line).join("\n\n")}\n`, "release-deploy")])).trim();
   }
   st.issueCommented = latest.runId + ":" + latest.rerunsAt; ctx.save();
   return st.issue;

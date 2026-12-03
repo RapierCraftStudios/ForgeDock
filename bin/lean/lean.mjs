@@ -63,6 +63,7 @@ import { retrying, ghCacheRetry, refreshAuthOnce, runRefreshScript, GH_AUTH_RE, 
 import { renderInvestigation, renderImplementation, renderReview, renderPrBody, renderTrajectory, renderContract, renderAmendments, renderShadowReview, parseContractComment, parseAmendmentsComment, contractJson, capComment, sanitizeMd, MAX_COMMENT_CHARS, recoveryEvidence } from "./render.mjs";
 import { parseVerifierConfig, pickVerifierModel, changedSymbols, callersOf, verifierBudget, verifierPrompt, parseVerifierFindings, findingsToFailures, renderVerifierNote, VERIFIER_SYSTEM } from "./verifier.mjs";
 import { computeTrigger, riskPathHits, TRIGGER_MODES, pathDomains, parseEnforceDomains } from "./review-trigger.mjs";
+import { areasOf, areaPropsBlock } from "./areaprops.mjs";
 import { hostCapabilityBlock, contractHostNeeds } from "./execution.mjs";
 import { baseMergeOnlyBlock, envGapBlockCode, toolGapFailures, packageDirsMissingDeps, failureOutsideDiff } from "./envgap.mjs"; // #6106
 
@@ -155,6 +156,8 @@ import { parseForgeYaml } from "../forge-utils.mjs";
 import { planStale, stackedBaseBlock, validStackedOn, cascadeDecision, invalidatedChecks } from "./stacking.mjs";
 import { runLightStep, runLightTests, lightBuildPrompt, upgradeNote, renderLiteReceipt } from "./lightlane.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
+import { keptMarkerSatisfied, mergeLiveMarker } from "./suspend-marker.mjs"; // #6400
 /**
  * #4267: what a recovery lane does per code. Codebase-agnostic: the repo's own checks and logs only. Keys stay in step
  * with RECOVERABLE_CODES (bin/engine/outcome-codes.mjs); recovery.test.mjs checks it (#4298).
@@ -566,8 +569,16 @@ export async function runCore(o) {
   const gone = (l) => holderDead(l) || holderGone(l, { liveBatches: typeof o.liveBatches === "function" ? (() => { try { const ids = o.liveBatches(issue); return Array.isArray(ids) ? [...ids, o.batchId] : null; } catch { return null; } })() : null });
   const leaseTtlMs = o.leaseTtlMs ?? 25 * 60000; // below the projector's 30 min honour cap
   let leaseState = null, leaseTimer = null;
-  const writeLease = (lease, extra = {}) => io.projector.writeState(issue, { ...leaseState, ...extra, lease });
-  const renew = async () => { if (io.projector && leaseState && !finishing) { /* never re-take a lease a finish (or signal) released */ try { if (o.batchId && io.projector.readState && (await io.projector.readState(issue))?.suspend) return; /* #6008: the dispatcher's suspend marker stays; the lease is not renewed under it */ await writeLease(leaseObj()); } catch { /* best effort */ } } };
+  // #6400: suspend/parked come from the issue's current state, never the start-of-lane snapshot (a cleared marker must not resurrect); the first write reuses the admission read
+  let leaseWrote = false;
+  const markerOpts = () => ({ batchId: o.batchId, now: now(), ttlMs: o.suspendTtlMs });
+  const writeLease = async (lease, extra = {}) => {
+    let cur = leaseState;
+    if (leaseWrote && io.projector.readState) { try { cur = (await io.projector.readState(issue)) ?? leaseState; } catch { /* unreadable: the snapshot */ } }
+    leaseWrote = true;
+    return io.projector.writeState(issue, { ...mergeLiveMarker(leaseState, cur, markerOpts()), ...extra, lease });
+  };
+  const renew = async () => { if (io.projector && leaseState && !finishing) { /* never re-take a lease a finish (or signal) released */ try { if (o.batchId && io.projector.readState) { const m = (await io.projector.readState(issue))?.suspend; if (m && !keptMarkerSatisfied(m, markerOpts())) return; } /* #6008: the dispatcher's suspend marker stays; the lease is not renewed under it */ await writeLease(leaseObj()); } catch { /* best effort */ } } };
   async function releaseLease(reason, code = null, mergedTo = null) {
     if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; }
     if (!io.projector || !leaseState) return;
@@ -1166,7 +1177,8 @@ export async function runCore(o) {
     try { st = await io.projector.readState(issue); } catch { return; /* unreadable: fail open like admission */ }
     if (!st) return; // no FORGE:STATE readable at all: unknown, fail open
     const l = st?.lease, mine = l && (l.by === agentId || l.batch === o.batchId);
-    const why = st?.suspend ? `the issue is ${st.suspend.reason ?? "held"} by the dispatcher (${st.suspend.batch ?? "batch"})`
+    const ownMarker = st?.suspend && (!st.suspend.batch || st.suspend.batch === o.batchId); // #6447: another batch's marker is stale for this lane
+    const why = ownMarker && !keptMarkerSatisfied(st.suspend, markerOpts()) ? `the issue is ${st.suspend.reason ?? "held"} by the dispatcher (${st.suspend.batch ?? "batch"})` // #6400: a kept-for-adopt marker of this lane's own batch is satisfied by its own (re)launch
       : !l ? "no dispatcher lease is current" : l.until <= now() ? "the dispatcher lease expired" : !mine && !gone(l) ? `the lease belongs to ${l.batch ?? l.by}, not batch ${o.batchId}` : null;
     if (!why) return;
     ev({ event: "LANE_SUSPENDED", what, reason: why });
@@ -1630,7 +1642,7 @@ export async function runCore(o) {
         for (const sub of b.subissues) {
           const lines = [`**Parent**: #${issue}`, ...sub.dependsOn.map((j) => `**Depends on**: #${filed[j]}`)];
           // #4153: the parent's milestone, so each sub-issue derives the parent's lane before any lane runs.
-          const out = String(await ghw(["issue", "create", "-R", repo, "--title", sub.title, "--body", `${sub.body.trim()}\n\n${lines.join("\n")}`, ...(milestone ? ["--milestone", milestone] : [])]));
+          const out = String(await ghw(["issue", "create", "-R", repo, "--title", sub.title, "--body", stampBody(`${sub.body.trim()}\n\n${lines.join("\n")}`, "decompose", { parent: issue }), ...(milestone ? ["--milestone", milestone] : [])]));
           const n = Number(/\/issues\/(\d+)/.exec(out)?.[1]);
           if (!Number.isSafeInteger(n)) throw new Error(`cannot parse the sub-issue number from: ${out.slice(0, 200)}`);
           filed.push(n);
@@ -3974,7 +3986,7 @@ export async function runCore(o) {
         try {
           await renew();
           const rr = await callRunner({ role: "verifier", issue, cwd: wt, model: run.model, resume: null, system: VERIFIER_SYSTEM, readOnly: true, maxMs, maxTurns, apiEligible: bytes <= REVIEW_DIFF_MAX_BYTES && !relaxations.length,
-            prompt: verifierPrompt({ issue: iss, comments: trustedComments, contract: effective, diff, stat, base, files, callers, relaxations }) });
+            prompt: verifierPrompt({ issue: iss, comments: trustedComments, contract: effective, diff, stat, base, files, callers, relaxations, areaProps: areaPropsBlock(areasOf(files)) }) });
           await renew();
           await attempt("verify", ++verifyN, rr, null, "verifier");
           run.findings = parseVerifierFindings(rr?.text, { pathExists: (x) => listed.has(x) });
@@ -5201,7 +5213,7 @@ export async function runCore(o) {
       const mod = o.refactorModule ?? (await import("./refactor.mjs"));
       const c = mod.renderChainIssue({ parent: issue, target: split.target, packageName: split.packageName, rest: split.rest, testCmd: mod.parseTestCmd(iss.body ?? "", []) });
       try {
-        const out = String(await ghw(["issue", "create", "-R", repo, "--title", c.title, "--body", c.body, ...c.labels.flatMap((l) => ["--label", l]), ...(milestone ? ["--milestone", milestone] : [])]));
+        const out = String(await ghw(["issue", "create", "-R", repo, "--title", c.title, "--body", stampBody(c.body, "refactor-chain", { parent: issue }), ...c.labels.flatMap((l) => ["--label", l]), ...(milestone ? ["--milestone", milestone] : [])]));
         T.decisions.push(`refactor:split chain: ${Object.keys(split.rest).length} module(s) left, filed ${/\/issues\/(\d+)/.exec(out)?.[1] ? `#${/\/issues\/(\d+)/.exec(out)[1]}` : out.trim().slice(0, 120)}`);
       } catch (e) { T.anomalies.push(`refactor:split chain issue not filed (the maintenance scan re-files the hotspot): ${String(e?.message ?? e).slice(0, 200)}`); }
     }

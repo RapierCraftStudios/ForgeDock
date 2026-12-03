@@ -232,6 +232,8 @@ const FUNCS = {
 // Safe built-in names the evaluator may read from a context; anything else is Unsupported (never guessed).
 const GITHUB_KEYS = new Set(['event_name', 'base_ref', 'head_ref', 'ref', 'ref_name', 'ref_type', 'sha', 'repository', 'workspace', 'event', 'server_url', 'repository_owner']);
 
+// github.event.<root> keys that only other events' payloads carry (never a pull_request event): they read as null locally.
+const OTHER_EVENT_ROOTS = new Set(['merge_group', 'inputs', 'issue', 'comment', 'review', 'head_commit', 'commits', 'pusher', 'forced', 'compare', 'created', 'deleted', 'base_ref', 'ref', 'ref_type', 'master_branch', 'workflow_run', 'workflow_job', 'workflow', 'release', 'deployment', 'deployment_status', 'discussion', 'answer', 'check_run', 'check_suite', 'schedule', 'forkee', 'pages', 'milestone', 'project', 'project_card', 'project_column', 'member', 'alert', 'registry_package', 'package']);
 const EVENT_PATHS = new Set(['pull_request', 'pull_request.base', 'pull_request.base.sha', 'pull_request.base.ref', 'pull_request.head', 'pull_request.head.sha', 'pull_request.head.ref', 'pull_request.draft', 'pull_request.labels', 'pull_request.labels.*.name', 'pull_request.head.repo', 'pull_request.head.repo.fork', 'pull_request.head.repo.full_name', 'pull_request.base.repo', 'pull_request.base.repo.full_name', 'before']);
 
 export function evalExpr(src, ctx) {
@@ -279,8 +281,10 @@ function lookup(segs, ctx) {
   }
   if (root === 'github') {
     if (!GITHUB_KEYS.has(segs[1])) throw new Unsupported('github.' + segs[1]);
-    // The local context is a pull_request event: another event's payload (merge_group, inputs, push...) is absent, which GitHub reads as null.
-    if (segs[1] === 'event' && segs.length > 2 && segs[2] !== 'pull_request' && segs[2] !== 'before') return null;
+    // The local context is a pull_request event: another event's payload root (merge_group, inputs, push...) is absent, which
+    // GitHub reads as null (#6366). Keys a pull_request event does carry (action, number, sender, repository, label...) are
+    // not known locally, so they reach the Unsupported check below and the job defers to CI (#6417).
+    if (segs[1] === 'event' && segs.length > 2 && OTHER_EVENT_ROOTS.has(segs[2])) return null;
     if (segs[1] === 'event' && !EVENT_PATHS.has(segs.slice(2).join('.'))) throw new Unsupported('github.event.' + segs.slice(2).join('.'));
     if (segs[1] === 'repository' && !ctx.github.repository) throw new Unsupported('github.repository');
   } else if (root === 'runner') {

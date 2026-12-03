@@ -19,6 +19,7 @@ const VERSION = "opencode-preflight-v1";
 const IN_FLIGHT_LABELS = new Set(["workflow:building", "workflow:in-review", "workflow:remediating"]);
 const EXCLUDED_LABELS = new Set([
   "needs-human",
+  "forge:hold", // #6426: an operator is building it; bin/lean/hold.mjs HOLD_LABEL
   "workflow:decomposed",
   "workflow:merged",
   "workflow:invalid",

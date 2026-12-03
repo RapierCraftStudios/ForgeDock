@@ -45,6 +45,8 @@ function firstReviewFlat(f) {
   const list = (v) => (Array.isArray(v) ? nonEmpty(v.join(",").slice(0, 200)) : undefined), bit = (v) => (typeof v === "boolean" ? Number(v) : undefined);
   return { fr_state: nonEmpty(f.state), fr_kinds: list(f.kinds) ?? "none", fr_rounds: f.rounds, fr_clean: bit(f.clean), fr_incomplete: bit(f.incomplete), fr_type: nonEmpty(f.type), fr_surfaces: list(f.surfaces) ?? "none" };
 }
+/** #6442: the experiment arm's logged propensity as a scalar (compact() drops the `decisions` array); undefined when none. */
+const experimentP = (decisions) => (Array.isArray(decisions) ? decisions.find((d) => String(d?.decision).startsWith("experiment:") && Number.isFinite(d.p))?.p : undefined);
 /** Lean's forge#4165 extras of a STRUCTURE_DELTA record; {} for the implement-time counts-only shape. */
 function structureLists(rec) {
   if (!Array.isArray(rec.decisions) && !Array.isArray(rec.new_edges) && !Array.isArray(rec.deps_added)) return {};
@@ -77,7 +79,7 @@ export function mapRecord(rec, wallMs) {
       milestone: rec.milestone, verified: typeof rec.verified === "boolean" ? Number(rec.verified) : undefined, conformance_mode: rec.conformance_mode, shadow_would: rec.shadow_would,
       builder_tier: rec.builder_tier, builder_class: rec.builder_class, builder_model: rec.builder_model, // #4394: the model per merge
       builder_escalated: typeof rec.builder_escalated === "boolean" ? Number(rec.builder_escalated) : undefined,
-      experiment: rec.experiment, arm: rec.arm, arm_overrides: armOv(rec.arm_overrides), ...firstReviewFlat(rec.first_review) }) }; // #4629, #5206, #5345
+      experiment: rec.experiment, arm: rec.arm, arm_overrides: armOv(rec.arm_overrides), experiment_p: experimentP(rec.decisions), ...firstReviewFlat(rec.first_review) }) }; // #4629, #5206, #5345, #6442
   }
   if (rec.event === "SANDBOX_USAGE") {
     return { event: "sandbox_usage", phase: null, payload: compact({ provider: rec.provider, sandbox_id: rec.sandbox_id, minutes: rec.minutes,

@@ -60,6 +60,7 @@ import { cmpVersion } from "./pool/version.mjs";
 import * as _autoChildren from "./lean/autochildren.mjs";
 import { ensureFiledIssueDetailed, updateWaiters, withIssueLock, withWaiters } from "./lean/filed-issue.mjs";
 import { ENV_ISSUE_LABEL, DEFAULT_ENGINE_FILED_CAP } from "./lean/engine-filed.mjs";
+import { HOLD_LABEL } from "./lean/hold.mjs";
 
 /**
  * Workflow labels that mark an issue as "in the pipeline" (not yet terminal).
@@ -1489,6 +1490,7 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   const kept = b.keptSandboxes(!b.readReport() && b.lastProgressMs() !== null && Date.now() - b.lastProgressMs() <= 10 * 60000); // #6008: a batch with no progress for 10 min has no dispatcher
   const showKept = () => { if (kept.length) print(`kept sandboxes (${kept.length}): ${kept.map((k) => `#${k.issue} age ${Math.round((k.ageMs ?? 0) / 60000)}m phase ${k.phase ?? "?"}`).join(", ")}`); };
   showKept();
+  { const { failedUpgradeLines } = await import("./lean/engine-skew.mjs"); for (const l of failedUpgradeLines(st.staleAgents)) print(l); } // #6399
   const { laneStageLines, quietMinOf } = await import("./lean/stage.mjs");
   const stageLines = () => { for (const l of laneStageLines(st, { quietMin: quietMinOf() })) print(`  ${l}`); }; // #6245: per running lane `#N <sub-phase> for Xm (last activity Ys ago)`
   const select = flag(plan.argv ?? [], "--select");
@@ -1670,7 +1672,7 @@ async function gcOrphans({ root, viaDaemon = null, print = (l) => console.log(l)
  * null when none runs) or directly. Admission stops for every issue, later re-admissions, requeues and adds included; running lanes
  * are untouched. @returns {{ok, batch, pause}}
  */
-async function pauseBatch({ op, id, root, viaDaemon = null, meta = null, print = (l) => console.log(l) }) {
+async function pauseBatch({ op, id, root, viaDaemon = null, meta = null, projectorFor = null, print = (l) => console.log(l) }) {
   if (!id || String(id).startsWith("--")) throw new Error(ORCH_USAGE);
   if (op === "pause" && !meta?.reason) throw new Error("--pause needs --reason <text>");
   let res = viaDaemon ? await viaDaemon(op, meta) : null;
@@ -1678,6 +1680,13 @@ async function pauseBatch({ op, id, root, viaDaemon = null, meta = null, print =
     const b = (await import("./lean/batch.mjs")).openBatch(root, id);
     if (!b.exists()) throw new Error(`no batch ${id} in ${root}`);
     res = op === "pause" ? { pause: b.setPause(meta) } : { changed: b.clearPause() };
+  }
+  if (op === "unpause" && res.changed !== false && res.hosted !== true) { // #6447: an unpause also lifts the dispatcher's suspend marker on the batch's pending issues
+    try {
+      const b = (await import("./lean/batch.mjs")).openBatch(root, id), repo = b.readPlan()?.repo;
+      const projector = projectorFor ? projectorFor(repo) : (await import("./lean/effects.mjs")).makeLeanIo({ repo }).projector;
+      if (projector) for (const n of b.pendingIssues()) await suspendMarker(projector, id)(n, false);
+    } catch { /* best effort: the lane guard ignores a foreign marker */ }
   }
   print(op === "pause" ? `batch ${id}: paused (${meta.reason}, until ${res.pause?.expiresAt ?? "unpause"}); running lanes continue; forgedock orchestrate --unpause ${id} re-admits`
     : res.changed === false ? `batch ${id}: not paused` : `batch ${id}: unpaused`);
@@ -2168,7 +2177,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   const prefetchOf = new Map(); // issue -> the frozen contract's relayable read-only commands (#4778), filled by readBody
   let execForNeeds = null;
   let poolUsage = []; // #5985: pool usage-history rows (cpu_avg per repo), refreshed in the background; classify lanes light/heavy
-  let agentEngine = null;
+  let agentEngine = null, agentList = null;
   let lanes, remote = null, execBudget = null, execConf = null, hybrid = false;
   const execMode = () => (deps.execution !== undefined ? deps.execution : readExecution(cwd))?.mode ?? "local";
   if (deps.leanModule) {
@@ -2227,6 +2236,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
         ...(deps.now ? { now: deps.now } : {}), ...(deps.pollMs ? { pollMs: deps.pollMs } : {}),
         logTail: (h) => { try { return readFileSync(batch.logFile(h.issue), "utf8").slice(-4000); } catch { return ""; } } }); // #4866: a clone failure in the lane log types sandbox.clone
       remoteStop = remoteLanes.stopLane;
+      agentList = async () => (await provider.capacity?.())?.agents ?? []; // #6399: per-agent engine and upgrade state, for stale-agent reports
       agentEngine = async () => { // R6: the lane engine of the agent that would run a lane (the best placeable one)
         const best = ((await provider.capacity?.())?.agents ?? []).filter((a) => a.ok && !a.paused).map((a) => a.engine_version).sort((a, b) => cmpVersion(b, a) ?? 0)[0];
         return best ?? null;
@@ -2325,7 +2335,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       for (const it of Array.isArray(listed) ? listed : []) {
         const names = (it.labels ?? []).map((x) => x.name);
         if (!labelsOf.has(it.number)) labelsOf.set(it.number, names);
-        if (!names.includes("needs-human") && !issues.includes(it.number)) issues.push(it.number);
+        if (!names.includes("needs-human") && !names.includes(HOLD_LABEL) && !issues.includes(it.number)) issues.push(it.number);
       }
     }
     const classify = async (n) => {
@@ -2439,6 +2449,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
     version: () => scheddMod.readInstalledVersion() ?? ENGINE_VERSION,
     envFingerprint: () => batchMod.envFingerprint(batch.readPlan()?.env),
     envValues: () => batch.readPlan()?.env ?? null, // #5931
+    agents: async () => (agentList ? agentList() : []), // #6399
     agentVersion: async () => (agentEngine ? agentEngine() : null), // R6: re-admission of a remote lane checks the agent that will run it
     missingTools: async (tools) => { const p = batch.readPlan()?.env, e = p ? scheddMod.mergeEnv(process.env, p) : env; return hostMissingTools(tools, { path: e.PATH ?? e.Path ?? "" }); },
   };

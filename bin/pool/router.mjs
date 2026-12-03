@@ -250,6 +250,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   const memReport = (c) => Number.isFinite(c.host_mem_free_gb) ? { host_mem_free_gb: c.host_mem_free_gb, ...(Array.isArray(c.vmmem) && c.vmmem.length ? { vmmem: c.vmmem } : {}), ...(c.host_mem_low === true ? { host_mem_low: true } : {}) } : {};
   const pending = new Map(); // agent -> Set of lane ids reserved by an in-flight launch or claim
   const dropPending = (name) => { pending.delete(name); }; // #6061: a worker that stopped answering must not hold batch slots
+  const upgradeHold = new Set(); // #6395: agents with a pending --wait upgrade: admit nothing new (ceiling 0) until the agent reports it is no longer pending
   const reportedTarget = new Map(); // #6061: agent -> lane_target from its last answered /capacity
   async function capacities() {
     const out = [];
@@ -258,6 +259,8 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
         const r = await agentCall(a, "GET", "/capacity", undefined, 5000);
         if (r.ok && Number.isInteger(r.data?.lane_target)) reportedTarget.set(name, r.data.lane_target); else reportedTarget.delete(name);
         if (!r.ok) dropPending(name);
+        if (r.ok && r.data?.pending_upgrade) upgradeHold.add(name); // the agent says it drains: hold even after a router restart
+        else if (r.ok) upgradeHold.delete(name); // restarted (or never pending): the configured ceiling applies again
         out.push(r.ok ? { name, ok: true, ...(a.transport ? { transport: a.transport } : {}), ...r.data } : { name, ok: false, error: `HTTP ${r.status}` });
       } catch (e) { reportedTarget.delete(name); dropPending(name); out.push({ name, ok: false, ...(a.transport ? { transport: a.transport } : {}), error: String(e.message ?? e) }); }
     }
@@ -277,6 +280,8 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   /** Lane-engine version: the agent's /capacity version against the router's own target. Unknown (older agent) never skews or refuses. */
   const targetVersion = () => { try { return versionOf(cfg.repo_root).version; } catch { return undefined; } };
   const engineOf = (c) => (typeof c?.version === "string" ? c.version : undefined);
+  /** #6476: the lane image the agent serves and where it came from, passed beside engine_version. */
+  const imageOf = (c) => ({ ...(typeof c?.image_version === "string" ? { image_version: c.image_version } : {}), ...(typeof c?.image_source === "string" ? { image_source: c.image_source } : {}) });
   const engineBelow = (c, want) => { const d = cmpVersion(engineOf(c), want); return d !== null && d < 0; };
   const engineRank = (c, target) => (engineBelow(c, target) ? 1 : 0); // 0 = on (or above) the orchestrator's engine, 1 = behind it
   const byEngine = (target) => (a, b) => engineRank(a, target) - engineRank(b, target);
@@ -286,7 +291,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   /** Agent liveness for the scheduler (#4547): an agent is online when it answers and is not paused. */
   async function status(repo) {
     const caps = (await capacities()).filter((c) => placeable(c, repo ? { repo: { slug: repo } } : null));
-    const agentsView = caps.map((c) => ({ name: c.name, ok: c.ok, paused: Boolean(c.paused), transport: c.transport ?? "direct", ...(engineOf(c) ? { engine_version: engineOf(c), engine_skew: engineBelow(c, targetVersion()) } : {}), ...diskReport(c), ...memReport(c) }));
+    const agentsView = caps.map((c) => ({ name: c.name, ok: c.ok, paused: Boolean(c.paused), transport: c.transport ?? "direct", ...(engineOf(c) ? { engine_version: engineOf(c), engine_skew: engineBelow(c, targetVersion()) } : {}), ...imageOf(c), ...(typeof c.upgrading === "string" ? { upgrading: c.upgrading } : {}), ...(typeof c.upgrade_error === "string" ? { upgrade_error: c.upgrade_error } : {}), ...diskReport(c), ...memReport(c) }));
     return { online: agentsView.filter((a) => a.ok && !a.paused).length, total: agentsView.length, agents: agentsView };
   }
 
@@ -323,6 +328,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   }
   // #6061: the lower of the configured ceiling and the agent's own lane_target (from its last /capacity).
   function ceilingOf(name) {
+    if (upgradeHold.has(name)) return 0;
     const c = configuredCeiling(name), t = reportedTarget.get(name);
     return t === undefined ? c : c === null ? t : Math.min(c, t);
   }
@@ -448,7 +454,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
         } else if (r.ok) imageMarks.delete(imgKey(c.name));
         if (r.status === 503) { busy = { r, name: c.name }; continue; } // raced with another launch, or still building; try the next host
         if (r.ok) { sbx()[spec.id] = { agent: c.name, issue: spec.issue ?? null, batch: spec.batch ?? null, createdAt: now(), touched: now() }; store.save(); }
-        return { status: r.status, body: { ...agentBody(r, c.name), agent: c.name, ...(engineOf(c) ? { engine_version: engineOf(c) } : {}) } };
+        return { status: r.status, body: { ...agentBody(r, c.name), agent: c.name, ...(engineOf(c) ? { engine_version: engineOf(c) } : {}), ...imageOf(c) } };
       } finally { if (laneId) release(c.name, spec.id); }
     }
     if (laneCapped.length && !busy) return { status: 503, body: { error: "pool.host_lane_ceiling", code: "pool.host_lane_ceiling", agents: laneCapped }, retryAfter: cfg.retry_after_s ?? 60 };
@@ -741,6 +747,7 @@ bash "$TMP/pool/install/install-agent-$OS.sh" "$@" --token "$CODE" --bundle "$TM
         if (g.action === "refuse") return { status: 409, body: { error: g.why, active: g.active } };
       }
       const r = await agentCall(a, "POST", "/admin/update", { force, wait });
+      if (r.data?.pending === true) { upgradeHold.add(name); log.info?.(`agent ${name}: upgrade pending, no new lanes admitted`); } // #6395: running lanes finish; only NEW launches are refused
       return { status: r.status, body: { ...(r.data ?? {}), target: versionOf(cfg.repo_root) } };
     })],
     [route("DELETE", "/agents/:name"), fd(async ({ name }) => {

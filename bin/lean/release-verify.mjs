@@ -13,6 +13,7 @@ import { fenced } from "./release-fence.mjs";
 import { runFor, finished, BOUNDS } from "./release-deploy.mjs";
 import { INFRA_SIGNATURES } from "./release-flakes.mjs";
 
+import { stampBody } from "./origin-stamp.mjs";
 /** Soak minutes by risk class (design 6.4); `lanes.<lane>.soak_min` (a number or a map by class) overrides. */
 export const SOAK_MIN = { low: 10, medium: 20, full: 30, p0: 15 };
 const KEYS = ["workflow", "results", "slis", "post_deploy_checks_file", "flags", "close_requires"];
@@ -196,7 +197,7 @@ export async function verifyStep(ctx, sha) {
     st.outcome = "released-with-convergence-failures";
     if (!st.repair) {
       st.repair = true; ctx.save();
-      await io.gh(["issue", "create", "--repo", ctx.repo, "--title", `released-with-convergence-failures: ${short(sha)}`, "--body", `Deploy and smoke are green; convergence failed (no rollback):\n${st.convergence.map((c) => `- ${c}`).join("\n")}`]);
+      await io.gh(["issue", "create", "--repo", ctx.repo, "--title", `released-with-convergence-failures: ${short(sha)}`, "--body", stampBody(`Deploy and smoke are green; convergence failed (no rollback):\n${st.convergence.map((c) => `- ${c}`).join("\n")}`, "release-verify")]);
     }
   }
   for (const n of issues) { // every layer passed: the evidence comment, then the guarded close

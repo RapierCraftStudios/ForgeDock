@@ -112,6 +112,16 @@ describe("#5988: auth outage probe and hold expiry", () => {
   });
 });
 
+describe("#6447 unpause clears suspend", () => {
+  it("#6447 unpause clears suspend on a pending issue that is not a kept sandbox", async () => {
+    const pause = { v: { ...REC, expiresAt: new Date(1_000_000 + 600_000).toISOString() } }, marks = [], clock = { t: 1_000_000 };
+    const r = await run({ script: {}, issues: [1], pause, clock, extra: { suspendLane: (n, on, why) => marks.push([n, on, why]),
+      expirePause: () => { const p = pause.v; if (p && Date.parse(p.expiresAt) <= clock.t) { pause.v = null; return { ...p, ownerGone: false }; } return null; } } });
+    assert.deepEqual(marks, [[1, false, "paused"]]);
+    assert.equal(r.byIssue[1].outcome, "merged");
+  });
+});
+
 describe("#6008: hold and pause cover deferred retries and kept sandboxes", () => {
   const CAP = { terminalReason: "deferred", code: "sandbox.capacity", retryInSeconds: 30, detail: "no sandbox capacity" };
   it("a sandbox.capacity-deferred issue is not dispatched while held, including when its timer fires", async () => {

@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { parseVerifierConfig, pickVerifierModel, sameModel, changedSymbols, callersOf, verifierBudget, verifierPrompt, parseVerifierFindings, findingsToFailures,
   renderVerifierNote, verifierReport, formatReport, VERIFIER_SYSTEM, DEFAULT_VERIFIER_MODEL, MAX_CALLER_LINES, COST_RATIO_BAR } from "./verifier.mjs";
+import { areasOf, areaPropsBlock } from "./areaprops.mjs";
 import { citesFileLine, freshFix } from "./fixround.mjs";
 import { OUTCOME_CODES } from "../engine/outcome-codes.mjs";
 
@@ -159,5 +160,18 @@ describe("#4397 report: findings and cost ratio from run logs", () => {
     assert.equal(COST_RATIO_BAR, 0.1);
     assert.match(formatReport(r), /\| o\/a \| 3 \| 3 \| 0 \| 2 \| 3 \| 1 \| 0.125 \| 0.2 \| 1 \|/);
     assert.equal(formatReport({}), "No VERIFIER runs found.");
+  });
+});
+
+describe("#6410 area properties in the verifier prompt", () => {
+  const base = { issue: { number: 7, title: "t", body: "b" }, contract: {}, diff: "diff --git a/x b/x\n+y", files: ["bin/lean/schedd.mjs"] };
+  it("adds the area block only when given, and is unchanged otherwise", () => {
+    const plain = verifierPrompt(base);
+    assert.doesNotMatch(plain, /area_properties/);
+    assert.equal(verifierPrompt({ ...base, areaProps: "" }), plain);
+    const withArea = verifierPrompt({ ...base, areaProps: areaPropsBlock(areasOf(base.files)) });
+    assert.match(withArea, /<area_properties>[\s\S]*## orchestration[\s\S]*release[\s\S]*<\/area_properties>/);
+    assert.ok(withArea.startsWith(plain));
+    assert.doesNotMatch(verifierPrompt({ ...base, files: ["src/a.ts"], areaProps: areaPropsBlock(areasOf(["src/a.ts"])) }), /area_properties/);
   });
 });

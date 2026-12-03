@@ -1614,7 +1614,7 @@ lean:
 
 ## `stats` (OPTIONAL)
 
-Thresholds of the fail-soft alerts (#4354). `forgedock stats` prints them as an `ALERTS` section, and the `forgedock orchestrate` batch report ends with the alerts for the batch's repo. Steps that never fail a run (shared dependency cache, pre-PR check budget, toolchain detection) can degrade silently. The alerts compare their rates in the local run logs (`~/.forge/runs`, or `FORGE_RUNS_DIR` for `forgedock stats`) against these thresholds. They read no network source and use no model.
+Thresholds of the fail-soft alerts (#4354). `forgedock stats` prints them as an `ALERTS` section, and the `forgedock orchestrate` batch report ends with the alerts for the batch's repo. Steps that never fail a run (shared dependency cache, pre-PR check budget, toolchain detection) can degrade silently. The alerts compare their rates in the local run logs (`~/.forge/runs`, or `FORGE_RUNS_DIR` for `forgedock stats`) against these thresholds. The lane alerts read no network source; the `origin_share` alert reads the repo's issues from GitHub (fail-soft: skipped when `gh` fails or with `--no-local`). None uses a model.
 
 ```yaml
 stats:
@@ -1625,6 +1625,7 @@ stats:
     deferred_to_ci_pct: 30    # lanes with a deferred-to-ci pre-PR check
     toolchain_warning_pct: 50 # lanes repeating the same TOOLCHAIN_WARNING
     outcome_share_factor: 2   # outcome code share vs the previous window
+    origin_share: 0.40        # pipeline-originated share of issues opened in the last 7 days (fraction)
 ```
 
 | Field | Type | Required | Description |
@@ -1635,6 +1636,7 @@ stats:
 | `alerts.deferred_to_ci_pct` | number | No | Alert when more than this percentage of lanes left a pre-PR check `deferred-to-ci`. Default 30. |
 | `alerts.toolchain_warning_pct` | number | No | Alert when one `TOOLCHAIN_WARNING` text is repeated on more than this percentage of lanes. Default 50. |
 | `alerts.outcome_share_factor` | number | No | Alert when an outcome code other than `completed` has at least this factor of its share in the previous window. The code must be on at least 2 lanes, and the previous window must have at least `min_lanes` lanes. A code new in this window counts. Default 2. |
+| `alerts.origin_share` | number | No | Alert when the share of issues opened in the trailing 7 days that the pipeline filed itself (review-finding, staging-review, follow-up) exceeds this fraction, with at least 30 such non-production issues. Production issues (`post-deploy`, `monitoring`, `prod-watch` labels, FORGE:PRODWATCH marker) are counted apart and left out of both sides. The line names the top class and its count; `stats scorecard --weekly --repo` prints the same number. Default 0.40. |
 
 Release ledger keys (#5718, `forgedock stats --release-ledger`, all optional; see [STATS.md](STATS.md)):
 

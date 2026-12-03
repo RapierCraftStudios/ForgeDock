@@ -108,6 +108,7 @@ else
         --json number,title,labels,updatedAt
     done | jq -s '
       flatten |
+      map(select(.labels | map(.name) | index("forge:hold") | not)) |  # #6426: a held issue is an operator's, never an orphan
       unique_by(.number) |
       sort_by(.updatedAt) | reverse |
       .[]
