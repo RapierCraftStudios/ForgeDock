@@ -18,3 +18,4 @@ spec-markers failure is flaky ci-local.test.sh 4057/4059 (timing under shared-ho
 
 ## Precheck failure (ci-local.test.sh)
 Unrelated to this diff (only bin/lean/release*.mjs changed); timing-flaky budget tests on a loaded host. Recorded as an unrelated-failure amendment in result.json; no code change.
+- Precheck spec-markers reruns fail on a different repo-script test each time (ci-local timing tests; then symbol-move-ts: ts-morph not installed in this environment). None touch this diff (only bin/lean/release*.mjs and tests); treated as environment/flaky, no code change.
