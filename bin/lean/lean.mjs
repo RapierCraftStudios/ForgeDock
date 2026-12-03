@@ -39,6 +39,7 @@ import { baseHealth, fetchBaseChecks, fetchRecentPrChecks, baseRedComment, hasAd
 import { checksAt, mergeCheckEntries, CHECKS_FILE } from "./postdeploy-check.mjs";
 import { matchBaselines, baselineFailures, foldRegression, classifyFailingRuns, baselineEnvFailures } from "./baselines.mjs";
 import { readRollouts, detectNewOffKeys, rolloutModes, liveDeferralBlocks } from "./activation.mjs";
+import { scanProdDisabled, disabledDepReqs } from "./proddefault.mjs"; // #6497
 import { toolMisses } from "./toolplace.mjs";
 import { loadImageManifest, manifestProvides } from "../pool/image-manifest.mjs";
 import { hasRecipe, installLaneTools, genericInstallCommands, missingPythonModules, RECIPES } from "../pool/lane-tools.mjs";
@@ -4534,7 +4535,15 @@ export async function runCore(o) {
     const liveBlocks = liveDeferralBlocks(effective, modes); // #5285
     const closing = closePlan(effective, { title: iss.title, labels: iss.labels, review, issueText, liveBlocks, wouldBlock: Boolean(shadowWould) && shadowWould !== "conforms" });
     if (closing.held) T.decisions.push(`Issue kept open as partial (${closing.held === "would-block" ? "the enforced gate would block" : closing.held === "outcome-purpose" ? "an acceptance/benchmark/outcome issue with a deferred outcome requirement" : "more than a third of the binding requirements are deferred"}); the PR uses Refs, not Closes (#6332, #6495)`);
-    const closesIssue = !(closing.held || closing.checklist || closing.liveBlocked || closing.transferred); // #6332: only a PR that settles the issue auto-closes it
+    // #6497: code reading a flag/backend that production config defaults to disabled ships dead: the epic's post-deploy journey proves it live
+    let pdEpic = null;
+    const pdDeps = scanProdDisabled({ tracked: String(await git(["ls-files"]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean), changed: files.filter((f) => !/\.(?:test|spec)\.|(?:^|\/)(?:tests?|__tests__)\//.test(f)), read: (f) => readFileSync(join(wt, f), "utf8") });
+    if (pdDeps.length) {
+      try { pdEpic = await transferToEpic({ io: { gh: ghc }, repo, milestoneTitle: milestone, issue, reqs: disabledDepReqs(pdDeps) }); } catch (e) { T.anomalies.push(`production-disabled dependency transfer failed: ${String(e?.message ?? e).slice(0, 120)}`); }
+      T.decisions.push(`Reads production-disabled ${pdDeps.map((d) => `${d.var} (${d.file}:${d.line})`).join(", ")}: ${pdEpic ? `post-deploy journey on epic #${pdEpic}, issue left open as partial (#6497)` : "no epic to hold open; prove it live after deploy (#6497)"}`);
+      if (pdEpic) { try { await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", AWAITING_LABEL]); } catch { /* label may not exist */ } }
+    }
+    const closesIssue = !(closing.held || closing.checklist || closing.liveBlocked || closing.transferred || pdEpic); // #6332: only a PR that settles the issue auto-closes it
     if (closing.liveBlocked) T.decisions.push(`Default-on rollout with live acceptance deferred (${liveBlocks.map((b) => `${b.id} on ${b.flag}`).join(", ")}): issue left open as partial (#5285)`);
     if (inert.length) T.decisions.push(`Inert in production: the change touches rollout ${inert.map((m) => `${m.flag} (mode ${m.mode})`).join(", ")}; the issue's production outcome is not claimed (#5240)`);
     const xfer = closing.transfer ?? closing.open; // #5382: a liveBlocked plan carries its transferred rows apart from the live-blocked ones

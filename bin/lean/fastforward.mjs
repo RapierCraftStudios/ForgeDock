@@ -78,7 +78,7 @@ export function investigationOnlyPrompt(n, opts = {}) {
   return `${full.slice(0, cut)}\n2. Do not write the contract yet.\n${TRIAGE_RULE}\n\n${full.slice(blocks)}`;
 }
 
-const TRIAGE_COMBINED = `1b. Also write ${TRIAGE_FILE}: {"files":["<non-test file you predict will change>"],"size":"S|M|L","risk":false,"decision_needed":false}. "files" are repo-relative non-test paths from your Affected Files; size S = a small fix in at most a couple of files; risk true when the fix touches auth, security, payments, migrations, CI or public API shape; decision_needed true when a design or product choice must be made first. The engine reads it to pick the pipeline depth.\n`;
+const TRIAGE_COMBINED = `1b. Also write ${TRIAGE_FILE}: {"files":["<non-test file you predict will change>"],"size":"S|M|L","risk":false,"decision_needed":false}. "files" are repo-relative non-test paths from your Affected Files; note in Affected Files any flag or backend the change reads whose production compose/env default is disabled (the engine adds a post-deploy journey on the epic for it); size S = a small fix in at most a couple of files; risk true when the fix touches auth, security, payments, migrations, CI or public API shape; decision_needed true when a design or product choice must be made first. The engine reads it to pick the pipeline depth.\n`;
 
 /**
  * One call that yields the investigation, the triage file and the contract (the default plan call: one plan attempt per lane). The
