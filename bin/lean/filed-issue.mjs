@@ -32,7 +32,7 @@ async function trustedRows({ ghc, repo, rows }) {
 
 /** Issues whose body carries `key` and whose author is trusted, newest first. Tries a plain-token search, then the unfiltered list; empty on failure. */
 export async function findFiledIssues({ ghc, repo, key }) {
-  const cols = ["--state", "all", "--json", "number,state,closedAt,createdAt,body,author", "--limit", "100"];
+  const cols = ["--state", "all", "--json", "number,state,stateReason,closedAt,createdAt,body,author", "--limit", "100"];
   const local = (rows) => rows.filter((r) => String(r?.body ?? "").includes(key)).sort((x, y) => Number(y.number) - Number(x.number));
   try {
     const tok = plainToken(key);
