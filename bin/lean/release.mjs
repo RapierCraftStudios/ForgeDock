@@ -9,11 +9,12 @@
  * `--merge` or forge.yaml `release.auto_merge: true` the job stops at GATE_PASS and prints the merge command.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { writeAtomic, assertDiskPath, batchRoot, listBatches, openBatch, isLaneAlive } from "./batch.mjs";
+import { writeAtomic, assertDiskPath, batchRoot, listBatches, openBatch, isLaneAlive, ACTIVE_BATCH_STALE_MS } from "./batch.mjs";
 import { readBranches, DEFAULT_STAGING_BRANCH } from "./lane.mjs";
 import { ghRunner } from "./issuewatch.mjs";
 import { parseForgeYaml } from "../forge-utils.mjs";
@@ -506,7 +507,26 @@ export function realReleaseIo({ env = process.env, exec = execFileSync, print = 
     runningLanes: (repo) => unfinished(repo).flatMap((b) => Object.entries(b.store.load()?.lanes ?? {})
       .filter(([n, rec]) => rec?.pid && isLaneAlive(rec.pid, b.resultFile(n)) && !existsSync(b.resultFile(n)))
       .map(([n]) => ({ batch: b.id, issue: n }))),
-    batches: (repo) => unfinished(repo).map((b) => ({ id: b.id, k: b.readParallel() ?? 1, paused: !!b.readPause(), cancelled: !!b.readCancel() })),
+    // #6487: `live` = state.json saved within the stale window; a batch dir with no state is a husk that admits nothing
+    batches: (repo) => unfinished(repo).map((b) => {
+      let st = null; try { st = b.store.load(); } catch { /* unreadable: not live */ }
+      const last = b.lastProgressMs();
+      return { id: b.id, k: b.readParallel() ?? 1, paused: !!b.readPause(), cancelled: !!b.readCancel(), live: !!st && last !== null && Date.now() - last <= ACTIVE_BATCH_STALE_MS, engineVersion: st?.engineVersion ?? null };
+    }),
+    version: async () => (await import("../engine.mjs")).ENGINE_VERSION,
+    // #6487: the blockers that sit in the batch's pending or running set
+    admitted: (id, nums) => { const st = openBatch(root, id).store.load(); return nums.filter((n) => (st?.pending ?? []).includes(n) || Object.hasOwn(st?.running ?? {}, String(n))); },
+    // #6487: a new batch for the blockers (hosted by the schedd daemon, so this process does not wait for the run); its id is read from the new batch dir
+    startBatch: async (nums, repo) => {
+      const before = new Set(listBatches(root));
+      const args = [fileURLToPath(new URL("../forgedock.mjs", import.meta.url)), "orchestrate", ...nums.map(String), ...(repo ? ["--repo", repo] : [])];
+      spawn(process.execPath, args, { cwd, env, detached: true, stdio: "ignore" }).unref();
+      for (const until = Date.now() + 30_000; Date.now() < until; await new Promise((r) => setTimeout(r, 500))) {
+        const id = listBatches(root).find((x) => !before.has(x) && nums.every((n) => (openBatch(root, x).readPlan()?.argv ?? []).map(String).includes(String(n))));
+        if (id) return id;
+      }
+      return null;
+    },
     setParallel: async (id, k) => {
       const { orchestrateFromCli } = await import("../engine-cli.mjs");
       await orchestrateFromCli(["--set-parallel", id, String(k)]);
