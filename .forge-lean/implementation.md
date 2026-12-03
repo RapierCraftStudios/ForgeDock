@@ -19,3 +19,7 @@ Deterministic checks only. Out-of-band rows need a run `artifact`; acceptance/be
 ### Notes
 Title heuristic is deliberately narrow (OUTCOME_PURPOSE_RE); the >1/3 share rule stays #6332's (min 2 deferrals). Result rows gain `artifact`. No formatter script exists in the repo.
 - precheck `gha:check-commands:spec-markers`: only failure is `scripts/symbol-move-ts.test.sh` ("ts-morph required but SYMBOL_MOVE_TS_NODE_MODULES has no ts-morph"). Environmental: the CI workflow installs ts-morph into $RUNNER_TEMP/tsm first (.github/workflows/check-commands.yml:487); this branch changes no scripts/ files, and every other test in that step passed. Not caused by this change; browsers/installs are barred on this host.
+
+- Precheck: the spec-markers CI job fails locally only at scripts/symbol-move-ts.test.sh:70 because ts-morph is not installed in this worktree (environment, not this diff); left to CI.
+
+- Fixed stale sibling list: conformance.test.mjs (#6332 builderOutcomeDeferral test) now imports and asserts outcomeRows.
