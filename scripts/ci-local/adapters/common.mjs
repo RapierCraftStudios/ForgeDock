@@ -35,6 +35,9 @@ export function classifyCommand(cmd, repo, cwdRel) {
   if (INSTALL.test(first)) {
     if (/^(npm|pnpm|yarn|bun)\b/.test(first)) {
       const nm = path.join(repo, cwdRel || '.', 'node_modules');
+      // #6482: an install into another directory (`npm install --prefix "$RUNNER_TEMP/tsm" ts-morph`) is a tool the job's later steps
+      // read from there, not the project's dependencies: the repo's own node_modules says nothing about it, so it runs.
+      if (/\s(--prefix|--dir|--cwd|-C)(\s|=)/.test(first) && !/^(npm|pnpm|yarn|bun)\s+(ci|install)\s*$/.test(first)) return { kind: 'install', note: 'install into another directory (not the project node_modules)' };
       return fs.existsSync(nm) ? { kind: 'install', noop: true, note: 'node_modules present' } : { kind: 'install', note: 'dependency install (offline failure defers the job)' };
     }
     if (/^(go|cargo|mvn|gradle|dotnet)/.test(first)) return { kind: 'install', noop: true, note: 'the build tool fetches dependencies on demand' };

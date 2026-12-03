@@ -234,5 +234,12 @@
     "pass": "exit 0",
     "timeout": 120,
     "for": "7d"
+  },
+  "staging-red-issue-open-over-1d": {
+    "run": "test \"$(gh issue list --state open --label staging-red --json createdAt --jq '[.[]|select(.createdAt < (now - 86400 | todate))]|length')\" -eq 0",
+    "pass": "exit 0",
+    "timeout": 120,
+    "for": "30d",
+    "why": "#6482: a red staging push CI gets a staging-red fix issue at once; none may sit open past a day, so the release preflight never meets a red staging head"
   }
 }

@@ -37,6 +37,7 @@ import { parseFixConfig } from "./release-fixloop.mjs";
 import { hostPreflightStep, markReadyStep, stagingHealthStep, parsePreflightConfig } from "./release-preflight.mjs";
 import { roleRefusal } from "./release-credentials.mjs";
 import { mergeGuard } from "./release-gate.mjs";
+import { shipGuard } from "./acceptance.mjs";
 
 export const RELEASE_STEPS = ["preflight", "host-preflight", "release-pr", "ci-green", "review", "fixes", "mark-ready", "rehearsal", "promotion", "post-merge", "deploy"];
 const ID_RE = /^r\d{8}-\d{6}-\d+$/;
@@ -318,7 +319,7 @@ async function awaitGate({ io, repo, pr, head, gate, fence }) {
 async function promotionStep(ctx) {
   const { io, repo, state, opts } = ctx;
   const { pr } = state.steps["release-pr"].result;
-  const view = json(await io.gh(["pr", "view", String(pr), "--repo", repo, "--json", "state,mergeCommit,headRefOid"]));
+  const view = json(await io.gh(["pr", "view", String(pr), "--repo", repo, "--json", "state,mergeCommit,headRefOid,headRefName"]));
   const head = view?.headRefOid;
   // Already merged (by hand, or by a crashed --merge run): hand the merge sha to post-merge; never gate or merge again.
   if (view?.state === "MERGED" && view?.mergeCommit?.oid) return { merged: true, alreadyMerged: true, mergeCommit: view.mergeCommit.oid, head };
@@ -331,7 +332,7 @@ async function promotionStep(ctx) {
     let behind = false; try { behind = defaultBehind({ git: io.git, def: ctx.def, head }); } catch { /* unreadable: the chain check above already read the repo */ }
     if (behind) return { stopped: true, why: `${ctx.def} is not an ancestor of release head ${String(head).slice(0, 8)}: a p0 landed after the cut; recut the release (release.fix_mode: recut) to merge ${ctx.def} in`, head };
   }
-  if (ctx.fence) return managedPromotion(ctx, { pr, head });
+  if (ctx.fence) return managedPromotion(ctx, { pr, head, headRef: view?.headRefName });
   let gate = await gateState({ io, repo, pr, head });
   if (gate.marker !== "pass") return { stopped: true, why: `no FORGE:GATE_PASS on #${pr} (last marker: ${gate.marker ?? "none"})`, head };
   if (gate.deployGate !== "success" && gate.deployGate !== "failure") gate = await awaitGate({ io, repo, pr, head, gate, fence: ctx.fence });
@@ -345,6 +346,8 @@ async function promotionStep(ctx) {
   const cmd = `gh pr merge ${pr} --repo ${repo} --merge --match-head-commit ${head}`;
   if (!opts.merge && !ctx.config.autoMerge) { io.print(`GATE_PASS on #${pr}. Merge when ready:\n  ${cmd}`); return { stopped: true, why: "GATE_PASS; promotion is opt-in (--merge or release.auto_merge)", cmd, head, gate }; }
   if (gate.deployGate !== "success") return { stopped: true, why: `forge/deploy-gate is ${gate.deployGate ?? "absent"}, not success${gate.deployGate === "failure" ? "" : ` after ${GATE_POLLS} polls`}`, head, gate };
+  const acc = await shipGuard({ io, repo, pr, headRef: view?.headRefName }); // #6493: a milestone/* head never merges past the feature-acceptance gate
+  if (!acc.ok) return { stopped: true, why: `feature acceptance blocked #${pr}: ${acc.reasons.join("; ")}`, head, gate };
   const f = await fenced(ctx.fence, { action: "merge", key: `merge:${pr}:${head}` }, (epoch) => io.gh(["pr", "merge", String(pr), "--repo", repo, "--merge", "--match-head-commit", head, ...(epoch != null ? ["--body", epochTrailer(epoch)] : [])]));
   if (f.refused) return { refused: f.refused, head, gate };
   return { merged: true, head, gate };
@@ -353,7 +356,7 @@ async function promotionStep(ctx) {
 const MERGE_FLAG = { "merge-commit": "--merge", squash: "--squash", rebase: "--rebase" };
 
 /** #5561 (I1, I12): the managed merge. The gate is the `forge/release-gate` check run from the configured app, never the GATE_PASS marker. */
-export async function managedPromotion(ctx, { pr, head }) {
+export async function managedPromotion(ctx, { pr, head, headRef = null }) {
   const { io, repo, state, opts } = ctx;
   const refusedRole = roleRefusal(ctx.fence.lctx.credential, "merge", { branch: ctx.def });
   if (refusedRole) return { refused: refusedRole, head };
@@ -367,6 +370,8 @@ export async function managedPromotion(ctx, { pr, head }) {
   const flag = MERGE_FLAG[policy.merge?.method ?? "merge-commit"];
   const cmd = `gh pr merge ${pr} --repo ${repo} ${flag} --match-head-commit ${head}`;
   if (!opts.merge && !ctx.config.autoMerge) { io.print(`Release gate passed on #${pr}. Merge when ready:\n  ${cmd}`); return { stopped: true, why: "release gate passed; promotion is opt-in (--merge or release.auto_merge)", cmd, head }; }
+  const acc = await shipGuard({ io, repo, pr, headRef }); // #6493
+  if (!acc.ok) return { stopped: true, why: `feature acceptance blocked #${pr}: ${acc.reasons.join("; ")}`, head };
   const f = await fenced(ctx.fence, { action: "merge", key: `merge:${pr}:${head}` }, (epoch) => io.gh(["pr", "merge", String(pr), "--repo", repo, flag, "--match-head-commit", head, "--body", [`Forge-Release: ${state.id}`, ...(epoch != null ? [epochTrailer(epoch)] : [])].join("\n")]));
   if (f.refused) return { refused: f.refused, head };
   return { merged: true, head };

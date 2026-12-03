@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseAcceptance, validateEpic, declaredAcceptance, renderAcceptanceComment, acceptanceResultOf, gateMilestone, gateByRef, transferToEpic, transferOf, transferName, runMilestoneJourneys, makeJourneyRunner, acceptanceFromCli } from "./acceptance.mjs";
+import { parseAcceptance, validateEpic, declaredAcceptance, renderAcceptanceComment, acceptanceResultOf, gateMilestone, gateByRef, transferToEpic, transferOf, transferName, runMilestoneJourneys, makeJourneyRunner, acceptanceFromCli, shipGuard, closeGuard } from "./acceptance.mjs";
 import { makeIntegration } from "./integration.mjs";
 
 const F = "```";
@@ -211,5 +211,32 @@ describe("transferred requirements (#5339)", () => {
     assert.equal(posted.length, 1, "idempotent");
     assert.equal(await transferToEpic({ io: { gh }, repo: "o/r", milestoneTitle: null, issue: 5339, reqs }), null);
     assert.equal(await transferToEpic({ io: { gh: async () => "[]" }, repo: "o/r", milestoneTitle: "Feature X", issue: 5339, reqs }), null);
+  });
+});
+
+describe("#6493 guards: the engine refuses the merge and the close", () => {
+  const withIssue = (w, issue) => { const g = w.io.gh; w.io.gh = async (a) => (a[0] === "issue" && a[1] === "view" ? JSON.stringify(issue) : a[0] === "pr" && a[1] === "view" ? "milestone/m-one\n" : g(a)); return w; };
+  it("ship: a milestone/* head with an undeclared journey is refused with the gate reasons", async () => {
+    const r = await shipGuard({ io: world().io, repo: "o/r", headRef: "milestone/m-one" });
+    assert.equal(r.ok, false); assert.match(r.reasons.join(";"), /never run/);
+  });
+  it("ship: a green journey passes; a non-milestone head is not gated; an unreadable head fails closed", async () => {
+    const d = declaredAcceptance({ body: J1, ...owner });
+    assert.ok(d.journeys.length);
+    const green = world({ comments: [rec(HEAD, { "create a task and get a result": "pass" })] });
+    assert.equal((await shipGuard({ io: green.io, repo: "o/r", headRef: "milestone/m-one" })).ok, true);
+    assert.deepEqual(await shipGuard({ io: world().io, repo: "o/r", headRef: "feat/issue-1-lean" }), { ok: true, reasons: [] });
+    const bad = { gh: async () => { throw new Error("boom"); } };
+    assert.equal((await shipGuard({ io: bad, repo: "o/r", pr: 9 })).ok, false);
+  });
+  it("close: an epic of a gated milestone with unmet journeys is refused; the reasons are carried", async () => {
+    const w = withIssue(world(), { labels: [{ name: "epic" }], milestone: { title: "M One" } });
+    const r = await closeGuard({ io: w.io, repo: "o/r", issue: 7 });
+    assert.equal(r.ok, false); assert.match(r.reasons.join(";"), /epic #7/);
+  });
+  it("close: a non-epic issue or an epic without a milestone is not gated; an unreadable issue fails closed", async () => {
+    assert.equal((await closeGuard({ io: withIssue(world(), { labels: [{ name: "bug" }], milestone: { title: "M One" } }).io, repo: "o/r", issue: 7 })).ok, true);
+    assert.equal((await closeGuard({ io: withIssue(world(), { labels: [{ name: "epic" }], milestone: null }).io, repo: "o/r", issue: 7 })).ok, true);
+    assert.equal((await closeGuard({ io: { gh: async () => { throw new Error("x"); } }, repo: "o/r", issue: 7 })).ok, false);
   });
 });
