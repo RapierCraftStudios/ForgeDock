@@ -16,7 +16,9 @@
 #     package graph at HEAD, same workspace and edge definitions as scripts/structure-delta.sh (forge#4159); boundary
 #     configs are eslint/dependency-cruiser/Nx files naming boundary rules,
 #   "hotspots": scripts/hotspots.sh over the tracked files, over-threshold and not excluded, by hotspot desc, max 20
-#     (forge#4195)}
+#     (forge#4195),
+#   "constraints": {tables:[{table,column,allowed,source}], constants:[{name,value,path}]}: CHECK (col IN (...)) sets from
+#     SQL / alembic files and the NAME = "value" constants carrying those values, via bin/lean/enumconstraints.mjs (#6496)}
 # Exit: 0 ok | 2 usage or bad repo path. bash 3.2 portable.
 set -uo pipefail
 
@@ -136,8 +138,12 @@ if [ -s "$T/files" ] && [ -n "$FL" ]; then
   [ -n "$HOT" ] || HOT='[]'
 fi
 
-FACTS=$(jq -n -c --argjson tc "$TOOLCHAIN" --argjson slow "$SLOW" --argjson pk "$PACKAGES" --argjson ed "$EDGES" --argjson bc "$BOUNDARY" --argjson hot "$HOT" \
-  '{version: 1, toolchain: $tc, slow_suites: $slow, layer_rules: {packages: $pk, edges: $ed, boundary_configs: $bc}, hotspots: $hot}') || die "jq failed"
+# ---- constraints (#6496): CHECK ... IN sets of migrations and the constants carrying those values ----
+CONSTRAINTS=$(node "$HERE/../bin/lean/enumconstraints.mjs" --facts --repo "$PWD" 2>/dev/null)
+printf '%s' "$CONSTRAINTS" | jq -e 'type == "object" and (.tables | type == "array")' >/dev/null 2>&1 || CONSTRAINTS='{"tables":[],"constants":[]}'
+
+FACTS=$(jq -n -c --argjson tc "$TOOLCHAIN" --argjson slow "$SLOW" --argjson pk "$PACKAGES" --argjson ed "$EDGES" --argjson bc "$BOUNDARY" --argjson hot "$HOT" --argjson cons "$CONSTRAINTS" \
+  '{version: 1, toolchain: $tc, slow_suites: $slow, layer_rules: {packages: $pk, edges: $ed, boundary_configs: $bc}, hotspots: $hot, constraints: $cons}') || die "jq failed"
 
 if [ "$STDOUT" = 1 ]; then printf '%s\n' "$FACTS"; exit 0; fi
 [ -n "$OUT" ] || OUT=".forge/repo-facts.json"

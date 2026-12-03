@@ -2812,6 +2812,14 @@ describe("structure delta (forge#4159): undeclared package edges block, import g
   });
 });
 
+describe("plan prompt facts: #6496 CHECK constraints reach the contract preserve list", () => {
+  it("the plan prompt tells the investigation to copy written tables' CHECK sets and constants into a preserve row", () => {
+    const plan = builderPlanPrompt(7);
+    assert.match(plan, /for every table a deliverable writes, copy its CHECK\/enum constraints and protocol constants/);
+    assert.match(plan, /into a preserve row; assign only those values, never an invented literal/);
+  });
+});
+
 describe("hotspot prevention (forge#4195): plan facts, build rule, unexempted growth blocks", () => {
   const facts = (files, o = {}) => ({ enabled: true, file_lines: 2000, growth_lines: 150, files, ...o });
   const HOT = { path: "src/foo.js", lines: 2400, commits_90d: 40, hotspot: 96000, over: true, excluded: false, base_lines: null, growth: null };
@@ -2838,7 +2846,7 @@ describe("hotspot prevention (forge#4195): plan facts, build rule, unexempted gr
     assert.equal(hotspotBuildRule(null), ""); assert.equal(hotspotBuildRule(facts([], { enabled: false })), "");
     const plan = builderPlanPrompt(7) + hotspotPlanNote(facts([HOT, { ...HOT, path: "a/b.py" }, { ...HOT, path: "c/d.py" }]));
     // 2750: #5750 (outcome vs guidance rows). 2650: #5557 (classification record line) on top of the base's growth. 1850: #4404 (verify out_of_band) and #4396 (split size rule) grew the plan prompt to ~1803 tokens on CI paths; 1900: #4589 (check timeout is not a block, one block-rule line). 2050: #4724 (deferred-row bucket rule). 1675 (hotspot case): #5284 (rubric prod_parity clause). 2375/1825: #5345 (self-check and pitfall lines).
-    assert.ok(approxTokens(plan) <= 2900, `plan prompt with hotspots is ${approxTokens(plan)} tokens`); // 2900: #6310 (first-pass prompt text) // 2800: #6137 (base merge is base-sync)
+    assert.ok(approxTokens(plan) <= 2975, `plan prompt with hotspots is ${approxTokens(plan)} tokens`); // 2975: #6496 (constraints preserve rule) // 2900: #6310 (first-pass prompt text) // 2800: #6137 (base merge is base-sync)
     assert.ok(approxTokens(builderImplementPrompt() + hotspotBuildRule(facts([]))) <= 2175, `implement prompt with the hotspot rule is ${approxTokens(builderImplementPrompt() + hotspotBuildRule(facts([])))} of 2175 tokens`); // 2175: #6403 (run forgedock check precheck before done) and #6377 (new tests join a discovered suite) // 2125: #6310 // 2075: #5979 (substitute-validate and out-of-band from the shared amendment schema); 2025: #5752 (mechanism supersedes, negative examples, outcome evidence) // 1600: #4591 (never hand-name migration files) and #4596 (i18n translate rule), one line each; 1650: #4726 (e2e rule) // 1925: #5760 (CI budget rule)
   });
 
