@@ -83,7 +83,7 @@ import { writeDigest } from "./lane-digest.mjs";
 import { CHECKS_CLI, FORGEDOCK_CLI, REVIEWER_SYSTEM, LEAN_DIR, RESULT_FILE, INVESTIGATION_FILE, IMPLEMENTATION_FILE, CONTRACT_FILE, builderPlanPrompt, builderImplementPrompt, contractCorrectionPrompt, contractCorrectionApiPrompt, CONTRACT_CORRECTION_SYSTEM, apiEditPrompt, API_EDIT_SYSTEM, conformanceResumePrompt, reviewerPrompt, investigationVerdict, decisionNote, reviewerRepairPrompt, REVIEW_DIFF_MAX_BYTES, blockCorrectionPrompt, HUMAN_BLOCK_REASONS, structurePrompt, hotspotPlanNote, hotspotBuildRule, reproPlanNote, unrunnableValidateNote, pagePlanNote, contextPackNote, buildOpeningNote, sequenceBuildRule, ciFailurePrompt, ciUnavailablePrompt, precheckFailurePrompt, contextRestartPrompt, routeDigestPrompt, turnBudgetWrapupPrompt, syncChecks, GROUPING_SYSTEM, enumeratingPlanNote, enumeratingBuildRule, invariantsPlanNote, invariantsBuildRule, missingEntriesPrompt, sequencePrompt, sequenceSyncNote, sequenceSyncPrompt, fixSessionPrompt, postMergeFailurePrompt, duplicateExportsPrompt, execBitsPrompt, migrationGeneratorPrompt, i18nCopiesPrompt, narrowFixPrompt } from "./prompts.mjs";
 import { autoRepairContract } from "./contract-repair.mjs";
 import { postMergeCommands } from "./postmerge.mjs";
-import { reportParityGaps, classifyBaseRed, diffTouchesGuard, attribute as attributeBaseRed, runOnBase, reportBaseRed, recordBaseVerdict, bypassesGuard } from "./basered.mjs"; // #5239
+import { reportParityGaps, splitParityGaps, classifyBaseRed, diffTouchesGuard, attribute as attributeBaseRed, runOnBase, reportBaseRed, recordBaseVerdict, bypassesGuard } from "./basered.mjs"; // #5239
 import { guardAfterMerge, withHistoryRows } from "./guards.mjs";
 import { launchSurfaceNotes } from "./launchsurfaces.mjs";
 import { parseProdParity, prodParityFailures as prodParityOf } from "./prodparity.mjs";
@@ -116,7 +116,7 @@ import { classifyCiFailure } from "./ci-classify.mjs";
 import { parseVerify, runCiVerify, collectFailedLogs, capLogs, VERIFY_MODES, VERIFY_CHECK_NAME, verifyReport, ciGate, rerunFailedOnce, rerunTarget, splitFlaky, cancelSuperseded } from "./verify.mjs";
 import { realInfraAdvisories, addRealInfraRow } from "./realinfra.mjs";
 import { e2eSpecs, e2eWanted, uiInteractiveChanged, ownFailures, runE2eGate, fakedPaths, NO_TRIGGER } from "./e2e.mjs";
-import { transferToEpic, shipGuard, closeGuard } from "./acceptance.mjs";
+import { transferToEpic, AWAITING_LABEL, shipGuard, closeGuard } from "./acceptance.mjs";
 import { laneBackendId } from "./limits.mjs";
 import { openRotator, rotatorRetry } from "./rotator.mjs";
 import { poolExhausted, exhaustedDeferral, quotaFacts } from "./quota.mjs"; // #5236
@@ -3317,7 +3317,13 @@ export async function runCore(o) {
       ciAttest.gaps = p.laneGaps ?? []; ciAttest.parity = p.parity ?? [];
       if (useRelease && p.parity?.length) {
         ev({ event: "CI_PRECHECK_PARITY", round, release: releaseBranch, gaps: p.parity });
-        if (!round) { const issues = await reportParityGaps({ ghc, repo, release: releaseBranch, gaps: p.parity }); T.decisions.push(`Lane-check parity gap(s) vs ${releaseBranch}: ${p.parity.map((g) => g.context).join(", ")}${issues.length ? ` (filed ${issues.map((n) => `#${n}`).join(", ")})` : ""}`); }
+        const { acknowledged, remaining } = splitParityGaps({ gaps: p.parity, accepted: o.precheck?.parity?.accepted, noLocalCi: o.precheck?.parity?.noLocalCi }); // #6481
+        if (acknowledged.length) ev({ event: "CI_PRECHECK_PARITY_ACKNOWLEDGED", round, release: releaseBranch, gaps: acknowledged });
+        if (!round) {
+          const issues = remaining.length ? await reportParityGaps({ ghc, repo, release: releaseBranch, gaps: remaining }) : [];
+          if (acknowledged.length) T.decisions.push(`Lane-check parity gap(s) vs ${releaseBranch} acknowledged by forge.yaml: ${acknowledged.map((g) => g.context).join(", ")}`);
+          if (remaining.length) T.decisions.push(`Lane-check parity gap(s) vs ${releaseBranch}: ${remaining.map((g) => g.context).join(", ")}${issues.length ? ` (filed ${issues.map((n) => `#${n}`).join(", ")})` : ""}`);
+        }
       }
       ev({ event: "CI_PRECHECK_PLAN", round, source: p.source, ...(p.note ? { note: p.note } : {}), commands: p.commands.map(({ job, name, workflow, kind, why, steps, command }) => ({ job, name, workflow, kind, why, steps, command })), skipped: p.skipped, unrunnable: p.unrunnable });
       if (!round) T.decisions.push(`CI precheck (${p.source}): ${p.commands.length ? p.commands.map((c) => `${c.name} (${c.why})`).join(", ") : "no job to run locally"}${p.unrunnable.length ? `; unrunnable: ${p.unrunnable.map((u) => `${u.name}: ${u.reason}`).join("; ")}` : ""}`);
@@ -4495,7 +4501,7 @@ export async function runCore(o) {
         await upsertStage("implementation"); // the published note follows the code after every resume
       }
       // Deferrals the reviewer accepted are filed now, before any PR: the batched follow-up must exist and be linked.
-      const toFile = pendingTracking(effective);
+      const toFile = pendingTracking(effective, { title: iss.title, labels: iss.labels }); // #6495: outcome rows of an outcome-purpose issue are transferred to the epic, never filed to a rollup
       if (toFile.length) await track(toFile, "accepted by the conformance review");
       degradedReq = degraded ? { id: "REVIEW", quote: `conformance review ${degraded.state}: re-run the review`, disposition: "defer", class: "ops", why: `${REVIEW_DEGRADED_LABEL}: rows still missing for ${degraded.missing.join(", ") || "the verdict"}` } : null;
       if (degradedReq) await track([degradedReq], "the conformance review stayed incomplete");
@@ -4526,8 +4532,8 @@ export async function runCore(o) {
     const modes = rcfg ? rolloutModes(rcfg, files, (f) => readFileSync(join(wt, f), "utf8")) : [];
     const inert = modes.filter((m) => !m.live);
     const liveBlocks = liveDeferralBlocks(effective, modes); // #5285
-    const closing = closePlan(effective, { title: iss.title, review, issueText, liveBlocks, wouldBlock: Boolean(shadowWould) && shadowWould !== "conforms" });
-    if (closing.held) T.decisions.push(`Issue kept open as partial (${closing.held === "would-block" ? "the enforced gate would block" : "more than a third of the binding requirements are deferred"}); the PR uses Refs, not Closes (#6332)`);
+    const closing = closePlan(effective, { title: iss.title, labels: iss.labels, review, issueText, liveBlocks, wouldBlock: Boolean(shadowWould) && shadowWould !== "conforms" });
+    if (closing.held) T.decisions.push(`Issue kept open as partial (${closing.held === "would-block" ? "the enforced gate would block" : closing.held === "outcome-purpose" ? "an acceptance/benchmark/outcome issue with a deferred outcome requirement" : "more than a third of the binding requirements are deferred"}); the PR uses Refs, not Closes (#6332, #6495)`);
     const closesIssue = !(closing.held || closing.checklist || closing.liveBlocked || closing.transferred); // #6332: only a PR that settles the issue auto-closes it
     if (closing.liveBlocked) T.decisions.push(`Default-on rollout with live acceptance deferred (${liveBlocks.map((b) => `${b.id} on ${b.flag}`).join(", ")}): issue left open as partial (#5285)`);
     if (inert.length) T.decisions.push(`Inert in production: the change touches rollout ${inert.map((m) => `${m.flag} (mode ${m.mode})`).join(", ")}; the issue's production outcome is not claimed (#5240)`);
@@ -4536,6 +4542,7 @@ export async function runCore(o) {
       let epicNo = null;
       try { epicNo = await transferToEpic({ io: { gh: ghc }, repo, milestoneTitle: milestone, issue, reqs: xfer }); } catch (e) { T.anomalies.push(`transfer to the epic failed: ${String(e?.message ?? e).slice(0, 120)}`); }
       for (const r of xfer) r.transferred = epicNo ?? false;
+      if (closing.held === "outcome-purpose") { try { await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", AWAITING_LABEL]); } catch { /* label may not exist */ } } // #6495
       T.decisions.push(epicNo ? `Requirements ${xfer.map((r) => r.id).join(", ")} transferred to epic #${epicNo} (post-deploy journey): not met, issue left open as partial (#5339)` : `Requirements ${xfer.map((r) => r.id).join(", ")} need a real run and no epic exists to take them: issue left open as partial (#5339)`);
     }
     verifiedLane = !closing.transferred && !closing.liveBlocked && !closing.checklist;

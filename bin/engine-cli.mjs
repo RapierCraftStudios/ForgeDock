@@ -681,10 +681,36 @@ export function readCiPrecheck(cwd = process.cwd()) {
     return Object.keys(l).some((k) => k.startsWith("ci_precheck")) ? parseCiPrecheckConfig(l) : null;
   } catch { return null; }
 }
-/** runCore `precheck` option: {commands, maxMinutes, ci} from learned.test_commands, lean.precheck.max_minutes and lean.ci_precheck*; {} when none is set. */
+/** #6481: forge.yaml verification.ci_local.accepted_parity_gaps and the include_jobs ["__no_local_ci_jobs__"] opt-out -> {accepted, noLocalCi}; null when neither is set. */
+export function readParityAck(cwd = process.cwd()) {
+  try {
+    const unq = (v) => { const t = v.trim(), q = /^"((?:[^"\\]|\\.)*)"$/.exec(t) ?? /^'((?:[^']|'')*)'$/.exec(t); return q ? q[1] : t.replace(/\s+#.*$/, "").trim(); };
+    const lists = { accepted_parity_gaps: [], include_jobs: [] };
+    let sec = false, ci = false, key = null, kIndent = 0;
+    for (const line of readFileSync(join(cwd, "forge.yaml"), "utf8").split(/\r?\n/)) {
+      if (/^\s*(#.*)?$/.test(line)) continue;
+      const indent = line.length - line.trimStart().length, t = line.trim();
+      if (indent === 0) { sec = /^verification:\s*(#.*)?$/.test(line); ci = false; key = null; continue; }
+      if (!sec) continue;
+      if (/^ci_local:\s*(#.*)?$/.test(t)) { ci = true; key = null; continue; }
+      if (!ci) continue;
+      if (key && indent > kIndent && t.startsWith("-")) { lists[key].push(unq(t.slice(1))); continue; }
+      const m = /^(accepted_parity_gaps|include_jobs):\s*(.*)$/.exec(t);
+      key = null;
+      if (!m) continue;
+      const flow = /^\[(.*)\]\s*(#.*)?$/.exec(m[2].trim());
+      if (flow) lists[m[1]].push(...flow[1].split(",").map(unq).filter(Boolean));
+      else if (!m[2].trim() || m[2].trim().startsWith("#")) { key = m[1]; kIndent = indent; }
+    }
+    const accepted = lists.accepted_parity_gaps.filter(Boolean).map((context) => ({ context }));
+    const noLocalCi = lists.include_jobs.includes("__no_local_ci_jobs__");
+    return accepted.length || noLocalCi ? { accepted, noLocalCi } : null;
+  } catch { return null; }
+}
+/** runCore `precheck` option: {commands, maxMinutes, ci, parity} from learned.test_commands, lean.precheck.max_minutes, lean.ci_precheck* and verification.ci_local parity keys; {} when none is set. */
 function readPrecheckOptions(cwd = process.cwd()) {
-  const commands = readPrecheckCommands(cwd), maxMinutes = readPrecheckBudget(cwd), ci = readCiPrecheck(cwd);
-  return commands || maxMinutes || ci ? { precheck: { ...(commands ? { commands } : {}), ...(maxMinutes ? { maxMinutes } : {}), ...(ci ? { ci } : {}) } } : {};
+  const commands = readPrecheckCommands(cwd), maxMinutes = readPrecheckBudget(cwd), ci = readCiPrecheck(cwd), parity = readParityAck(cwd);
+  return commands || maxMinutes || ci || parity ? { precheck: { ...(commands ? { commands } : {}), ...(maxMinutes ? { maxMinutes } : {}), ...(ci ? { ci } : {}), ...(parity ? { parity } : {}) } } : {};
 }
 /**
  * forge.yaml `env` for core lanes (#4163): `env.toolchain` ("<pm>@<x.y.z>" or "off") and `env.setup` (a command run once
@@ -2453,6 +2479,12 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
     };
     baseProbe = () => probeBase({ repo, base: baseRef, commands: guardCmds, readSha, git: gitIn, runCommand: runCheckCommand, cwd, env, timeoutMs: (vcfg.precheckTimeoutSeconds ?? 300) * 1000 });
   }
+  // #6482: a red staging push CI on a lane merge files one fix issue linked to the merging PR (once per dispatcher pass at most, throttled there).
+  let stagingRed = deps.stagingRed === undefined ? null : deps.stagingRed;
+  if (deps.stagingRed === undefined && !testDeps && readBranches(cwd).staging) {
+    const { stagingRedPass } = await import("./lean/stagingred.mjs"), stagingRef = readBranches(cwd).staging, stagingState = {};
+    stagingRed = () => stagingRedPass({ gh: (a) => leanIo.gh(a), repo, staging: stagingRef, state: stagingState });
+  }
   const { hostMissingTools } = await import("./lean/toolplace.mjs");
   const envHold = deps.envHold !== undefined ? deps.envHold : testDeps ? null : {
     version: () => scheddMod.readInstalledVersion() ?? ENGINE_VERSION,
@@ -2517,6 +2549,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       beforeAdmit,
       ...(preflight ? { preflight } : {}),
       ...(baseProbe ? { baseProbe } : {}),
+      ...(stagingRed ? { stagingRed } : {}),
       ...(orch.blockedLabel ? { getBlocked: async () => JSON.parse(await leanIo.gh(["issue", "list", "-R", repo, "--label", orch.blockedLabel, "--state", "open", "--limit", "200", "--json", "number"])).map((x) => x.number) } : {}), // #4773
       trusted: (n) => trustedOf.get(n) === true,
       autoChildren,

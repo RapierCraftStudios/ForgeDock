@@ -235,6 +235,15 @@ It cancels only queued or running `pull_request` / `pull_request_target` runs wh
 head. The checks of the current head are untouched, so no gate gets weaker. Measure the effect with
 `forgedock stats --release-ledger` (row "CI minutes in cancelled jobs").
 
+## Lane-merged breakage on staging (#6482)
+
+PR CI into staging stays off (#6150), so the lane's own checks are what stand between a merge and a red staging push.
+
+- **Suite-wide invariants always run.** A repo-wide lint step (`bash scripts/check-*.sh`) of a required CI job runs as its own first precheck command (`<job>#invariants`), so a long or timed-out test step cannot hide it. A test whose first 15 lines carry `forge:suite-invariant` (a registry or directory invariant read through `fs`, such as `bin/tests/help-text.test.mjs`) is selected for every change by `scripts/ci-local/scoping.mjs`.
+- **Consumers are not widened away.** A hop past the direct importers that fans out past 600 files is bounded instead of turning the whole job into a full run; the direct importers' tests stay selected. A direct fan-out past 600 files still widens.
+- **Red staging push CI.** The dispatcher reads the staging head once a minute at most (`bin/lean/stagingred.mjs`): the first red after the last green is attributed to its merge commit, and one `staging-red` issue linking the merging PR is filed (deduplicated per sha, at most 3 per batch, no LLM). Check `staging-red-issue-open-over-1d` in `.forge/post-deploy-checks.json` watches that none sits open.
+- **Cancelled with 0 steps.** `forgedock ci audit` lists such jobs with their annotation text (`CANCELLED 0 steps`) and raises `NOT RUN in the last 3 runs` for a job that only ever ended cancelled; the release preflight refusal names the annotation (e.g. a retired runner image) and counts it as `runner`, not an unexplained regression.
+
 ## Troubleshooting
 
 **Review job fails immediately with `ANTHROPIC_API_KEY not set`**

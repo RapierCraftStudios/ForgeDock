@@ -322,6 +322,8 @@ const PERF_METRIC_RE = /\b(?:LCP|INP|TTI|FCP|TTFB)\b/;
 /** #5653: criteria only time or production can show (a N-day metric, a corpus re-run, a published scorecard, after deploy). */
 const TIME_PROD_ONLY_RE = /\b\d+[- ]days?\b|\bscorecards?\b|\bcorpus re-?runs?\b|\bafter (?:the )?(?:deploy|release|promotion)\b/i;
 export const isOutOfBand = (r) => r?.verify === "out_of_band";
+/** #6495: an out-of-band row is satisfied only with an attached run artifact (output tail, FORGE:ACCEPTANCE or probe result), never by naming a command. */
+const hasArtifact = (row) => !blank(row?.artifact);
 const tagsOutOfBand = (r) => r?.disposition === "deliver" && r?.verify == null && (OUT_OF_BAND_RE.test(String(r?.quote ?? "")) || PERF_METRIC_RE.test(String(r?.quote ?? "")));
 /**
  * #4404: at freeze, every deliver requirement without a `verify` whose quote names an out-of-lane measurement becomes
@@ -1165,7 +1167,7 @@ export function precheck({ contract, result, changedFiles, ignore = [], ciVerifi
     if (r.disposition === "deliver" && isOutOfBand(r)) {
       // #4404: measured outside the lane; the builder delivers its instrumentation (budget test or bench committed, job configured)
       const row = st.find((x) => x?.id === r.id);
-      if (row?.instrumented !== true && s !== "implemented") failures.push({ code: C.CONFORMANCE_UNIMPLEMENTED, kind: s == null ? "requirement_no_status" : "requirement_unimplemented", ...(s == null ? { reqId: r.id, quote: r.quote } : {}), detail: `${r.id} is verified out of band${r.evidence ? ` by ${r.evidence}` : ""} but reported "${s ?? "no status"}" without instrumented: true` });
+      if ((row?.instrumented !== true && s !== "implemented") || !hasArtifact(row)) failures.push({ code: C.CONFORMANCE_UNIMPLEMENTED, kind: s == null ? "requirement_no_status" : "requirement_unimplemented", ...(s == null ? { reqId: r.id, quote: r.quote } : {}), detail: `${r.id} is verified out of band${r.evidence ? ` by ${r.evidence}` : ""} but reported "${s ?? "no status"}" ${hasArtifact(row) ? "without instrumented: true" : "without a run artifact (output tail, FORGE:ACCEPTANCE or probe result, #6495)"}` });
     } else if (r.disposition === "deliver") {
       if (s === "deferred" || s === "post-deploy") failures.push({ code: C.CONFORMANCE_UNTRACKED_DEFERRAL, kind: "untracked_deferral", detail: `${r.id} was contracted as deliver but reported "${s}" without a typed amendment` });
       else if (s !== "implemented") failures.push({ code: C.CONFORMANCE_UNIMPLEMENTED, kind: s == null ? "requirement_no_status" : "requirement_unimplemented", ...(s == null ? { reqId: r.id, quote: r.quote } : {}), detail: `${r.id} reported "${s ?? "no status"}"` }); // #6058: a missing row is a skipped requirement, not a failed one
@@ -1414,6 +1416,7 @@ export function checkCompleteness(rv, { contract, changedFiles, issueText, pathE
     if (isGuidance(r)) continue; // #5750: non-binding; any status is accepted
     if (!REQ_STATUS.includes(row.status)) { miss(r.id, `${r.id}: status invalid: ${row.status}`); continue; }
     if (TRACKED.includes(r.disposition) && typeof row.deferral_ok !== "boolean") miss(r.id, `${r.id}: a ${r.disposition} requirement needs deferral_ok true|false (is deferring it justified?)`);
+    if (isOutOfBand(r) && row.instrumented === true && !hasArtifact(row)) miss(r.id, `${r.id}: an instrumented out-of-band row needs artifact (output tail, FORGE:ACCEPTANCE or probe result, #6495)`);
     if (isOutOfBand(r) && typeof row.instrumented !== "boolean") miss(r.id, `${r.id}: a requirement verified out of band needs instrumented true|false (is its budget test or bench committed and its job configured?)`);
     if (row.status === "implemented" || (isOutOfBand(r) && row.instrumented === true)) {
       const e = evidenceOf(row.evidence, { changedFiles, repoFiles });
@@ -1605,7 +1608,7 @@ export function decide(raw, ctx) {
     const row = rv.requirements.find((x) => x.id === r.id);
     if (r.disposition === "deliver" && isOutOfBand(r)) {
       // #4404: the measured result lives in the named job; only the instrumentation is judged here
-      if (row.instrumented !== true) f.push({ code: C.CONFORMANCE_UNIMPLEMENTED, detail: `${r.id} verified out of band${r.evidence ? ` by ${r.evidence}` : ""}: instrumentation missing${row.note ? `: ${row.note}` : ""}${row.evidence ? ` (${row.evidence})` : ""}` });
+      if (row.instrumented !== true || !hasArtifact(row)) f.push({ code: C.CONFORMANCE_UNIMPLEMENTED, detail: `${r.id} verified out of band${r.evidence ? ` by ${r.evidence}` : ""}: ${row.instrumented === true ? "run artifact missing (#6495)" : "instrumentation missing"}${row.note ? `: ${row.note}` : ""}${row.evidence ? ` (${row.evidence})` : ""}` });
     } else if (r.disposition === "deliver" && row.status !== "implemented") {
       f.push({ code: ["deferred", "post-deploy"].includes(row.status) ? C.CONFORMANCE_UNTRACKED_DEFERRAL : C.CONFORMANCE_UNIMPLEMENTED, kind: "review_unimplemented", detail: `${r.amendment?.text ? `${r.id} amendment not accepted (amended to "${String(r.amendment.text).slice(0, 200)}"): ` : r.derived_outcome ? `${r.id} derived outcome not met ("${String(r.derived_outcome).slice(0, 200)}"): ` : `${r.id} `}${row.status}${row.note ? `: ${row.note}` : ""}${row.evidence ? ` (${row.evidence})` : ""}` });
     } else if (r.disposition === "deliver" && wantsE2e(r) && !e2eVerified(row, ctx.contract, ctx.e2e)) {
@@ -1672,7 +1675,7 @@ export function reviewSkeleton(contract, changedFiles = [], ignore = []) {
   const reqs = contract?.requirements ?? [];
   return {
     issue_coverage: reqs.map((r) => (isGuidance(r) ? { quote: r.quote, contract_ids: [r.id], status: "covered", guidance: true, misclassified: false } : { quote: r.quote, contract_ids: [r.id], status: "" })),
-    requirements: reqs.map((r) => isGuidance(r) ? { id: r.id, status: "not-applicable", guidance: true, stance: guidanceStance(r.why), note: "" } : ({ id: r.id, status: "", evidence: "", validated_by: "", ...(TRACKED.includes(r.disposition) ? { deferral_ok: null } : {}), ...(isOutOfBand(r) ? { verify: "out_of_band", job: r.evidence ?? "", instrumented: null } : {}), ...(r.derived_outcome ? { derived_outcome: r.derived_outcome } : {}), note: "" })),
+    requirements: reqs.map((r) => isGuidance(r) ? { id: r.id, status: "not-applicable", guidance: true, stance: guidanceStance(r.why), note: "" } : ({ id: r.id, status: "", evidence: "", validated_by: "", ...(TRACKED.includes(r.disposition) ? { deferral_ok: null } : {}), ...(isOutOfBand(r) ? { verify: "out_of_band", job: r.evidence ?? "", instrumented: null, artifact: "" } : {}), ...(r.derived_outcome ? { derived_outcome: r.derived_outcome } : {}), note: "" })),
     scope: reviewedFiles(changedFiles, ignore).map((f) => ({ file: f, authorized_by: authorizationOf(contract ?? {}, f) ?? "none", note: "" })),
     preserve: (contract?.preserve ?? []).map((x) => ({ id: x.id, status: "unverified", evidence: "" })),
     regressions: [], verdict: "", summary: "",
@@ -1690,8 +1693,13 @@ export function convertDelivered(contract, converted) {
   }) };
 }
 /** #5207: in-lane engineering deferrals are never filed (decide() sends them back to the builder). */
-export const pendingTracking = (contract) => (contract.requirements ?? []).filter((r) => TRACKED.includes(r.disposition) && !r.tracked && !inLaneDeferral(r));
+export const pendingTracking = (contract, meta = null) => (contract.requirements ?? []).filter((r) => TRACKED.includes(r.disposition) && !r.tracked && !inLaneDeferral(r) && !(meta && outcomePurpose(meta))); // #6495: outcome rows go to the epic, not a rollup
 
+/** #6495: a title or label that marks the issue's stated purpose as an acceptance run, benchmark or outcome (not a mention: "acceptance gate" or "outcome code" fixes need the word as the subject, so the title is matched on `acceptance run|benchmark|growth run|launch run|real-world|outcome` heads). */
+const OUTCOME_PURPOSE_RE = /\b(?:acceptance (?:run|test|criteria)|benchmark|growth run|launch run|real[- ]world (?:acceptance|run)|outcome (?:run|issue|tracking))\b|^\s*(?:acceptance|outcome|benchmark)\b/i;
+export const outcomePurpose = ({ title = null, labels = [] } = {}) => OUTCOME_PURPOSE_RE.test(String(title ?? "")) || (labels ?? []).some((l) => /^(?:type:)?(?:acceptance|benchmark|outcome)$/i.test(String(l?.name ?? l ?? "")));
+/** #6495: the deferred or post-deploy rows of an outcome-purpose issue that no in-lane build can settle: held open and transferred to the epic, never filed to a rollup. */
+export const outcomeRows = (contract, meta) => outcomePurpose(meta) ? (contract.requirements ?? []).filter((r) => TRACKED.includes(r.disposition) && !inLaneDeferral(r)) : [];
 /** #4398: an `investigate(` (or `investigate:`) issue, whose stated question must be answered before it closes as completed. */
 export const isInvestigation = (title) => /^\s*investigate[(:]/i.test(String(title ?? ""));
 
@@ -1700,7 +1708,7 @@ export const isInvestigation = (title) => /^\s*investigate[(:]/i.test(String(tit
  * post-deploy requirement, or a deliver requirement whose review row is not implemented, closes "partial" instead; `open`
  * holds those requirements (the open question, carried forward). A null review (reviewer skipped) judges dispositions only.
  */
-export function closePlan(contract, { title = null, review = null, issueText = null, liveBlocks = [], wouldBlock = false } = {}) {
+export function closePlan(contract, { title = null, labels = [], review = null, issueText = null, liveBlocks = [], wouldBlock = false } = {}) {
   const reqs = contract.requirements ?? [];
   const tracked = [...new Set(reqs.filter((r) => TRACKED.includes(r.disposition)).map((r) => r.tracked).filter(Boolean))];
   // #5339: an e2e/manual requirement that was not run in the lane is transferred to the epic, not met: the issue stays partial
@@ -1710,6 +1718,9 @@ export function closePlan(contract, { title = null, review = null, issueText = n
     const live = reqs.filter((r) => liveBlocks.some((b) => b.id === r.id));
     return { reason: "partial", tracked, liveBlocked: true, blocks: liveBlocks, open: live, ...(transferred.length ? { transferred: true, transfer: transferred } : {}) };
   }
+  // #6495: an outcome-purpose issue (title or labels mark acceptance, benchmark, outcome) never auto-closes with a deferred outcome AC: it goes to the epic
+  const outcome = outcomeRows(contract, { title, labels }).filter((r) => !transferred.includes(r));
+  if (outcome.length) return { reason: "partial", tracked, held: "outcome-purpose", transferred: true, transfer: [...transferred, ...outcome], open: [...transferred, ...outcome] };
   if (transferred.length) return { reason: "partial", tracked, transferred: true, open: transferred };
   // #6332: a change that defers more than a third of its binding requirements, or that the enforced gate would block, does not auto-close the issue
   const binding = reqs.filter((r) => BINDING.includes(r.disposition)), deferred = binding.filter((r) => TRACKED.includes(r.disposition));
