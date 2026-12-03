@@ -2444,6 +2444,12 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
     };
     baseProbe = () => probeBase({ repo, base: baseRef, commands: guardCmds, readSha, git: gitIn, runCommand: runCheckCommand, cwd, env, timeoutMs: (vcfg.precheckTimeoutSeconds ?? 300) * 1000 });
   }
+  // #6482: a red staging push CI on a lane merge files one fix issue linked to the merging PR (once per dispatcher pass at most, throttled there).
+  let stagingRed = deps.stagingRed === undefined ? null : deps.stagingRed;
+  if (deps.stagingRed === undefined && !testDeps && readBranches(cwd).staging) {
+    const { stagingRedPass } = await import("./lean/stagingred.mjs"), stagingRef = readBranches(cwd).staging, stagingState = {};
+    stagingRed = () => stagingRedPass({ gh: (a) => leanIo.gh(a), repo, staging: stagingRef, state: stagingState });
+  }
   const { hostMissingTools } = await import("./lean/toolplace.mjs");
   const envHold = deps.envHold !== undefined ? deps.envHold : testDeps ? null : {
     version: () => scheddMod.readInstalledVersion() ?? ENGINE_VERSION,
@@ -2508,6 +2514,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       beforeAdmit,
       ...(preflight ? { preflight } : {}),
       ...(baseProbe ? { baseProbe } : {}),
+      ...(stagingRed ? { stagingRed } : {}),
       ...(orch.blockedLabel ? { getBlocked: async () => JSON.parse(await leanIo.gh(["issue", "list", "-R", repo, "--label", orch.blockedLabel, "--state", "open", "--limit", "200", "--json", "number"])).map((x) => x.number) } : {}), // #4773
       trusted: (n) => trustedOf.get(n) === true,
       autoChildren,

@@ -179,10 +179,39 @@ export async function deriveCiPrecheck({ buildPlan, required = null, releaseRequ
   const commands = [], unrunnable = [...sel.unrunnable], skipped = [...sel.skipped];
   for (const r of sel.run) {
     if (skipJobs.has(r.job)) { skipped.push({ job: r.job, name: r.name, reason: "unrunnable in an earlier round: left to CI" }); continue; }
+    // #6482: the job's repo-wide lint steps run as their own command, first, so a long or timed-out test step cannot hide a lint failure.
+    const inv = invariantSplit(r.plan.jobs[0]);
+    if (inv) {
+      const job = `${r.job}#invariants`, file = `${CI_PRECHECK_DIR}/${slug(job)}.json`;
+      if (!skipJobs.has(job)) {
+        try {
+          await writeFile(file, `${JSON.stringify({ ...r.plan, jobs: [inv.lint] })}\n`);
+          commands.push({ job, name: `${r.name} (suite-wide lint)`, workflow: r.workflow, kind: "lint", why: `${r.why}; repo-wide lint steps are never scoped away`, steps: inv.steps, contexts: r.contexts, command: ciPrecheckCommand({ job }, { perCommandMs }) });
+          r.steps = r.steps.filter((x) => !inv.steps.includes(x));
+          r.plan = { ...r.plan, jobs: [inv.rest] };
+        } catch (e) { unrunnable.push({ job, name: r.name, reason: `plan file not written: ${str(e?.message ?? e).slice(0, 120)}` }); }
+      }
+    }
     try { await writeFile(`${CI_PRECHECK_DIR}/${slug(r.job)}.json`, `${JSON.stringify(r.plan)}\n`); } catch (e) { unrunnable.push({ job: r.job, name: r.name, reason: `plan file not written: ${str(e?.message ?? e).slice(0, 120)}` }); continue; }
     commands.push({ job: r.job, name: r.name, workflow: r.workflow, kind: r.kind, why: r.why, steps: r.steps, contexts: r.contexts, command: ciPrecheckCommand(r, { perCommandMs }) });
   }
   return { source: sel.source, note: sel.note, commands, skipped, unrunnable, parity: sel.parity, laneGaps: [...sel.laneGaps, ...unrunnable.filter((u) => !sel.unrunnable.includes(u)).flatMap((u) => sel.run.find((r) => r.job === u.job)?.contexts ?? [])] };
+}
+
+/** A repo-wide lint step: `bash scripts/check-*.sh` (not its `.test.sh`), the shape of the tmp-cleanup, spec-bash and wiring lints. */
+const SUITE_LINT = /^(?:bash|sh)\s+['"]?(?:\.\/)?scripts\/check-[\w.-]+(?<!\.test)\.sh['"]?(?:\s|$)/;
+export const isSuiteLint = (s) => Boolean(s) && !s.skip && !s.noop && s.kind !== "install" && (!s.cwd || s.cwd === ".") && SUITE_LINT.test(str(s.command));
+
+/**
+ * A job with repo-wide lint steps AND other live steps splits in two: `lint` (only the lint steps live) and `rest` (the lint
+ * steps skipped). null when the job has no lint step or nothing else to separate them from.
+ */
+function invariantSplit(job) {
+  const live = liveSteps(job);
+  const lint = live.filter(isSuiteLint);
+  if (!lint.length || lint.length === live.length) return null;
+  const mark = (keep) => (s) => (s.kind === "install" || s.noop || s.skip || keep(s) ? s : { ...s, skip: keep === isSuiteLint ? "left to the job's own command" : "run first as the suite-wide lint command" });
+  return { lint: { ...job, id: `${job.id}#invariants`, steps: job.steps.map(mark(isSuiteLint)) }, rest: { ...job, steps: job.steps.map(mark((s) => !isSuiteLint(s))) }, steps: lint.map((s) => s.command) };
 }
 
 /** The first line of `output` starting with `prefix`, without it; "" when none. */

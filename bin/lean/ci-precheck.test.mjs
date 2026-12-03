@@ -132,6 +132,26 @@ describe("#5820 derive + outcome", () => {
   });
 
 
+  it("#6482: the repo-wide lint step runs as its own first command; a violation fails it even when the test step is unrunnable (tmp-cleanup lint kept in precheck)", async () => {
+    const plan = { version: 1, repo: "/wt", jobs: [job("unit", "Unit tests", ["bash scripts/check-test-tmp-cleanup.sh", "bash scripts/check-test-tmp-cleanup.test.sh", "npm test"])] };
+    const written = new Map();
+    const d = await deriveCiPrecheck({ buildPlan: async () => plan, required: ["Unit tests"], cfg: parseCiPrecheckConfig(null), wt: "/wt", base: "b", lane: "l", writeFile: async (p, t) => written.set(p, JSON.parse(t)) });
+    assert.deepEqual(d.commands.map((c) => c.job), ["gha:ci:unit#invariants", "gha:ci:unit"]);
+    assert.deepEqual(d.commands[0].steps, ["bash scripts/check-test-tmp-cleanup.sh"]);
+    assert.deepEqual(d.commands[1].steps, ["bash scripts/check-test-tmp-cleanup.test.sh", "npm test"]);
+    const live = (f) => written.get(f).jobs[0].steps.filter((s) => s.kind !== "install" && !s.skip).map((s) => s.command);
+    assert.deepEqual(live(`${CI_PRECHECK_DIR}/gha_ci_unit_invariants.json`), ["bash scripts/check-test-tmp-cleanup.sh"]);
+    assert.deepEqual(live(`${CI_PRECHECK_DIR}/gha_ci_unit.json`), ["bash scripts/check-test-tmp-cleanup.test.sh", "npm test"]);
+    // a lint failure is a precheck fail (the fix round, then ci.red), while the long suite timing out stays unrunnable
+    assert.equal(ciPrecheckOutcome({ rc: 1, output: "CI_LOCAL_FAIL: tmp-cleanup VIOLATION" }).status, "fail");
+    assert.equal(ciPrecheckOutcome({ rc: 124, output: "" }).status, "unrunnable");
+  });
+  it("#6482 negative: a job whose only live step is the lint, or whose script is a .test.sh / other cwd, is not split", async () => {
+    for (const cmds of [["bash scripts/check-dco.sh"], ["bash scripts/check-foo.test.sh", "npm test"], ["node scripts/check-foo.mjs", "npm test"]]) {
+      const d = await deriveCiPrecheck({ buildPlan: async () => ({ version: 1, repo: "/wt", jobs: [job("unit", "Unit tests", cmds)] }), required: ["Unit tests"], cfg: parseCiPrecheckConfig(null), wt: "/wt", base: "b", lane: "l", writeFile: async () => {} });
+      assert.deepEqual(d.commands.map((c) => c.job), ["gha:ci:unit"]);
+    }
+  });
   it("starts the plan build and the required-check lookups together; promises are accepted; a rejected lookup is null", async () => {
     const order = []; let release;
     const gate = new Promise((r) => { release = r; });

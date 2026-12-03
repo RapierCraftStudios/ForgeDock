@@ -632,6 +632,33 @@ echo 'import x from "y";' > "$r/bin/new.test.mjs"
 R=$(_imp2 bin/new.test.mjs)
 eq "tree-scan: a new test file selects the lint that scans the tree (via the script it runs)" '["scripts/check-tmp.test.sh"]' "$(printf '%s' "$R" | jq -c '.sel')"
 
+# #6482: a test marked forge:suite-invariant (registry/dir invariant read through fs, no git/find) is selected for any change
+r=$(blank); mkdir -p "$r/bin/tests"
+printf '// forge:suite-invariant: reads the registry\nimport fs from "node:fs";\n' > "$r/bin/tests/registry.test.mjs"
+printf 'import fs from "node:fs";\n' > "$r/bin/tests/plain.test.mjs"
+printf 'export const a = 1;\n' > "$r/bin/unrelated.mjs"
+printf 'import "./unrelated.mjs";\n' > "$r/bin/unrelated.test.mjs"
+commit_base "$r"
+_inv() { node -e "
+import('$ROOT/scripts/ci-local/scoping.mjs').then(m=>{const s=m.makeScopeCtx({repo:'$r',baseRef:'main',from:'main',changed:['bin/unrelated.mjs']});
+const t=['bin/tests/registry.test.mjs','bin/tests/plain.test.mjs'];const r=m.impactedTests(s,t,[...t,'bin/unrelated.test.mjs']);console.log(JSON.stringify({sel:r.selected}))})"; }
+eq "suite-invariant: the marked test is selected, the unmarked unreferenced one is not" '["bin/tests/registry.test.mjs"]' "$(_inv | jq -c '.sel')"
+
+# #6482: a module imported by 600+ files no longer widens its direct importers' tests to the full run (the #6478 imageVersion case)
+r=$(blank); mkdir -p "$r/lib" "$r/many" "$r/tests"
+printf 'export const f = () => ({ v: 1 });\n' > "$r/lib/core.mjs"
+printf 'import { f } from "./core.mjs";\nexport const g = f;\n' > "$r/lib/shared.mjs"
+printf 'import { f } from "../lib/core.mjs";\nf();\n' > "$r/tests/consumer.test.mjs"
+printf 'export const z = 1;\n' > "$r/tests/other.test.mjs"
+for i in $(seq 1 610); do printf 'import { g } from "../lib/shared.mjs";\n' > "$r/many/f$i.mjs"; done
+commit_base "$r"
+_fan() { node -e "
+import('$ROOT/scripts/ci-local/scoping.mjs').then(m=>{const s=m.makeScopeCtx({repo:'$r',baseRef:'main',from:'main',changed:['lib/core.mjs']});
+const t=['tests/consumer.test.mjs','tests/other.test.mjs'];const r=m.impactedTests(s,t);console.log(JSON.stringify({sel:r.selected,widen:r.widen}))})"; }
+R=$(_fan)
+eq "fan-out: the direct importer's test is selected" '["tests/consumer.test.mjs"]' "$(printf '%s' "$R" | jq -c '.sel')"
+eq "fan-out: a second-hop blow-up does not widen to the full run" '""' "$(printf '%s' "$R" | jq -c '.widen')"
+
 # item 4 (REG-3): the built-in bash-3.2/GNU portability job runs only when CI targets macOS/Windows
 r=$(blank); mkdir -p "$r/.github/workflows" "$r/scripts"
 cat > "$r/.github/workflows/ci.yml" <<'YML'
