@@ -80,5 +80,57 @@
    "path": "scripts/ci-local.test.sh",
    "why": "4 budget/timeout cases failed under shared-host load (job timed out after 7s, reason=job_timeout instead of budget_exhausted). The branch touches no scripts/ file; rerun alone: 348 passed, 0 failed."
   }
+ ],
+ "not_members": [
+  {
+   "symbol": "proddefault",
+   "test": "bin/lean/batch.test.mjs",
+   "why": "the flagged line is not a list of bin/lean modules or exports (stub lane, lint-selector, ledger, pitfall fixtures etc.); it does not enumerate sibling modules, so proddefault is not a member"
+  },
+  {
+   "symbol": "proddefault",
+   "test": "bin/lean/checks.test.mjs",
+   "why": "the flagged line is not a list of bin/lean modules or exports (stub lane, lint-selector, ledger, pitfall fixtures etc.); it does not enumerate sibling modules, so proddefault is not a member"
+  },
+  {
+   "symbol": "proddefault",
+   "test": "bin/lean/ci-budget.test.mjs",
+   "why": "the flagged line is not a list of bin/lean modules or exports (stub lane, lint-selector, ledger, pitfall fixtures etc.); it does not enumerate sibling modules, so proddefault is not a member"
+  },
+  {
+   "symbol": "proddefault",
+   "test": "bin/lean/conformance.test.mjs",
+   "why": "the flagged line is not a list of bin/lean modules or exports (stub lane, lint-selector, ledger, pitfall fixtures etc.); it does not enumerate sibling modules, so proddefault is not a member"
+  },
+  {
+   "symbol": "proddefault",
+   "test": "bin/lean/context.test.mjs",
+   "why": "the flagged line is not a list of bin/lean modules or exports (stub lane, lint-selector, ledger, pitfall fixtures etc.); it does not enumerate sibling modules, so proddefault is not a member"
+  },
+  {
+   "symbol": "proddefault",
+   "test": "bin/lean/execution.e2e.test.mjs",
+   "why": "the flagged line is not a list of bin/lean modules or exports (stub lane, lint-selector, ledger, pitfall fixtures etc.); it does not enumerate sibling modules, so proddefault is not a member"
+  },
+  {
+   "symbol": "proddefault",
+   "test": "bin/lean/execution.test.mjs",
+   "why": "the flagged line is not a list of bin/lean modules or exports (stub lane, lint-selector, ledger, pitfall fixtures etc.); it does not enumerate sibling modules, so proddefault is not a member"
+  },
+  {
+   "symbol": "proddefault",
+   "test": "bin/lean/fixround.test.mjs",
+   "why": "the flagged line is not a list of bin/lean modules or exports (stub lane, lint-selector, ledger, pitfall fixtures etc.); it does not enumerate sibling modules, so proddefault is not a member"
+  },
+  {
+   "symbol": "proddefault",
+   "test": "bin/lean/guardgate.test.mjs",
+   "why": "the flagged line is not a list of bin/lean modules or exports (stub lane, lint-selector, ledger, pitfall fixtures etc.); it does not enumerate sibling modules, so proddefault is not a member"
+  },
+  {
+   "symbol": "proddefault",
+   "test": "bin/lean/ledger.test.mjs",
+   "why": "the flagged line is not a list of bin/lean modules or exports (stub lane, lint-selector, ledger, pitfall fixtures etc.); it does not enumerate sibling modules, so proddefault is not a member"
+  }
  ]
 }

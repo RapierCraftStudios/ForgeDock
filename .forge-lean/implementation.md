@@ -21,3 +21,6 @@ spec-markers failed in scripts/symbol-move-ts.test.sh only: SYMBOL_MOVE_REQUIRE_
 
 ## Precheck rerun 3
 spec-markers failed in scripts/ci-local.test.sh budget cases (7s hang-job timeouts under shared-host load). No scripts/ changes on this branch; rerun alone 348 passed, 0 failed. No code change; recorded as an amendment.
+
+## Sibling-list check
+Reviewed the 10 flagged tests; none enumerate bin/lean modules, so proddefault recorded under not_members in result.json. No code changes.
