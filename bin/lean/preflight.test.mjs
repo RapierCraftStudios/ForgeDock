@@ -324,4 +324,14 @@ describe("#6480 declaredEnv and envProbeCommand", () => {
     assert.equal(run("json"), 0);
     assert.notEqual(run("no-such-tool-6480"), 0);
   });
+  it("#6499 envProbeCommand resolves xvfb to xvfb-run", async () => {
+    const { envProbeCommand } = await import("./preflight.mjs");
+    const { spawnSync } = await import("node:child_process");
+    const bin = tmpDir("probe6499-"), empty = tmpDir("probe6499-empty-");
+    writeFileSync(join(bin, "xvfb-run"), "#!/bin/sh\n", { mode: 0o755 });
+    const run = (t, dir) => spawnSync("/bin/bash", ["-c", envProbeCommand(t)], { encoding: "utf8", cwd: empty, env: { ...process.env, PATH: dir === empty ? empty : `${dir}${delimiter}${process.env.PATH}` } }).status;
+    assert.equal(run("xvfb", bin), 0, "package name xvfb resolves through its binary xvfb-run");
+    assert.equal(run("xvfb-run", bin), 0);
+    assert.notEqual(run("xvfb", empty), 0, "no alias installed: still missing");
+  });
 });
