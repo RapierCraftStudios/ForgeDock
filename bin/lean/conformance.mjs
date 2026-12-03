@@ -51,6 +51,7 @@ export const MIN_QUOTE_CHARS = 12;
 /** A contract larger than this cannot be posted whole in one comment (the comment cap is 60k). */
 export const MAX_CONTRACT_CHARS = 40000;
 import { CHECK_ID_RE, e2eCheckFor } from "./postdeploy-check.mjs";
+import { fakeOnlyRuntimeRows } from "./realinfra.mjs";
 import { normaliseDecision, deadAnchors, anchorMatches, parseRequirementDecision } from "./decisions.mjs";
 import { globToRegex } from "../../scripts/ci-local/lib.mjs";
 import { contractBriefProblems } from "./pagegate.mjs"; // #5428
@@ -1619,6 +1620,7 @@ export function decide(raw, ctx) {
     else if (inLaneDeferral(r)) f.push({ code: C.CONFORMANCE_UNJUSTIFIED_DEFERRAL, detail: `${r.id} is in-lane engineering work (bucket ${r.bucket ?? "none"}): deliver it (amend-requirement to deliver); only post-deploy, owner and external items may be deferred (#5207)` });
     else if (TRACKED.includes(r.disposition) && row.deferral_ok === false) f.push({ code: C.CONFORMANCE_UNJUSTIFIED_DEFERRAL, detail: `${r.id} ${r.disposition} is not justified${row.note ? `: ${row.note}` : ""}; implement it` });
   }
+  for (const x of fakeOnlyRuntimeRows(ctx.contract, rv.requirements, ctx.e2e?.faked ?? [], ctx.e2e?.sandboxes ?? [])) f.push({ code: C.CONFORMANCE_E2E_UNVERIFIED, kind: "runtime_fake_only", detail: x.detail }); // #6494
   for (const s of rv.scope) {
     if (!blank(s.authorized_by)) continue;
     const engine = authorizationOf(ctx.contract, s.file);
