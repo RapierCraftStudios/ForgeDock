@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // #6426: `forge:hold` is the one reserved "an operator is building this, do not claim it" label. Every intake path (issue-watch, the
 // --select selector, the orchestrate runner, the OpenCode preflight, maintenance listing) asks isHeld instead of keeping its own list,
-// and `needs-human` is no longer misused for it. One leaf module (no imports), the engine-filed.mjs pattern.
+// and `needs-human` is no longer misused for it. One leaf module (node builtins only), the engine-filed.mjs pattern.
+
+import { spawnSync } from "node:child_process";
 
 /** The reserved label; created by `forgedock labels setup` (bin/labels.json). */
 export const HOLD_LABEL = "forge:hold";
@@ -53,4 +55,21 @@ export function releaseHeld(refs, gh, pr = null) {
     } catch { /* fail open: a hold that could not be released is released by `forgedock issue release` */ }
   }
   return out;
+}
+
+const ghSpawn = (args) => {
+  const r = spawnSync("gh", args, { encoding: "utf-8", timeout: 8000 });
+  if (r.status !== 0) throw new Error("gh");
+  return r.stdout;
+};
+
+/** #6486: release the hold for a `gh pr create` the hook is about to allow. Call only on an allow path; honours FORGE_HOLD_AUTORELEASE=0, never throws, returns the numbers released. */
+export function releaseOnPrCreate(command, { env = process.env, gh = ghSpawn, log = (s) => process.stderr.write(s) } = {}) {
+  try {
+    const refs = env.FORGE_HOLD_AUTORELEASE === "0" ? [] : prCreateRefs(command);
+    if (!refs.length) return [];
+    const done = releaseHeld(refs, gh);
+    if (done.length) log(`ForgeDock: released forge:hold on ${done.map((n) => `#${n}`).join(", ")} (this PR links it).\n`);
+    return done;
+  } catch { return []; /* advisory */ }
 }
