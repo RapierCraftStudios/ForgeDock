@@ -620,6 +620,28 @@ describe("core work-on", () => {
     assert.notEqual((await run(named)).code, "base.red");
   });
 
+  it("#6462 a PR-only required check red on two recent PRs outside their diffs defers base.red before any builder session; red on one PR admits", async () => {
+    const row = JSON.stringify({ name: "shard", conclusion: "failure", url: "https://github.com/o/r/runs/s", completed_at: "2026-11-28T10:00:00Z", summary: "FAIL test/billing/a.spec.mjs" });
+    const mk = (nPrs) => {
+      const w = world({ title: "foo breaks" });
+      const gh = w.io.gh;
+      w.io.baseRequiredChecks = async () => ["shard"];
+      w.io.gh = async (a, opts) => {
+        const u = a.find((x) => typeof x === "string" && x.startsWith("repos/")) ?? "";
+        if (a[0] !== "api") return gh(a, opts);
+        if (u.includes("/pulls?")) return Array.from({ length: nPrs }, (_, i) => JSON.stringify({ number: i + 1, branch: `b${i}`, sha: `sha${i}` })).join("\n");
+        if (/\/pulls\/\d+\/files$/.test(u)) return "README.md\n";
+        if (/\/commits\/sha\d+\/check-runs$/.test(u)) return `${row}\n`;
+        return gh(a, opts);
+      };
+      return w;
+    };
+    const two = mk(2);
+    assert.equal((await run(two)).code, "base.red");
+    assert.equal(two.calls.filter((c) => c[0] === "runner").length, 0);
+    assert.notEqual((await run(mk(1))).code, "base.red");
+  });
+
   it("#6076 an unhappy terminal posts one FORGE:LANE_AUDIT; a failing audit post leaves the terminal reason unchanged", async () => {
     const block = { status: "blocked", summary: "need creds", block: { kind: "human", why: "credentials" } };
     const w = world({ changed: [], result: block });
