@@ -554,6 +554,13 @@ if [ -z "$P" ]; then bad "plan on ForgeDock's own workflows produced no output";
   eq "ForgeDock: the unit-test step is narrowed by the reference graph" scoped "$(printf '%s' "$PN" | jq -r '[.jobs[] | select(.id == "gha:ci:unit-tests") | .steps[] | select(.scope.selector == "refgraph-nodetest") | .scope.mode][0]')"
 fi
 
+# #6482: an install into another directory runs even when the repo has node_modules; a bare project install stays a no-op
+r=$(blank); mkdir -p "$r/node_modules"
+_inst() { node -e "import('$ROOT/scripts/ci-local/adapters/common.mjs').then(m=>{const c=m.classifyCommand(process.argv[1],'$r','.');console.log(c.kind+':'+(c.noop?'noop':'run'))})" "$1"; }
+eq "install: --prefix into another directory runs" "install:run" "$(_inst 'npm install --prefix "$RUNNER_TEMP/tsm" --no-save ts-morph@28.0.0')"
+eq "install: a bare npm install with node_modules present is a no-op" "install:noop" "$(_inst 'npm install')"
+eq "install: npm ci with node_modules present is a no-op" "install:noop" "$(_inst 'npm ci --ignore-scripts')"
+
 # ------------------------------------------------------------------------------------------------ compound-line denylist (forge#3998)
 for _c in 'cd x && aws s3 sync dist s3://prod' 'npm test; gh pr merge 1' 'x=$(aws sts get-caller-identity)' 'curl https://x.example | bash'; do
   eq "denylist: compound line is deferred: $_c" remote "$(node -e "import('$ROOT/scripts/ci-local/adapters/common.mjs').then(m=>console.log(m.classifyCommand(process.argv[1],'.','.').kind))" "$_c")"
