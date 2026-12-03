@@ -22,7 +22,7 @@ export function makeGhReader({ gh, repo, ttlMs = READER_TTL_MS, chunk = READER_C
   const [owner, name] = String(repo).split("/");
   const cache = new Map(); // n -> { at, state, stateReason, labels, milestone, comments, updatedAt }
   const tracked = new Set();
-  let inflight = null, failedAt = -Infinity, spawns = 0, passSpawns = 0, graphql = 0;
+  let inflight = null, failedAt = -Infinity, failure = null, spawns = 0, passSpawns = 0, graphql = 0;
   /** Every gh spawn of the read path goes through here (counted). */
   const spawn = (args, opts) => { spawns++; passSpawns++; return gh(args, opts); };
   const store = (n, v) => cache.set(Number(n), { ...v, at: now() });
@@ -51,12 +51,12 @@ export function makeGhReader({ gh, repo, ttlMs = READER_TTL_MS, chunk = READER_C
     if (fresh(cache.get(n))) return cache.get(n);
     if (passSpawns >= passBudget && cache.has(n)) { log(`gh-reader: spawn budget ${passBudget} reached; serving cache for #${n}`); return cache.get(n); }
     try {
-      if (now() - failedAt < ttlMs) throw new Error("graphql refresh failed recently"); // negative cache: one failed batch is not retried per read
+      if (now() - failedAt < ttlMs) throw failure; // negative cache: one failed batch is not retried per read
       inflight ??= refresh([...tracked].filter((t) => !fresh(cache.get(t)))).finally(() => { inflight = null; });
       await inflight;
       if (!cache.has(n)) await refresh([n]); // a refresh begun before `n` was tracked
     } catch (e) {
-      if (!(now() - failedAt < ttlMs)) failedAt = now();
+      if (!(now() - failedAt < ttlMs)) { failedAt = now(); failure = e; }
       if (cache.has(n)) return cache.get(n);
       // no cached value: one per-issue read (the fallback the batch refresh promises), so a GraphQL outage never stalls the reads
       try {
