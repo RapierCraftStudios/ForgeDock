@@ -668,3 +668,24 @@ describe("realReleaseIo.batches reports paused/cancelled (#6178)", () => {
     assert.deepEqual([by[3].paused, by[3].cancelled], [false, true]);
   });
 });
+
+describe("realReleaseIo.batches live/engineVersion and admitted (#6487)", () => {
+  it("a batch dir without state.json is not live; a saved state is, and admitted reads pending/running", async () => {
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const { realReleaseIo } = await import("./release.mjs");
+    const root = tmpDir("release-6487");
+    const seed = (id, state) => {
+      const d = join(root, id); mkdirSync(join(d, "lanes"), { recursive: true });
+      writeFileSync(join(d, "plan.json"), JSON.stringify({ repo: REPO })); writeFileSync(join(d, "log.jsonl"), "");
+      if (state) writeFileSync(join(d, "state.json"), JSON.stringify(state));
+    };
+    seed("b20261019-000000-1");
+    seed("b20261203-000000-2", { engineVersion: "9.9.9", pending: [7], running: { 8: {} }, lanes: {} });
+    const io = realReleaseIo({ env: { ...process.env, FORGEDOCK_BATCH_DIR: root }, print: () => {} });
+    const by = Object.fromEntries((await io.batches(REPO)).map((b) => [b.id.slice(-1), b]));
+    assert.deepEqual([by[1].live, by[1].engineVersion], [false, null]);
+    assert.deepEqual([by[2].live, by[2].engineVersion], [true, "9.9.9"]);
+    assert.deepEqual(io.admitted("b20261203-000000-2", [7, 8, 9]), [7, 8]);
+    assert.deepEqual(io.admitted("b20261019-000000-1", [7]), []);
+  });
+});
