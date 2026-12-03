@@ -18,12 +18,21 @@ const numberOf = (out) => Number(/\/issues\/(\d+)/.exec(String(out))?.[1]) || nu
 /** The plain alphanumeric token of a marker (`<!-- FORGE:X a.b -->` -> `FORGEXab`): safe as a search query, never a qualifier. */
 export function plainToken(key) { return String(key).replace(/[^A-Za-z0-9]/g, ""); }
 
+// #6483: the engine files as a machine user (association CONTRIBUTOR, not a bot); its own issues are dedupe targets. Read once per process; unreadable = no login.
+let selfLogin = null;
+async function engineLogin(ghc) {
+  if (selfLogin === null) { try { selfLogin = String(await ghc(["api", "user", "--jq", ".login"])).trim(); } catch { return ""; } }
+  return selfLogin;
+}
+export const resetEngineLogin = () => { selfLogin = null; };
+
 // #6262: anyone can paste a hidden marker into an issue; only issues by a bot, a trusted login or a trusted association are dedupe targets.
 async function trustedRows({ ghc, repo, rows }) {
   const out = [];
   for (const r of rows) {
     const a = r?.author;
     let ok = isTrustedActor({ type: a?.is_bot ? "Bot" : "User", login: a?.login });
+    if (!ok) { const me = await engineLogin(ghc); ok = Boolean(me) && a?.login === me; }
     if (!ok) ok = isTrustedActor({ association: await issueAssociation(ghc, repo, r.number), type: "User", login: a?.login }); // list json has no association (#4859); unreadable = untrusted
     if (ok) out.push(r);
   }
@@ -107,7 +116,16 @@ async function ensureUnlocked({ ghc, repo, key, title, body, occurrence = "", re
     const base = ["issue", "create", "-R", repo, "--title", String(title).slice(0, 120), "--body", stampBody(body, "filed-issue")];
     let out;
     try { out = await ghc(labels.length ? [...base, ...labels.flatMap((l) => ["--label", l])] : base); } catch (e) { if (!labels.length) throw e; out = await ghc(base); } // a missing label never stops the issue
-    return { number: numberOf(out), created: true, reopened: false };
+    const mine = numberOf(out);
+    // #6483: another process may have filed the same key between our find and create: the lowest open number wins, a later copy is closed.
+    try {
+      const dup = (await findFiledIssues({ ghc, repo, key })).filter(isOpen).map((h) => Number(h.number)).sort((x, y) => x - y);
+      if (mine && dup.length > 1 && dup[0] !== mine && dup.includes(mine)) {
+        await ghc(["issue", "close", String(mine), "-R", repo, "--reason", "not planned", "--comment", `Duplicate of #${dup[0]} (same marker); closed by the engine.`]);
+        return { number: dup[0], created: false, reopened: false };
+      }
+    } catch { /* best effort */ }
+    return { number: mine, created: true, reopened: false };
   }
   const reopened = !isOpen(hit);
   if (reopened) await ghc(["issue", "reopen", String(hit.number), "-R", repo]);

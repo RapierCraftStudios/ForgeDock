@@ -2881,6 +2881,14 @@ export function makeEnvIssue({ gh, repo }) {
       }
       return false;
     }),
+    /** #6483: an engine-filed issue judged invalid is closed as not planned; its waiters re-admit when the closed state is read. True when closed. */
+    retire: ({ number }) => withIssueLock({ repo, number }, async () => {
+      const v = JSON.parse(await gh(["issue", "view", String(number), "-R", repo, "--json", "state"]));
+      if (v?.state !== "OPEN") return false;
+      await gh(["issue", "comment", String(number), "-R", repo, "--body", "The lane judged this engine-filed issue invalid. Closing as not planned; its waiting issues are requeued. It reopens if the defect recurs."]);
+      await gh(["issue", "close", String(number), "-R", repo, "--reason", "not planned"]);
+      return true;
+    }),
     isClosed: async (number) => JSON.parse(await gh(["issue", "view", String(number), "-R", repo, "--json", "state"]))?.state === "CLOSED",
   };
 }

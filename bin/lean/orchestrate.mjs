@@ -1394,6 +1394,14 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       for (const [m, ds] of deps) if (ds.includes(n)) deps.set(m, [...new Set(ds.flatMap((d) => (d === n ? subs : [d])))]);
       noteCrossLane();
     }
+    // #6483: an engine-filed issue judged invalid is closed (not planned); its held waiters re-admit through the envIssue.isClosed poll.
+    if (row.outcome === "invalid" && typeof envIssue?.retire === "function") {
+      const own = await engineFiledOwn(n);
+      if (own) {
+        let closed = false; try { closed = (await envIssue.retire({ number: n, detail: row.detail })) === true; } catch { closed = false; }
+        decided({ issue: n, what: closed ? `closed engine-filed issue #${n} (invalid, not planned)` : `could not close engine-filed issue #${n} (invalid)`, why: `engine-filed (${own}); a waiter stays held while it is open`, alternative: "close it by hand" });
+      }
+    }
     // #4267: a recovery pass ends here; a recoverable row under the attempt cap is requeued as a recovery lane.
     const prior = recovering.get(n) ?? null;
     // #4318: the full persisted lane reason (capped by the comment writer), not its first 300 chars
@@ -1734,19 +1742,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       }
       if (leave.length || selMatched.size > matchedBefore) save();
     }
-    for (const e of envSigs.values()) {
-      if (!Number.isInteger(e.number) || set.has(e.number)) continue;
-      // #6299: R7's engine-filed env.* issue joins the order, but at most engineFiledCap of them per batch: past it the batch holds them and says so once.
-      if (!engineAdmitted.has(e.number) && engineAdmitted.size >= engineFiledCap) {
-        if (!engineCapNoted.has(e.number)) {
-          engineCapNoted.add(e.number);
-          decided({ issue: e.number, what: `held engine-filed issue #${e.number}: ${engineAdmitted.size} engine-filed issues already admitted (cap ${engineFiledCap}, orchestration.max_engine_filed)`, why: "engine-filed issues feed each other; the batch stops at the cap instead of looping", alternative: `raise orchestration.max_engine_filed or add #${e.number} by hand with --add` });
-        }
-        continue;
-      }
-      engineAdmitted.add(e.number);
-      selFresh.push(e.number);
-    }
+    // #6483: the batch never dispatches an env issue it filed itself (a lane on one files another: recursion); it is tracked in envSigs and its waiters re-admit when it closes.
     let base = null;
     try { base = (await reconcile.base?.()) ?? null; } catch { base = null; }
     const agentV = await agentVersionOf(); // R6: the agent that would run the lane, so an agent upgrade re-admits
