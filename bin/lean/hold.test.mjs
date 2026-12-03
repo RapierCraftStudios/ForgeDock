@@ -3,8 +3,8 @@
 // #6426: forge:hold is skipped by every intake path, in every mode, and documented where operators look.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, mkdtempSync, writeFileSync, chmodSync, existsSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync, chmodSync, existsSync } from "node:fs";
+import { tmpDir } from "../tests/_tmp.mjs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { HOLD_LABEL, HOLD_DESCRIPTION, isHeld, heldReason, closingRefs, staleHolds, prCreateRefs, releaseHeld, releaseOnPrCreate } from "./hold.mjs";
@@ -102,8 +102,8 @@ describe("#6426 forge:hold", () => {
   describe("#6486 hook release happens only on an allow path", () => {
     const hook = new URL("../hooks/pre-tool-use.mjs", import.meta.url).pathname;
     const run = (command, managed) => {
-      const dir = mkdtempSync(join(tmpdir(), "hold6486-"));
-      try {
+      const dir = tmpDir("hold6486-");
+      {
         const log = join(dir, "gh.log");
         const stub = join(dir, "gh");
         writeFileSync(stub, `#!/bin/sh\necho "$@" >> "${log}"\nif [ "$2" = view ]; then echo '{"labels":[{"name":"forge:hold"}]}'; fi\n`);
@@ -117,7 +117,7 @@ describe("#6426 forge:hold", () => {
           env: { ...process.env, NODE_OPTIONS: "", PATH: `${dir}:${process.env.PATH}`, FORGE_HOLD_AUTORELEASE: "", FORGE_LANE_WORKTREE: "" },
         });
         return { code: r.status, calls: existsSync(log) ? readFileSync(log, "utf8") : "" };
-      } finally { rmSync(dir, { recursive: true, force: true }); }
+      }
     };
     it("#6486 blocked gh pr create does not release the hold", () => {
       const r = run('gh pr create --base main --title t --body "Closes #7"', true);
