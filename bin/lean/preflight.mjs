@@ -363,10 +363,13 @@ export function declaredEnv(contract, files = [], { checkIds = [] } = {}) {
   const checks = new Set([...(Array.isArray(checkIds) ? checkIds : []), ...(Array.isArray(contract?.requirements) ? contract.requirements.map((r) => r?.check) : [])].filter((x) => typeof x === "string" && x));
   return [...new Set(names.filter((t) => !NO_ENV.has(t.toLowerCase()) && !checks.has(t) && /^[\w.+-]+$/.test(t) && isExecutableName(t) && !dirs.has(t)))];
 }
+/** #6499: distro package names whose binaries differ; a declared package is present when any of its binaries is. */
+const ENV_ALIASES = { xvfb: ["xvfb-run", "Xvfb"], chromium: ["chromium-browser"], "chromium-browser": ["chromium"], "postgresql-client": ["psql"], "build-essential": ["gcc", "make"] };
 /** #6480: the shell probe for one declared env tool: an executable, a node or venv package, or an importable Python module (stdlib included). */
 export function envProbeCommand(t) {
   if (t === "pytest") return "python3 -m pytest --version";
-  return `command -v ${t} >/dev/null || { test -d node_modules/${t} && ! test -e node_modules/.bin/${t}; } || ls -d .venv/lib/python*/site-packages/${t} >/dev/null 2>&1 || python3 -c ${sq(PY_PROBE)} ${sq(t)} >/dev/null 2>&1`;
+  const names = [t, ...(ENV_ALIASES[t] ?? [])].map(sq).join(" ");
+  return `for n in ${names}; do command -v "$n" >/dev/null && exit 0; done; { test -d node_modules/${t} && ! test -e node_modules/.bin/${t}; } || ls -d .venv/lib/python*/site-packages/${t} >/dev/null 2>&1 || python3 -c ${sq(PY_PROBE)} ${sq(t)} >/dev/null 2>&1`;
 }
 /** #5753: every directory name a tracked path runs through (`shared/detection/x.py` -> shared, detection). */
 function trackedDirs(files) {

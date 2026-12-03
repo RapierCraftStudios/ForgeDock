@@ -413,6 +413,14 @@ describe("#6238 env issue lifecycle", () => {
     assert.equal(issues.length, 1);
     assert.match(issues[0].body, /FORGE:WAITERS 1,2 -->/);
   });
+  it("#6499 concurrent detections of one signature file one env issue and merge waiters", async () => {
+    const { issues, seam } = await live();
+    const a = { sig: "env.tool_missing|xvfb", code: "env.tool_missing", evidence: "x" };
+    const [n1, n2] = await Promise.all([seam.ensure({ ...a, issues: [1] }), seam.ensure({ ...a, issues: [2] })]);
+    assert.equal(n1, n2);
+    assert.equal(issues.filter((i) => i.state === "OPEN").length, 1);
+    assert.match(issues[0].body, /FORGE:WAITERS 1,2 -->/);
+  });
   it("closes the env issue with a note when its last waiter is released, and never orphans it", async () => {
     const { issues, comments, seam } = await live();
     const a = { sig: "env.capability_remote|sops", code: "env.capability_remote", evidence: "x" };
