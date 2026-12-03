@@ -6,6 +6,7 @@
  * needs-human; failing only on the lane tree blocks the merge. Attribution is deterministic (git log on the files the
  * failure names, then the issue number in the commit message), 0 LLM calls.
  */
+import { createHash } from "node:crypto";
 import * as nodeFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -229,17 +230,43 @@ export function bypassesGuard({ laneFiles = [], att = null } = {}) {
   return !lane.some((f) => surface.some((s) => f === s || f.startsWith(`${s}/`)));
 }
 
+const parityReasonMark = (reason) => `<!-- FORGE:PARITY_REASON ${createHash("sha256").update(String(reason ?? "")).digest("hex").slice(0, 12)} -->`;
+const notPlanned = (h) => /^not[ _]planned$/i.test(String(h?.stateReason ?? "")) && String(h?.state).toUpperCase() === "CLOSED";
+
+/**
+ * #6481: split release parity gaps into those the project acknowledged and the rest. `accepted` is forge.yaml
+ * verification.ci_local.accepted_parity_gaps (strings or {context, reason}); `noLocalCi` is include_jobs ["__no_local_ci_jobs__"],
+ * an explicit opt-out of local CI jobs that acknowledges every remote-only required check.
+ */
+export function splitParityGaps({ gaps = [], accepted = [], noLocalCi = false } = {}) {
+  const names = new Set((accepted ?? []).map((a) => String(typeof a === "string" ? a : a?.context ?? "").trim()).filter(Boolean));
+  const ack = [], open = [];
+  for (const g of gaps) (noLocalCi || names.has(String(g.context)) ? ack : open).push(g);
+  return { acknowledged: ack, remaining: open };
+}
+
 /**
  * #6049: one issue per required release check the lane cannot run (lane-check parity gap), deduped by a hidden marker
- * keyed on the context name: an open or recent issue gets no second copy. Never throws; returns the issue numbers filed.
+ * keyed on the context name: an open or recent issue gets no second copy. #6481: the newest issue closed as not planned
+ * acknowledges the gap until its reason changes. Never throws; returns the issue numbers filed.
  */
 export async function reportParityGaps({ ghc, repo, release, gaps = [] }) {
   const filed = [];
   for (const g of gaps) {
     const key = `<!-- FORGE:PARITY_GAP ${String(g.context).replace(/[^\w .:/()-]/g, "_")} -->`;
     try {
-      const body = `${key}\n## Lane-check parity gap\nThe required check \`${g.context}\` on \`${release}\` has no lane equivalent, so a lane cannot catch its failures before the release PR: ${g.reason}.`;
-      const r = await ensureFiledIssueDetailed({ ghc, repo, key, body, title: `ci: required release check ${g.context} has no lane pre-PR check`, occurrence: "" });
+      const mark = parityReasonMark(g.reason);
+      const body = `${key}\n${mark}\n## Lane-check parity gap\nThe required check \`${g.context}\` on \`${release}\` has no lane equivalent, so a lane cannot catch its failures before the release PR: ${g.reason}.`;
+      const title = `ci: required release check ${g.context} has no lane pre-PR check`;
+      const latest = (await findFiledIssues({ ghc, repo, key }))[0];
+      if (latest && notPlanned(latest)) {
+        if (String(latest.body ?? "").includes(mark)) continue; // closed on purpose, same reason: acknowledged
+        const url = String(await ghc(["issue", "create", "-R", repo, "--title", title.slice(0, 120), "--body", stampBody(body, "basered")])).trim(); // reason changed: re-armed
+        const n = Number(/\/issues\/(\d+)/.exec(url)?.[1]);
+        if (n) filed.push(n);
+        continue;
+      }
+      const r = await ensureFiledIssueDetailed({ ghc, repo, key, body, title, occurrence: "" });
       if (r.created && r.number) filed.push(r.number);
     } catch { /* best effort */ }
   }
