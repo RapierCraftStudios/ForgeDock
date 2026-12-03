@@ -1,0 +1,17 @@
+forge-stamp: issue=6497 contract=c19b675b2eec
+### Approach
+Pure detector plus reuse of transferToEpic.
+### Changes
+- bin/lean/proddefault.mjs: detector
+- bin/lean/lean.mjs: wiring after closePlan
+- bin/lean/fastforward.mjs: prompt hint
+- tests, devdocs/modules/lean.md
+### Acceptance Criteria Status
+R1-R5 ✅
+### Verification
+V1 passes (41 tests). New tests fail without the module.
+### Notes
+No env vars. No formatter configured in repo; conformance check run with full suite widened.
+
+## Precheck rerun
+spec-markers failed only in scripts/ci-local.test.sh budget/timeout cases (negative duration_ms, 5s timeout under shared-host load). This branch does not touch ci-local; rerun alone: 348 passed, 0 failed. No code change needed.
