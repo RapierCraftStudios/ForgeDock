@@ -21,3 +21,4 @@ Freeze advisory is non-blocking; validateContract's result shape is unchanged. N
 
 ## Precheck failure (symbol-move-ts.test.sh)
 Environmental, not caused by this change: the host runs with `SYMBOL_MOVE_REQUIRE_TS_MORPH=1` but `SYMBOL_MOVE_TS_NODE_MODULES` has no ts-morph (none is installed in this worktree or globally). The diff touches only `bin/lean/*` and `devdocs/modules/lean.md`; every other spec-markers test passed. No code fix applies; left unchanged.
+- Precheck `spec-markers` fails only on `symbol-move-ts.test.sh`: ts-morph is not installed on this host (SYMBOL_MOVE_REQUIRE_TS_MORPH=1 requires it). Every other script in the job passes (e.g. ci-local 342/0, symbol-move 87/0). The diff touches no symbol-move code; this is environmental, as recorded for #6471 (5349cd6df). Not fixable in code, and ts-morph is not installed here.
