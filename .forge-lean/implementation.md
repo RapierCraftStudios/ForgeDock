@@ -18,3 +18,6 @@ spec-markers failed only in scripts/ci-local.test.sh budget/timeout cases (negat
 
 ## Precheck rerun 2
 spec-markers failed in scripts/symbol-move-ts.test.sh only: SYMBOL_MOVE_REQUIRE_TS_MORPH=1 with no ts-morph installed on the host. Unrelated to this branch (no scripts/ changes); without the require flag it passes 12/0. No code change; recorded as an amendment.
+
+## Precheck rerun 3
+spec-markers failed in scripts/ci-local.test.sh budget cases (7s hang-job timeouts under shared-host load). No scripts/ changes on this branch; rerun alone 348 passed, 0 failed. No code change; recorded as an amendment.
