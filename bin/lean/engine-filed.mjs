@@ -8,6 +8,26 @@
 export const ENV_ISSUE_LABEL = "forge:env";
 /** Labels that mark an engine-filed or host/external issue; part of issuewatch-parity's DEFAULT_SKIP_LABELS. */
 export const ENGINE_FILED_LABELS = ["host-task", "followup:host", "followup:external", "external-prerequisite", ENV_ISSUE_LABEL];
+
+/**
+ * Returns true if an issue label, title, or body indicates it needs host-only capabilities
+ * (such as prod read or monitor SSH), or is an investigation / incident / host-task that must be routed to host at placement.
+ */
+export function needsHostCapabilities({ labels = [], title = "", body = "" } = {}) {
+  const l = (labels || []).map((x) => String(typeof x === "string" ? x : x?.name ?? "").toLowerCase());
+  const t = String(title || "").toLowerCase();
+  const b = String(body || "").toLowerCase();
+  
+  const hasKeyword = (s) => /(investigate|incident|host-task|prod read|monitor ssh|prod telemetry)/i.test(s);
+  
+  if (l.some((x) => x === "host-task" || x === "incident" || x === "investigate" || x.includes("prod") || x.includes("ssh"))) {
+    return true;
+  }
+  if (hasKeyword(t) || hasKeyword(b)) {
+    return true;
+  }
+  return false;
+}
 /** Hidden body markers of engine-filed issues (env issue signature, waiter list). */
 export const ENGINE_FILED_MARKERS = ["FORGE:ENVSIG", "FORGE:WAITERS"];
 /** The title shape of an env issue filed before it carried a label: `fix(env): env.capability_remote (...)`. */
