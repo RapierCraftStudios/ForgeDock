@@ -84,6 +84,42 @@ export function rateCi(S, M) {
   return [lo / M, hi / M];
 }
 
+/** Deterministic PRNG (mulberry32) so two audits of the same data give the same interval. */
+function rng(seed) {
+  let t = seed >>> 0;
+  return () => {
+    t = (t + 0x6d2b79f5) >>> 0;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export const MIN_BOOT_DAYS = 3, BOOT_DRAWS = 4000, BOOT_SEED = 0x6460;
+
+/**
+ * 95% interval for sum(num)/sum(den) by a day-block bootstrap: the active days are resampled with replacement, so a day's
+ * merges and filings move together. Self-filed issues are bursty (one review files several findings at once), and a Poisson
+ * interval on the count is then several times too narrow. The result is floored at the Garwood interval, so it is never
+ * narrower than the count alone allows (and a window with no self-filed issues keeps a positive upper bound).
+ * @param {{num: number, den: number}[]} days one entry per active day
+ */
+export function dayBlockCi(days, { draws = BOOT_DRAWS, seed = BOOT_SEED } = {}) {
+  const S = days.reduce((a, d) => a + d.num, 0), M = days.reduce((a, d) => a + d.den, 0);
+  const floor = rateCi(S, M);
+  if (!M) return { ci: floor, method: "garwood" };
+  if (days.length < MIN_BOOT_DAYS) return { ci: floor, method: "garwood" };
+  const next = rng(seed), n = days.length, est = [];
+  for (let b = 0; b < draws; b++) {
+    let num = 0, den = 0;
+    for (let j = 0; j < n; j++) { const d = days[Math.floor(next() * n)]; num += d.num; den += d.den; }
+    if (den) est.push(num / den);
+  }
+  est.sort((x, y) => x - y);
+  const q = (p) => est[Math.min(est.length - 1, Math.max(0, Math.floor(p * (est.length - 1))))];
+  return { ci: [Math.min(q(0.025), floor[0]), Math.max(q(0.975), floor[1])], method: "day-block bootstrap" };
+}
+
 /** subcritical: upper < 1; supercritical: lower > 1; near-critical otherwise. */
 export function regime([lo, hi]) {
   if (lo == null) return "n/a";
@@ -100,20 +136,28 @@ function summarise(prs, issues, mergedAt, reg, windowDays) {
   const c = prs.map((p) => classifyPr(p, reg));
   const origin = { self: 0, production: 0, requested: 0 };
   let selfCompleted = 0, escapes = 0;
+  const day = (d) => String(d).slice(0, 10), perDay = new Map();
+  const at = (d) => perDay.get(d) ?? (perDay.set(d, { den: 0, self: 0, done: 0 }), perDay.get(d));
+  for (const p of prs) at(day(p.mergedAt)).den++;
   for (const i of issues) {
     const o = classifyIssue(i, reg); origin[o]++;
-    if (o === "self" && i.closedAt && i.stateReason !== "NOT_PLANNED") selfCompleted++;
+    const done = o === "self" && i.closedAt && i.stateReason !== "NOT_PLANNED";
+    if (done) selfCompleted++;
+    if (o === "self") { const d = at(day(i.createdAt)); d.self++; if (done) d.done++; }
     if (escapeCitation(i, mergedAt, windowDays) != null) escapes++;
   }
   const m = merged ? origin.self / merged : null, mEff = merged ? selfCompleted / merged : null;
-  const ci = rateCi(origin.self, merged), ciEff = rateCi(selfCompleted, merged);
+  const days = [...perDay.values()];
+  const boot = dayBlockCi(days.map((d) => ({ num: d.self, den: d.den })));
+  const bootEff = dayBlockCi(days.map((d) => ({ num: d.done, den: d.den })));
+  const ci = boot.ci, ciEff = bootEff.ci;
   const aiReviewed = c.filter((x) => x.aiReviewed).length;
   return {
     merged_prs: merged,
     agent_prs: c.filter((x) => x.agent).length,
     issues: issues.length,
     origin,
-    m: r3(m), m_ci95: ci.map(r3), m_eff: r3(mEff), m_eff_ci95: ciEff.map(r3),
+    m: r3(m), m_ci95: ci.map(r3), m_eff: r3(mEff), m_eff_ci95: ciEff.map(r3), ci_method: bootEff.method, active_days: days.length,
     // JSON has no Infinity (it would serialise as null, indistinguishable from "no data"): flag unbounded W explicitly.
     W: Number.isFinite(W(m)) ? r3(W(m)) : null, W_unbounded: W(m) === Infinity,
     W_eff: Number.isFinite(W(mEff)) ? r3(W(mEff)) : null, W_eff_unbounded: W(mEff) === Infinity, regime: regime(ciEff),
@@ -141,6 +185,7 @@ export function auditReport({ repo, since, until, prs, issues, registry, windowD
       "m counts issues filed by review or by agents about the system's own output, per merged PR; m_eff counts only those later completed.",
       "W = 1/(1-m) is the expected work per intended change under a branching model; it is a diagnostic, not a forecast.",
       "Escape signals (reverts, causally cited bug issues) are lower bounds: most fixes never cite their cause.",
+      `95% intervals on m and m_eff: day-block bootstrap (${BOOT_DRAWS} draws, fixed seed) when a window has at least ${MIN_BOOT_DAYS} active days, floored at the exact Poisson (Garwood) interval; Garwood alone below that.`,
     ],
   };
 }
