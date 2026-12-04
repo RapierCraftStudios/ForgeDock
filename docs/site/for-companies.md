@@ -1,7 +1,7 @@
 ---
 title: "ForgeDock for Companies"
-description: "Commercial licensing, the fleet layer, design-partner program, and procurement facts for organizations evaluating ForgeDock."
-keywords: ["forgedock enterprise", "forgedock commercial license", "forgedock fleet layer", "design partner", "agpl commercial"]
+description: "Commercial licensing, forgedock audit, the design-partner program, and procurement facts for organizations evaluating ForgeDock."
+keywords: ["forgedock enterprise", "forgedock commercial license", "forgedock audit", "design partner", "agpl commercial"]
 ---
 
 # ForgeDock for Companies
@@ -34,29 +34,34 @@ For the full license text, see [`LICENSE`](https://github.com/RapierCraftStudios
 
 ---
 
-## The Fleet Layer *(in development)*
+## Measure your agent pipeline: `forgedock audit`
 
-The open-source pipeline runs one repo at a time, driven by individual engineers. The fleet layer extends this to the organization level. It is built on the same `FORGE:STATE` and `FORGE:TRAJECTORY` annotation data that the open-source pipeline already writes.
+Available today, free, AGPL-3.0. `forgedock audit` reads a repository's GitHub history, read-only, and reports how much of your agents' work went to their own output. It works on any GitHub repository, whatever runs there: Copilot coding agent, Devin, Claude, Cursor, OpenHands, review bots, or plain human work.
 
-**What the fleet layer includes:**
+```bash
+npx forgedock audit --repo owner/name --since 2026-06-01
+```
 
-- **Org-wide run observability** — a single view across all repos showing every pipeline run, its phase, and its outcome. The same structured annotation data you can already query with `gh` today, surfaced in one place.
-- **Policy controls** — configure which issue labels, branches, or repositories require human approval before the pipeline merges a PR.
-- **Audit-grade provenance** — a signed, queryable record of every autonomous change: what ran, on which issue, from which commit, and whether a human reviewed it.
+For the whole window and per month, it reports:
 
-**Availability status**: The fleet layer is in active development in a private repository. It is **not yet shipped**. No production customers are running it. The design-partner program (below) is how we onboard the first organizations.
+- **The self-generation ratio *m*:** issues filed by review about the system's own output, per merged PR, with a 95% interval and a regime (subcritical, near-critical, supercritical).
+- **Origin of new issues:** requested, self-filed, or production signal.
+- **AI review footprint:** the share of merged PRs reviewed by an AI reviewer, and how often more commits followed.
+- **Escape signals:** reverts, and bug issues that cite the PR that caused them. Both are lower bounds.
+
+Most teams will find *m* near zero: in 70 public repositories, AI review that stays inside pull requests produced almost no self-filed work. The audit matters most where a pipeline files its own findings as new issues and then acts on them. Definitions and known limits are in [`docs/AUDIT.md`](https://github.com/RapierCraftStudios/ForgeDock/blob/main/docs/AUDIT.md).
+
+**What is not shipped.** There is no hosted service, org-wide dashboard or policy-enforcement product. Earlier versions of this page described a "fleet layer" with those features; it is not available and has no release date.
 
 ---
 
 ## Design-Partner Program
 
-We are onboarding a small group of organizations as design partners for the fleet layer. Design partners get:
+We are looking for a small number of teams that run coding agents on real repositories, roughly 30 or more agent-authored PRs a week, to run the audit on their history with us. Design partners get:
 
-- **Early access** to the fleet layer as it ships, starting with read-only observability
-- **Direct roadmap influence** — your org's use cases shape the policy controls and audit features
-- **Favorable commercial terms** locked in before general availability
-
-Design partnership is appropriate for organizations that are already running ForgeDock in production (or want to start) and have a concrete need for org-level visibility or governance over autonomous merges.
+- **A walk-through of the audit on your repositories**, read-only, run on your own machine
+- **Direct influence on what the audit measures next.** Candidates we want partner input on: changes still standing 30 days after merge, human touches per change, and cost per accepted change.
+- **Favorable commercial terms** if a paid offering follows
 
 **To apply**: [Open a design-partner intake request](https://github.com/RapierCraftStudios/ForgeDock/issues/new?template=design-partner.yml) on GitHub, or email [support@rapiercraftstudios.com](mailto:support@rapiercraftstudios.com) directly.
 
@@ -74,6 +79,9 @@ All pipeline state lives in your GitHub repository: issue comments (FORGE annota
 
 **Do you have access to our code or GitHub data?**
 No. ForgeDock has no server-side component that could receive your code or GitHub data. The `npx forgedock` installer symlinks command files into `~/.claude/commands/` on the developer's machine — it does not phone home.
+
+**What does `forgedock audit` need?**
+Read access to the repository through your own GitHub CLI login. It runs on your machine, uses GitHub's GraphQL search, writes nothing to GitHub and sends nothing anywhere else.
 
 **How are contributions governed?**
 All contributors sign a Developer Certificate of Origin (DCO) on each commit. ForgeDock does not use a CLA. See [`CONTRIBUTING.md`](https://github.com/RapierCraftStudios/ForgeDock/blob/main/CONTRIBUTING.md) for the full process.
