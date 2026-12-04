@@ -46,4 +46,4 @@ The built-in registry is in `bin/audit/registry.mjs`: coding-agent accounts, AI 
 
 ## Background
 
-The self-generation ratio and its critical point at m = 1 come from a 13-month study of agent-authored development. In that study, a review-heavy pipeline reached m ≈ 1.27 in one period, and replacing the review panels with deterministic checks brought it to about 0.04. `forgedock audit` packages the measurement so any team can check its own repository.
+The self-generation ratio and its critical point at m = 1 come from a 13-month study of agent-authored development. In that study, while LLM review panels filed their findings as new issues, effective m was 0.49–0.73 in each full working month: subcritical, but enough that self-filed work took 22–55% of merged PRs. Fixing findings inside the change that caused them brought filed self-work on the main codebase to m ≤ 0.04. Across 70 public repositories, AI review that stays inside pull requests produced almost no self-filed work. Measured per merged PR, m also rises when PRs get larger, so read it with PR size in mind. `forgedock audit` packages the measurement so any team can check its own repository.
