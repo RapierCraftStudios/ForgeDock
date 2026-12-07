@@ -172,6 +172,8 @@ describe("#5820 derive + outcome", () => {
     assert.match(o.reason, /^env\.setup_step: python3 -m pip install libcst/);
     const node = "  | Error: Cannot find module 'ts-morph'\nCI_LOCAL_FAIL: j | step: node t.js | exit 1\nCI_LOCAL_SETUP_GAP: j | npm ci | npm ci";
     assert.match(ciPrecheckOutcome({ rc: 1, output: node }).reason, /^env\.setup_step: npm ci/);
+    const req = "CI_LOCAL_SETUP_GAP: j | Install ts-morph | npm install --prefix x\n  | FAIL: ts-morph required (X=1) but MODS has no ts-morph\n  | t.sh: 12 passed, 1 failed";
+    assert.match(setupGapOnly(req), /^Install ts-morph/);
   });
   it("#6565 negative: a gap line next to real failure evidence, or no gap line, stays a fail", () => {
     const gap = "CI_LOCAL_FAIL: j | step: s | exit 1\nCI_LOCAL_SETUP_GAP: j | pip install x | pip install x";

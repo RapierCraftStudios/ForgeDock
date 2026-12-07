@@ -231,7 +231,7 @@ export function missingToolOnly(output) {
 }
 
 /** #6565: a missing-module/command line in a failing job's tail: what an un-run setup step leaves behind. */
-const GAP_EVIDENCE = /ModuleNotFoundError|No module named|ImportError|Cannot find (?:module|package)|command not found|: not found$|No such file or directory/;
+const GAP_EVIDENCE = /ModuleNotFoundError|No module named|ImportError|Cannot find (?:module|package)|command not found|: not found$|No such file or directory|required .* but .*(?:has no|missing|not (?:set|found|installed))/;
 /** #6565: the un-run setup step named by a `CI_LOCAL_SETUP_GAP: <job> | <step> | <command>` line when it explains the whole failure (the rest of the output holds no other failure evidence), else "". */
 export function setupGapOnly(output) {
   const lines = String(output ?? "").split("\n");

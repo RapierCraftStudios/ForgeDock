@@ -253,7 +253,7 @@ function absorbGhFiles(ghFiles, env) {
 }
 
 /** #6565: tail lines that show a tool or module a skipped setup step should have installed. */
-const SETUP_GAP_TAIL = /ModuleNotFoundError|No module named|ImportError|Cannot find (?:module|package)|command not found|: not found$|No such file or directory/;
+const SETUP_GAP_TAIL = /ModuleNotFoundError|No module named|ImportError|Cannot find (?:module|package)|command not found|: not found$|No such file or directory|required .* but .*(?:has no|missing|not (?:set|found|installed))/;
 
 async function runJob(job, ctx) {
   const t0 = Date.now(); const res = { id: job.id, name: job.name, source: job.source, status: 'pass', steps: [], reason: '', duration_ms: 0, wait_ms: 0 };
@@ -463,7 +463,8 @@ function printJob(r) {
     console.log(`${r.status === 'fail' ? 'CI_LOCAL_FAIL' : 'CI_LOCAL_DEGRADED_STEP'}: ${r.id} | step: ${r.failed_step || '?'}${r.exit !== undefined ? ` | exit ${r.exit}` : ''}`);
     // #6565: a failing job with un-run setup steps and an empty or missing-module/command tail names the setup gap (additive line)
     if (r.status === 'fail' && r.setup_gaps?.length && (!(r.tail || []).some((l) => String(l).trim()) || (r.tail || []).some((l) => SETUP_GAP_TAIL.test(l)))) {
-      const g = r.setup_gaps[0];
+      const tailText = (r.tail || []).join('\n');
+      const g = r.setup_gaps.find((x) => (x.command.match(/[A-Za-z][\w.-]{3,}/g) || []).some((w) => !/^(?:install|prefix|python3?|pip3?|npm|user|break|system|packages|save|package|lock)$/i.test(w) && tailText.includes(w))) || r.setup_gaps[0];
       console.log(`CI_LOCAL_SETUP_GAP: ${r.id} | ${g.step} | ${g.command}`);
     }
     if (r.failed_command) console.log(`CI_LOCAL_FAIL_COMMAND: ${r.failed_command.split('\n')[0].slice(0, 300)}`);
