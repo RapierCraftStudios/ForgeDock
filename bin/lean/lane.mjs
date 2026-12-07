@@ -35,12 +35,14 @@ export async function listMilestones({ gh, repo, state = "all" }) {
   return text.split("\n").map((l) => l.trim()).filter(Boolean).flatMap((l) => JSON.parse(l));
 }
 
-/** forge.yaml `branches` from the checkout: {default, staging, featurePattern}; missing keys are null. */
+/** forge.yaml `branches` from the checkout: {default, staging, featurePattern, stagingRedLabel}; missing keys are null (stagingRedLabel: #6525). */
 export function readBranches(cwd = process.cwd()) {
   let b = {};
   try { b = parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.branches ?? {}; } catch { b = {}; }
   const s = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
-  return { default: s(b.default), staging: s(b.staging), featurePattern: s(b.feature_pattern) };
+  const r = b.staging_red_label; // #6525: absent key = hold off; `true` = the default label; (parseForgeYaml drops a bare empty value and reads booleans as strings)
+  const stagingRedLabel = !("staging_red_label" in b) || r === false || String(r).trim() === "false" ? null : (r === true || String(r).trim() === "true" ? "staging-red" : s(r) ?? "staging-red");
+  return { default: s(b.default), staging: s(b.staging), featurePattern: s(b.feature_pattern), stagingRedLabel };
 }
 
 /** True when `lane` is one of the default (production) branches. */

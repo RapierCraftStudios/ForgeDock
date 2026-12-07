@@ -29,3 +29,7 @@ export const skewRepeats = (prior, sig) => Boolean(prior && isSkewSig(sig) && pr
 /** The `orchestrate --status` lines for agents whose self-upgrade failed. */
 export const failedUpgradeLines = (list) => (Array.isArray(list) ? list : []).filter((a) => a?.upgrading === "failed")
   .map((a) => `agent ${a.name} upgrade failed (engine v${a.engine_version ?? "?"})${a.upgrade_error ? `: ${a.upgrade_error}` : ""}`);
+
+/** The `pool status` lines for stale agents (failed upgrade or skewed engine), each with the command that upgrades it (#6531). */
+export const staleStatusLines = (list, hostVersion) => (Array.isArray(list) ? list : [])
+  .map((a) => `stale agent ${a.name}: engine v${a.engine_version ?? "?"}${hostVersion ? ` (host v${hostVersion})` : ""}${a.upgrading === "failed" ? " upgrade failed" : ""}${a.upgrade_error ? `: ${a.upgrade_error}` : ""}; run: forgedock pool upgrade ${a.name}`);

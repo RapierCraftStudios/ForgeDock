@@ -9,6 +9,15 @@ import { spawnSync } from "node:child_process";
 /** The reserved label; created by `forgedock labels setup` (bin/labels.json). */
 export const HOLD_LABEL = "forge:hold";
 export const HOLD_DESCRIPTION = "Held by an operator; ForgeDock will not claim it";
+/** Must equal the forge:hold color in bin/labels.json (pinned by hold.test.mjs). */
+export const HOLD_COLOR = "5319E7";
+
+/** #6524: create forge:hold when the repo lacks it (`gh issue edit` fails atomically on an unknown label). Idempotent (--force); a failing create is ignored so the edit reports the real error. */
+export function ensureHoldLabel(gh) {
+  try {
+    gh(["label", "create", HOLD_LABEL, "--color", HOLD_COLOR, "--description", HOLD_DESCRIPTION, "--force"]);
+  } catch { /* the following edit surfaces the real failure */ }
+}
 /** A hold older than this with no linked open PR is reported as stale by pipeline-status. */
 export const STALE_HOLD_DAYS = 7;
 
