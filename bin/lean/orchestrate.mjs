@@ -1624,6 +1624,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   // already ended is settled from its result (or requeued without one) before scheduling; a live one is awaited in the background.
   // #5204: a requeue is never silent: one `deferred`/`run.interrupted` row names the cause (an upgrade or a plain restart)
   // and `onInterrupted` reconciles the issue's labels. It consumes no deferral, engine-error or recovery attempt.
+  const otherRunner = store?.runnerForeign?.() ?? null; // #6526: a live runner of this batch owns its records; never requeue them as lost
+  if (!otherRunner) store?.claimRunner?.();
   const interruptCause = saved?.engineVersion && version && saved.engineVersion !== version ? `upgrade v${saved.engineVersion}→v${version}` : "dispatcher restart";
   const requeueLost = async (n, why) => {
     const rec = runRecs.get(n);
@@ -1648,6 +1650,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   });
   for (const a of adopting) a.live = a.first ? await a.first : false;
   for (const { n, rec, p, live } of adopting) {
+    if (otherRunner && !live) { runRecs.set(n, rec); continue; } // #6526: kept for its owner
     if (live) {
       if (rec.remote) { remoteRun.add(n); noteRemote(n, rec.handle); }
       else if (reg) { reg.adoptSlot(keyOf(n), { ...entryOf(n), lanePid: rec.pid }); slotted.add(n); }
@@ -2590,6 +2593,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   }
   for (const [n, r] of results) if (r?.waiting) { const { waiting, ...rest } = r; results.set(n, rest); } // #4687: the batch ended: skipped for good
   save();
+  store?.releaseRunner?.(); // #6526
   const withRequeue = (r) => (r && requeuedInfo.has(r.issue) ? { ...r, requeued: { reason: requeuedInfo.get(r.issue).reason, by: requeuedInfo.get(r.issue).by, prior: requeuedInfo.get(r.issue).prior.map((p) => ({ outcome: p.outcome, detail: p.detail ?? null, pr: p.pr ?? null })) } } : r);
   const quotaRow = (n) => { // #5094: still pending after a quota pause: held (resumable), labelled paused (quota), with the paused attempts' cost
     const q = quota.get(n);
