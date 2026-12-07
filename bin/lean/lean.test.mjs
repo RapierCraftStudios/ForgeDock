@@ -26,7 +26,7 @@ import { parseVerify } from "./verify.mjs";
 import { worktreeFingerprint } from "./precheck.mjs";
 import { renderInvestigation, renderPlan, renderImplementation, renderReview, renderPrBody, renderTrajectory, renderStructure, renderContract, renderAmendments, parseAmendmentsComment, contractJson, parseContractComment, sanitizeMd, capComment, section, cell, NR, MAX_COMMENT_CHARS } from "./render.mjs";
 import { orchestrate, parseDeps, formatTable, pickNext } from "./orchestrate.mjs";
-import { REVIEWER_SYSTEM, REVIEW_DIFF_MAX_BYTES, REVIEW_RUBRIC, approxTokens as rawTokens, FORGEDOCK_CLI, builderPlanPrompt, builderImplementPrompt, reviewerPrompt, investigationVerdict, decisionNote, hotspotPlanNote, hotspotBuildRule, reproPlanNote } from "./prompts.mjs";
+import { REVIEWER_SYSTEM, REVIEW_DIFF_MAX_BYTES, REVIEW_RUBRIC, approxTokens as rawTokens, FORGEDOCK_CLI, builderPlanPrompt, builderImplementPrompt, reviewerPrompt, investigationVerdict, decisionNote, hotspotPlanNote, hotspotBuildRule, reproPlanNote, precheckFailurePrompt } from "./prompts.mjs";
 import { parseReview, unnamedEdges, structureNote, applyAmendments, validateContract, scopeText, DECISION_SOURCES } from "./conformance.mjs";
 import { mapRecord } from "../engine/telemetry-seam.mjs";
 import { readLog as readRepoLog } from "../engine/runlog.mjs";
@@ -10590,7 +10590,7 @@ describe("#5820 required CI checks run in the lane before the PR opens", () => {
     const w = world(); w.ran = []; let n = 0, reqCalls = 0;
     w.io.ciLocalPlan = plan;
     w.io.requiredChecks = async () => (reqCalls++ ? [] : required); // the first read is the precheck's; the merge policy then sees none
-    w.io.runCommand = async ({ command }) => { w.ran.push(command); w.seq.push(isCi(command) ? "ci-precheck" : "check"); return isCi(command) ? ciRun(command, n++) : { rc: 0, output: "" }; };
+    w.io.runCommand = async ({ command, cwd }) => { w.ran.push(command); if (isCi(command) && cwd !== WT) return { rc: 0, output: "CI_LOCAL_RESULT: PASS" }; /* #6565: the merge-base run of a failing job is green unless a test says otherwise */ w.seq.push(isCi(command) ? "ci-precheck" : "check"); return isCi(command) ? ciRun(command, n++) : { rc: 0, output: "" }; };
     return w;
   };
 
@@ -10614,6 +10614,25 @@ describe("#5820 required CI checks run in the lane before the PR opens", () => {
     assert.equal(fix.length, 1); assert.match(fix[0][4], /CI job "Lint"/); assert.match(fix[0][4], /no-unused-vars/);
     assert.ok(w.seq.indexOf("ci-precheck") < w.seq.indexOf("pr"), "the precheck runs before the PR");
     assert.ok(log.findIndex((e) => e.event === "CI_PRECHECK_PLAN") < log.findIndex((e) => e.event === "PR_OPENED"));
+  });
+
+  it("#6565: a CI row failing on the merge base too is recorded base-red and spends no builder fix round; a lane-only failure still does", async () => {
+    const fail = { rc: 1, output: "src/foo.js:3 boom\nCI_LOCAL_FAIL: gha:ci:lint | step: pnpm lint | exit 1\nCI_LOCAL_RESULT: FAIL" };
+    for (const [baseRed, fixRounds] of [[true, 0], [false, 1]]) {
+      let fixed = false;
+      const w = ciWorld({ ciRun: () => (fixed ? { rc: 0, output: "CI_LOCAL_RESULT: PASS" } : fail) });
+      const inner = w.io.runCommand, runner = w.io.runner;
+      w.io.runCommand = async (c) => (isCi(c.command) && c.cwd !== WT && baseRed ? fail : inner(c));
+      w.io.runner = async (c) => { if (/declared check commands failed/.test(c.prompt)) fixed = true; return runner(c); };
+      const dir = tmpDir("core-");
+      await run(w, { dir });
+      assert.equal(builders(w).filter((b) => /declared check commands failed/.test(b[4])).length, fixRounds, `baseRed=${baseRed}`);
+      assert.equal(readLog(dir, 7).some((e) => e.event === "CI_PRECHECK_BASE_RED"), baseRed);
+    }
+  });
+
+  it("#6565: the precheck fix prompt forbids committing environmental-failure notes", () => {
+    assert.match(precheckFailurePrompt([{ command: "c", rc: 1, output: "x" }]), /Never commit a note[^.]*environmental failure/);
   });
 
   it("green: no fix round, the PR opens; no required checks falls back to the lint and unit jobs", async () => {
