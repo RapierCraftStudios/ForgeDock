@@ -11176,3 +11176,15 @@ describe("#6425 untyped block escalation ladder", () => {
     assert.deepEqual(events(dir, "BLOCK_ESCALATION").map((e) => [e.kind, e.action]), [["contract", "contract"]]);
   });
 });
+
+describe("#6562 plan prompt skeleton", () => {
+  it("plan prompt names span ids, the symptom-to-assertion proof and the engine-filled rows within budget", () => {
+    const plan = builderPlanPrompt(7) + reproPlanNote(true);
+    assert.match(plan, /"span":"S<n>"/);
+    assert.match(plan, /add or remove requirements only by span id; fill every empty field/);
+    assert.match(plan, /symptom observed on base → assertion/);
+    assert.match(plan, /the engine adds a blank row per deliver requirement/);
+    assert.doesNotMatch(plan, /<verbatim sentence or checklist item from the issue>/);
+    assert.ok(approxTokens(builderPlanPrompt(7)) <= 2900, `plan prompt is ${approxTokens(builderPlanPrompt(7))} tokens`);
+  });
+});
