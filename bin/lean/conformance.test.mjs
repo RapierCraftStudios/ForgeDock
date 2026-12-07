@@ -2341,3 +2341,13 @@ describe("#6516 review coverage of a large diff", () => {
     assert.notEqual(decide(rows({ files_reviewed: FILES }), { ...ctx, coverageGate: { min: 0.8 } }).state, "review.incomplete");
   });
 });
+
+describe("#6562 judgement rules stay after the skeleton fills", () => {
+  it("a skeleton-filled row that restates the deliverable still fails proof-echo, and a missing row is still caught without the fill", () => {
+    const issue = "foo must handle a null argument without throwing.\n";
+    const c = { requirements: [{ id: "R1", quote: "foo must handle a null argument without throwing.", disposition: "deliver" }], deliverables: [{ id: "D1", path: "src/foo.js", change: "guard null in foo", requirements: ["R1"] }], preserve: [], validate: [{ id: "V1", command: "node --test test/foo.test.js" }] };
+    assert.match(validateContract(c, issue, { testPlan: true }).problems.join("\n"), /R1: test_plan needs a row/);
+    c.test_plan = [{ requirement: "R1", proof: "guard null in foo", level: "unit", level_reason: "a direct call", repro: "no-repro", reason: "none", command: "node --test test/foo.test.js" }];
+    assert.match(validateContract(c, issue, { testPlan: true }).problems.join("\n"), /proof restates a deliverable/);
+  });
+});

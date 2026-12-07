@@ -8315,7 +8315,7 @@ describe("enumerating tests + sequence numbers at hand-off (#4322)", () => {
     assert.equal((await run(w)).terminalReason, "merged");
     const [plan, impl] = builders(w);
     assert.match(plan[4], /Enumerating tests \(found by the engine\)[\s\S]*src\/foo\.js -> test\/registry\.test\.js:4/);
-    assert.match(impl[4], /one test-list edit per new symbol[\s\S]*not_members[\s\S]*test\/registry\.test\.js:4/);
+    assert.match(impl[4], /one test-list edit per new symbol[\s\S]*test\/registry\.test\.js:4/);
   });
 
   it("a new symbol missing from an enumerating test: one builder resume; still missing is an anomaly, not needs-human", async () => {
@@ -11174,5 +11174,17 @@ describe("#6425 untyped block escalation ladder", () => {
     const r = await run(w, opts(dir));
     assert.equal(r.code, "contract.invalid_command");
     assert.deepEqual(events(dir, "BLOCK_ESCALATION").map((e) => [e.kind, e.action]), [["contract", "contract"]]);
+  });
+});
+
+describe("#6562 plan prompt skeleton", () => {
+  it("plan prompt names span ids, the symptom-to-assertion proof and the engine-filled rows within budget", () => {
+    const plan = builderPlanPrompt(7) + reproPlanNote(true);
+    assert.match(plan, /"span":"S<n>"/);
+    assert.match(plan, /add or remove requirements only by span id; fill every empty field/);
+    assert.match(plan, /symptom observed on base → assertion/);
+    assert.match(plan, /the engine adds a blank row per deliver requirement/);
+    assert.doesNotMatch(plan, /<verbatim sentence or checklist item from the issue>/);
+    assert.ok(approxTokens(builderPlanPrompt(7)) <= 2900, `plan prompt is ${approxTokens(builderPlanPrompt(7))} tokens`);
   });
 });

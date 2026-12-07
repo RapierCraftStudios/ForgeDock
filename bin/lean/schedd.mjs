@@ -54,7 +54,7 @@ import { createHash } from "node:crypto";
 import { delimiter, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { schedDir, pidAlive } from "./sched.mjs";
-import { DEFAULT_STALL_MIN, FIRST_HOUR_FILE, FIRST_HOUR_MIN, batchVerdict, clearStaleStall, decideStallAction, evaluateDispatchStall, firstHourReport, readHealth, recordStallAlert, diagnoseIdleAdmission, recordStallRecovery, runningSplit, writeFirstHour } from "./batch-health.mjs";
+import { DEFAULT_STALL_MIN, MIN_REHOST_GAP_MIN, FIRST_HOUR_FILE, FIRST_HOUR_MIN, batchVerdict, clearStaleStall, decideStallAction, evaluateDispatchStall, firstHourReport, readHealth, recordStallAlert, diagnoseIdleAdmission, recordStallRecovery, runningSplit, writeFirstHour } from "./batch-health.mjs";
 import { probeBatchEnv } from "./lanecheck.mjs";
 import { computeEfficiency, idleCause, operatorEvents, readEfficiency, writeEfficiency } from "./efficiency.mjs";
 import { ledgerPass, parseSloConfig } from "./slo.mjs";
@@ -230,7 +230,7 @@ function takeLock(lock, pid, alive) {
  */
 export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(process.env.FORGEDOCK_SCHEDD_IDLE_MS) || IDLE_MS,
   root = batchRoot(), log = (m) => console.log(m), pid = process.pid, alive = pidAlive, resumeOnStart = true, stopMs = STOP_MS,
-  lockCheckMs = LOCK_CHECK_MS, admitMs = Number(process.env.FORGEDOCK_SCHEDD_ADMIT_MS) || ADMIT_MS, lagMs = LAG_MS, stallCheckMs = Number(process.env.FORGEDOCK_SCHEDD_STALL_CHECK_MS) || 60_000, stallMin = Number(process.env.FORGEDOCK_SCHEDD_STALL_MIN) || DEFAULT_STALL_MIN, unrunStaleMs = UNRUN_STALE_MS, due = null, dueMs = Number(process.env.FORGEDOCK_SCHEDD_DUE_MS) || DUE_MS, preflight = null,
+  lockCheckMs = LOCK_CHECK_MS, admitMs = Number(process.env.FORGEDOCK_SCHEDD_ADMIT_MS) || ADMIT_MS, lagMs = LAG_MS, stallCheckMs = Number(process.env.FORGEDOCK_SCHEDD_STALL_CHECK_MS) || 60_000, stallMin = Number(process.env.FORGEDOCK_SCHEDD_STALL_MIN) || DEFAULT_STALL_MIN, rehostGapMin = Number(process.env.FORGEDOCK_SCHEDD_REHOST_GAP_MIN) || MIN_REHOST_GAP_MIN, unrunStaleMs = UNRUN_STALE_MS, due = null, dueMs = Number(process.env.FORGEDOCK_SCHEDD_DUE_MS) || DUE_MS, preflight = null,
   abandonMs = (Number(process.env.FORGEDOCK_SCHEDD_ABANDON_DAYS) > 0 ? Number(process.env.FORGEDOCK_SCHEDD_ABANDON_DAYS) * 24 * 3600 * 1000 : ABANDON_AGE_MS), killChildren = killTrackedChildren,
   hostLoad = liveOverload(), installedVersion = readInstalledVersion, respawn = undefined, probeEnv = (env) => probeBatchEnv(env),
   exit = null, hardExitMs = HARD_EXIT_MS, unit = unitState, probe = undefined, successorMs = SUCCESSOR_MS, successorPollMs = 200, rehost = undefined, sloGh = undefined, introspect = undefined,
@@ -255,6 +255,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
   const runs = new Map(); // every runBatch in flight (hosted or not yet started) -> its AbortController (#4454)
   const starting = new Map(); // batch id -> host() promise of a start-up resume not yet hosted (#4503: an attach waits for it)
   let closing = null, resolveClosed, keepSock = false, stopCode = null, rehosted = null;
+  const capLogged = new Map(); // #6572: batch id -> ready-set sig whose re-host cap was logged
   let idleTimer, lockTimer, lagTimer, stallTimer, dueTimer; // assigned below; close() clears them
   let lastActive = Date.now();
   const touch = () => { lastActive = Date.now(); };
@@ -285,7 +286,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
       const message = e?.message ?? String(e);
       if (e?.code === "batch.stopped") { log(`schedd: batch ${ent.id ?? argv.join(" ")} stopped (lanes keep running; resumed by the next daemon)`); if (!started) reject(new Error(message)); return; }
       if (!started) reject(new Error(message)); else { log(`schedd: batch ${ent.id} failed: ${message}`); emit({ type: "error", message }); }
-    }).finally(() => { if (ent.id) hosted.delete(ent.id); ent.subs.clear(); runs.delete(run); touch(); if (ent.id && endedClean) rehostUnrun(ent.id); });
+    }).finally(() => { if (ent.id && hosted.get(ent.id) === ent) hosted.delete(ent.id); ent.subs.clear(); runs.delete(run); touch(); if (ent.id && endedClean) rehostUnrun(ent.id); });
     ent.run = run;
     runs.set(run, ac);
   });
@@ -650,8 +651,9 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
     if (ent) {
       ent.ac.abort();
       let timer;
-      await Promise.race([ent.run?.catch(() => {}), new Promise((r) => { timer = setTimeout(r, stopMs); })]);
+      const settled = await Promise.race([ent.run?.then(() => true, () => true), new Promise((r) => { timer = setTimeout(() => r(false), stopMs); })]);
       clearTimeout(timer);
+      if (!settled && runs.has(ent.run)) { log(`schedd: re-host ${id} deferred: the aborted runner did not stop within ${stopMs} ms (#6561)`); return; } // a successor beside a live runner would dispatch the batch twice
       if (hosted.get(id) === ent) hosted.delete(id);
     }
     if (closing) return;
@@ -741,7 +743,8 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
         // ready set is recovered once (health.json stallRecovery survives a daemon restart), a repeat alerts with the probed cause.
         let probe = null;
         try { probe = plan.env ? probeEnv(mergeEnv(process.env, plan.env)) : null; } catch { probe = null; }
-        const decision = decideStallAction(stall, { recovery: readHealth(b.dir)?.stallRecovery ?? null, probe, hosted: isHosted, now, windowMin: stallMin });
+        const decision = decideStallAction(stall, { recovery: readHealth(b.dir)?.stallRecovery ?? null, probe, hosted: isHosted, now, windowMin: stallMin, rehostGapMin });
+        if (decision.action === "wait" && decision.capped && capLogged.get(id) !== sig) { capLogged.set(id, sig); log(`schedd: batch ${id} stall-recovery skipped: ${decision.cause}`); } // #6572: one line per capped ready set
         if (decision.action === "wait") continue; // #6082: a capacity wait or a recovery still inside its backoff
         if (decision.action === "alert") {
           if (recordStallAlert(b, stall, { cause: decision.cause })) log(`schedd: batch ${id} needs you: ${stall.detail}${decision.cause ? `; probed: ${decision.cause}` : ""}`);
