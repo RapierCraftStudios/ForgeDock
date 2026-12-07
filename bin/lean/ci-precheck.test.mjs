@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
-import { parseCiPrecheckConfig, classifyJob, requiredFor, selectCiPrecheck, deriveCiPrecheck, ciPrecheckCommand, ciPrecheckOutcome, CI_PRECHECK_DIR, DEFAULT_MAX_JOBS } from "./ci-precheck.mjs";
+import { parseCiPrecheckConfig, classifyJob, requiredFor, selectCiPrecheck, deriveCiPrecheck, ciPrecheckCommand, ciPrecheckOutcome, missingToolOnly, setupGapOnly, CI_PRECHECK_DIR, DEFAULT_MAX_JOBS } from "./ci-precheck.mjs";
 
 const step = (command, extra = {}) => ({ name: command, command, cwd: ".", kind: "check", ...extra });
 const job = (key, name, cmds, extra = {}) => ({ id: `gha:ci:${key}`, source: "github-actions", name, workflow: ".github/workflows/ci.yml", steps: [step("pnpm install --frozen-lockfile", { kind: "install" }), ...cmds.map((c) => step(c))], services: [], needs: [], ...extra });
@@ -132,6 +132,56 @@ describe("#5820 derive + outcome", () => {
   });
 
 
+  it("#6482: the repo-wide lint step runs as its own first command; a violation fails it even when the test step is unrunnable (tmp-cleanup lint kept in precheck)", async () => {
+    const plan = { version: 1, repo: "/wt", jobs: [job("unit", "Unit tests", ["bash scripts/check-test-tmp-cleanup.sh", "bash scripts/check-test-tmp-cleanup.test.sh", "npm test"])] };
+    const written = new Map();
+    const d = await deriveCiPrecheck({ buildPlan: async () => plan, required: ["Unit tests"], cfg: parseCiPrecheckConfig(null), wt: "/wt", base: "b", lane: "l", writeFile: async (p, t) => written.set(p, JSON.parse(t)) });
+    assert.deepEqual(d.commands.map((c) => c.job), ["gha:ci:unit#invariants", "gha:ci:unit"]);
+    assert.deepEqual(d.commands[0].steps, ["bash scripts/check-test-tmp-cleanup.sh"]);
+    assert.deepEqual(d.commands[1].steps, ["bash scripts/check-test-tmp-cleanup.test.sh", "npm test"]);
+    const live = (f) => written.get(f).jobs[0].steps.filter((s) => s.kind !== "install" && !s.skip).map((s) => s.command);
+    assert.deepEqual(live(`${CI_PRECHECK_DIR}/gha_ci_unit_invariants.json`), ["bash scripts/check-test-tmp-cleanup.sh"]);
+    assert.deepEqual(live(`${CI_PRECHECK_DIR}/gha_ci_unit.json`), ["bash scripts/check-test-tmp-cleanup.test.sh", "npm test"]);
+    // a lint failure is a precheck fail (the fix round, then ci.red), while the long suite timing out stays unrunnable
+    assert.equal(ciPrecheckOutcome({ rc: 1, output: "CI_LOCAL_FAIL: tmp-cleanup VIOLATION" }).status, "fail");
+    assert.equal(ciPrecheckOutcome({ rc: 124, output: "" }).status, "unrunnable");
+  });
+  it("#6482 negative: a job whose only live step is the lint, or whose script is a .test.sh / other cwd, is not split", async () => {
+    for (const cmds of [["bash scripts/check-dco.sh"], ["bash scripts/check-foo.test.sh", "npm test"], ["node scripts/check-foo.mjs", "npm test"]]) {
+      const d = await deriveCiPrecheck({ buildPlan: async () => ({ version: 1, repo: "/wt", jobs: [job("unit", "Unit tests", cmds)] }), required: ["Unit tests"], cfg: parseCiPrecheckConfig(null), wt: "/wt", base: "b", lane: "l", writeFile: async () => {} });
+      assert.deepEqual(d.commands.map((c) => c.job), ["gha:ci:unit"]);
+    }
+  });
+  it("#6482: a require-flag guard naming a missing tool is unrunnable, never a precheck fail; real failures still fail", () => {
+    const guard = "  | FAIL: ts-morph required (SYMBOL_MOVE_REQUIRE_TS_MORPH=1) but SYMBOL_MOVE_TS_NODE_MODULES has no ts-morph\n  | symbol-move-ts.test.sh: 12 passed, 1 failed\nCI_LOCAL_FAIL: job | step | exit 1";
+    const o = ciPrecheckOutcome({ rc: 1, output: guard });
+    assert.equal(o.status, "unrunnable");
+    assert.match(o.reason, /ts-morph required/);
+    // negatives: the guard plus any other failure evidence, a plain FAIL line, a test failure, or no guard at all
+    for (const extra of ["  | FAIL: tmp-cleanup VIOLATION in a.test.mjs", "not ok 3 - something", "AssertionError: x", "FAILED tests/test_a.py::t"]) {
+      assert.equal(ciPrecheckOutcome({ rc: 1, output: `${guard}\n${extra}` }).status, "fail", extra);
+    }
+    assert.equal(ciPrecheckOutcome({ rc: 1, output: "FAIL: something required but missing" }).status, "fail");
+    assert.equal(missingToolOnly("all good"), "");
+    assert.equal(ciPrecheckOutcome({ rc: 0, output: guard }).status, "pass");
+  });
+  it("#6565 setup gap: a failing job whose un-run setup step explains it is unrunnable env.setup_step, naming the step (python and node)", () => {
+    const py = "CI_LOCAL_FAIL: gha:check:spec | step: bash scripts/check-spec-markers.sh | exit 1\nCI_LOCAL_SETUP_GAP: gha:check:spec | python3 -m pip install libcst | python3 -m pip install --user libcst\nCI_LOCAL_RESULT: FAIL";
+    const o = ciPrecheckOutcome({ rc: 1, output: py });
+    assert.equal(o.status, "unrunnable");
+    assert.match(o.reason, /^env\.setup_step: python3 -m pip install libcst/);
+    const node = "  | Error: Cannot find module 'ts-morph'\nCI_LOCAL_FAIL: j | step: node t.js | exit 1\nCI_LOCAL_SETUP_GAP: j | npm ci | npm ci";
+    assert.match(ciPrecheckOutcome({ rc: 1, output: node }).reason, /^env\.setup_step: npm ci/);
+  });
+  it("#6565 negative: a gap line next to real failure evidence, or no gap line, stays a fail", () => {
+    const gap = "CI_LOCAL_FAIL: j | step: s | exit 1\nCI_LOCAL_SETUP_GAP: j | pip install x | pip install x";
+    for (const extra of ["not ok 3 - a", "AssertionError: x", "FAILED tests/a.py::t", "  | FAIL: tmp VIOLATION in a"]) {
+      assert.equal(ciPrecheckOutcome({ rc: 1, output: `${gap}\n${extra}` }).status, "fail", extra);
+    }
+    assert.equal(ciPrecheckOutcome({ rc: 1, output: "  | ModuleNotFoundError: No module named 'x'\nCI_LOCAL_FAIL: j | step: s | exit 1" }).status, "fail");
+    assert.equal(setupGapOnly("all good"), "");
+    assert.equal(ciPrecheckOutcome({ rc: 0, output: gap }).status, "pass");
+  });
   it("starts the plan build and the required-check lookups together; promises are accepted; a rejected lookup is null", async () => {
     const order = []; let release;
     const gate = new Promise((r) => { release = r; });

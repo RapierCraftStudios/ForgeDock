@@ -310,3 +310,63 @@ describe("#6037 provided() skips image-manifest command probes", () => {
     assert.ok(needs(c).some((p) => p[1] === "shellcheck"));
   });
 });
+
+describe("#6480 declaredEnv and envProbeCommand", () => {
+  it("#6480 declaredEnv and envProbeCommand: check ids are not host tools", () => {
+    assert.deepEqual(declaredEnv({ test_plan: { env: ["pytest", "listing-official-canary", "waiter-check"] }, requirements: [{ id: "R1", check: "waiter-check" }] }, [], { checkIds: ["listing-official-canary"] }), ["pytest"]);
+    assert.deepEqual(declaredEnv({ test_plan: { env: ["psql"] } }, [], { checkIds: ["x"] }), ["psql"]);
+  });
+  it("#6480 declaredEnv and envProbeCommand: stdlib modules resolve, unknown names do not", async () => {
+    const { envProbeCommand } = await import("./preflight.mjs");
+    const { spawnSync } = await import("node:child_process");
+    const run = (t) => spawnSync("bash", ["-c", envProbeCommand(t)], { encoding: "utf8" }).status;
+    assert.equal(run("tracemalloc"), 0);
+    assert.equal(run("json"), 0);
+    assert.notEqual(run("no-such-tool-6480"), 0);
+  });
+  it("#6499 envProbeCommand resolves xvfb to xvfb-run", async () => {
+    const { envProbeCommand } = await import("./preflight.mjs");
+    const { spawnSync } = await import("node:child_process");
+    const bin = tmpDir("probe6499-"), empty = tmpDir("probe6499-empty-");
+    writeFileSync(join(bin, "xvfb-run"), "#!/bin/sh\n", { mode: 0o755 });
+    const run = (t, dir) => spawnSync("/bin/bash", ["-c", envProbeCommand(t)], { encoding: "utf8", cwd: empty, env: { ...process.env, PATH: dir === empty ? empty : `${dir}${delimiter}${process.env.PATH}` } }).status;
+    assert.equal(run("xvfb", bin), 0, "package name xvfb resolves through its binary xvfb-run");
+    assert.equal(run("xvfb-run", bin), 0);
+    assert.notEqual(run("xvfb", empty), 0, "no alias installed: still missing");
+  });
+});
+
+describe("#6523 declaredEnv ignores non-tool env values", () => {
+  const plan = (rows) => ({ test_plan: rows });
+  it("#6523 declaredEnv ignores capability aliases and repo modules", () => {
+    const c = plan([{ env: "netcup-monitor, app.routers, ruff", level: "unit" }]);
+    assert.deepEqual(declaredEnv(c, ["services/api/app/routers/a.py"], { capabilities: ["netcup-monitor"] }), ["ruff"]);
+    assert.deepEqual(declaredEnv(plan([{ env: "app.routers" }]), ["services/api/app/routers.py"]), []);
+  });
+  it("#6523 negatives: unknown dotted names, python3.12 and uncapabilitied aliases still count", () => {
+    assert.deepEqual(declaredEnv(plan([{ env: "python3.12" }]), ["src/a.py"]), ["python3.12"]);
+    assert.deepEqual(declaredEnv(plan([{ env: "netcup-monitor" }]), []), ["netcup-monitor"]);
+    assert.deepEqual(declaredEnv(plan([{ env: "other.mod" }]), ["services/api/app/routers.py"]), ["other.mod"]);
+  });
+  it("#6523 live row without env token contributes nothing; one that invokes it still gates", () => {
+    assert.deepEqual(declaredEnv(plan([{ env: "netcup-monitor", level: "live", command: "bash -n scripts/x.sh" }])), []);
+    assert.deepEqual(declaredEnv(plan([{ env: "netcup-monitor", level: "live", command: "ssh netcup-monitor uptime" }])), ["netcup-monitor"]);
+    assert.deepEqual(declaredEnv(plan([{ env: "ruff", level: "unit", command: "node --test x" }])), ["ruff"]);
+  });
+});
+
+describe("#6571 repo modules are never host tools", () => {
+  const c = { test_plan: [{ env: "app.routers, ruff", level: "unit" }], deliverables: [{ id: "D1", path: "services/api/app/routers/health.py" }] };
+  it("#6571 a module the change adds (deliverable path, untracked) is not a declared env tool", () => {
+    assert.deepEqual(declaredEnv(c, []), ["ruff"]);
+  });
+  it("#6571 negatives: an unrelated dotted name still counts", () => {
+    assert.deepEqual(declaredEnv({ ...c, test_plan: [{ env: "other.mod" }] }, []), ["other.mod"]);
+  });
+  it("#6571 resolvesInRepo: dotted names under a tracked dir resolve; bare tools and unknown modules do not", async () => {
+    const { resolvesInRepo } = await import("./preflight.mjs");
+    assert.equal(resolvesInRepo("app.routers", ["services/api/app/main.py"]), true);
+    assert.equal(resolvesInRepo("ruff", ["services/api/app/main.py"]), false);
+    assert.equal(resolvesInRepo("other.mod", ["services/api/app/main.py"]), false);
+  });
+});

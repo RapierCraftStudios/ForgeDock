@@ -21,7 +21,7 @@ export const EFFICIENCY_VERSION = 1;
 export const IDLE_CAUSES = ["capacity", "lease-held", "base.red", "hold", "breaker", "auth-pause", "no-ready"];
 const MIN = 60_000, HOUR = 3_600_000, DAY = 86_400_000;
 /** Rows that are progress notes, not the end of a run; never counted as a failed attempt. */
-const NOTE_OUTCOME = new Set(["recovering", "added", "breaker", "planned", "plan-failed", "pool-offline", "host-overloaded", "gh-rate-held", "gh-rate-resumed", "sched", "integration", "drift", "budget"]);
+const NOTE_OUTCOME = new Set(["recovering", "added", "breaker", "planned", "plan-failed", "pool-offline", "host-overloaded", "gh-rate-held", "gh-rate-resumed", "sched", "integration", "drift", "budget", "lease-released"]);
 const OPERATOR_ROW = (r) => r.outcome === "added" || r.code === "run.interrupted" || /FORGE:DECISION/.test(String(r.detail ?? ""));
 const num = (v) => (Number.isFinite(Number(v)) && v !== null && v !== "" ? Number(v) : null);
 const round = (v, d = 2) => (v === null || !Number.isFinite(v) ? null : Math.round(v * 10 ** d) / 10 ** d);
@@ -114,6 +114,7 @@ export function computeEfficiency({ rows = [], state = null, prev = null, sample
     v: EFFICIENCY_VERSION, at: new Date(now).toISOString(), batch: batchId, repo,
     concurrency: { ...conc, windowMin, running, ready, lowSinceMin: lowSince === null ? 0 : round((now - lowSince) / MIN, 1), min: concurrencyMin },
     idle: { slotMinutes: round(slot, 1), byCause: idleByCause, share: idleShare },
+    deadLeaseIdleMin: deadLeaseIdleMinutes(day),
     limiters: Object.entries(idleByCause).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([c]) => c),
     attemptsPerMerged: mergedNow.size ? round(attempts / mergedNow.size) : null, merged: mergedNow.size,
     commentsPerIssue: { max: Math.max(0, ...Object.values(comments)), issues: Object.entries(comments).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([n, c]) => ({ issue: Number(n), comments: c })) },
@@ -123,6 +124,20 @@ export function computeEfficiency({ rows = [], state = null, prev = null, sample
     usdPerMerge: mergedNow.size ? round(usd / mergedNow.size) : null,
     samples, slo: prev?.slo ?? { sigs: {} }, breaches: prev?.breaches ?? [],
   };
+}
+
+/** #6575: minutes issues sat in a `lease-held` deferral after the dispatcher had already recorded their lane as ended (run.interrupted or lease-released). Target 0. */
+export function deadLeaseIdleMinutes(rows) {
+  const ended = new Set(), seen = new Set();
+  let ms = 0;
+  for (const r of Array.isArray(rows) ? rows : []) {
+    if (!r || r.issue == null) continue;
+    if (r.code === "run.interrupted" || r.outcome === "lease-released" || r.event === "LEASE_RELEASED") { ended.add(r.issue); continue; }
+    if (r.outcome !== "deferred" || r.code !== "lease-held" || !ended.has(r.issue)) continue;
+    const until = Date.parse(/until (\S+)/.exec(String(r.detail ?? ""))?.[1] ?? ""), at = atMs(r), key = `${r.issue}@${until}`;
+    if (Number.isFinite(until) && at !== null && until > at && !seen.has(key)) { seen.add(key); ms += until - at; }
+  }
+  return round(ms / MIN, 1);
 }
 
 /** Idle cause of the pool right now, from the batch's recent log rows (last 10 min); undefined when none applies (capacity/no-ready are inferred from `ready`). */

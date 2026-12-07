@@ -185,6 +185,15 @@ describe("#5755 one env issue per signature", () => {
     assert.equal(calls.length, 2, "no recovery lane is launched");
   });
 
+  it("#6523 declared-env signature: the test-plan env park text shares one env signature across lanes", async () => {
+    const e = seam();
+    const declared = (n) => ({ terminalReason: "needs-human", code: "env.tool_missing", detail: `This host lacks html2text, which the contract's test plan declares in env; lane ${n} ${Math.random()}` });
+    const { byIssue } = await harness({ script: { 1: [declared(1)], 2: [declared(2)] }, envHold: null, extra: { envIssue: e } });
+    assert.equal(byIssue[1].outcome, "held");
+    assert.deepEqual(e.calls.map((c) => c.sig), ["env.tool_missing|html2text", "env.tool_missing|html2text"]);
+    assert.deepEqual(e.calls[1].issues, [1, 2]);
+  });
+
   it("after 2 issues hit a signature a pending issue whose body names the tool is not admitted", async () => {
     const e = seam();
     const bodies = { 3: "needs html2text to validate", 4: "unrelated" };
@@ -367,6 +376,17 @@ describe("#5988: breaker scoped by signature and agent", () => {
     assert.ok(r.updates.some((u) => u.outcome === "agent-quarantine"));
   });
 
+  it("#6517 credential fetch failed engine-errors on one agent quarantine it, not the batch breaker", async () => {
+    const issues = [...Array.from({ length: 12 }, (_, i) => i + 1), 50], quarantined = [];
+    const sick = (n) => ({ terminalReason: "engine-error", detail: `credential fetch failed (claude) (run ${n})`, agent: "vm-a" });
+    const script = Object.fromEntries(issues.slice(0, 12).map((n) => [n, [sick(n)]]));
+    const r = await harness({ script, issues, parallel: 1, envHold: undefined,
+      extra: { envHold: null, breaker: { errors: 3, window_min: 10 }, quarantineAgent: (q) => quarantined.push(q) } });
+    assert.ok(quarantined.length > 0 && quarantined.every((q) => q.agent === "vm-a" && q.signature === "credential"), "that agent only, as a credential failure");
+    assert.ok(!r.updates.some((u) => u.outcome === "breaker"), "the batch breaker never trips");
+    assert.equal(r.byIssue[50].outcome, "merged", "another agent's work keeps admitting");
+  });
+
   it("without placement callbacks the agent is still quarantined in-batch: its lanes are requeued, the breaker stays closed", async () => {
     const sick = (n) => ({ terminalReason: "engine-error", code: "sandbox.exited", detail: `sandbox.exited (run ${n})`, agent: "vm-a" });
     const r = await harness({ script: { 1: [sick(1), MERGED], 2: [sick(2), MERGED], 3: [sick(3), MERGED], 4: [sick(4), MERGED] }, issues: [1, 2, 3, 4, 50], parallel: 1, envHold: undefined,
@@ -411,6 +431,14 @@ describe("#6238 env issue lifecycle", () => {
     const n3 = await seam.ensure({ ...a, issues: [1, 2] });
     assert.equal(new Set([n1, n2, n3]).size, 1);
     assert.equal(issues.length, 1);
+    assert.match(issues[0].body, /FORGE:WAITERS 1,2 -->/);
+  });
+  it("#6499 concurrent detections of one signature file one env issue and merge waiters", async () => {
+    const { issues, seam } = await live();
+    const a = { sig: "env.tool_missing|xvfb", code: "env.tool_missing", evidence: "x" };
+    const [n1, n2] = await Promise.all([seam.ensure({ ...a, issues: [1] }), seam.ensure({ ...a, issues: [2] })]);
+    assert.equal(n1, n2);
+    assert.equal(issues.filter((i) => i.state === "OPEN").length, 1);
     assert.match(issues[0].body, /FORGE:WAITERS 1,2 -->/);
   });
   it("closes the env issue with a note when its last waiter is released, and never orphans it", async () => {
@@ -460,5 +488,26 @@ describe("#6302 capability signature dedups env issues", () => {
     const r = await harness({ script: { 1: [cap("needs sops -d .secrets/a.enc.yaml, blocked (credentials): run 11")], 2: [cap("Builder stuck: sops --decrypt .secrets/b.enc.yaml unavailable here")] }, envHold: null, extra: { envIssue: e } });
     assert.equal(calls.length, 0, "no env issue for a host-only capability");
     assert.ok(r.calls.filter((c) => c.n === 1).length >= 2 && r.calls.filter((c) => c.n === 2).length >= 2, "each lane is relaunched (on the host) instead of held");
+  });
+});
+
+describe("#6483 engine-filed issues in a batch", () => {
+  const needsEnv = (tool) => ({ terminalReason: "needs-human", code: "env.capability_docker", detail: `capability ${tool} is missing` });
+  it("engine-filed env issue is never dispatched", async () => {
+    let polls = 0;
+    const ac = new AbortController();
+    const e = { ensure: async ({ number }) => number ?? 901, isClosed: async () => false };
+    const r = await harness({ script: { 1: [needsEnv("sops")], 2: [needsEnv("sops")] }, envHold: null,
+      extra: { envIssue: e, select: "no:milestone", signal: ac.signal, reconcile: { everyMs: 1000, list: async () => { if (++polls > 10) ac.abort(); return []; } } } });
+    assert.equal(r.calls.some((c) => c.n === 901), false);
+  });
+  it("invalid engine-filed issue is retired and waiters requeued", async () => {
+    const retired = [];
+    let open = true;
+    const e = { ensure: async () => 900, isClosed: async () => !open, retire: async ({ number }) => { retired.push(number); open = false; return true; } };
+    const { byIssue } = await harness({ issues: [900], script: { 900: [{ terminalReason: "invalid", detail: "not a defect" }] }, envHold: null,
+      extra: { envIssue: e, issueLabels: async () => ["forge:env"] } });
+    assert.deepEqual(retired, [900]);
+    assert.equal(byIssue[900].outcome, "invalid");
   });
 });

@@ -82,7 +82,7 @@ export function packageDirsMissingDeps(commands = [], exists = () => false) {
 // #6094: test-file names in check output. A linear token scan (split on non-path characters, then an anchored test of each
 // basename): the earlier single regex nested quantifiers over overlapping classes and backtracked exponentially on long
 // path-like output, which froze the lane (and the test suite) in a microtask-free spin.
-const TEST_BASENAME_RES = [/^[\w@.-]+\.(?:test|spec)\.[cm]?[jt]sx?$/, /^(?:test_[\w-]+|[\w-]+_test)\.(?:py|go|rb|rs)$/, /^[\w-]+Tests?\.(?:java|kt|cs)$/];
+const TEST_BASENAME_RES = [/^[\w@.-]+\.(?:test|spec)\.[cm]?[jt]sx?$/, /^(?:test_[\w-]+|[\w-]+_test)\.(?:py|go|rb|rs)$/, /^[\w-]+Tests?\.(?:java|kt|cs)$/, /^[\w@.-]+\.(?:test|spec)\.sh$/, /^[\w@.-]+\.bats$/];
 const MAX_SCAN_CHARS = 512 * 1024, MAX_TOKEN_CHARS = 400;
 function testFilesNamed(output) {
   const text = String(output ?? "");

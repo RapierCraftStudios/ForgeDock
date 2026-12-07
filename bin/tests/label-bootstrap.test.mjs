@@ -156,3 +156,37 @@ describe("forge#5759 transition-label.sh merged clears park labels", () => {
     assert.deepEqual(issue.sort(), ["remediation-queue", "workflow:merged"]);
   });
 });
+
+describe("#6524 forgedock issue hold creates a missing forge:hold", () => {
+  const runHold = (sub, repoLabels) => {
+    const dir = tmpDir("forge-hold-bootstrap-");
+    const log = join(dir, "calls.log");
+    writeFileSync(join(dir, "repo"), repoLabels.join("\n") + "\n");
+    writeFileSync(join(dir, "gh"), `#!/usr/bin/env bash
+echo "$*" >> "${log}"
+case "$1 $2" in
+  "label create") grep -qxF -- "$3" "${dir}/repo" || echo "$3" >> "${dir}/repo"; exit 0 ;;
+  "issue edit") grep -qxF -- "forge:hold" "${dir}/repo" || { echo "failed to update: 'forge:hold' not found" >&2; exit 1; }; exit 0 ;;
+esac
+exit 0
+`);
+    chmodSync(join(dir, "gh"), 0o755);
+    const r = spawnSync("node", [join(ROOT, "bin/forgedock.mjs"), "issue", sub, "5", "--repo", "o/r"], {
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}` }, encoding: "utf8" });
+    return { r, calls: readFileSync(log, "utf8").split("\n").filter(Boolean) };
+  };
+
+  it("hold on a repo without the label creates it, then edits", () => {
+    const { r, calls } = runHold("hold", []);
+    assert.equal(r.status, 0, r.stderr);
+    const c = calls.findIndex((x) => x.startsWith("label create forge:hold"));
+    const e = calls.findIndex((x) => x.startsWith("issue edit 5 --add-label forge:hold"));
+    assert.ok(c >= 0 && e > c, calls.join(" | "));
+    assert.ok(calls[c].includes("--force") && calls[c].includes("-R o/r"));
+  });
+
+  it("release never creates the label", () => {
+    const { calls } = runHold("release", ["forge:hold"]);
+    assert.ok(!calls.some((x) => x.startsWith("label create")));
+  });
+});

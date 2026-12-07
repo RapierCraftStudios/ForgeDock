@@ -30,6 +30,8 @@ export const RECIPES = {
   shellcheck: { versioned: false, steps: () => [apt("shellcheck")] }, // shell-script linter for validate commands
   yaml: { versioned: false, steps: () => [apt("python3-yaml")] }, // PyYAML for validate commands that `import yaml` (#5749)
   playwright: { versioned: true, steps: (v) => [`RUN ${NODE_IPV4} npm_config_fetch_retries=5 npm_config_fetch_timeout=60000 npx --yes playwright${v ? `@${v}` : ""} install --with-deps chromium`] },
+  // #6523: workflow linter; pinned release tarball, verified against the release's published sha256
+  actionlint: { versioned: false, steps: () => [`RUN ${CURL_NET} -o /tmp/al.tgz https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz && echo '023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  /tmp/al.tgz' | sha256sum -c - && tar -xzf /tmp/al.tgz -C /usr/local/bin actionlint && rm /tmp/al.tgz`] },
   // Example of a release-tarball tool; the version is required.
   promtool: { versioned: true, steps: (v) => [`RUN ${CURL_NET} https://github.com/prometheus/prometheus/releases/download/v${v ?? "2.54.1"}/prometheus-${v ?? "2.54.1"}.linux-amd64.tar.gz | tar -xz --strip-components=1 -C /usr/local/bin --wildcards '*/promtool'`] },
 };
@@ -137,19 +139,43 @@ export async function installLaneTools(tools, { run, root = true, timeoutMs = 60
   return { ok: true };
 }
 
+/**
+ * #6523: forge.yaml `execution.lane_tool_recipes` -> {errors, recipes}: `name: {versioned?, steps: ["RUN ...", ...]}` (`{version}` in a step is replaced).
+ * Entries with a bad name or no step are dropped and reported. Pure.
+ */
+export function validateRepoRecipes(raw) {
+  const recipes = {}, errors = [];
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  for (const [name, def] of Object.entries(src)) {
+    const steps = (Array.isArray(def?.steps) ? def.steps : []).map(String).map((x) => x.trim()).filter(Boolean);
+    if (!/^[a-z0-9][a-z0-9.+_-]*$/.test(name)) errors.push(`invalid execution.lane_tool_recipes name ${JSON.stringify(name)}`);
+    else if (!steps.length || steps.some((x) => /[\r\n]/.test(x) || !/^RUN\s/.test(x))) errors.push(`execution.lane_tool_recipes ${JSON.stringify(name)} needs steps: single-line "RUN ..." instructions`);
+    else recipes[name] = { versioned: def.versioned === true, steps };
+  }
+  return { recipes, errors };
+}
+/** Built-in RECIPES with the repo's validated recipes merged over them (#6523). */
+function mergedRecipes(repoRecipes) {
+  const out = { ...RECIPES };
+  for (const [n, d] of Object.entries(repoRecipes ?? {})) out[n] = { versioned: d.versioned === true, steps: (v) => (Array.isArray(d.steps) ? d.steps : []).map((x) => String(x).replaceAll("{version}", v ?? "")) };
+  return out;
+}
+
 /** Fails fast (before any docker call) for a tool with no recipe or an unsupported version. */
-export function checkRecipes(tools) {
+export function checkRecipes(tools, repoRecipes = {}) {
+  const all = mergedRecipes(repoRecipes);
   for (const e of tools) {
     const { name, version } = parseLaneTool(e);
-    const r = Object.hasOwn(RECIPES, name) ? RECIPES[name] : null;
-    if (!r) throw typed("lane_tools.unknown_recipe", `no lane_tools recipe for ${JSON.stringify(name)} (known: ${Object.keys(RECIPES).join(", ")})`);
+    const r = Object.hasOwn(all, name) ? all[name] : null;
+    if (!r) throw typed("lane_tools.unknown_recipe", `no lane_tools recipe for ${JSON.stringify(name)} (known: ${Object.keys(all).join(", ")})`);
     if (version && !r.versioned) throw typed("lane_tools.unknown_recipe", `lane_tools recipe ${JSON.stringify(name)} takes no version (got ${version})`);
   }
 }
 
 /** Per-repo image tag: base tag plus a hash of the sorted tool list; the same list gives the same tag. */
-export function laneToolsTag(baseImage, tools) {
-  const h = createHash("sha256").update([...tools].sort().join("\n")).digest("hex").slice(0, 12);
+export function laneToolsTag(baseImage, tools, repoRecipes = {}) {
+  const defined = Object.keys(repoRecipes ?? {}).sort().map((n) => `${n}=${JSON.stringify(repoRecipes[n])}`); // #6523: a changed repo recipe is a new image
+  const h = createHash("sha256").update([...[...tools].sort(), ...defined].join("\n")).digest("hex").slice(0, 12);
   return `${baseImage}-t${h}`;
 }
 
@@ -159,8 +185,9 @@ export function isLaneToolsTagOf(tag, base) {
 }
 
 /** The generated Dockerfile: FROM the base lane image, then each recipe's steps in sorted order. */
-export function laneToolsDockerfile(baseImage, tools) {
-  const steps = [...tools].sort().flatMap((e) => { const { name, version } = parseLaneTool(e); return RECIPES[name].steps(version); });
+export function laneToolsDockerfile(baseImage, tools, repoRecipes = {}) {
+  const all = mergedRecipes(repoRecipes);
+  const steps = [...tools].sort().flatMap((e) => { const { name, version } = parseLaneTool(e); return all[name].steps(version); });
   return [`FROM ${baseImage}`, "USER root", ...steps, ""].join("\n");
 }
 
@@ -182,12 +209,12 @@ export const laneBuildBackoffMs = (count) => BACKOFF_MS[Math.min(Math.max(count,
  * (optional) wraps the build in the IPv4 fallback (#6187). `docker.hasImage` and `docker.build(dir, tag, args)` are injected. Throws typed lane_tools.unknown_recipe
  * (nothing built) or lane_tools.build_failed (build error or timeout, never a hang).
  */
-export async function resolveLaneImage({ tools = [], baseImage, docker, buildTimeoutMs = LANE_BUILD_TIMEOUT_MS, sleep, log = null }) {
+export async function resolveLaneImage({ tools = [], baseImage, docker, buildTimeoutMs = LANE_BUILD_TIMEOUT_MS, sleep, log = null, repoRecipes = {} }) {
   if (!tools.length) return baseImage;
-  checkRecipes(tools);
-  const tag = laneToolsTag(baseImage, tools);
+  checkRecipes(tools, repoRecipes);
+  const tag = laneToolsTag(baseImage, tools, repoRecipes);
   if (await docker.hasImage?.(tag)) return tag;
-  if (!BUILDS.has(tag)) BUILDS.set(tag, buildLaneImage({ tag, baseImage, tools, docker, buildTimeoutMs, log, ...(sleep ? { sleep, retryDelayMs: 0 } : {}) }).finally(() => BUILDS.delete(tag)));
+  if (!BUILDS.has(tag)) BUILDS.set(tag, buildLaneImage({ tag, baseImage, tools, docker, buildTimeoutMs, log, repoRecipes, ...(sleep ? { sleep, retryDelayMs: 0 } : {}) }).finally(() => BUILDS.delete(tag)));
   return BUILDS.get(tag); // concurrent callers share one build of a tag
 }
 
@@ -196,15 +223,15 @@ export async function resolveLaneImage({ tools = [], baseImage, docker, buildTim
  * {building: true} after starting (or joining) a background build, {failed: message} for a build that failed in the last
  * window `laneBuildBackoffMs` of its consecutive failures. Throws typed lane_tools.unknown_recipe.
  */
-export async function laneImageNow({ tools = [], baseImage, docker, buildTimeoutMs = LANE_BUILD_TIMEOUT_MS, now = Date.now, sleep, log = null }) {
+export async function laneImageNow({ tools = [], baseImage, docker, buildTimeoutMs = LANE_BUILD_TIMEOUT_MS, now = Date.now, sleep, log = null, repoRecipes = {} }) {
   if (!tools.length) return { image: baseImage };
-  checkRecipes(tools);
-  const tag = laneToolsTag(baseImage, tools);
+  checkRecipes(tools, repoRecipes);
+  const tag = laneToolsTag(baseImage, tools, repoRecipes);
   if (await docker.hasImage?.(tag)) return { image: tag };
   const f = FAILED.get(tag);
   if (f && now() - f.at < laneBuildBackoffMs(f.count)) return { failed: f.message };
   if (!BUILDS.has(tag)) {
-    const p = buildLaneImage({ tag, baseImage, tools, docker, buildTimeoutMs, log, ...(sleep ? { sleep, retryDelayMs: 0 } : {}) })
+    const p = buildLaneImage({ tag, baseImage, tools, docker, buildTimeoutMs, log, repoRecipes, ...(sleep ? { sleep, retryDelayMs: 0 } : {}) })
       .then(() => { FAILED.delete(tag); }, (e) => { FAILED.set(tag, { at: now(), message: e.message, count: (f?.count ?? 0) + 1 }); }) // a failure is never permanent: it expires on a growing backoff
       .finally(() => BUILDS.delete(tag));
     BUILDS.set(tag, p);
@@ -218,12 +245,12 @@ export function buildErrorTail(e, max = 1500) {
   return t.length <= max ? t : `…${t.slice(t.length - max + 1)}`;
 }
 
-async function buildLaneImage({ tag, baseImage, tools, docker, buildTimeoutMs, log = null, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), retryDelayMs = 15000 }) {
+async function buildLaneImage({ tag, baseImage, tools, docker, buildTimeoutMs, log = null, repoRecipes = {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), retryDelayMs = 15000 }) {
   try { if (await docker.pullVariant?.(tag)) return tag; } catch { /* no published variant (or no route): build it */ }
   const dir = mkdtempSync(join(tmpdir(), "lane-tools-"));
   let timer;
   try {
-    writeFileSync(join(dir, "Dockerfile"), laneToolsDockerfile(baseImage, tools));
+    writeFileSync(join(dir, "Dockerfile"), laneToolsDockerfile(baseImage, tools, repoRecipes));
     const ctl = new AbortController();
     const timeout = new Promise((_, rej) => { timer = setTimeout(() => { ctl.abort(); rej(new Error(`build timed out after ${buildTimeoutMs}ms`)); }, buildTimeoutMs); });
     timeout.catch(() => {}); // the race may already be settled when it fires

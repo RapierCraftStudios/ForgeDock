@@ -3,7 +3,7 @@
 // #4396: decomposition gate (independence and size) and the batch report's decomposed vs single-lane $/parent line.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { splitGate, rationaleLine, formatDecompositionSummary, SPLIT_MIN_FILES, SPLIT_MIN_LINES } from "./decompose.mjs";
+import { splitGate, rationaleLine, decomposeDecision, formatDecompositionSummary, SPLIT_MIN_FILES, SPLIT_MIN_LINES } from "./decompose.mjs";
 import { classifyBlock } from "./lean.mjs";
 import { orchestrate } from "./orchestrate.mjs";
 
@@ -101,5 +101,59 @@ describe("formatDecompositionSummary (#4396)", () => {
     assert.deepEqual(r1.subissues, [8]);
     assert.deepEqual(r1.decomposition, rationale);
     assert.equal(formatDecompositionSummary(rows), "decomposition: 1 decomposed parent $6.00/parent (1 sub-lane); 1 single-lane $1.00/parent");
+  });
+});
+
+describe("decomposeDecision (#6563)", () => {
+  const mk = (n, pathOf) => ({
+    requirements: Array.from({ length: n }, (_, i) => ({ id: `R${i + 1}`, quote: `requirement ${i + 1}`, disposition: "deliver" })),
+    deliverables: Array.from({ length: n }, (_, i) => ({ id: `D${i + 1}`, path: pathOf(i), change: "c", requirements: [`R${i + 1}`] })),
+  });
+
+  it("splits 9 requirements in 3 disjoint path clusters into one sub-issue per cluster", () => {
+    const d = decomposeDecision(mk(9, (i) => `area${i % 3}/f.mjs`));
+    assert.equal(d.verdict, "split");
+    assert.equal(d.count, 9);
+    assert.equal(d.clusters.length, 3);
+    assert.equal(d.subissues.length, 3);
+    assert.deepEqual(d.subissues[0].files, ["area0/f.mjs"]);
+    assert.equal(d.rationale.independent, true);
+    assert.deepEqual(d.clusters.map((c) => c.requirements.length), [3, 3, 3]);
+  });
+
+  it("keeps 9 requirements sharing a hub file in one coupled lane", () => {
+    const c = mk(9, (i) => (i < 8 ? `src/a${i}.mjs` : "src/hub.mjs"));
+    c.deliverables.forEach((d) => d.requirements.push("R9")); // R9 touches every file: one cluster
+    const d = decomposeDecision(c);
+    assert.equal(d.verdict, "single");
+    assert.equal(d.coupled, true);
+    assert.equal(d.clusters.length, 1);
+    assert.deepEqual(d.subissues, []);
+  });
+
+  it("treats a file under another requirement's directory as the same cluster", () => {
+    const d = decomposeDecision(mk(9, (i) => (i === 0 ? "src" : `src/f${i}.mjs`)));
+    assert.equal(d.verdict, "single");
+    assert.equal(d.coupled, true);
+  });
+
+  it("stays single below the threshold, honours maxRequirements, and ignores non-deliver rows", () => {
+    assert.equal(decomposeDecision(mk(8, (i) => `d${i}/x`)).verdict, "single");
+    assert.equal(decomposeDecision(mk(8, (i) => `d${i}/x`)).reason, "below-threshold");
+    assert.equal(decomposeDecision(mk(4, (i) => `d${i}/x`), { maxRequirements: 4 }).verdict, "split");
+    const c = mk(9, (i) => `d${i}/x`);
+    c.requirements.slice(0, 2).forEach((r) => { r.disposition = "defer"; });
+    const d = decomposeDecision(c);
+    assert.equal(d.count, 7);
+    assert.equal(d.verdict, "single");
+  });
+
+  it("stays single when a requirement names no path", () => {
+    const c = mk(9, (i) => `d${i}/x`);
+    c.deliverables.pop();
+    const d = decomposeDecision(c);
+    assert.equal(d.verdict, "single");
+    assert.equal(d.reason, "requirements-without-paths");
+    assert.equal(decomposeDecision({}).verdict, "single");
   });
 });

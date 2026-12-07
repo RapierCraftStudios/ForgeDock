@@ -32,6 +32,7 @@ import { decomposedSubissues, isDecomposedRecord, isTrustedActor, parseDependsOn
 import { readLog, readLogFile, deriveState, runLogPath, migrateRunLogs, attachRunLog } from "./engine/runlog.mjs";
 import { assertOpenCodeNativeRuntime } from "./runner.mjs";
 import { parseForgeYaml } from "./forge-utils.mjs";
+import { affectedCommands } from "./lean/affected-tests.mjs";
 import { parseRecurrenceConfig } from "./lean/recurrence.mjs"; // #5751
 import { makeEmitTelemetry } from "./engine/telemetry-seam.mjs";
 import { makeEventEmitter, probeSweepEvents, experimentEvent } from "./engine/events.mjs";
@@ -57,6 +58,7 @@ import { USER_ERRORS } from "./help-text.mjs";
 import * as batchHealth from "./lean/batch-health.mjs";
 import { makeAttemptsSeam } from "./lean/attempts.mjs";
 import { cmpVersion } from "./pool/version.mjs";
+import { defaultMinLaneEngine, allStaleLine } from "./lean/engine-skew.mjs";
 import * as _autoChildren from "./lean/autochildren.mjs";
 import { ensureFiledIssueDetailed, updateWaiters, withIssueLock, withWaiters } from "./lean/filed-issue.mjs";
 import { ENV_ISSUE_LABEL, DEFAULT_ENGINE_FILED_CAP } from "./lean/engine-filed.mjs";
@@ -181,6 +183,14 @@ export function readReviewIncomplete(cwd = process.cwd()) {
     return ["needs-human", "degraded"].includes(v) ? v : undefined;
   } catch { return undefined; }
 }
+/** forge.yaml `engine.review_shard_files` / `engine.review_min_coverage` (#6516): diff size (files) from which review runs in shards, and the lowest share of changed files an adopted PR's review must reach; {} when absent or invalid. */
+export function readReviewCoverage(cwd = process.cwd()) {
+  try {
+    const e = parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.engine ?? {};
+    const files = Number(e.review_shard_files), min = Number(e.review_min_coverage);
+    return { ...(Number.isInteger(files) && files >= 1 ? { reviewShardFiles: files } : {}), ...(min > 0 && min <= 1 ? { reviewMinCoverage: min } : {}) };
+  } catch { return {}; }
+}
 /** forge.yaml `engine.lane_instructions` (#4395): repo-relative lane instruction file; undefined when absent, empty or unreadable. */
 export function readLaneInstructions(cwd = process.cwd()) {
   try {
@@ -303,6 +313,13 @@ export function readReproQuality(cwd = process.cwd()) {
 /** forge.yaml `decomposition.close_parent` (#3736, #4337): true closes a decomposed parent at decomposition; anything else keeps it open. */
 export function readCloseParent(cwd = process.cwd()) {
   try { return String(parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.decomposition?.close_parent ?? "").trim() === "true"; } catch { return false; }
+}
+/** forge.yaml `decomposition.max_requirements` (#6563): the frozen-contract requirement count at which an up-front split is considered; undefined when absent or invalid (the core defaults to 9). */
+export function readMaxRequirements(cwd = process.cwd()) {
+  try {
+    const n = Number(String(parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.decomposition?.max_requirements ?? "").trim());
+    return Number.isInteger(n) && n >= 1 ? n : undefined;
+  } catch { return undefined; }
 }
 /** forge.yaml `lean.fix_model` (#4363, else `engine.lean_fix_model`): the model of fresh fix-round sessions; undefined when absent or invalid. */
 export function readFixModel(cwd = process.cwd()) {
@@ -681,10 +698,37 @@ export function readCiPrecheck(cwd = process.cwd()) {
     return Object.keys(l).some((k) => k.startsWith("ci_precheck")) ? parseCiPrecheckConfig(l) : null;
   } catch { return null; }
 }
-/** runCore `precheck` option: {commands, maxMinutes, ci} from learned.test_commands, lean.precheck.max_minutes and lean.ci_precheck*; {} when none is set. */
+/** #6481: forge.yaml verification.ci_local.accepted_parity_gaps and the include_jobs ["__no_local_ci_jobs__"] opt-out -> {accepted, noLocalCi}; null when neither is set. */
+export function readParityAck(cwd = process.cwd()) {
+  try {
+    const unq = (v) => { const t = v.trim(), q = /^"((?:[^"\\]|\\.)*)"$/.exec(t) ?? /^'((?:[^']|'')*)'$/.exec(t); return q ? q[1] : t.replace(/\s+#.*$/, "").trim(); };
+    const lists = { accepted_parity_gaps: [], include_jobs: [] };
+    let sec = false, ci = false, key = null, kIndent = 0;
+    for (const line of readFileSync(join(cwd, "forge.yaml"), "utf8").split(/\r?\n/)) {
+      if (/^\s*(#.*)?$/.test(line)) continue;
+      const indent = line.length - line.trimStart().length, t = line.trim();
+      if (indent === 0) { sec = /^verification:\s*(#.*)?$/.test(line); ci = false; key = null; continue; }
+      if (!sec) continue;
+      if (/^ci_local:\s*(#.*)?$/.test(t)) { ci = true; key = null; continue; }
+      if (!ci) continue;
+      if (key && indent > kIndent && t.startsWith("-")) { lists[key].push(unq(t.slice(1))); continue; }
+      const m0 = /^(accepted_parity_gaps|release_only_checks|include_jobs):\s*(.*)$/.exec(t);
+      key = null;
+      if (!m0) continue;
+      const m = [m0[0], m0[1] === "release_only_checks" ? "accepted_parity_gaps" : m0[1], m0[2]]; // #6569: alias
+      const flow = /^\[(.*)\]\s*(#.*)?$/.exec(m[2].trim());
+      if (flow) lists[m[1]].push(...flow[1].split(",").map(unq).filter(Boolean));
+      else if (!m[2].trim() || m[2].trim().startsWith("#")) { key = m[1]; kIndent = indent; }
+    }
+    const accepted = lists.accepted_parity_gaps.filter(Boolean).map((context) => ({ context }));
+    const noLocalCi = lists.include_jobs.includes("__no_local_ci_jobs__");
+    return accepted.length || noLocalCi ? { accepted, noLocalCi } : null;
+  } catch { return null; }
+}
+/** runCore `precheck` option: {commands, maxMinutes, ci, parity} from learned.test_commands, lean.precheck.max_minutes, lean.ci_precheck* and verification.ci_local parity keys; {} when none is set. */
 function readPrecheckOptions(cwd = process.cwd()) {
-  const commands = readPrecheckCommands(cwd), maxMinutes = readPrecheckBudget(cwd), ci = readCiPrecheck(cwd);
-  return commands || maxMinutes || ci ? { precheck: { ...(commands ? { commands } : {}), ...(maxMinutes ? { maxMinutes } : {}), ...(ci ? { ci } : {}) } } : {};
+  const commands = readPrecheckCommands(cwd), maxMinutes = readPrecheckBudget(cwd), ci = readCiPrecheck(cwd), parity = readParityAck(cwd);
+  return commands || maxMinutes || ci || parity ? { precheck: { ...(commands ? { commands } : {}), ...(maxMinutes ? { maxMinutes } : {}), ...(ci ? { ci } : {}), ...(parity ? { parity } : {}) } } : {};
 }
 /**
  * forge.yaml `env` for core lanes (#4163): `env.toolchain` ("<pm>@<x.y.z>" or "off") and `env.setup` (a command run once
@@ -1200,9 +1244,9 @@ export async function runFromCli(argv, deps = {}) {
     try {
       lres = await runCore({ issue, repo: leanRepo, deferPostRun: true, ...(adopt ? { adopt: true } : {}), ...(lane ? { lane } : {}), laneOverride, branches: readBranches(), cwd: process.cwd(), dir, io: leanIo, path: enginePath, onProgress,
       ...(rotatorKind({ execution: readExecution(process.cwd()), env }) ? { accountRotator: rotatorKind({ execution: readExecution(process.cwd()), env }) } : {}), // #5094, #5205: detected
-      onTeardown: (fn) => { teardown = fn; }, ...(env.FORGEDOCK_BATCH_ID ? { batchId: env.FORGEDOCK_BATCH_ID } : {}), ...(liveBatches ? { liveBatches } : {}), ...(placement ? { placement } : {}), ...(recover ? { recover } : {}), ...(plan ? { plan: true } : {}), ...(planned ? { planned } : {}), ...(stackedOn ? { stackedOn } : {}), ...(stackedOn ? { stackedOn } : {}),
+      onTeardown: (fn) => { teardown = fn; }, ...(env.FORGEDOCK_BATCH_ID ? { batchId: env.FORGEDOCK_BATCH_ID } : {}), ...(liveBatches ? { liveBatches } : {}), ...(placement ? { placement } : {}), ...(placement?.where === "remote" && !argv.includes("--no-prefilter") ? { prefilter: await makeLanePrefilter({ argv, repo: leanRepo, cwd: process.cwd(), io: leanIo, branches: readBranches(), northstar: readNorthstarConfig() }) } : {}), ...(recover ? { recover } : {}), ...(plan ? { plan: true } : {}), ...(planned ? { planned } : {}), ...(stackedOn ? { stackedOn } : {}), ...(stackedOn ? { stackedOn } : {}),
       emitTelemetry: deps.emitTelemetry ?? composeEmit(makeEmitTelemetry({ repo: leanRepo }), makeEventEmitter({ repo: leanRepo, config: readEvents() }).emit),
-      admission: readAdmission(), heavy: readHeavy(), ...readCoreLimits(), ...readEnvConfig(), ...(readMergeWait() ? { mergeWait: readMergeWait() } : {}), ...(readConformanceMode() ? { conformance: readConformanceMode() } : {}), ...(readConformanceKinds() ? { conformanceKinds: readConformanceKinds() } : {}), ...(readConformanceMutation() ? { conformanceMutation: "report" } : {}), ...(readContextPack() ? { contextPack: readContextPack() } : {}), ...(readSiblingDedupe() ? { siblingDedupe: readSiblingDedupe() } : {}), ...(readSequenceVersioned() ? { sequenceVersioned: readSequenceVersioned() } : {}), ...(readSharedSurfaces() ? { sharedSurfaces: readSharedSurfaces() } : {}), ...(readReviewIncomplete() ? { reviewIncomplete: readReviewIncomplete() } : {}), ...(readLaneInstructions() ? { laneInstructions: readLaneInstructions() } : {}), ...(readReproTest() ? { reproTest: readReproTest() } : {}), ...(readReproQuality() ? { reproQuality: readReproQuality() } : {}), ...(readExplore() ? { explore: readExplore() } : {}), ...(readExperiment() ? { experiment: readExperiment() } : {}), light: readLight(), ...(readCloseParent() ? { closeParent: true } : {}), ...(readOrchestration().mergeTrain === "on" ? { mergeTrain: "on" } : {}), ...(readReviewTrigger() ? { reviewTrigger: readReviewTrigger() } : {}), ...(readVerify() ? { verify: readVerify() } : {}), ...readPrecheckOptions(), ...(model ? { builderModel: model } : {}), ...(readLeanSetting("reviewer_model") ? { reviewerModel: readLeanSetting("reviewer_model") } : {}), ...(readFixModel() ? { fixModel: readFixModel() } : {}), ...readApiRoles(), ...(readBuilderRouting() ? { builderRouting: readBuilderRouting() } : {}), ...(readVerifier() ? { verifier: readVerifier() } : {}), ...(readHostCaps() ? { hostCaps: readHostCaps() } : {}), hostFallback: readHostFallback(), ...readRelayCaps(), ...(readSequenceRegenerate() ? { sequenceRegenerate: readSequenceRegenerate() } : {}), ...(readBaseMerge() ? { baseMerge: readBaseMerge() } : {}), ...(readFollowupsDefaultMilestone() ? { followupsDefaultMilestone: readFollowupsDefaultMilestone() } : {}), ...(readFollowupsRollupLabel() ? { followupsRollupLabel: readFollowupsRollupLabel() } : {}), ...readOrchestrateTargets(), ...(readCiFailFast() ? { ci: { fail_fast: readCiFailFast() } } : {}), ...(Number.isInteger(Number(readLeanSetting("contract_max_corrections"))) && Number(readLeanSetting("contract_max_corrections")) >= 1 ? { contractMaxCorrections: Number(readLeanSetting("contract_max_corrections")) } : {}), ...(Number.isInteger(Number(readLeanSetting("review_max_resumes"))) && Number(readLeanSetting("review_max_resumes")) >= 1 ? { reviewMaxResumes: Number(readLeanSetting("review_max_resumes")) } : {}) });
+      admission: readAdmission(), heavy: readHeavy(), ...readCoreLimits(), ...readEnvConfig(), ...(readMergeWait() ? { mergeWait: readMergeWait() } : {}), ...(readConformanceMode() ? { conformance: readConformanceMode() } : {}), ...(readConformanceKinds() ? { conformanceKinds: readConformanceKinds() } : {}), ...(readConformanceMutation() ? { conformanceMutation: "report" } : {}), ...(readContextPack() ? { contextPack: readContextPack() } : {}), ...(readSiblingDedupe() ? { siblingDedupe: readSiblingDedupe() } : {}), ...(readSequenceVersioned() ? { sequenceVersioned: readSequenceVersioned() } : {}), ...(readSharedSurfaces() ? { sharedSurfaces: readSharedSurfaces() } : {}), ...(readReviewIncomplete() ? { reviewIncomplete: readReviewIncomplete() } : {}), ...readReviewCoverage(), ...(readLaneInstructions() ? { laneInstructions: readLaneInstructions() } : {}), ...(readReproTest() ? { reproTest: readReproTest() } : {}), ...(readReproQuality() ? { reproQuality: readReproQuality() } : {}), ...(readExplore() ? { explore: readExplore() } : {}), ...(readExperiment() ? { experiment: readExperiment() } : {}), light: readLight(), ...(readCloseParent() ? { closeParent: true } : {}), ...(readMaxRequirements() ? { maxRequirements: readMaxRequirements() } : {}), ...(readOrchestration().mergeTrain === "on" ? { mergeTrain: "on" } : {}), ...(readReviewTrigger() ? { reviewTrigger: readReviewTrigger() } : {}), ...(readVerify() ? { verify: readVerify() } : {}), ...readPrecheckOptions(), ...(model ? { builderModel: model } : {}), ...(readLeanSetting("reviewer_model") ? { reviewerModel: readLeanSetting("reviewer_model") } : {}), ...(readFixModel() ? { fixModel: readFixModel() } : {}), ...readApiRoles(), ...(readBuilderRouting() ? { builderRouting: readBuilderRouting() } : {}), ...(readVerifier() ? { verifier: readVerifier() } : {}), ...(readHostCaps() ? { hostCaps: readHostCaps() } : {}), hostFallback: readHostFallback(), ...readRelayCaps(), ...(readSequenceRegenerate() ? { sequenceRegenerate: readSequenceRegenerate() } : {}), ...(readBaseMerge() ? { baseMerge: readBaseMerge() } : {}), ...(readFollowupsDefaultMilestone() ? { followupsDefaultMilestone: readFollowupsDefaultMilestone() } : {}), ...(readFollowupsRollupLabel() ? { followupsRollupLabel: readFollowupsRollupLabel() } : {}), ...readOrchestrateTargets(), ...(readCiFailFast() ? { ci: { fail_fast: readCiFailFast() } } : {}), ...(Number.isInteger(Number(readLeanSetting("contract_max_corrections"))) && Number(readLeanSetting("contract_max_corrections")) >= 1 ? { contractMaxCorrections: Number(readLeanSetting("contract_max_corrections")) } : {}), ...(Number.isInteger(Number(readLeanSetting("review_max_resumes"))) && Number(readLeanSetting("review_max_resumes")) >= 1 ? { reviewMaxResumes: Number(readLeanSetting("review_max_resumes")) } : {}) });
     } catch (e) { if (!interrupted) report({ terminalReason: "engine-error", detail: String(e?.message ?? e).slice(0, 500) }); throw e; }
     finally { if (!interrupted) for (const [sig, f] of Object.entries(handlers)) off(sig, f); }
     if (interrupted) return lres; // the signal handler reported and exits
@@ -1482,6 +1526,11 @@ const suspendMarker = (projector, batchId) => async (n, on, reason) => {
   if (on) { const at = new Date().toISOString(); await projector.writeState(n, { ...cur, suspend: { reason, batch: batchId, at }, parked: parkedFromSuspend(reason, at) }); }
   else if (cur.suspend || cur.parked) { const { suspend: _s, parked: _p, ...rest } = cur; await projector.writeState(n, rest); }
 };
+/** #6575: asks a lane the dispatcher must stop (halt, handover) to commit and push a WIP checkpoint: a `checkpoint` request on its FORGE:STATE, which the lane acts on at its next lease renewal. */
+const checkpointMarker = (projector, batchId) => async (n) => {
+  const cur = (await projector.readState(n)) ?? {};
+  await projector.writeState(n, { ...cur, checkpoint: { reason: "dispatcher stop", batch: batchId, at: new Date().toISOString() } });
+};
 async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   const batchMod = await import("./lean/batch.mjs"), { selectArgs, parseSelected } = await import("./lean/reconcile.mjs");
   if (!id || String(id).startsWith("--")) throw new Error(ORCH_USAGE);
@@ -1490,7 +1539,7 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   const kept = b.keptSandboxes(!b.readReport() && b.lastProgressMs() !== null && Date.now() - b.lastProgressMs() <= 10 * 60000); // #6008: a batch with no progress for 10 min has no dispatcher
   const showKept = () => { if (kept.length) print(`kept sandboxes (${kept.length}): ${kept.map((k) => `#${k.issue} age ${Math.round((k.ageMs ?? 0) / 60000)}m phase ${k.phase ?? "?"}`).join(", ")}`); };
   showKept();
-  { const { failedUpgradeLines } = await import("./lean/engine-skew.mjs"); for (const l of failedUpgradeLines(st.staleAgents)) print(l); } // #6399
+  { const { failedUpgradeLines } = await import("./lean/engine-skew.mjs"); for (const l of failedUpgradeLines(st.staleAgents)) print(l); const all = allStaleLine(st.staleAgents, st.agentsTotal); if (all) print(all); } // #6399, #6537
   const { laneStageLines, quietMinOf } = await import("./lean/stage.mjs");
   const stageLines = () => { for (const l of laneStageLines(st, { quietMin: quietMinOf() })) print(`  ${l}`); }; // #6245: per running lane `#N <sub-phase> for Xm (last activity Ys ago)`
   const select = flag(plan.argv ?? [], "--select");
@@ -1515,6 +1564,8 @@ async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
     version: () => `${ENGINE_VERSION}|${process.env.FORGE_LANE_IMAGE ?? ""}`,
     base: async () => { try { return String(await leanIo.gh(["api", `repos/${repo}/commits/${lane || flag(argv, "--lane") || "staging"}`, "--jq", ".sha"])).trim() || null; } catch { return null; } },
     closeIssue: async (n, { lane: l }) => {
+      const acc = await (await import("./lean/acceptance.mjs")).closeGuard({ io: leanIo, repo, issue: n }); // #6493
+      if (!acc.ok) throw new Error(`feature acceptance holds epic #${n} open: ${acc.reasons.join("; ")}`);
       await leanIo.gh(["issue", "close", String(n), "-R", repo, "--comment", `Merged into \`${l}\`; closed by the batch (\`Closes\` does not fire on a lane branch).`]);
       if (rollup) await leanIo.gh(["issue", "comment", String(rollup), "-R", repo, "--body", `#${n} merged into \`${l}\`: its post-deploy checks are folded into this release checklist.`]);
     },
@@ -1725,7 +1776,7 @@ async function holdBatch({ op, id, tokens, root, viaDaemon = null, takeover = nu
   }
   const list = (res.changed ?? []).map((n) => `#${n}`).join(" ") || "(none)";
   print(op === "hold" ? `batch ${id}: held ${list}${meta?.forMs ? ` for ${meta.forLabel}` : ""}; forgedock orchestrate --release ${id} <issue...> (or --resume ${id} <issue...>) re-admits them`
-    : `batch ${id}: released ${list}`);
+    : `batch ${id}: released ${list}; runtime dependency edges of ${issues.map((n) => `#${n}`).join(" ")} dropped`);
   if (op === "hold" && issues.length > 1) print(holdResumePlan(res.changed?.length ? res.changed : issues, meta?.forLabel)); // #5988
   return { ok: true, batch: id, changed: res.changed ?? [] };
 }
@@ -2141,7 +2192,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   sink.line(batchHealth.scheduleLine(batch.id, healthCreated, healthConf.checksMin));
   const dir = deps.dir ?? runDir();
   migrateRunLogs(dir); // #4432: split legacy per-issue logs by repo before any lane runs (best effort, never throws)
-  const { orchestrate, formatTable, formatWaitSummary, formatSandboxSummary, formatOutcomeLists, formatAlertLines, estimateLaneMinutes, laneHistory, formatEstimateSummary } = await import("./lean/orchestrate.mjs");
+  const { orchestrate, formatTable, formatWaitSummary, formatSandboxSummary, formatOutcomeLists, formatAlertLines, estimateLaneMinutes, laneHistory, formatEstimateSummary, trackerLineTicked, satisfiedDepsOf } = await import("./lean/orchestrate.mjs");
   const { formatPrecheckSummary } = await import("./lean/precheck.mjs");
   const { formatLedgerSummary, formatPhaseComparison, readBaselineRows } = await import("./lean/phaseledger.mjs");
   const { formatFirstPassSummary } = await import("./lean/fixround.mjs");
@@ -2154,18 +2205,20 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   if (sweep && !argv.includes("--no-probes")) {
     try { const s = (await import("./lean/probe.mjs")).formatProbeSummary(await sweep({ repo, cwd, io: leanIo, onResult: probeEventSink(repo) })); if (s) sink.line(s); } catch (e) { sink.line(`probes: sweep failed (${String(e?.message ?? e).slice(0, 160)})`); }
   }
-  const { makePrefilter, formatPrefilterSummary, lazyDefaultBranch } = await import("./lean/prefilter.mjs");
+  const { formatPrefilterSummary } = await import("./lean/prefilter.mjs");
+  const { makeBlockedPoll } = await import("./lean/poll-batch.mjs");
   const branches = readBranches(cwd);
   // #4389: the post-deploy gate's default branch is resolved and fetched once, only when a gated issue asks
   const northstarCfg = argv.includes("--no-prefilter") ? null : readNorthstarConfig(cwd);
   if (!northstarCfg && !argv.includes("--no-prefilter")) sink.line(NORTHSTAR_HINT);
-  const prefilter = argv.includes("--no-prefilter") ? null
-    : makePrefilter({ repo, cwd, io: leanIo, ...prefilterModel(argv), defaultBranch: lazyDefaultBranch({ io: leanIo, repo, cwd, configured: branches.default }), preconditionCmd: readPreconditionCmd(cwd), minAge: await readPostDeployMinAge(cwd), designConfig: readDesignConfig(cwd), northstar: northstarCfg, emit: (type, data, ctx) => makeEventEmitter({ repo, config: readEvents(cwd) }).emitEvent(type, data, ctx) });
+  const prefilter = argv.includes("--no-prefilter") ? null : await makeLanePrefilter({ argv, repo, cwd, io: leanIo, branches, northstar: northstarCfg });
   const fetched = new Set();
+  const { makeGhReader } = await import("./lean/gh-reader.mjs");
+  const reader = makeGhReader({ gh: leanIo.readGh ?? leanIo.gh, repo, log: (m) => process.stderr.write(`${m}\n`) }); // #5990: one read client per schedd
   const laneCache = makeLaneCache(), milestoneOf = new Map(); // #4963: shared default-branch / ls-remote reads; the milestone readBody already fetched
   const laneOf = async (n) => {
     const known = milestoneOf.get(n); milestoneOf.delete(n); // used once: a later retry re-reads the live milestone
-    const r = await resolveLane({ issue: n, repo, io: leanIo, cwd, branches, requested: lane, override: laneOverride, cache: laneCache, milestone: known });
+    const r = await resolveLane({ issue: n, repo, io: leanIo, cwd, branches, requested: lane, override: laneOverride, cache: laneCache, milestone: known, reader });
     if (r.ok && prefilter && !fetched.has(r.lane)) { fetched.add(r.lane); try { await leanIo.git(["fetch", "origin", r.lane], { cwd }); } catch { /* offline: use the local ref */ } }
     return r;
   };
@@ -2187,7 +2240,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       laneOverride, ...(ctx.placement ? { placement: { ...ctx.placement, mode: execMode() } } : {}), ...(ctx.recover ? { recover: ctx.recover } : {}), ...(ctx.plan ? { plan: true } : {}), ...(ctx.planned ? { planned: ctx.planned } : {}), ...(ctx.stackedOn ? { stackedOn: ctx.stackedOn } : {}), branches, cwd, dir, io: leanIo, agentId: `orch_${process.pid}_${n}`, emitTelemetry, batchId: batch.id,
       liveBatches: (issue) => batchMod.batchesOwning(root, repo, issue, { exceptId: batch.id }).filter((b) => !b.cancelled).map((b) => b.id), // #5991: a lease of any other batch is taken over at once
       ...(rotatorKind({ execution: readExecution(cwd), env }) ? { accountRotator: rotatorKind({ execution: readExecution(cwd), env }) } : {}), // #5094, #5205: detected
-      admission: readAdmission(cwd), heavy: readHeavy(cwd), ...readCoreLimits(cwd), ...readEnvConfig(cwd), ...(readMergeWait(cwd) ? { mergeWait: readMergeWait(cwd) } : {}), ...(readConformanceMode(cwd) ? { conformance: readConformanceMode(cwd) } : {}), ...(readConformanceKinds(cwd) ? { conformanceKinds: readConformanceKinds(cwd) } : {}), ...(readConformanceMutation(cwd) ? { conformanceMutation: "report" } : {}), ...(readContextPack(cwd) ? { contextPack: readContextPack(cwd) } : {}), ...(readSiblingDedupe(cwd) ? { siblingDedupe: readSiblingDedupe(cwd) } : {}), ...(readSequenceVersioned(cwd) ? { sequenceVersioned: readSequenceVersioned(cwd) } : {}), ...(readSharedSurfaces(cwd) ? { sharedSurfaces: readSharedSurfaces(cwd) } : {}), ...(readReviewIncomplete(cwd) ? { reviewIncomplete: readReviewIncomplete(cwd) } : {}), ...(readLaneInstructions(cwd) ? { laneInstructions: readLaneInstructions(cwd) } : {}), ...(readReproTest(cwd) ? { reproTest: readReproTest(cwd) } : {}), ...(readReproQuality(cwd) ? { reproQuality: readReproQuality(cwd) } : {}), ...(readExplore(cwd) ? { explore: readExplore(cwd) } : {}), ...(readExperiment(cwd) ? { experiment: readExperiment(cwd) } : {}), light: readLight(cwd), ...(readCloseParent(cwd) ? { closeParent: true } : {}), ...(readOrchestration(cwd).mergeTrain === "on" ? { mergeTrain: "on" } : {}), ...(readReviewTrigger(cwd) ? { reviewTrigger: readReviewTrigger(cwd) } : {}), ...(readVerify(cwd) ? { verify: readVerify(cwd) } : {}), ...readPrecheckOptions(cwd), ...(model ? { builderModel: model } : {}), ...(readLeanSetting("reviewer_model", cwd) ? { reviewerModel: readLeanSetting("reviewer_model", cwd) } : {}), ...(readFixModel(cwd) ? { fixModel: readFixModel(cwd) } : {}), ...readApiRoles(cwd), ...(readBuilderRouting(cwd) ? { builderRouting: readBuilderRouting(cwd) } : {}), ...(readVerifier(cwd) ? { verifier: readVerifier(cwd) } : {}), ...(readHostCaps(cwd) ? { hostCaps: readHostCaps(cwd) } : {}), hostFallback: readHostFallback(cwd), ...readRelayCaps(), ...(readSequenceRegenerate(cwd) ? { sequenceRegenerate: readSequenceRegenerate(cwd) } : {}), ...(readBaseMerge(cwd) ? { baseMerge: readBaseMerge(cwd) } : {}), ...(readFollowupsDefaultMilestone(cwd) ? { followupsDefaultMilestone: readFollowupsDefaultMilestone(cwd) } : {}), ...(readFollowupsRollupLabel(cwd) ? { followupsRollupLabel: readFollowupsRollupLabel(cwd) } : {}), ...readOrchestrateTargets(cwd), ...(readCiFailFast(cwd) ? { ci: { fail_fast: readCiFailFast(cwd) } } : {}), ...(Number.isInteger(Number(readLeanSetting("contract_max_corrections", cwd))) && Number(readLeanSetting("contract_max_corrections", cwd)) >= 1 ? { contractMaxCorrections: Number(readLeanSetting("contract_max_corrections", cwd)) } : {}), ...(Number.isInteger(Number(readLeanSetting("review_max_resumes", cwd))) && Number(readLeanSetting("review_max_resumes", cwd)) >= 1 ? { reviewMaxResumes: Number(readLeanSetting("review_max_resumes", cwd)) } : {}) }) };
+      admission: readAdmission(cwd), heavy: readHeavy(cwd), ...readCoreLimits(cwd), ...readEnvConfig(cwd), ...(readMergeWait(cwd) ? { mergeWait: readMergeWait(cwd) } : {}), ...(readConformanceMode(cwd) ? { conformance: readConformanceMode(cwd) } : {}), ...(readConformanceKinds(cwd) ? { conformanceKinds: readConformanceKinds(cwd) } : {}), ...(readConformanceMutation(cwd) ? { conformanceMutation: "report" } : {}), ...(readContextPack(cwd) ? { contextPack: readContextPack(cwd) } : {}), ...(readSiblingDedupe(cwd) ? { siblingDedupe: readSiblingDedupe(cwd) } : {}), ...(readSequenceVersioned(cwd) ? { sequenceVersioned: readSequenceVersioned(cwd) } : {}), ...(readSharedSurfaces(cwd) ? { sharedSurfaces: readSharedSurfaces(cwd) } : {}), ...(readReviewIncomplete(cwd) ? { reviewIncomplete: readReviewIncomplete(cwd) } : {}), ...readReviewCoverage(cwd), ...(readLaneInstructions(cwd) ? { laneInstructions: readLaneInstructions(cwd) } : {}), ...(readReproTest(cwd) ? { reproTest: readReproTest(cwd) } : {}), ...(readReproQuality(cwd) ? { reproQuality: readReproQuality(cwd) } : {}), ...(readExplore(cwd) ? { explore: readExplore(cwd) } : {}), ...(readExperiment(cwd) ? { experiment: readExperiment(cwd) } : {}), light: readLight(cwd), ...(readCloseParent(cwd) ? { closeParent: true } : {}), ...(readMaxRequirements(cwd) ? { maxRequirements: readMaxRequirements(cwd) } : {}), ...(readOrchestration(cwd).mergeTrain === "on" ? { mergeTrain: "on" } : {}), ...(readReviewTrigger(cwd) ? { reviewTrigger: readReviewTrigger(cwd) } : {}), ...(readVerify(cwd) ? { verify: readVerify(cwd) } : {}), ...readPrecheckOptions(cwd), ...(model ? { builderModel: model } : {}), ...(readLeanSetting("reviewer_model", cwd) ? { reviewerModel: readLeanSetting("reviewer_model", cwd) } : {}), ...(readFixModel(cwd) ? { fixModel: readFixModel(cwd) } : {}), ...readApiRoles(cwd), ...(readBuilderRouting(cwd) ? { builderRouting: readBuilderRouting(cwd) } : {}), ...(readVerifier(cwd) ? { verifier: readVerifier(cwd) } : {}), ...(readHostCaps(cwd) ? { hostCaps: readHostCaps(cwd) } : {}), hostFallback: readHostFallback(cwd), ...readRelayCaps(), ...(readSequenceRegenerate(cwd) ? { sequenceRegenerate: readSequenceRegenerate(cwd) } : {}), ...(readBaseMerge(cwd) ? { baseMerge: readBaseMerge(cwd) } : {}), ...(readFollowupsDefaultMilestone(cwd) ? { followupsDefaultMilestone: readFollowupsDefaultMilestone(cwd) } : {}), ...(readFollowupsRollupLabel(cwd) ? { followupsRollupLabel: readFollowupsRollupLabel(cwd) } : {}), ...readOrchestrateTargets(cwd), ...(readCiFailFast(cwd) ? { ci: { fail_fast: readCiFailFast(cwd) } } : {}), ...(Number.isInteger(Number(readLeanSetting("contract_max_corrections", cwd))) && Number(readLeanSetting("contract_max_corrections", cwd)) >= 1 ? { contractMaxCorrections: Number(readLeanSetting("contract_max_corrections", cwd)) } : {}), ...(Number.isInteger(Number(readLeanSetting("review_max_resumes", cwd))) && Number(readLeanSetting("review_max_resumes", cwd)) >= 1 ? { reviewMaxResumes: Number(readLeanSetting("review_max_resumes", cwd)) } : {}) }) };
   } else {
     const laneScript = deps.laneScript ?? fileURLToPath(new URL("./forgedock.mjs", import.meta.url));
     // #4690: lanes learn K (the default MemoryMax is derived from it); one line says so when no scope caps them.
@@ -2217,7 +2270,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
     }, adopt: l.adopt });
     const execMod = await import("./lean/execution.mjs");
     const exec0 = deps.execution !== undefined ? deps.execution : await withPublicDefault(readExecution(cwd), { cwd, repo, gh: (a) => leanIo.gh(a, { cwd }), deps }); // #5748
-    const minLane = readMinLaneEngine(cwd); // R2: execution.min_lane_engine, unset = lower-engine agents are a fallback
+    const minLane = defaultMinLaneEngine(readMinLaneEngine(cwd), ENGINE_VERSION); // R2: execution.min_lane_engine; #6537: unset = the dispatcher's own engine, so a stale agent is never placed
     const exec = exec0 && minLane && exec0.minLaneEngine === undefined ? { ...exec0, minLaneEngine: minLane } : exec0;
     execForNeeds = exec ?? null;
     hybrid = exec?.mode === "hybrid" && Number.isInteger(exec.maxRemote) && exec.maxRemote >= 1;
@@ -2231,8 +2284,12 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       const ledgerFor = deps.sandboxLedger ?? ((n) => makeLedger({ batch: batch.id, lane: `sandbox-${n}`, owner: `orch_${process.pid}`, issue: n }));
       const bud = exec.budget ?? {};
       const holdId = execMod.remoteHoldId(provider); // #5095: the pool account's usage-limit hold key
-      const remoteLanes = execMod.providerLanes({ provider, laneArgs, ...(leanIo?.projector ? { suspendKept: (n) => suspendMarker(leanIo.projector, batch.id)(n, true, "kept for adopt"), resumeKept: (n) => suspendMarker(leanIo.projector, batch.id)(n, false, "adopted") } : {}), ...(typeof provider.agentOnline === "function" ? { agentOnline: (h) => provider.agentOnline(h) } : {}), ledgerFor, env, secrets: exec.secrets, costPerMinute: bud.costPerMinute ?? 0, holdId,
+      const remoteLanes = execMod.providerLanes({ provider, laneArgs, ...(leanIo?.projector ? { checkpointKept: (n) => checkpointMarker(leanIo.projector, batch.id)(n), suspendKept: (n) => suspendMarker(leanIo.projector, batch.id)(n, true, "kept for adopt"), resumeKept: (n) => suspendMarker(leanIo.projector, batch.id)(n, false, "adopted") } : {}), ...(typeof provider.agentOnline === "function" ? { agentOnline: (h) => provider.agentOnline(h) } : {}), ledgerFor, env, secrets: exec.secrets, costPerMinute: bud.costPerMinute ?? 0, holdId,
         ...(Number.isFinite(exec.unreachableWindowMin) ? { unreachableWindowMs: exec.unreachableWindowMin * 60000 } : {}),
+        adoptGraceMs: (Number.isFinite(exec.adoptGraceMin) ? exec.adoptGraceMin : 10) * 60000, // #6536
+        onReplaced: async ({ issue, oldHost, newHost, offlineMs }) => { // #6536: one decision per re-placed lane
+          try { await leanIo.gh(["issue", "comment", String(issue), "-R", repo, "--body", `<!-- FORGE:DECISION -->\nLane re-placed: its pool agent \`${oldHost ?? "unknown"}\` stopped polling for ${Math.round(offlineMs / 60000)} min (adopt_grace_min). The old sandbox is fenced and kept on that agent (never deleted); the lane restarted on \`${newHost ?? "a healthy agent"}\` and resumes from the pushed branch or open PR.`]); } catch { /* best effort */ }
+        },
         ...(deps.now ? { now: deps.now } : {}), ...(deps.pollMs ? { pollMs: deps.pollMs } : {}),
         logTail: (h) => { try { return readFileSync(batch.logFile(h.issue), "utf8").slice(-4000); } catch { return ""; } } }); // #4866: a clone failure in the lane log types sandbox.clone
       remoteStop = remoteLanes.stopLane;
@@ -2294,10 +2351,14 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
     const { killLedgerPid } = await import("./lean/effects.mjs");
     const stopLane = deps.stopLane ?? ((n, rec) => (rec?.remote || rec?.handle ? remoteStop?.(n, rec) ?? false : rec?.pid ? killLedgerPid(rec.pid, batch.resultFile(n)) : false));
     // #5241: a cancelled lane that ended gives its issue lease back, unless a live lane of another batch runs the issue.
-    const releaseLease = deps.releaseLease ?? (leanIo?.projector ? async (n) => { await clearLease({ projector: leanIo.projector, issue: n, shouldClear: () => !batchMod.batchesOwning(root, repo, n, { exceptId: batch.id }).some((o) => !o.cancelled && o.running) }); } : null);
+    const releaseLease = deps.releaseLease ?? (leanIo?.projector ? async (n, _rec, why = {}) => { // #6575: fenced on the lane's lease holder when known; another live batch's lane is never released, logged as LEASE_RELEASED
+      await clearLease({ projector: leanIo.projector, issue: n, holder: why.holder ?? null,
+        onReleased: ({ issue, holder }) => batch.store.log({ outcome: "lease-released", event: "LEASE_RELEASED", issue, holder, reason: why.reason ?? "ended" }),
+        shouldClear: () => !batchMod.batchesOwning(root, repo, n, { exceptId: batch.id }).some((o) => !o.cancelled && o.running) }); } : null);
+    const leaseHolderOf = deps.leaseHolderOf ?? (leanIo?.projector ? async (n) => { const l = (await leanIo.projector.readState(n))?.lease; return l?.batch === batch.id && l.until > Date.now() ? l.by ?? null : null; } : null); // #6575: the lane's lease token, read from its FORGE:STATE
     // #6008: hold/pause/keep reach a kept sandbox through the `suspend` marker on the issue's FORGE:STATE (the sandbox cannot read batch files)
     const suspendLane = deps.suspendLane ?? (leanIo?.projector ? suspendMarker(leanIo.projector, batch.id) : null);
-    lanes = { ...lanes, stopLane, releaseLease, suspendLane };
+    lanes = { ...lanes, stopLane, releaseLease, leaseHolderOf, suspendLane };
   }
   const orch = deps.orchestration ?? readOrchestration(cwd);
   const train = orch.mergeTrain === "on" ? (deps.train ?? (await import("./lean/mergetrain.mjs")).createMergeTrain({ gh: (a) => leanIo.gh(a), repo, batchSize: orch.mergeTrainBatch ?? 4,
@@ -2323,9 +2384,14 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   const registry = deps.sched !== undefined ? deps.sched : schedMod.openSched(schedMod.schedDir());
   const overload = deps.overload !== undefined ? deps.overload : registry ? liveOverload(readAdmission(cwd)) : null; // #5174
   const labelNames = async (n, { fresh = false } = {}) => { // #5893: `fresh` re-reads (the readmit decision); the cache serves placement
-    if (fresh || !labelsOf.has(n)) labelsOf.set(n, (JSON.parse(await leanIo.gh(["issue", "view", String(n), "-R", repo, "--json", "labels"])).labels ?? []).map((x) => x.name));
+    if (fresh) { try { await reader.refresh([n]); labelsOf.delete(n); } catch { /* offline: the cached labels */ } } // #5990: one GraphQL call, not a gh spawn per issue
+    if (!labelsOf.has(n)) labelsOf.set(n, await reader.labels(n));
     return labelsOf.get(n);
   };
+  // #5990: one batched GraphQL refresh for the pass's issues; a failure leaves reads to the TTL cache / per-issue fallback
+  reader.beginPass();
+  try { await reader.refresh(issues); } catch (e) { process.stderr.write(`gh-reader: refresh failed (${String(e?.message ?? e).slice(0, 120)}); serving cache\n`); }
+  reader.endPass("refresh"); // the pass's spawn count against the budget, in schedd.log
   let budget = {};
   if (maint) {
     const mLabels = maint.labels ?? DEFAULT_MAINTENANCE_LABELS;
@@ -2442,7 +2508,31 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       try { const m = String(await gitIn(["ls-remote", "origin", `refs/heads/${baseRef}`])).trim().split(/\s+/)[0]; if (/^[0-9a-f]{40}$/.test(m)) { await gitIn(["fetch", "origin", baseRef]).catch(() => ""); return m; } } catch { /* offline: the local ref */ }
       return gitIn(["rev-parse", `origin/${baseRef}`]);
     };
-    baseProbe = () => probeBase({ repo, base: baseRef, commands: guardCmds, readSha, git: gitIn, runCommand: runCheckCommand, cwd, env, timeoutMs: (vcfg.precheckTimeoutSeconds ?? 300) * 1000 });
+    const hostProbe = () => probeBase({ repo, base: baseRef, commands: guardCmds, readSha, git: gitIn, runCommand: runCheckCommand, cwd, env, timeoutMs: (vcfg.precheckTimeoutSeconds ?? 300) * 1000 });
+    baseProbe = hostProbe;
+    // #6528: with a pool router the probe runs as a sandbox job and its verdict is cached per base sha in the router; no router keeps the host probe.
+    if (["pool", "remote"].includes(execMode())) {
+      try {
+        const { poolRouterConfig } = await import("./lean/execution.mjs"), rt = poolRouterConfig({ env });
+        if (rt?.endpoint) {
+          const { httpTransport } = await import("./lean/sandbox-remote.mjs"), { makePoolProbe, routerVerdicts, routerHttp } = await import("./lean/basered-pool.mjs");
+          const poolProbe = makePoolProbe({ transport: httpTransport({ endpoint: rt.endpoint, token: rt.token }), verdicts: routerVerdicts(routerHttp(rt)) });
+          baseProbe = () => poolProbe({ repo, base: baseRef, commands: guardCmds, readSha, git: gitIn, timeoutMs: (vcfg.precheckTimeoutSeconds ?? 300) * 1000 });
+        }
+      } catch { baseProbe = hostProbe; }
+    }
+  }
+  // #6482: a red staging push CI on a lane merge files one fix issue linked to the merging PR (once per dispatcher pass at most, throttled there).
+  let stagingRed = deps.stagingRed === undefined ? null : deps.stagingRed;
+  if (deps.stagingRed === undefined && !testDeps && readBranches(cwd).staging) {
+    const { stagingRedPass } = await import("./lean/stagingred.mjs"), stagingRef = readBranches(cwd).staging, stagingState = {};
+    stagingRed = () => stagingRedPass({ gh: (a) => leanIo.gh(a), repo, staging: stagingRef, state: stagingState });
+  }
+  // #6525: with forge.yaml branches.staging_red_label set, an open tracker holds admission of staging lanes (the lane's merge gate re-checks it)
+  let stagingRedGate = deps.stagingRedHold === undefined ? null : deps.stagingRedHold;
+  if (deps.stagingRedHold === undefined && !testDeps && readBranches(cwd).stagingRedLabel) {
+    const { stagingRedHold } = await import("./lean/staging-red-hold.mjs"), br = readBranches(cwd);
+    stagingRedGate = { staging: br.staging || "staging", check: () => stagingRedHold({ gh: (a) => leanIo.gh(a), repo, label: br.stagingRedLabel }) };
   }
   const { hostMissingTools } = await import("./lean/toolplace.mjs");
   const envHold = deps.envHold !== undefined ? deps.envHold : testDeps ? null : {
@@ -2457,7 +2547,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   // used once by the runner's first read (no second gh call), later reads (requeue, --add) see the live body.
   const planViews = new Map();
   const viewOf = async (n) => {
-    const v = await viewIssue(leanIo.gh, repo, n, "title,body,labels,comments,author,milestone"); // #6333: labels always (host-capability placement reads the lane kind)
+    const v = await viewIssue(reader.spawn, repo, n, "title,body,labels,comments,author,milestone"); // #6333: labels always (host-capability placement reads the lane kind)
     if ("milestone" in v) milestoneOf.set(n, v.milestone?.title ?? null);
     trustedOf.set(n, bodyTrusted(v));
     if (maint || registry || hybrid) labelsOf.set(n, (v.labels ?? []).map((x) => x.name));
@@ -2508,12 +2598,17 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       beforeAdmit,
       ...(preflight ? { preflight } : {}),
       ...(baseProbe ? { baseProbe } : {}),
-      ...(orch.blockedLabel ? { getBlocked: async () => JSON.parse(await leanIo.gh(["issue", "list", "-R", repo, "--label", orch.blockedLabel, "--state", "open", "--limit", "200", "--json", "number"])).map((x) => x.number) } : {}), // #4773
+      ...(stagingRed ? { stagingRed } : {}),
+      ...(stagingRedGate ? { stagingRedHold: stagingRedGate } : {}),
+      ...(orch.blockedLabel ? { getBlocked: makeBlockedPoll({ reader, label: orch.blockedLabel, issues: () => [...issues, ...batch.readAdded(), ...reader.trackedIssues()], fallback: async () => JSON.parse(await leanIo.gh(["issue", "list", "-R", repo, "--label", orch.blockedLabel, "--state", "open", "--limit", "200", "--json", "number"])).map((x) => x.number) }) } : {}), // #4773, #6529: one GraphQL batch per tick, the list read as fallback
       trusted: (n) => trustedOf.get(n) === true,
       autoChildren,
       ...(autoMod.addsEpicChildren(autoChildren.mode) ? { getChildren: async () => ({ list: await autoMod.readChildList({ gh: (a) => leanIo.gh(a), repo, fields: childFields ??= await autoMod.hostListFields((a) => leanIo.gh(a)) }), elsewhere: autoMod.liveElsewhere({ batchMod, root, self: batch.id, repo }) }) } : {}),
       ...(select ? { select, reconcile: await makeReconcile({ select, repo, leanIo, orch, lane, argv }) } : {}),
-      issues, parallel, prefilter, resolveLane: laneOf, store: batch.store, getParallel: batch.readParallel, getClearBreaker: batch.peekClearBreaker, consumeClearBreaker: batch.readClearBreaker, ackClearBreaker: batch.ackClearBreaker, getAdded: batch.readAdded, getRequeued: batch.readRequeued, getCancelled: batch.readCancel, getHeld: batch.readHeld, expireHolds: batch.expireHolds, getPause: batch.readPause, expirePause: batch.expirePause, getHoldInfo: batch.readHoldInfo, authProbe: authProbeOf(), onEscalate: async ({ detail, issues: affected }) => { // #5988: the 30 min backend.auth escalation: notify + one issue comment
+      issues, parallel, prefilter, sandboxPrefilter: Boolean(prefilter), resolveLane: laneOf, store: batch.store, getParallel: batch.readParallel, getClearBreaker: batch.peekClearBreaker, consumeClearBreaker: batch.readClearBreaker, ackClearBreaker: batch.ackClearBreaker, getAdded: batch.readAdded, getRequeued: batch.readRequeued, getCancelled: batch.readCancel, getHeld: batch.readHeld, takeEdgeReleases: batch.takeEdgeReleases,
+      // #6568: a runtime edge on a host-task tracker clears when its checkbox line is ticked or a "Dependency satisfied" FORGE:DEPENDENCY comment names it
+      trackerLineTicked: deps.trackerLineTicked ?? (async (d, line, n) => trackerLineTicked(JSON.parse(await leanIo.gh(["issue", "view", String(d), "-R", repo, "--json", "body"])).body ?? "", line, n)),
+      satisfiedDeps: deps.satisfiedDeps ?? (async (n) => satisfiedDepsOf(JSON.parse(await leanIo.gh(["issue", "view", String(n), "-R", repo, "--json", "comments"])).comments ?? [])), expireHolds: batch.expireHolds, getPause: batch.readPause, expirePause: batch.expirePause, getHoldInfo: batch.readHoldInfo, authProbe: authProbeOf(), onEscalate: async ({ detail, issues: affected }) => { // #5988: the 30 min backend.auth escalation: notify + one issue comment
         const text = `BATCH AUTH OUTAGE ${batch.id}\n  ${detail}\n  recovery: forgedock orchestrate --resume ${batch.id}`;
         await batchHealth.deliverAlert({ text, batchId: batch.id, health: null, sink, gh: (a) => leanIo.gh(a), repo, config: { ...healthConf, issue: null }, epics: [], ...(deps.notify ? { notify: deps.notify } : {}) });
         const n = [...affected].sort((x, y) => x - y)[0];
@@ -2539,7 +2634,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       relabelNeedsHuman: deps.relabelNeedsHuman ?? makeRelabelNeedsHuman({ gh: (a) => leanIo.gh(a), repo }),
       markRecovering: deps.markRecovering ?? makeMarkRecovering({ gh: (a) => leanIo.gh(a), repo }), // #5647
       // #4481: a requeued or resumed issue that was closed or whose lane PR merged meanwhile is not run again
-      dispatchCheck: deps.dispatchCheck !== undefined ? deps.dispatchCheck : makeDispatchCheck({ gh: (a) => leanIo.gh(a), repo, batchId: batch.id, owner: plan?.forced ? null : (n) => batchMod.dispatchOwner(root, repo, n, batch.id) }),
+      dispatchCheck: deps.dispatchCheck !== undefined ? deps.dispatchCheck : makeDispatchCheck({ gh: (a) => leanIo.gh(a), reader, repo, batchId: batch.id, owner: plan?.forced ? null : (n) => batchMod.dispatchOwner(root, repo, n, batch.id) }),
       // #5204: the engine version is saved with the batch state, so a resume after an upgrade names it on each interrupted lane
       version: ENGINE_VERSION,
       // #5805: engine/env-caused failures that would repeat are held and re-admitted on an install version change, a --set-env, or the
@@ -2702,7 +2797,7 @@ export async function closedScope({ gh, repo, issue, labels }) {
  * Release review #4500: an OPEN issue reopened after that PR merged (a failed acceptance probe, #4399, or an operator
  * reopening it for rework) is new work, so the lane runs; an unreadable reopen history also runs the lane.
  */
-export function makeDispatchCheck({ gh, repo, owner: batchOwner = null, batchId = null }) {
+export function makeDispatchCheck({ gh, reader = null, repo, owner: batchOwner = null, batchId = null }) {
   const json = async (args) => { try { return JSON.parse(String(await gh(args))); } catch { return null; } };
   /** Latest `reopened` event time (ms) on the issue, 0 when never reopened, null when unreadable. */
   const lastReopen = async (n) => {
@@ -2712,7 +2807,9 @@ export function makeDispatchCheck({ gh, repo, owner: batchOwner = null, batchId 
     } catch { return null; }
   };
   return async (n) => {
-    const iss = await json(["issue", "view", String(n), "-R", repo, "--json", "state,stateReason,labels"]);
+    // #5990: the cached batch read (last good value when GitHub is unreachable); the per-issue spawn only without a reader
+    const iss = reader ? await reader.get(n).then((e) => ({ state: e.state, stateReason: e.stateReason, labels: (e.labels ?? []).map((name) => ({ name })) }), () => null)
+      : await json(["issue", "view", String(n), "-R", repo, "--json", "state,stateReason,labels"]);
     const state = typeof iss?.state === "string" ? iss.state.toUpperCase() : null;
     const notPlanned = String(iss?.stateReason ?? "").toUpperCase().replace(/\s/g, "_") === "NOT_PLANNED";
     const prs = await json(["pr", "list", "-R", repo, "--head", `feat/issue-${n}-lean`, "--state", "merged", "--json", "number,mergedAt", "--limit", "1"]);
@@ -2856,10 +2953,20 @@ export function makeEnvIssue({ gh, repo }) {
       const r = await updateWaiters({ ghc: gh, repo, number, remove: [issue], locked: true });
       if (r.hadBlock && r.waiters.length === 0 && r.state === "OPEN") {
         await gh(["issue", "comment", String(number), "-R", repo, "--body", `No issue waits on this any more (last: #${issue} closed, delivered or released). Closing; it reopens if the defect recurs.`]);
+        const acc = await (await import("./lean/acceptance.mjs")).closeGuard({ io: { gh }, repo, issue: number }); // #6493
+        if (!acc.ok) return false;
         await gh(["issue", "close", String(number), "-R", repo]);
         return true;
       }
       return false;
+    }),
+    /** #6483: an engine-filed issue judged invalid is closed as not planned; its waiters re-admit when the closed state is read. True when closed. */
+    retire: ({ number }) => withIssueLock({ repo, number }, async () => {
+      const v = JSON.parse(await gh(["issue", "view", String(number), "-R", repo, "--json", "state"]));
+      if (v?.state !== "OPEN") return false;
+      await gh(["issue", "comment", String(number), "-R", repo, "--body", "The lane judged this engine-filed issue invalid. Closing as not planned; its waiting issues are requeued. It reopens if the defect recurs."]);
+      await gh(["issue", "close", String(number), "-R", repo, "--reason", "not planned"]);
+      return true;
     }),
     isClosed: async (number) => JSON.parse(await gh(["issue", "view", String(number), "-R", repo, "--json", "state"]))?.state === "CLOSED",
   };
@@ -3229,7 +3336,10 @@ export async function precheckCheckFromCli(argv, deps = {}) {
       writeFile: async (rel, text) => { await fsp.mkdir(dirname(join(repo, rel)), { recursive: true }); await fsp.writeFile(join(repo, rel), text); } });
   }
   const ciDerived = new Map(derived.commands.map((c) => [c.command, c]));
-  const picked = pre.planPrecheck({ testMap, files, learned: [...learned, ...derived.commands.map((c) => c.command)], maxMinutes, verify });
+  const ciCmds = derived.commands.map((c) => c.command);
+  // #6558: the same affected-test commands the engine's round adds (lean.mjs pickChecks)
+  const affected = affectedCommands({ cwd: repo, changed: files.filter((f) => !f.startsWith(".forge-lean/")), covered: [...learned, ...ciCmds] }).commands;
+  const picked = pre.planPrecheck({ testMap, files, learned: [...learned, ...ciCmds, ...affected], maxMinutes, verify });
   const par = String(env.FORGE_HOST_PARALLELISM ?? "").trim(), pinned = /^\d+$/.test(par) && Number(par) > 0;
   const runCommand = deps.runCommand ?? (await import("./lean/effects.mjs")).runCheckCommand;
   const round = await pre.runChecks({ commands: picked.commands, parallelism: pinned ? Number(par) : 1, budgetMs: picked.budgetMs, perCommandMs: picked.perCommandMs, now: deps.now,
@@ -3419,6 +3529,12 @@ export function readMaintenance(cwd = process.cwd()) {
   return { share: num(m.share, 0.2, (n) => n > 0 && n <= 1), whenIdle: String(m.when_idle ?? "true").trim() !== "false",
     labels: labels.length ? labels : [...DEFAULT_MAINTENANCE_LABELS], scan: String(m.scan ?? "weekly").trim() || "weekly",
     fileLines: num(m.file_lines, 2000, (n) => Number.isInteger(n) && n > 0), docKb: num(m.doc_kb, 64, (n) => n > 0) };
+}
+
+/** #6529: the lane pre-filter, built once for the dispatcher (local lanes) or for a sandbox lane's first stage (remote lanes). */
+async function makeLanePrefilter({ argv, repo, cwd, io, branches, northstar }) {
+  const { makePrefilter, lazyDefaultBranch } = await import("./lean/prefilter.mjs");
+  return makePrefilter({ repo, cwd, io, ...prefilterModel(argv), defaultBranch: lazyDefaultBranch({ io, repo, cwd, configured: branches.default }), preconditionCmd: readPreconditionCmd(cwd), minAge: await readPostDeployMinAge(cwd), designConfig: readDesignConfig(cwd), northstar, emit: (type, data, ctx) => makeEventEmitter({ repo, config: readEvents(cwd) }).emitEvent(type, data, ctx) });
 }
 
 /** `--prefilter-model M`, else forge.yaml `engine.lean_prefilter_model`, else the pre-filter default. */

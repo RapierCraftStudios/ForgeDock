@@ -40,7 +40,7 @@ export const OUTCOME_CODES = Object.freeze({
   BACKEND_CLI_FAILED: "backend.cli_failed", // forge#5762: the claude CLI exited 1 without reaching the API and it was no login failure; a transient retry, never the account hold
   QUOTA_EXHAUSTED: "quota.exhausted", // forge#5236: no account has capacity (every login at its ceiling); deferred until the earliest reset, never backend.auth
   HOST_BUSY: "host.busy",
-  GH_UNAVAILABLE: "gh.unavailable", // forge#4157: `gh` unreachable after retries during the --repo identity check; run deferred, nothing posted
+  GH_UNAVAILABLE: "gh.unavailable", // forge#4157: `gh` unreachable after retries during the --repo identity check; run deferred, nothing posted; #5990: also the dispatcher read path (milestone read in resolveLane)
   GH_AUTH: "gh.auth", // forge#4662: gh answered HTTP 401 and one token refresh did not fix it; run deferred, a rerun resumes
   MERGE_TRANSIENT: "merge.transient",
   PUSH_TRANSIENT: "push.transient",
@@ -71,6 +71,10 @@ export const OUTCOME_CODES = Object.freeze({
   SANDBOX_MEM_PRESSURE: "sandbox.mem_pressure", // forge#6270: the agent stopped a lane paused past host_mem_max_pause_s; the worktree is kept, the requeued lane adopts it
   SANDBOX_AUTH: "sandbox.auth", // forge#4685: the sandbox provider refused or lacked the credential (HTTP 401/403, no token); deferred, never needs-human
   SANDBOX_UNREACHABLE: "sandbox.unreachable", // forge#4672: the sandbox provider stayed unreachable past execution.unreachable_window_min; deferred, the sandbox is kept for adopt
+  SANDBOX_OOM: "sandbox.oom", // forge#6538: the container was OOM-killed before writing a result; deferred and re-placed, never an engine-error
+  SANDBOX_KILLED: "sandbox.killed", // forge#6538: the container ended on a signal (137/143/139...) with no OOM flag; deferred and re-placed
+  SANDBOX_DISK_FULL: "sandbox.disk_full", // forge#6538: the container or its host ran out of disk (ENOSPC); deferred and re-placed
+  SANDBOX_AGENT_RESTART: "sandbox.agent_restart", // forge#6538: the container vanished on its pool agent (agent restart or removal); deferred and re-placed
   SANDBOX_LOST: "sandbox.lost", // forge#5859: 3+ sandboxes on one pool agent ended without a result within 60s (agent/VM restart); deferred and requeued once, never counted by the breaker or the engine-error relaunch
   SANDBOX_REPO_MISSING: "sandbox.repo_missing", // forge#5890: the lane repo cwd is missing, not a git repo, or git could not spawn there (ENOENT/EACCES); deferred and requeued, never breaker-counted or relaunched as an engine-error
   NET_TRANSIENT: "net.transient", // forge#5947: a git clone/fetch hit a transport failure (curl 56/28, early EOF, invalid index-pack output, unexpected disconnect); deferred with backoff, never breaker-counted or relaunched as an engine-error
@@ -101,6 +105,7 @@ export const OUTCOME_CODES = Object.freeze({
   CONTRACT_INVALID_COMMAND: "contract.invalid_command",
   REVIEW_INCOMPLETE: "review.incomplete",
   REVIEW_INCONSISTENT: "review.inconsistent",
+  REVIEW_COVERAGE_LOW: "review.coverage_low", // #6516: an adopted large PR whose review read too few of the changed files
   CONFORMANCE_OMISSION: "conformance.omission",
   CONFORMANCE_UNIMPLEMENTED: "conformance.unimplemented",
   CONFORMANCE_E2E_UNVERIFIED: "conformance.e2e_unverified",
@@ -223,7 +228,7 @@ export const ENV_VALIDATE_PLACEMENT = "env.validate_placement";
  * Batch recovery classes of a lane result (forge#4267). The batch runner recovers `recoverable` rows once
  * (`orchestration.recovery.max_attempts`) and re-queues them; only `human` rows are escalations.
  */
-export const RECOVERABLE_CODES = Object.freeze([OUTCOME_CODES.CI_RED, OUTCOME_CODES.BASE_CONFLICT, OUTCOME_CODES.BUILDER_BLOCK_UNTYPED, OUTCOME_CODES.CONTRACT_INVALID, OUTCOME_CODES.CONTRACT_INVALID_COMMAND, OUTCOME_CODES.ENV_TOOL_MISSING, OUTCOME_CODES.ENV_REPRO_UNRUNNABLE, ENV_VALIDATE_TIMEOUT, ENV_VALIDATE_PLACEMENT, OUTCOME_CODES.ENV_CAPABILITY_REMOTE, OUTCOME_CODES.ENV_CAPABILITY_DOCKER, OUTCOME_CODES.BUDGET_EXCEEDED, OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED, OUTCOME_CODES.CONFORMANCE_OMISSION, OUTCOME_CODES.CONFORMANCE_UNJUSTIFIED_DEFERRAL, OUTCOME_CODES.CONFORMANCE_REGRESSION, OUTCOME_CODES.CONFORMANCE_SCOPE_CREEP]); // #5644: regression and scope creep are builder-fixable
+export const RECOVERABLE_CODES = Object.freeze([OUTCOME_CODES.CI_RED, OUTCOME_CODES.BASE_CONFLICT, OUTCOME_CODES.BUILDER_BLOCK_UNTYPED, OUTCOME_CODES.CONTRACT_INVALID, OUTCOME_CODES.CONTRACT_INVALID_COMMAND, OUTCOME_CODES.ENV_TOOL_MISSING, OUTCOME_CODES.ENV_REPRO_UNRUNNABLE, ENV_VALIDATE_TIMEOUT, ENV_VALIDATE_PLACEMENT, OUTCOME_CODES.ENV_CAPABILITY_REMOTE, OUTCOME_CODES.ENV_CAPABILITY_DOCKER, OUTCOME_CODES.BUDGET_EXCEEDED, OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED, OUTCOME_CODES.CONFORMANCE_OMISSION, OUTCOME_CODES.CONFORMANCE_UNJUSTIFIED_DEFERRAL, OUTCOME_CODES.CONFORMANCE_REGRESSION, OUTCOME_CODES.CONFORMANCE_SCOPE_CREEP, OUTCOME_CODES.REVIEW_COVERAGE_LOW]); // #5644: regression and scope creep are builder-fixable
 /** `builder.blocked` is only reached by a typed human block: credentials, spend, promotion, customer, product-decision. */
 export const HUMAN_CODES = Object.freeze([OUTCOME_CODES.BUILDER_BLOCKED, OUTCOME_CODES.NORTHSTAR_REVIEW]);
 

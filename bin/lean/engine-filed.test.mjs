@@ -118,19 +118,32 @@ describe("the env re-admit honours the blocked label (#6299)", () => {
   });
 });
 
-describe("per-batch cap on engine-filed issues admitted (#6299)", () => {
-  it("admits at most engineFiledCap env issues from the engine, holds the rest and logs one decision each", async () => {
+describe("a batch never dispatches an env issue it filed (#6483)", () => {
+  it("env issues from the engine are tracked but never run as lanes, even with a selector that matches them", async () => {
     let polls = 0, no = 0;
     const ac = new AbortController();
     const e = { ensure: async ({ number }) => number ?? 900 + ++no, isClosed: async () => false };
-    const script = Object.fromEntries(["sops", "vault", "kms", "gpg", "ssh"].map((t, i) => [i + 1, [envEnd(t)]]));
-    const r = await harness({ issues: [1, 2, 3, 4, 5], script, extra: { envIssue: e, engineFiledCap: 2, select: "no:milestone", signal: ac.signal,
+    const script = Object.fromEntries(["sops", "vault", "kms"].map((t, i) => [i + 1, [envEnd(t)]]));
+    const r = await harness({ issues: [1, 2, 3], script, extra: { envIssue: e, select: "no:milestone", signal: ac.signal,
       reconcile: { everyMs: 1000, list: async () => { if (++polls > 12) ac.abort(); return []; } } } });
-    const envRan = r.calls.filter((n) => n > 900);
-    assert.equal(new Set(envRan).size, 2);
-    const held = r.decisions.filter((d) => /held engine-filed issue/.test(d.what));
-    assert.equal(held.length, 3);
-    assert.match(held[0].what, /cap 2/);
+    assert.equal(r.calls.filter((n) => n > 900).length, 0);
+    assert.equal(r.decisions.filter((d) => /held engine-filed issue/.test(d.what)).length, 0);
+  });
+  it("an engine-filed issue that ends invalid is retired and its held waiter is re-admitted", async () => {
+    const retired = [];
+    let open = true;
+    const e = { ensure: async () => 900, isClosed: async () => !open, retire: async ({ number }) => { retired.push(number); open = false; return true; } };
+    const r = await harness({ issues: [1, 900], script: { 1: [envEnd("sops"), { terminalReason: "merged", pr: 1 }], 900: [{ terminalReason: "invalid", detail: "not a code defect" }] },
+      extra: { envIssue: e, issueLabels: async (n) => (n === 900 ? [ENV_ISSUE_LABEL] : []) } });
+    assert.deepEqual(retired, [900]);
+    assert.equal(r.byIssue[900].outcome, "invalid");
+    assert.equal(r.byIssue[1].outcome, "merged", "the waiter is requeued once the env issue closes");
+  });
+  it("an ordinary issue that ends invalid is not retired", async () => {
+    const retired = [];
+    const e = { ensure: async () => 900, isClosed: async () => false, retire: async ({ number }) => { retired.push(number); return true; } };
+    await harness({ issues: [5], script: { 5: [{ terminalReason: "invalid", detail: "x" }] }, extra: { envIssue: e } });
+    assert.deepEqual(retired, []);
   });
 });
 

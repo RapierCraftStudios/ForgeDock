@@ -11,7 +11,8 @@ import { startRouter } from "./router.mjs";
 import { dockerCli } from "./docker.mjs";
 import { readSecret } from "./store.mjs";
 import { call as httpCall } from "./http.mjs";
-import { agentsLeftBehind, leftBehindLine } from "./version.mjs";
+import { agentsLeftBehind, leftBehindLine, versionOf } from "./version.mjs";
+import { staleAgents, staleStatusLines } from "../lean/engine-skew.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const loadJson = (p) => JSON.parse(readFileSync(p, "utf8"));
@@ -90,8 +91,8 @@ export function statusTable(agents) {
     const borrow = (b, free) => num(b ?? free);
     const paused = a.owner_paused ? "owner" : a.paused ? (a.pending_resize ? "resize" : "yes") : "no";
     const why = [a.owner_paused ? "paused by owner" : null, a.paused && !a.owner_paused && a.pending_resize ? "draining for resize" : null,
-      Number.isInteger(a.lane_target) ? `lane target ${a.lane_target}/${a.lane_ceiling ?? "-"}` : null, a.draining && !a.owner_paused && !a.pending_resize ? `draining: ${a.draining_reason ?? "yes"}` : null,
-      a.idle_gate ? `owner busy: ${a.idle_gate}` : null, a.last_drain ? `last drain ${a.last_drain.sandbox} at ${a.last_drain.at}: ${a.last_drain.reason}` : null].filter(Boolean).join("; ");
+      Number.isInteger(a.lane_target) ? `lane target ${a.lane_target}/${a.lane_ceiling ?? "-"}` : null, a.draining && !a.owner_paused && !a.pending_resize && a.draining_reason !== "on_battery" ? `draining: ${a.draining_reason ?? "yes"}` : null,
+      a.power?.on_battery ? `on battery${Number.isFinite(a.power.percent) ? ` ${a.power.percent}%` : ""}` : null, a.idle_gate ? `owner busy: ${a.idle_gate}` : null, a.last_drain ? `last drain ${a.last_drain.sandbox} at ${a.last_drain.at}: ${a.last_drain.reason}` : null].filter(Boolean).join("; ");
     return [name, ...acct, `${num(used(a.cpus_total, a.cpus_free))}/${borrow(a.cpus_borrowable, a.cpus_free)}/${num(a.cpus_total)}`,
       `${num(used(a.mem_total_gb, a.mem_free_gb))}/${borrow(a.mem_borrowable_gb, a.mem_free_gb)}/${num(a.mem_total_gb)}`,
       String(a.active ?? "-"), String(a.throttled ?? 0), paused, ...(withEngine ? [a.engine_version ? `${a.engine_version}${a.engine_skew ? " SKEW" : ""}` : "-"] : []), why || "-", usedCell(a.usage_summary), queueCell(a.queue_wait)];
@@ -166,11 +167,13 @@ export async function runPoolCli(argv, deps = {}) {
       if (!rest.includes("--json")) for (const l of keptLines(kept)) console.log(l); // #6008
       // #5735: lane sandboxes used/ceiling per agent, and the lane total across all batches
       for (const a of Array.isArray(r.data?.agents) ? r.data.agents : []) if (a?.lanes) console.log(`${a.name}: lanes ${a.lanes.used}/${a.lanes.ceiling ?? "-"}`);
+      if (!rest.includes("--json") && r.ok) { let hv = null; try { hv = versionOf().version; } catch { /* unknown host version: only failed upgrades show */ } for (const l of staleStatusLines(staleAgents(r.data?.agents, hv), hv)) console.log(l); } // #6531
       if (Number.isInteger(r.data?.remote_lanes)) console.log(`remote lanes across batches: ${r.data.remote_lanes}`);
       for (const a of r.data?.agents ?? []) {
         if (a.transport) console.log(`${a.name}: transport ${a.transport}`); // #5882
         const n = a.net; // #5923
         if (n?.mirrored) console.log(`${a.name}: net mirrored, port range ${n.port_range ?? "?"}, NAT pin ${n.nat_pin ? "present" : "MISSING"}${n.degraded ? " DEGRADED" : ""}`);
+        if (a.sandbox_reach) console.log(`${a.name}: sandbox->agent ${a.sandbox_reach.ok ? `reachable via ${a.sandbox_reach.host}` : `UNREACHABLE (${a.sandbox_reach.host ?? "no gateway"}: ${a.sandbox_reach.error}); lanes are refused`}`); // #6530
         if (Number.isFinite(a.host_mem_free_gb)) console.error(`${a.name}: host_mem_free_gb ${a.host_mem_free_gb}${Array.isArray(a.vmmem) && a.vmmem.length ? `, other VMs: ${a.vmmem.map((v) => `${v.name} ${v.gb} GB`).join(", ")}` : ""}${a.host_mem_low ? " WARNING: host memory below the floor, new sandboxes are refused" : ""}`); // #5967
         if (!Number.isFinite(a.host_disk_free_gb)) continue;
         console.error(`${a.name}: host_disk_free_gb ${a.host_disk_free_gb}${Number.isFinite(a.host_disk_growth_gb_per_h) ? `, growth ${a.host_disk_growth_gb_per_h} GB/h` : ""}${a.disk_warning ? ` WARNING: ${a.disk_warning}` : ""}`);
@@ -296,26 +299,26 @@ export async function runPoolCli(argv, deps = {}) {
       const clock = deps.now ?? Date.now;
       const agentsNow = async () => (await call(base, "GET", "/agents", { token: cfg.forgedock_token })).data?.agents ?? [];
       const list = await agentsNow();
+      const failures = [];
       for (const a of list.filter((x) => !only || x.name === only)) {
-        // #6290: every host, shared or not: upgrading restarts the agent under live sandboxes, so refuse unless asked (--wait drains, --now forces).
-        // An unreported count is posted as is: the router and the agent re-check it (upgradeGate) and refuse when they cannot tell.
-        const active = a.active;
-        // #6395: with --wait the POST goes first (no pre-poll): the host stops admitting while it drains, and the pending branch below waits for idle
-        if (Number(active) > 0 && !now && !wait) {
-          throw new Error(`${a.name}: ${active} active sandbox(es); not upgraded. Use --wait to wait for idle, or --now to force.`);
-        }
-        const r = await call(base, "POST", `/agents/${encodeURIComponent(a.name)}/upgrade`, { body: now ? { force: true } : wait ? { wait: true } : undefined, token: cfg.forgedock_token, timeoutMs: 30000 });
-        if (r.status === 409) throw new Error(`${a.name}: ${r.data?.active ?? "some"} active sandbox(es); not upgraded (HTTP 409)`);
+        // #6290: upgrading restarts the agent under live sandboxes. #6537: a busy agent is never skipped: it is told to drain (no new lanes, restart when idle)
+        // and a 409 is retried, so it does not stay stale and the loop goes on to the next agent. --now forces; --wait also blocks until idle.
+        const post = () => call(base, "POST", `/agents/${encodeURIComponent(a.name)}/upgrade`, { body: now ? { force: true } : { wait: true }, token: cfg.forgedock_token, timeoutMs: 30000 });
+        let r = await post();
+        for (let i = 0; r.status === 409 && i < 3; i++) { await sleep(deps.retryMs ?? 5000); r = await post(); }
+        if (r.status === 423) { console.log(`${a.name}: outside its upgrade_window, not restarted (${r.data?.error ?? "HTTP 423"})`); continue; }
+        if (r.status === 409) { failures.push(`${a.name}: ${r.data?.active ?? "some"} active sandbox(es); not upgraded after retries (HTTP 409); re-run pool upgrade`); continue; }
         console.log(`${a.name}: HTTP ${r.status} ${JSON.stringify(r.data)}`);
-        if (r.data?.pending && wait) { // #6290: the agent stopped admitting and restarts itself once its sandboxes finish: wait for that, as above
+        if (r.data?.pending && !wait) console.log(`${a.name}: ${r.data.draining ?? "some"} active sandbox(es); draining, no new lanes admitted, upgrade starts when idle`);
+        if (r.data?.pending && wait) { // #6290: the agent stopped admitting and restarts itself once its sandboxes finish: wait for that
           const deadline = clock() + timeoutS * 1000;
           let left = r.data.draining;
           while (Number(left) > 0) {
-            if (clock() >= deadline) throw new Error(`${a.name}: still ${left} active sandbox(es) after ${timeoutS}s; the upgrade stays pending on the agent (no new lanes are admitted)`);
+            if (clock() >= deadline) { failures.push(`${a.name}: still ${left} active sandbox(es) after ${timeoutS}s; the upgrade stays pending on the agent (no new lanes are admitted)`); break; }
             await sleep(deps.pollMs ?? 10000);
             left = (await agentsNow()).find((x) => x.name === a.name)?.active;
           }
-          console.log(`${a.name}: idle, upgrade started`);
+          if (!(Number(left) > 0)) console.log(`${a.name}: idle, upgrade started`);
         }
       }
       // R5: name the agents still on an older engine once the pushes are done (an agent restarts asynchronously, so this can lag briefly).
@@ -325,6 +328,7 @@ export async function runPoolCli(argv, deps = {}) {
         return agentsLeftBehind((await get("/status"))?.data?.agents, target).map((r) => ({ ...r, target }));
       })();
       if (behind.length) console.log(leftBehindLine(behind, behind[0].target));
+      if (failures.length) throw new Error(failures.join("; "));
       break;
     }
     case "remove": {

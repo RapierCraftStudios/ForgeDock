@@ -3,15 +3,16 @@
 // #6238: the shared dedupe helper for engine-filed issues.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ensureFiledIssue, plainToken, parseWaiters, withWaiters, updateWaiters } from "./filed-issue.mjs";
+import { findFiledIssuesStrict, findFiledIssues, ensureFiledIssue, resetEngineLogin, plainToken, parseWaiters, withWaiters, updateWaiters } from "./filed-issue.mjs";
 
-const tracker = () => {
+const tracker = (author = { login: "forge-bot", is_bot: true }) => {
   const issues = [], comments = [], assoc = {};
   const ghc = async (a) => {
     const n = Number(a[2]);
+    if (a[0] === "api" && a[1] === "user") return author.login;
     if (a[0] === "api") return String(assoc[Number(/issues\/(\d+)/.exec(a[1])?.[1])] ?? "NONE");
     if (a[1] === "list") return JSON.stringify(issues);
-    if (a[1] === "create") { issues.push({ number: issues.length + 1, state: "OPEN", closedAt: null, author: { login: "forge-bot", is_bot: true }, body: a[a.indexOf("--body") + 1] }); return `https://x/issues/${issues.length}`; }
+    if (a[1] === "create") { issues.push({ number: issues.length + 1, state: "OPEN", closedAt: null, author, body: a[a.indexOf("--body") + 1] }); return `https://x/issues/${issues.length}`; }
     if (a[1] === "reopen") { issues.find((i) => i.number === n).state = "OPEN"; return ""; }
     if (a[1] === "comment") { comments.push({ body: a[a.indexOf("--body") + 1] }); return ""; }
     if (a[1] === "view") return JSON.stringify({ state: issues.find((i) => i.number === n).state, body: issues.find((i) => i.number === n).body, comments });
@@ -69,6 +70,28 @@ describe("#6238 ensureFiledIssue", () => {
     const ghc = (a) => (a[0] === "api" ? Promise.reject(new Error("x")) : t.ghc(a));
     assert.equal(await ensureFiledIssue({ ghc, repo: "o/r", key: KEY, title: "t", body: `b\n${KEY}` }), 2);
   });
+  it("machine-user author is deduped under concurrent filers", async () => {
+    resetEngineLogin();
+    const t = tracker({ login: "rapiercraft-forgedock", is_bot: false }); // association NONE: only the engine login makes it trusted
+    const nos = await Promise.all([call(t), call(t), call(t)]);
+    assert.deepEqual(nos, [1, 1, 1]);
+    assert.equal(t.issues.length, 1);
+    assert.equal(await call(t), 1, "a later call finds the engine's own issue");
+    resetEngineLogin();
+  });
+  it("a copy filed by another process is closed in favour of the lowest open number", async () => {
+    resetEngineLogin();
+    const t = tracker({ login: "bot", is_bot: true });
+    const closed = [];
+    const ghc = async (a) => {
+      if (a[1] === "create") t.issues.push({ number: t.issues.length + 1, state: "OPEN", author: { login: "bot", is_bot: true }, body: `b\n${KEY}` }); // the other process files between our find and create
+      if (a[1] === "close") { closed.push(Number(a[2])); return ""; }
+      return t.ghc(a);
+    };
+    assert.equal(await ensureFiledIssue({ ghc, repo: "o/r", key: KEY, title: "t", body: `b\n${KEY}` }), 1);
+    assert.deepEqual(closed, [2]);
+    resetEngineLogin();
+  });
   it("an occurrence is appended once", async () => {
     const t = tracker();
     await call(t, { occurrence: "seen in #5" });
@@ -120,5 +143,13 @@ describe("#6261 concurrency", () => {
     const nos = await Promise.all([1, 2, 3].map(() => ensureFiledIssue({ ghc, repo: "o/r", key: KEY, title: "t", body: `b\n${KEY}` })));
     assert.deepEqual(nos, [1, 1, 1]);
     assert.equal(t.issues.length, 1);
+  });
+});
+
+describe("#6569 strict lookup", () => {
+  it("throws on gh failure while the soft lookup returns empty", async () => {
+    const ghc = async () => { throw new Error("rate limited"); };
+    await assert.rejects(findFiledIssuesStrict({ ghc, repo: "o/r", key: "<!-- K -->" }));
+    assert.deepEqual(await findFiledIssues({ ghc, repo: "o/r", key: "<!-- K -->" }), []);
   });
 });

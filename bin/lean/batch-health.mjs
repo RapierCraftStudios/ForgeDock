@@ -314,6 +314,7 @@ export const appendBatchLog = (dir, text) => { try { appendFileSync(join(dir, BA
 export const DEFAULT_STALL_MIN = 3;
 /** #5806: auto-recoveries one batch gets in total (one per distinct ready set); past it every stall alerts. */
 export const MAX_STALL_RECOVERIES = 6;
+export const MIN_REHOST_GAP_MIN = 30; // #6572: no more than one re-host per batch in this many minutes
 /** #5745: `; admission held by <code>: <detail>` for each failing preflight gate, "" when none. Pure. */
 export const holdGateDetail = (gates) => (Array.isArray(gates) ? gates : []).filter((g) => g?.code).map((g) => `; admission held by ${g.code}: ${g.detail ?? "failing"}`).join("");
 /** #5938: `{running, k, local, remote, text}`: the live lanes of a saved state against K; a run record with `remote` is a pool lane. Pure. */
@@ -336,7 +337,8 @@ export function evaluateDispatchStall(state, { held = [], parallel = null, hoste
   const running = Object.keys(state.running ?? {}).length;
   const k = Number.isInteger(parallel) && parallel > 0 ? parallel : Number.isInteger(state.parallel) && state.parallel > 0 ? state.parallel : 1;
   const live = new Set(Object.keys(state.running ?? {}).map(Number)); // #5938: a recovery lane keeps its issue in `pending`
-  const ready = (state.pending ?? []).map(Number).filter((n) => !live.has(n) && !heldSet.has(n) && results[n] === undefined && !(Number(state.notBefore?.[n]) > now)
+  const owned = state.ownedWaits ?? {}; // #6572: last deferral batch.owned / lease.held: a wait on another live batch, not a stall
+  const ready = (state.pending ?? []).map(Number).filter((n) => !live.has(n) && !heldSet.has(n) && !owned[n] && results[n] === undefined && !(Number(state.notBefore?.[n]) > now)
     && (state.deps?.[n] ?? []).every((d) => !order.has(Number(d)) || Number(d) === n || GOOD_END.has(results[d]?.outcome)));
   const idleMin = Math.floor((now - lastProgressMs) / 60000);
   if (!ready.length || running >= k || idleMin < windowMin) return null;
@@ -352,15 +354,15 @@ export function evaluateDispatchStall(state, { held = [], parallel = null, hoste
  * #5806: what the schedd does about a stall. `recovery` is `health.json` `stallRecovery` ({sig, at, action, count}), kept across
  * daemon restarts so a restart never re-arms it; `probe` is the batch env probe (lanecheck `probeBatchEnv`), null when the
  * batch pins no env. A broken env alerts at once (a resume would stall or fail the same way); the first stall of a ready set
- * is recovered once (`resume` an unhosted batch, `restart-daemon` when its runner is alive but wedged); the same ready set
+ * is recovered once (`resume` an unhosted batch, `rehost` (stop and resume that one batch, #6471) when its runner is alive but wedged); the same ready set
  * stalling again is recovered again after a doubling backoff (#6082), a batch past `maxRecoveries` alerts with the probed cause,
  * and a `pool-capacity` stall only waits. Pure.
- * @returns {{action: "resume"|"restart-daemon"|"alert"|"wait", sig: string, cause: string|null}}
+ * @returns {{action: "resume"|"rehost"|"alert"|"wait", sig: string, cause: string|null}}
  */
 /** #5988: the diagnosis a stall recovery acts on: the `dispatch-stalled` cause plus the gates in force. */
 export const stallCause = (stall) => `${stall.code ?? "dispatch-stalled"}${stall.gates?.length ? `[${[...stall.gates].sort().join(",")}]` : ""}`;
 
-export function decideStallAction(stall, { recovery = null, probe = null, hosted = false, maxRecoveries = MAX_STALL_RECOVERIES, now = Date.now(), windowMin = DEFAULT_STALL_MIN } = {}) {
+export function decideStallAction(stall, { recovery = null, probe = null, hosted = false, maxRecoveries = MAX_STALL_RECOVERIES, now = Date.now(), windowMin = DEFAULT_STALL_MIN, rehostGapMin = MIN_REHOST_GAP_MIN } = {}) {
   const sig = stall.ready.join(",");
   if (stall.code === "pool-capacity") return { action: "wait", sig, cause: `pool capacity: ${stall.reason}` }; // #6082: an intended wait, never recovered or alerted
   if (probe && !probe.ok) return { action: "alert", sig, cause: `batch env: ${probe.detail}; fix it with --set-env <id> PATH=<dirs holding the tools>, then --resume` };
@@ -369,15 +371,31 @@ export function decideStallAction(stall, { recovery = null, probe = null, hosted
   // #6082: a repeat stall is recovered again once the backoff (one window, doubling per recovery, capped at an hour) has passed
   const at = Date.parse(recovery?.at ?? ""), cooldownMs = Math.min(60, windowMin * 2 ** Math.max(0, count - 1)) * 60000;
   if (recovery && Number.isFinite(at) && now - at < cooldownMs) return { action: "wait", sig, cause: `recovered ${recovery.action} at ${recovery.at}; next attempt after the backoff` };
-  return { action: hosted ? "restart-daemon" : "resume", sig, cause: null };
+  if (hosted && recovery && Number.isFinite(at) && now - at < rehostGapMin * 60000) return { action: "wait", sig, cause: `re-host cap: last recovery ${recovery.at}, at most one per ${rehostGapMin} min`, capped: true };
+  return { action: hosted ? "rehost" : "resume", sig, cause: null };
+}
+
+/**
+ * #6471: why a re-adopted runner's admission loop is idle. Reads the saved state: the lanes it re-adopted (running, remote), the ready
+ * issues whose retry-at already expired (nothing left to wait for), the pool's capacity reasons, the failing gates, the runner's age.
+ * `cause` is the most specific explanation found. Pure. @returns {{cause: string, text: string, facts: object}}
+ */
+export function diagnoseIdleAdmission(state, { stall = null, hostedSinceMs = null, now = Date.now(), lanesAliveMs = null } = {}) {
+  const ready = (stall?.ready ?? []).map(Number), nb = state?.notBefore ?? {}, split = runningSplit(state, state?.parallel);
+  const expired = ready.filter((n) => Number(nb[n]) > 0 && Number(nb[n]) <= now), waiting = ready.filter((n) => Number(nb[n]) > now);
+  const capReasons = [...new Set(ready.map((n) => state?.capReasons?.[n]).filter(Boolean).map(String))];
+  const gates = (stall?.gates ?? []).map(String), age = Number.isFinite(hostedSinceMs) ? Math.max(0, Math.floor((now - hostedSinceMs) / 60000)) : null;
+  const cause = gates.length ? `admission held by gate ${gates.join(",")}` : capReasons.length ? "pool capacity reason recorded for some ready issues" : expired.length ? "retry-at expired but the admission loop did not dispatch" : split.running ? "runner re-adopted lanes but admits nothing" : "runner hosted with nothing running and nothing admitted";
+  const facts = { ready: ready.length, running: split.running, remote: split.remote, retryExpired: expired.length, retryWaiting: waiting.length, capReasons, gates, hostedMin: age, lanesAliveMin: Number.isFinite(lanesAliveMs) ? Math.max(0, Math.floor((now - lanesAliveMs) / 60000)) : null };
+  return { cause, facts, text: `${cause}; ready ${ready.length} (retry expired ${expired.length}, waiting ${waiting.length}), ${split.text}${capReasons.length ? `, pool: ${capReasons[0].slice(0, 120)}` : ""}${age !== null ? `, runner hosted ${age} min` : ""}` };
 }
 
 /** #5806: persist one auto-recovery (`health.json` `stallRecovery`) and its decision line in `batch.log`. @returns the decision text */
-export function recordStallRecovery(batch, stall, { action, sig = stall.ready.join(","), now = Date.now() } = {}) {
+export function recordStallRecovery(batch, stall, { action, sig = stall.ready.join(","), now = Date.now(), diagnosis = null } = {}) {
   const prev = readHealth(batch.dir) ?? {}, at = new Date(now).toISOString();
-  const what = action === "restart-daemon" ? "restart the hosting schedd (its runner is alive but not progressing)" : "resume the batch (no runner hosts it)";
-  const text = `FORGE:DECISION batch ${batch.id} stall-recovery: ${what}; why: ${stall.detail}; alternative: alert only (a repeat of this stall is recovered again after a backoff, #6082)`;
-  try { writeHealth(batch.dir, { ...prev, stallRecovery: { sig, at, action, cause: stallCause(stall), gates: stall.gates ?? [], count: (Number(prev.stallRecovery?.count) || 0) + 1, detail: stall.detail } }); } catch { /* advisory */ }
+  const what = action === "rehost" ? "re-host the batch alone (its runner is alive but not progressing; other batches are untouched, #6471)" : "resume the batch (no runner hosts it)";
+  const text = `FORGE:DECISION batch ${batch.id} stall-recovery: ${what}; why: ${stall.detail}; alternative: alert only (a repeat of this stall is recovered again after a backoff, #6082)${diagnosis ? `; diagnosis: ${diagnosis.text}` : ""}`;
+  try { writeHealth(batch.dir, { ...prev, stallRecovery: { ...(diagnosis ? { diagnosis: { cause: diagnosis.cause, ...diagnosis.facts } } : {}), sig, at, action, cause: stallCause(stall), gates: stall.gates ?? [], count: (Number(prev.stallRecovery?.count) || 0) + 1, detail: stall.detail } }); } catch { /* advisory */ }
   appendBatchLog(batch.dir, `${at} ${text}`);
   return text;
 }

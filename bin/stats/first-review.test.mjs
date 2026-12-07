@@ -34,3 +34,13 @@ describe("stats --first-review (#5345)", () => {
     assert.equal(r.overall.light_candidate, false);
   });
 });
+
+describe("builder-catchable share (R5)", () => {
+  it("reports the share of first-round findings the builder's own check raises, by kind", () => {
+    const r = firstReviewReport({ records: [rec(1, { clean: false, kinds: ["conformance.omission", "conformance.regression"] }), rec(2, { clean: false, kinds: ["conformance.preserve_violated"] })] });
+    assert.equal(r.builder_catchable.share, 0.667);
+    assert.equal(r.builder_catchable.by_kind["conformance.regression"].builder_catchable, false);
+    assert.match(renderFirstReview(r), /builder-catchable share of first-round findings: 66\.7% \(2 of 3\)/);
+  });
+  it("no findings means no share", () => assert.equal(firstReviewReport({ records: [rec(1)] }).builder_catchable.share, null));
+});

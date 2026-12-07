@@ -7,6 +7,7 @@ import { issueAssociation } from "./gh-assoc.mjs";
 import { isTrustedActor } from "../engine/phases.mjs";
 
 import { stampBody } from "./origin-stamp.mjs";
+const parseStrict = (raw) => { const r = JSON.parse(String(raw)); if (!Array.isArray(r)) throw new Error("issue list is not an array"); return r; };
 const DAY_MS = 86_400_000;
 export const REOPEN_WITHIN_MS = 30 * DAY_MS;
 const WAITERS_RE = /<!-- FORGE:WAITERS ([\d,]*) -->/;
@@ -18,28 +19,40 @@ const numberOf = (out) => Number(/\/issues\/(\d+)/.exec(String(out))?.[1]) || nu
 /** The plain alphanumeric token of a marker (`<!-- FORGE:X a.b -->` -> `FORGEXab`): safe as a search query, never a qualifier. */
 export function plainToken(key) { return String(key).replace(/[^A-Za-z0-9]/g, ""); }
 
+// #6483: the engine files as a machine user (association CONTRIBUTOR, not a bot); its own issues are dedupe targets. Read once per process; unreadable = no login.
+let selfLogin = null;
+async function engineLogin(ghc) {
+  if (selfLogin === null) { try { selfLogin = String(await ghc(["api", "user", "--jq", ".login"])).trim(); } catch { return ""; } }
+  return selfLogin;
+}
+export const resetEngineLogin = () => { selfLogin = null; };
+
 // #6262: anyone can paste a hidden marker into an issue; only issues by a bot, a trusted login or a trusted association are dedupe targets.
 async function trustedRows({ ghc, repo, rows }) {
   const out = [];
   for (const r of rows) {
     const a = r?.author;
     let ok = isTrustedActor({ type: a?.is_bot ? "Bot" : "User", login: a?.login });
+    if (!ok) { const me = await engineLogin(ghc); ok = Boolean(me) && a?.login === me; }
     if (!ok) ok = isTrustedActor({ association: await issueAssociation(ghc, repo, r.number), type: "User", login: a?.login }); // list json has no association (#4859); unreadable = untrusted
     if (ok) out.push(r);
   }
   return out;
 }
 
-/** Issues whose body carries `key` and whose author is trusted, newest first. Tries a plain-token search, then the unfiltered list; empty on failure. */
-export async function findFiledIssues({ ghc, repo, key }) {
-  const cols = ["--state", "all", "--json", "number,state,closedAt,createdAt,body,author", "--limit", "100"];
+/** Issues whose body carries `key` and whose author is trusted, newest first. Tries a plain-token search, then the unfiltered list. Throws when gh fails (#6569: unverifiable is not "none"). */
+export async function findFiledIssuesStrict({ ghc, repo, key }) {
+  const cols = ["--state", "all", "--json", "number,state,stateReason,closedAt,createdAt,body,author", "--limit", "100"];
   const local = (rows) => rows.filter((r) => String(r?.body ?? "").includes(key)).sort((x, y) => Number(y.number) - Number(x.number));
-  try {
-    const tok = plainToken(key);
-    const hits = tok ? await trustedRows({ ghc, repo, rows: local(parse(await ghc(["issue", "list", "-R", repo, "--search", tok, ...cols]))) }) : [];
-    if (hits.length) return hits;
-    return await trustedRows({ ghc, repo, rows: local(parse(await ghc(["issue", "list", "-R", repo, ...cols]))) });
-  } catch { return []; }
+  const tok = plainToken(key);
+  const hits = tok ? await trustedRows({ ghc, repo, rows: local(parseStrict(await ghc(["issue", "list", "-R", repo, "--search", tok, ...cols]))) }) : [];
+  if (hits.length) return hits;
+  return trustedRows({ ghc, repo, rows: local(parseStrict(await ghc(["issue", "list", "-R", repo, ...cols]))) });
+}
+
+/** Same lookup, empty on failure. */
+export async function findFiledIssues(args) {
+  try { return await findFiledIssuesStrict(args); } catch { return []; }
 }
 
 /** The waiter numbers in a body's FORGE:WAITERS block, or null when it has none. */
@@ -107,7 +120,16 @@ async function ensureUnlocked({ ghc, repo, key, title, body, occurrence = "", re
     const base = ["issue", "create", "-R", repo, "--title", String(title).slice(0, 120), "--body", stampBody(body, "filed-issue")];
     let out;
     try { out = await ghc(labels.length ? [...base, ...labels.flatMap((l) => ["--label", l])] : base); } catch (e) { if (!labels.length) throw e; out = await ghc(base); } // a missing label never stops the issue
-    return { number: numberOf(out), created: true, reopened: false };
+    const mine = numberOf(out);
+    // #6483: another process may have filed the same key between our find and create: the lowest open number wins, a later copy is closed.
+    try {
+      const dup = (await findFiledIssues({ ghc, repo, key })).filter(isOpen).map((h) => Number(h.number)).sort((x, y) => x - y);
+      if (mine && dup.length > 1 && dup[0] !== mine && dup.includes(mine)) {
+        await ghc(["issue", "close", String(mine), "-R", repo, "--reason", "not planned", "--comment", `Duplicate of #${dup[0]} (same marker); closed by the engine.`]);
+        return { number: dup[0], created: false, reopened: false };
+      }
+    } catch { /* best effort */ }
+    return { number: mine, created: true, reopened: false };
   }
   const reopened = !isOpen(hit);
   if (reopened) await ghc(["issue", "reopen", String(hit.number), "-R", repo]);

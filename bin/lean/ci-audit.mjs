@@ -35,16 +35,50 @@ export function aggregateJobs(runJobs) {
     .sort((a, b) => b.runnerMinutes - a.runnerMinutes || a.name.localeCompare(b.name));
 }
 
+/** #6482: a job cancelled with 0 steps never ran (runner image retired, no runner): never a catch, never silent. */
+export const isCancelledNoSteps = (j) => j?.conclusion === "cancelled" && !(Array.isArray(j.steps) && j.steps.length);
+export const DEFAULT_NOT_RUN = 3;
+
+/** Per-run job lists -> [{name, count, annotation}] of jobs cancelled with 0 steps, annotation text of the latest one. */
+export function cancelledNoSteps(runJobs) {
+  const by = new Map();
+  for (const jobs of runJobs) for (const j of jobs) if (isCancelledNoSteps(j)) {
+    const r = by.get(j.name) ?? { name: j.name, count: 0, annotation: "" };
+    r.count++; r.annotation ||= String(j.annotation ?? "");
+    by.set(j.name, r);
+  }
+  return [...by.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Alert rows [{name, runs, annotation}] for a job that has not run: in each of its `n` most recent runs (runJobs is newest
+ * first) it only ever ended cancelled/skipped, never success or failure.
+ */
+export function notRunAlerts(runJobs, { n = DEFAULT_NOT_RUN } = {}) {
+  const seen = new Map();
+  for (const jobs of runJobs) {
+    const byName = new Map();
+    for (const j of jobs) { const r = byName.get(j.name) ?? { ran: false, annotation: "" }; r.ran ||= j.conclusion === "success" || j.conclusion === "failure"; r.annotation ||= String(j.annotation ?? ""); byName.set(j.name, r); }
+    for (const [name, r] of byName) { const l = seen.get(name) ?? []; l.push(r); seen.set(name, l); }
+  }
+  return [...seen].map(([name, l]) => ({ name, recent: l.slice(0, n) })).filter((x) => x.recent.length >= n && x.recent.every((r) => !r.ran))
+    .map((x) => ({ name: x.name, runs: n, annotation: x.recent.map((r) => r.annotation).find(Boolean) ?? "" })).sort((a, b) => a.name.localeCompare(b.name));
+}
+
 /** Zero-catch jobs with enough runs to trust the zero. */
 export const proposeCuts = (rows, { minRuns = DEFAULT_MIN_RUNS } = {}) => rows.filter((r) => r.catches === 0 && r.runs >= minRuns);
 
-export function formatAudit({ rows, cuts, days, minRuns, truncated = false, runs = 0 }) {
+export function formatAudit({ rows, cuts, days, minRuns, truncated = false, runs = 0, cancelled = [], notRun = [] }) {
   const span = truncated ? `first ${runs} runs of the last ${days} days, truncated` : `last ${days} days`;
-  if (!rows.length) return `ci audit: no completed job runs in the ${span}`;
+  const extra = [
+    ...cancelled.map((c) => `CANCELLED 0 steps: ${c.name} x${c.count}${c.annotation ? ` (${c.annotation})` : " (no annotation)"}`),
+    ...notRun.map((a) => `NOT RUN in the last ${a.runs} runs: ${a.name}${a.annotation ? ` (${a.annotation})` : ""}`),
+  ];
+  if (!rows.length) return [`ci audit: no completed job runs in the ${span}`, ...extra].join("\n");
   const lines = [`ci audit (${span}): job  runs  catches  catch-rate  runner-min  queue-min`];
   for (const r of rows) lines.push(`  ${r.name}  ${r.runs}  ${r.catches}  ${(r.catchRate * 100).toFixed(1)}%  ${r.runnerMinutes}  ${r.queueMinutes}${r.flaky ? `  (${r.flaky} flaky excluded)` : ""}`);
   lines.push(cuts.length ? `propose cut (0 catches over >= ${minRuns} runs): ${cuts.map((c) => `${c.name} (${c.runnerMinutes} runner-min)`).join(", ")}` : `no zero-catch jobs with >= ${minRuns} runs`);
-  return lines.join("\n");
+  return [...lines, ...extra].join("\n");
 }
 
 /**
@@ -64,7 +98,13 @@ export async function collectJobs({ gh, repo, days, now, maxPages = 10 }) {
   }
   const jobs = [];
   for (const r of runs) {
-    try { jobs.push(JSON.parse(String(await gh(["api", `repos/${repo}/actions/runs/${r.id}/jobs?per_page=100&filter=all`]))).jobs ?? []); } catch { /* run's jobs unreadable: skipped */ }
+    try {
+      const js = JSON.parse(String(await gh(["api", `repos/${repo}/actions/runs/${r.id}/jobs?per_page=100&filter=all`]))).jobs ?? [];
+      for (const j of js) if (isCancelledNoSteps(j) && j.id != null) { // #6482: the annotation says why it never ran
+        try { j.annotation = (JSON.parse(String(await gh(["api", `repos/${repo}/check-runs/${j.id}/annotations`]))) ?? []).map((a) => [a.title, a.message].filter(Boolean).join(": ")).filter(Boolean).join("; ").slice(0, 300); } catch { j.annotation = ""; }
+      }
+      jobs.push(js);
+    } catch { /* run's jobs unreadable: skipped */ }
   }
   return { runs: runs.length, truncated, jobs };
 }
@@ -86,6 +126,7 @@ export async function ciAuditFromCli(argv, deps = {}) {
   const repo = o.repo ?? JSON.parse(String(await deps.gh(["repo", "view", "--json", "nameWithOwner"]))).nameWithOwner;
   const { runs, truncated, jobs } = await collectJobs({ gh: deps.gh, repo, days: o.days, now });
   const rows = aggregateJobs(jobs), cuts = proposeCuts(rows, { minRuns: o.minRuns });
-  out(o.json ? JSON.stringify({ repo, days: o.days, minRuns: o.minRuns, runs, truncated, jobs: rows, proposeCut: cuts.map((c) => c.name) }, null, 2) : formatAudit({ rows, cuts, days: o.days, minRuns: o.minRuns, truncated, runs }));
+  const cancelled = cancelledNoSteps(jobs), notRun = notRunAlerts(jobs);
+  out(o.json ? JSON.stringify({ repo, days: o.days, minRuns: o.minRuns, runs, truncated, jobs: rows, proposeCut: cuts.map((c) => c.name), cancelledNoSteps: cancelled, notRun }, null, 2) : formatAudit({ rows, cuts, days: o.days, minRuns: o.minRuns, truncated, runs, cancelled, notRun }));
   return 0;
 }

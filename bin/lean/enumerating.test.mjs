@@ -59,7 +59,7 @@ describe("enumerating tests (#4322)", () => {
     assert.match(enumeratingPlanNote(list), /Enumerating tests[\s\S]*Affected Files[\s\S]*validate command[\s\S]*- packages\/core\/src\/index\.ts -> packages\/core\/test\/registry\.test\.ts:2/);
     const rule = enumeratingBuildRule(list);
     assert.match(rule, /one test-list edit per new symbol/);
-    assert.match(rule, /"not_members"/);
+    assert.ok(!/not_members/.test(rule), "#6566: the non-member convention is gone");
     assert.match(rule, /registry\.test\.ts:2/);
     assert.ok(!builderPlanPrompt(7).includes("Enumerating tests"));
   });
@@ -81,7 +81,8 @@ describe("enumerating tests (#4322)", () => {
     ]);
     const left = unjustified(miss, [{ symbol: "getProfile", test: "packages/web/test/pkg.test.ts", why: "count test, not a list" }, { symbol: "profile", test: "tests/catalog.test.ts", why: "" }]);
     assert.equal(left.length, 3, "a not-member needs a non-empty why");
-    assert.match(missingEntriesPrompt(miss), /getProfile \(packages\/core\/src\/index\.ts\) -> packages\/core\/test\/registry\.test\.ts:\d+[\s\S]*not_members/);
+    assert.match(missingEntriesPrompt(miss), /getProfile \(packages\/core\/src\/index\.ts\) -> packages\/core\/test\/registry\.test\.ts:\d+/);
+    assert.ok(!/not_members/.test(missingEntriesPrompt(miss)));
   });
 
   it("a lane that adds no enumerable symbol gets nothing; a broken git never throws", async () => {
@@ -113,5 +114,20 @@ describe("#5480 bare words that equal sibling stems are not a directory enumerat
       "bin/lean/b.test.mjs": "const got = readdirSync(dir);\nassert.deepEqual(got, [\"run\", \"watch\", \"release\"]);\n",
     });
     assert.deepEqual((await add(d)).map((m) => m.test).sort(), ["bin/lean/a.test.mjs", "bin/lean/b.test.mjs"]);
+  });
+});
+
+describe("#6566 enumerating precision", () => {
+  const lane = async (d, files) => { sh(d, "checkout", "-qb", "lane"); put(d, files); sh(d, "add", "-A"); sh(d, "commit", "-qm", "lane"); return missingEntries({ git: gitIn(d), cwd: d, base: "main" }); };
+  const syms = (m) => [...new Set(m.map((x) => x.symbol))].sort();
+  it("precision: private, re-exported and style-mismatched exports are not reported; a matching one still is", async () => {
+    const d = repo(FILES);
+    const out = await lane(d, { "packages/core/src/index.ts": `${CORE}export function _internalHelper() {}\nexport { viaBarrel } from './y';\nexport const MAX_RETRIES = 3;\nexport class ProfileStore {}\nexport function getProfile() {}\n` });
+    assert.deepEqual(syms(out), ["getProfile"]);
+  });
+  it("precision: a new file with another extension or naming style than its siblings is not a member; a matching one is", async () => {
+    const d = repo({ "src/auth-refresh.mjs": "", "src/auth-login.mjs": "", "src/auth-logout.mjs": "", "tests/cmds.test.mjs": "const L = ['auth-refresh.mjs', 'auth-login.mjs', 'auth-logout.mjs'];\n" });
+    const out = await lane(d, { "src/auth-signup.mjs": "", "src/helperThing.mjs": "", "src/auth-notes.md": "", "src/_scratch.mjs": "" });
+    assert.deepEqual(syms(out), ["auth-signup"]);
   });
 });

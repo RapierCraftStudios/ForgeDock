@@ -10,7 +10,7 @@ export const PARK_REASONS = Object.freeze(["operator-hold", "operator-pause", "d
 const AUTO_CLEAR = Object.freeze({
   "operator-hold": "release or hold expiry (--hold --for)",
   "operator-pause": "unpause or pause expiry (--pause --for)",
-  dependency: "the root issue it waits on closes",
+  dependency: "the root issue it waits on closes, its tracker line is ticked, a Dependency satisfied comment names it, or --release",
   env: "engine version or host tools change",
   "base-wait": "the dependency merge commit lands on the base",
   quota: "the quota resume time",

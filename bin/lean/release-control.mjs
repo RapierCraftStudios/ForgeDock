@@ -75,6 +75,13 @@ export async function runControl(verb, argv, ctx) {
       if (!s) return fail(`cancel: no ledger for release ${id}`);
       if (s.steps?.promotion?.result?.merged || s.steps?.["post-merge"]?.done || s.status === "MERGED") return fail(`cancel: release ${id} is already MERGED; the only exits are LIVE or rollback`);
     }
+    if (verb === "cancel" && policy?.ci?.on_request?.enabled === true) { // #6519: abandoning the release takes the CI request label off its PR (best effort)
+      ctx.afterCommit = async () => {
+        const { parseOnRequest, dropRequestLabel } = await import("./release-cigreen.mjs");
+        const led = await readLedger(lctx, id).catch(() => null);
+        await dropRequestLabel({ io, repo, config: { onRequest: parseOnRequest(policy.ci.on_request) } }, led?.state?.steps?.["release-pr"]?.result?.pr);
+      };
+    }
     const key = verb === "cancel" ? "cancelled" : "holds";
     apply = (a) => {
       const before = a[key]?.[id] ?? null, next = { ...(a[key] ?? {}) };

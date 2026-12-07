@@ -179,14 +179,69 @@ export async function deriveCiPrecheck({ buildPlan, required = null, releaseRequ
   const commands = [], unrunnable = [...sel.unrunnable], skipped = [...sel.skipped];
   for (const r of sel.run) {
     if (skipJobs.has(r.job)) { skipped.push({ job: r.job, name: r.name, reason: "unrunnable in an earlier round: left to CI" }); continue; }
+    // #6482: the job's repo-wide lint steps run as their own command, first, so a long or timed-out test step cannot hide a lint failure.
+    const inv = invariantSplit(r.plan.jobs[0]);
+    if (inv) {
+      const job = `${r.job}#invariants`, file = `${CI_PRECHECK_DIR}/${slug(job)}.json`;
+      if (!skipJobs.has(job)) {
+        try {
+          await writeFile(file, `${JSON.stringify({ ...r.plan, jobs: [inv.lint] })}\n`);
+          commands.push({ job, name: `${r.name} (suite-wide lint)`, workflow: r.workflow, kind: "lint", why: `${r.why}; repo-wide lint steps are never scoped away`, steps: inv.steps, contexts: r.contexts, command: ciPrecheckCommand({ job }, { perCommandMs }) });
+          r.steps = r.steps.filter((x) => !inv.steps.includes(x));
+          r.plan = { ...r.plan, jobs: [inv.rest] };
+        } catch (e) { unrunnable.push({ job, name: r.name, reason: `plan file not written: ${str(e?.message ?? e).slice(0, 120)}` }); }
+      }
+    }
     try { await writeFile(`${CI_PRECHECK_DIR}/${slug(r.job)}.json`, `${JSON.stringify(r.plan)}\n`); } catch (e) { unrunnable.push({ job: r.job, name: r.name, reason: `plan file not written: ${str(e?.message ?? e).slice(0, 120)}` }); continue; }
     commands.push({ job: r.job, name: r.name, workflow: r.workflow, kind: r.kind, why: r.why, steps: r.steps, contexts: r.contexts, command: ciPrecheckCommand(r, { perCommandMs }) });
   }
   return { source: sel.source, note: sel.note, commands, skipped, unrunnable, parity: sel.parity, laneGaps: [...sel.laneGaps, ...unrunnable.filter((u) => !sel.unrunnable.includes(u)).flatMap((u) => sel.run.find((r) => r.job === u.job)?.contexts ?? [])] };
 }
 
+/** A repo-wide lint step: `bash scripts/check-*.sh` (not its `.test.sh`), the shape of the tmp-cleanup, spec-bash and wiring lints. */
+const SUITE_LINT = /^(?:bash|sh)\s+['"]?(?:\.\/)?scripts\/check-[\w.-]+(?<!\.test)\.sh['"]?(?:\s|$)/;
+export const isSuiteLint = (s) => Boolean(s) && !s.skip && !s.noop && s.kind !== "install" && (!s.cwd || s.cwd === ".") && SUITE_LINT.test(str(s.command));
+
+/**
+ * A job with repo-wide lint steps AND other live steps splits in two: `lint` (only the lint steps live) and `rest` (the lint
+ * steps skipped). null when the job has no lint step or nothing else to separate them from.
+ */
+function invariantSplit(job) {
+  const live = liveSteps(job);
+  const lint = live.filter(isSuiteLint);
+  if (!lint.length || lint.length === live.length) return null;
+  const mark = (keep) => (s) => (s.kind === "install" || s.noop || s.skip || keep(s) ? s : { ...s, skip: keep === isSuiteLint ? "left to the job's own command" : "run first as the suite-wide lint command" });
+  return { lint: { ...job, id: `${job.id}#invariants`, steps: job.steps.map(mark(isSuiteLint)) }, rest: { ...job, steps: job.steps.map(mark((s) => !isSuiteLint(s))) }, steps: lint.map((s) => s.command) };
+}
+
 /** The first line of `output` starting with `prefix`, without it; "" when none. */
 const lineAfter = (output, prefix) => (String(output ?? "").split("\n").find((l) => l.startsWith(prefix)) ?? "").slice(prefix.length).trim();
+
+/** A require-flag guard (`FAIL: <tool> required (X_REQUIRE_Y=1) but ...`): the repo's own "this tool must be installed" check. */
+const REQUIRE_GUARD = /^\W*FAIL:\s*(.*\((?:[A-Z0-9_]*REQUIRE[A-Z0-9_]*)=1\) but .*)$/;
+/** Other failure evidence (a test runner's own failures, an exception): never an environment gap. */
+const OTHER_FAILURE = /(?:^|\s)(?:not ok\b|FAILED\b|AssertionError|Error:|VIOLATION)|^\W*FAIL:(?!.*\b[A-Z0-9_]*REQUIRE[A-Z0-9_]*=1\) but )/m;
+/** #6482: the guard's message when it is the ONLY failure evidence in `output` (the tool is missing in this worktree, not broken code), else "". */
+export function missingToolOnly(output) {
+  const lines = String(output ?? "").split("\n");
+  const hit = lines.map((l) => REQUIRE_GUARD.exec(l)?.[1]).find(Boolean);
+  if (!hit) return "";
+  const rest = lines.filter((l) => !REQUIRE_GUARD.test(l) && !/^\W*CI_LOCAL_/.test(l) && !/\b\d+ failed\b|failed=\d+/.test(l)).join("\n");
+  return OTHER_FAILURE.test(rest) ? "" : hit.trim();
+}
+
+/** #6565: a missing-module/command line in a failing job's tail: what an un-run setup step leaves behind. */
+const GAP_EVIDENCE = /ModuleNotFoundError|No module named|ImportError|Cannot find (?:module|package)|command not found|: not found$|No such file or directory/;
+/** #6565: the un-run setup step named by a `CI_LOCAL_SETUP_GAP: <job> | <step> | <command>` line when it explains the whole failure (the rest of the output holds no other failure evidence), else "". */
+export function setupGapOnly(output) {
+  const lines = String(output ?? "").split("\n");
+  const hit = lines.map((l) => /^\W*CI_LOCAL_SETUP_GAP:\s*(.*)$/.exec(l)?.[1]).find(Boolean);
+  if (!hit) return "";
+  const rest = lines.filter((l) => !/^\W*CI_LOCAL_/.test(l) && !GAP_EVIDENCE.test(l) && !/\b\d+ failed\b|failed=\d+/.test(l)).join("\n");
+  if (OTHER_FAILURE.test(rest)) return "";
+  const [, step = "", command = ""] = hit.split(" | ");
+  return `${step.trim()}${command.trim() ? ` (${command.trim()})` : ""}`.trim() || hit.trim();
+}
 
 /**
  * One derived command's result -> {status: pass|fail|unrunnable|deferred, reason}. Exit 1 is a real failure; exit 2
@@ -195,6 +250,10 @@ const lineAfter = (output, prefix) => (String(output ?? "").split("\n").find((l)
  */
 export function ciPrecheckOutcome(r) {
   const rc = Number(r?.rc), out = String(r?.output ?? "");
+  const missing = missingToolOnly(out);
+  if (rc === 1 && missing) return { status: "unrunnable", reason: `required tool absent here (CI installs it in a step ci-local does not run): ${missing}`.slice(0, 200) };
+  const gap = rc === 1 ? setupGapOnly(out) : "";
+  if (gap) return { status: "unrunnable", reason: `env.setup_step: ${gap} is not run by ci-local; the failing step needs what it installs`.slice(0, 200) };
   if (rc === 1) return { status: "fail", reason: lineAfter(out, "CI_LOCAL_FAIL:") || "exit 1" };
   if (rc === 0) { const d = lineAfter(out, "CI_LOCAL_DEFERRED:"); return d ? { status: "deferred", reason: d.split(" | ").slice(2).join(" | ") || d } : { status: "pass", reason: "" }; }
   if (rc === 124) return { status: "unrunnable", reason: "timed out (host load or a long suite); left to CI" };
