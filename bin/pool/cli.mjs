@@ -11,7 +11,7 @@ import { startRouter } from "./router.mjs";
 import { dockerCli } from "./docker.mjs";
 import { readSecret } from "./store.mjs";
 import { call as httpCall } from "./http.mjs";
-import { agentsLeftBehind, leftBehindLine, versionOf } from "./version.mjs";
+import { agentsLeftBehind, cmpVersion, leftBehindLine, versionOf } from "./version.mjs";
 import { staleAgents, staleStatusLines } from "../lean/engine-skew.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -319,6 +319,17 @@ export async function runPoolCli(argv, deps = {}) {
             left = (await agentsNow()).find((x) => x.name === a.name)?.active;
           }
           if (!(Number(left) > 0)) console.log(`${a.name}: idle, upgrade started`);
+        }
+        if (wait && r.status < 300 && r.data?.target?.version) { // #6615: 202 only means the agent accepted; wait for it to report the target version
+          const target = r.data.target.version, deadline = clock() + timeoutS * 1000;
+          const seen = async () => { try { return (await call(base, "GET", "/status", { token: cfg.forgedock_token })).data?.agents?.find((x) => x.name === a.name)?.engine_version; } catch { return undefined; } };
+          let v = await seen();
+          while (cmpVersion(v, target) < 0) {
+            if (clock() >= deadline) { failures.push(`${a.name}: still on ${v ?? "unknown"} after ${timeoutS}s; target ${target} not reported`); break; }
+            await sleep(deps.pollMs ?? 10000);
+            v = await seen();
+          }
+          if (cmpVersion(v, target) >= 0) console.log(`${a.name}: now on ${v}`);
         }
       }
       // R5: name the agents still on an older engine once the pushes are done (an agent restarts asynchronously, so this can lag briefly).
