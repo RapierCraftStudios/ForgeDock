@@ -3829,7 +3829,7 @@ Filing: `file_issues` is **opt-in, default off** (only an explicit `file_issues:
 ## Release-branch lane checks (#6049)
 
 - The pre-PR CI precheck (`bin/lean/ci-precheck.mjs`) also reads the required checks of the release branch (the first default branch, skipped when it equals the lane base) and passes it to `scripts/ci-local` as `--release-branch`. The github-actions adapter then counts a workflow with `pull_request` to, or `push` on, that branch as a gate, so release-only formatter and suite-wiring jobs are selected with the why `required check "X" on release branch`. Without a release branch the plan is unchanged.
-- `CI_PRECHECK_PARITY` lists the required release checks the lane cannot run (no job maps, or the job is heavy, excluded or unrunnable). The first round files one issue per gap, deduped by the hidden marker `FORGE:PARITY_GAP <context>` (`reportParityGaps` in `bin/lean/basered.mjs`). It never blocks the PR.
+- `CI_PRECHECK_PARITY` lists the required release checks the lane cannot run (no job maps, or the job is heavy, excluded or unrunnable). The first round files one issue per gap, deduped by the hidden marker `FORGE:PARITY_GAP <context>` (`reportParityGaps` in `bin/lean/basered.mjs`). It never blocks the PR. #6569: filing is serialized per repo+context by a host-local pid lock and fails closed (an unverifiable lookup files nothing; a later lane retries); `release_only_checks` is an alias of `accepted_parity_gaps`.
 
 ## Lane audit at unhappy terminals (#6076)
 

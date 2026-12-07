@@ -45,7 +45,7 @@ import { toolMisses } from "./toolplace.mjs";
 import { loadImageManifest, manifestProvides } from "../pool/image-manifest.mjs";
 import { hasRecipe, installLaneTools, genericInstallCommands, missingPythonModules, RECIPES } from "../pool/lane-tools.mjs";
 import { probeValidateTools, toolProbeEvent } from "./toolprobe.mjs"; // #6269
-import { testRunnerProblems, hostOnlyProblems, preflightProbes, preflightProblems, hostEnvDefects, unsetEnvVars, runPreflight, knownToContract, declaredEnv, envProbeCommand, depInstallFailures, toolMissingInstalls, testRunSummary, projectBinDirs, withLocalBins, manifestDepOwner, collectOnlyCommand, collectImportMiss, contractCommands } from "./preflight.mjs";
+import { testRunnerProblems, hostOnlyProblems, preflightProbes, preflightProblems, hostEnvDefects, unsetEnvVars, runPreflight, knownToContract, declaredEnv, resolvesInRepo, envProbeCommand, depInstallFailures, toolMissingInstalls, testRunSummary, projectBinDirs, withLocalBins, manifestDepOwner, collectOnlyCommand, collectImportMiss, contractCommands } from "./preflight.mjs";
 import { resolveLane, isDefaultLane, isShippedLane, DEFAULT_STAGING_BRANCH } from "./lane.mjs";
 import { splitGate, rationaleLine, decomposeDecision, DEFAULT_MAX_REQUIREMENTS } from "./decompose.mjs";
 import { ceilingFor, ceilingInfo, modelInfo, restartDecision, DEFAULT_CEILING, WINDOW_SHARE, RESTART_COST_USD, CACHE_READ_USD, REAL_LIMIT_SHARE, predictRestart, handoffFacts, routeHandoff, buildReadsOf, NARROW_NOTE } from "./ceiling.mjs";
@@ -1660,7 +1660,7 @@ export async function runCore(o) {
       try { await post("FORGE:DEPENDENCY", `## ${blocked ? "Blocked by" : "Waiting on"} ${refs(blocked ? b.blockers : b.issues)}\n${detail}\n\n_${usageLine()}_`); } catch { /* best effort */ }
       return blocked
         ? await finish("dependency-blocked", detail, { code: OUTCOME_CODES.DEPENDENCY_BLOCKED, dependencies: b.issues, blockers: b.blockers }, OUTCOME_CODES.DEPENDENCY_BLOCKED)
-        : await finish("dependency-open", detail, { code: OUTCOME_CODES.DEPENDENCY_OPEN, dependencies: b.issues }, OUTCOME_CODES.DEPENDENCY_OPEN);
+        : await finish("dependency-open", detail, { code: OUTCOME_CODES.DEPENDENCY_OPEN, dependencies: b.issues, ...(typeof b.line === "string" && b.line.trim() ? { depLine: b.line.trim() } : {}) }, OUTCOME_CODES.DEPENDENCY_OPEN); // #6568: the tracker requirement line keys the runtime edge
     }
     if (b.kind === "design-invalidated") { // #5342: one amendment issue, siblings held behind it, decision superseded
       const epic = epicOf(b, iss?.body);
@@ -3087,6 +3087,7 @@ export async function runCore(o) {
             ev({ event: "TESTPLAN_ENV_PROVISIONED", remaining: envMiss });
           } catch { /* keep the original miss */ }
         }
+        { const inRepo = envMiss.filter((t) => resolvesInRepo(t, deps5683.files)); if (inRepo.length) { envMiss = envMiss.filter((t) => !inRepo.includes(t)); T.anomalies.push(`Test-plan env ${inRepo.join(", ")} resolves inside the repo (a module, not a host tool); not an env.tool_missing park (#6571)`); } }
         if (envMiss.length) return await needsHuman(`This host lacks ${envMiss.join(", ")}, which the contract's test plan declares in env; the lane is re-placed on a host that has it before the builder implements.`, OUTCOME_CODES.ENV_TOOL_MISSING);
       }
       { // #5450: the frozen validate entries' `env` names verify.sandboxes; none declared: no provider call
@@ -3348,7 +3349,7 @@ export async function runCore(o) {
         const { acknowledged, remaining } = splitParityGaps({ gaps: p.parity, accepted: o.precheck?.parity?.accepted, noLocalCi: o.precheck?.parity?.noLocalCi }); // #6481
         if (acknowledged.length) ev({ event: "CI_PRECHECK_PARITY_ACKNOWLEDGED", round, release: releaseBranch, gaps: acknowledged });
         if (!round) {
-          const issues = remaining.length ? await reportParityGaps({ ghc, repo, release: releaseBranch, gaps: remaining }) : [];
+          const issues = remaining.length ? await reportParityGaps({ ghc, repo, release: releaseBranch, gaps: remaining, log: (d) => ev({ event: "CI_PRECHECK_PARITY_DEDUPE_UNVERIFIED", round, release: releaseBranch, ...d }) }) : [];
           if (acknowledged.length) T.decisions.push(`Lane-check parity gap(s) vs ${releaseBranch} acknowledged by forge.yaml: ${acknowledged.map((g) => g.context).join(", ")}`);
           if (remaining.length) T.decisions.push(`Lane-check parity gap(s) vs ${releaseBranch}: ${remaining.map((g) => g.context).join(", ")}${issues.length ? ` (filed ${issues.map((n) => `#${n}`).join(", ")})` : ""}`);
         }
@@ -3558,6 +3559,7 @@ export async function runCore(o) {
         missing = await missingNow();
       }
       if (!missing.length) await gatePassed("enumerating");
+      if (missing.length) T.decisions.push(`Enumerating detector still flags ${missing.slice(0, 5).map((m) => m.symbol).join(", ")} after the mechanical pass; recorded in the run log, no repo commit`); // #6566
       if (missing.length) T.anomalies.push(`Enumerating test(s) still miss new symbol(s): ${missing.slice(0, 5).map((m) => `${m.symbol} → ${m.test}`).join(", ")}`);
     }
     /**

@@ -39,16 +39,20 @@ async function trustedRows({ ghc, repo, rows }) {
   return out;
 }
 
-/** Issues whose body carries `key` and whose author is trusted, newest first. Tries a plain-token search, then the unfiltered list; empty on failure. */
-export async function findFiledIssues({ ghc, repo, key }) {
+/** Issues whose body carries `key` and whose author is trusted, newest first. Tries a plain-token search, then the unfiltered list. Throws when gh fails (#6569: unverifiable is not "none"). */
+export async function findFiledIssuesStrict({ ghc, repo, key }) {
   const cols = ["--state", "all", "--json", "number,state,stateReason,closedAt,createdAt,body,author", "--limit", "100"];
   const local = (rows) => rows.filter((r) => String(r?.body ?? "").includes(key)).sort((x, y) => Number(y.number) - Number(x.number));
-  try {
-    const tok = plainToken(key);
-    const hits = tok ? await trustedRows({ ghc, repo, rows: local(parse(await ghc(["issue", "list", "-R", repo, "--search", tok, ...cols]))) }) : [];
-    if (hits.length) return hits;
-    return await trustedRows({ ghc, repo, rows: local(parse(await ghc(["issue", "list", "-R", repo, ...cols]))) });
-  } catch { return []; }
+  const tok = plainToken(key);
+  const hits = tok ? await trustedRows({ ghc, repo, rows: local(parseStrict(await ghc(["issue", "list", "-R", repo, "--search", tok, ...cols]))) }) : [];
+  if (hits.length) return hits;
+  return trustedRows({ ghc, repo, rows: local(parseStrict(await ghc(["issue", "list", "-R", repo, ...cols]))) });
+}
+const parseStrict = (raw) => { const r = JSON.parse(String(raw)); if (!Array.isArray(r)) throw new Error("issue list is not an array"); return r; };
+
+/** Same lookup, empty on failure. */
+export async function findFiledIssues(args) {
+  try { return await findFiledIssuesStrict(args); } catch { return []; }
 }
 
 /** The waiter numbers in a body's FORGE:WAITERS block, or null when it has none. */

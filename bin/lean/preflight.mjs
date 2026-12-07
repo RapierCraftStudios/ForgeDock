@@ -367,9 +367,16 @@ export function declaredEnv(contract, files = [], { checkIds = [], capabilities 
   const checks = new Set([...(Array.isArray(checkIds) ? checkIds : []), ...(Array.isArray(contract?.requirements) ? contract.requirements.map((r) => r?.check) : [])].filter((x) => typeof x === "string" && x));
   // #6523: an SSH alias / relayed host capability is no host tool; a dotted name that is a tracked repo path is a repo module
   const caps = new Set((Array.isArray(capabilities) ? capabilities : []).map((c) => String(c).toLowerCase()));
-  const tracked = Array.isArray(files) ? files.map(String) : [];
+  const delivered = (Array.isArray(contract?.deliverables) ? contract.deliverables : []).map((d) => d?.path).filter((x) => typeof x === "string"); // #6571: a module the change adds is untracked yet
+  const tracked = [...(Array.isArray(files) ? files.map(String) : []), ...delivered];
   const repoModule = (t) => t.includes(".") && ((p) => tracked.some((f) => f === `${p}.py` || f.endsWith(`/${p}.py`) || f.startsWith(`${p}/`) || f.includes(`/${p}/`)))(t.split(".").join("/"));
   return [...new Set(names.filter((t) => !NO_ENV.has(t.toLowerCase()) && !checks.has(t) && !caps.has(t.toLowerCase()) && /^[\w.+-]+$/.test(t) && isExecutableName(t) && !dirs.has(t) && !repoModule(t)))];
+}
+/** #6571: a dotted env name whose first segment is a tracked dir or module file (resolves inside the repo, never a host tool). */
+export function resolvesInRepo(t, files = []) {
+  if (!String(t).includes(".")) return false;
+  const first = String(t).split(".")[0];
+  return files.some((f) => { const segs = String(f).split("/"); return segs.slice(0, -1).includes(first) || segs.at(-1) === `${first}.py`; });
 }
 /** #6523: true when `command` has `name` as a whole token (not a substring of a longer word or path segment). */
 function commandNames(command, name) {
