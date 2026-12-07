@@ -186,7 +186,8 @@ function loadTemplate(io, templates, domain) {
   return protocols && persona ? `${protocols}\n\n---\n\n${persona}` : null;
 }
 
-function scopeSection(scope, delta, head) {
+const MAX_LISTED = 200;
+export function scopeSection(scope, delta, head) {
   const list = (a) => (a?.length ? a.join(" ") : "(none)");
   if (delta) {
     return [
@@ -199,8 +200,8 @@ function scopeSection(scope, delta, head) {
   return [
     "## Review scope",
     "SCOPE_MODE=scoped. Line-level review is limited to CROSS_PR_FILES, the diffs of UNREVIEWED_COMMITS, and a runtime/deploy readiness checklist (required secrets and env vars present and documented, migration ordering and collisions, deploy wiring and workflow sibling drift). Report every finding you see with its severity and file, whatever file or commit it lives in; a CRITICAL or HIGH finding is always kept. Safety-domain agents (Security, Auth, Billing, Concurrency, Database) still read the whole diff of any in-scope file. Report the scope used in your comment.",
-    `REVIEWED_COMMITS: ${list(scope.reviewed_commits)}`,
-    `UNREVIEWED_COMMITS: ${list(scope.unreviewed_commits)}`,
+    `REVIEWED_SUMMARY: ${scope.reviewed_pr_count ?? 0} PR(s) with ${(scope.reviewed_commits ?? []).length} commit(s) were reviewed at lane merge: trusted, their diffs are not re-read.`,
+    `UNREVIEWED_COMMITS: ${list((scope.unreviewed_commits ?? []).slice(0, MAX_LISTED))}${(scope.unreviewed_commits ?? []).length > MAX_LISTED ? ` (+${scope.unreviewed_commits.length - MAX_LISTED} more are listed in the run's scope.json)` : ""}`,
     `CROSS_PR_FILES: ${list(scope.cross_pr_files)}`,
     `DEPLOY_WIRING_FILES: ${list(scope.deploy_wiring_files)}`,
   ].join("\n");

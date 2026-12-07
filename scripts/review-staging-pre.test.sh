@@ -88,7 +88,8 @@ printf '5\n' > "$TMP/prs"
 newfix clean; OUT=$(run gate --repo o/r --pr 9 --prs-file "$TMP/prs" 2>&1); RC=$?
 [ "$RC" -eq 0 ] && ok || bad "clean gate must exit 0 (got $RC)"
 case "$OUT" in *"RESULT: PASS"*) ok ;; *) bad "clean gate must print RESULT: PASS" ;; esac
-grep -qx '<!-- FORGE:GATE_PASS:TYPE=open-review-finding -->' "$FIX/posted" && head -1 "$FIX/posted" | grep -qx '<!-- FORGE:GATE_PASS -->' && ok || bad "clean gate must post the unchanged GATE_PASS body"
+grep -qx '<!-- FORGE:OPEN_FINDING_PASS:TYPE=open-review-finding -->' "$FIX/posted" && head -1 "$FIX/posted" | grep -qx '<!-- FORGE:OPEN_FINDING_PASS -->' && ok || bad "clean gate must post the OPEN_FINDING_PASS pre-check body"
+! grep -q 'FORGE:GATE_PASS' "$FIX/posted" && ok || bad "the clean pre-check must never carry FORGE:GATE_PASS (#6605)"
 newfix degraded; : > "$FIX/degraded-5"
 run gate --repo o/r --pr 9 --prs-file "$TMP/prs" >/dev/null 2>&1; RC=$?
 [ "$RC" -eq 1 ] && grep -q 'FORGE:GATE_FAILURE:TYPE=review-panel-integrity' "$FIX/posted" && ok || bad "degraded panel must block with review-panel-integrity (rc $RC)"
@@ -108,7 +109,7 @@ newfix blocklabel; jq -n '[{number:41,title:"bug (PR #5)",body:"x",labels:[{name
 run gate --repo o/r --pr 9 --prs-file "$TMP/prs" >/dev/null 2>&1; [ $? -eq 1 ] && ok || bad "a finding labelled blocking must block"
 # #5081: a transient gh pr comment failure is retried, not dropped
 newfix commentflaky; echo 2 > "$FIX/flaky-comment"
-run gate --repo o/r --pr 9 --prs-file "$TMP/prs" >/dev/null 2>&1; grep -qx '<!-- FORGE:GATE_PASS:TYPE=open-review-finding -->' "$FIX/posted" && ok || bad "a transient gh pr comment failure must be retried until the GATE_PASS lands"
+run gate --repo o/r --pr 9 --prs-file "$TMP/prs" >/dev/null 2>&1; grep -qx '<!-- FORGE:OPEN_FINDING_PASS:TYPE=open-review-finding -->' "$FIX/posted" && ok || bad "a transient gh pr comment failure must be retried until the pre-check pass lands"
 newfix override; jq -n '[{number:41,title:"bug (PR #5)",body:"x"}]' > "$FIX/findings-5.json"
 jq -n '[{body:"OVERRIDE: shipping with open findings — known",author_association:"OWNER",user:{type:"User",login:"o"}}]' > "$FIX/comments-9.json"
 OUT=$(run gate --repo o/r --pr 9 --prs-file "$TMP/prs" 2>&1); RC=$?
@@ -127,7 +128,7 @@ grep -q 'FORGE:GATE_FAILURE:TYPE=gate-read-failure' "$FIX/posted" 2>/dev/null &&
 # forge#4572: a transient read failure is retried and does not block; a persistent one (above) still blocks.
 newfix flaky; echo 2 > "$FIX/flaky-labels"; echo 3 > "$FIX/flaky-issues"
 OUT=$(run gate --repo o/r --pr 9 --prs-file "$TMP/prs2" 2>&1); RC=$?
-[ "$RC" -eq 0 ] && grep -q 'FORGE:GATE_PASS' "$FIX/posted" 2>/dev/null && ok || bad "transient label/finding read failures must be retried, not block (rc $RC: $OUT)"
+[ "$RC" -eq 0 ] && grep -q 'FORGE:OPEN_FINDING_PASS' "$FIX/posted" 2>/dev/null && ok || bad "transient label/finding read failures must be retried, not block (rc $RC: $OUT)"
 newfix flakyfew; echo 5 > "$FIX/flaky-issues"
 run gate --repo o/r --pr 9 --prs-file "$TMP/prs2" >/dev/null 2>&1; RC=$?
 [ "$RC" -eq 0 ] && ok || bad "5 transient failures fit inside the default 6 attempts (rc $RC)"
@@ -172,6 +173,18 @@ grep -q '^SCOPE_MODE=scoped$' "$TMP/sd/9_scope.env" && grep -q '^5 a.js$' "$TMP/
 case "$OUT" in *"SCOPE_MODE=scoped reviewed_prs=1"*) ok ;; *) bad "scope must print the one-line summary" ;; esac
 case "$OUT" in *"CI_NET: workflows "*) ok ;; *) bad "scope must print the CI_NET line (forge#5760; got $OUT)" ;; esac
 jq -e '.ci_net | startswith("CI_NET: workflows ")' "$J" >/dev/null 2>&1 && ok || bad "scope.json must carry ci_net (got $(jq -c .ci_net "$J" 2>/dev/null))"
+# (5b) #6604: a trusted lean-lane FORGE:REVIEW pass credits the PR (its own commits), with no review-pr markers
+newfix scopelane
+jq -n --arg h "$FEAT" --arg m "$MERGE" '{headRefOid:$h,mergeCommit:{oid:$m},commits:[{oid:$h}],state:"MERGED",baseRefName:"staging",labels:[]}' > "$FIX/pr-5.json"
+printf 'a.js\n' > "$FIX/files-5"
+jq -n '[{body:"<!-- FORGE:REVIEW -->\n## Conformance Review\n**Verdict:** CONFORMS (computed by the engine)",author_association:"NONE",user:{type:"Bot",login:"b"}}]' > "$FIX/comments-5.json"
+OUT=$(run scope --repo o/r --default main --staging staging --pr 9 --prs-file "$TMP/prs" --sd "$TMP/sd" 2>&1)
+J="$TMP/sd/9_scope.json"
+jq -e '.reviewed_pr_count == 1 and .scope_mode == "scoped"' "$J" >/dev/null 2>&1 && ok || bad "a lean FORGE:REVIEW pass must mark the PR reviewed (got $(jq -c . "$J" 2>/dev/null))"
+jq -e --arg f "$FEAT" '(.unreviewed_commits | index($f)) == null and (.unreviewed_commits | length) >= 1' "$J" >/dev/null 2>&1 && ok || bad "lane-reviewed commit must not be unreviewed, direct commit must stay so"
+jq -n '[{body:"<!-- FORGE:REVIEW -->\n## Conformance Review\n**Verdict:** NONCONFORMING",author_association:"NONE",user:{type:"Bot",login:"b"}}]' > "$FIX/comments-5.json"
+OUT=$(run scope --repo o/r --default main --staging staging --pr 9 --prs-file "$TMP/prs" --sd "$TMP/sd" 2>&1)
+jq -e '.reviewed_pr_count == 0' "$J" >/dev/null 2>&1 && ok || bad "a failing lean review must not credit the PR"
 newfix scopefail
 run scope --repo o/r --default main --staging staging --pr 9 --prs-file "$TMP/prs" --sd "$TMP/sd" >/dev/null 2>&1
 J="$TMP/sd/9_scope.json"

@@ -21,7 +21,7 @@ function fakeIo({ run = { ok: true }, issues = [], body = "Bundle" } = {}) {
       calls.push(a); const j = a.join(" ");
       if (a[0] === "pr" && a[1] === "list" && a.includes("open")) return JSON.stringify(a.includes("--head") ? [{ number: 7, headRefOid: HEAD, url: "u" }] : []);
       if (j.includes("headRefOid")) return JSON.stringify({ headRefOid: HEAD, headRefName: "staging" }); // #6493: promotion reads headRefName for the ship guard
-      if (j.includes("--json comments")) return JSON.stringify({ comments: [{ body: "FORGE:GATE_PASS" }] });
+      if (j.includes("--json comments")) return JSON.stringify({ comments: [{ body: "<!-- FORGE:GATE_PASS:TYPE=staging-review -->" }] });
       if (a[0] === "api") return JSON.stringify([{ name: "forge/deploy-gate", conclusion: "success" }]);
       if (j.includes("--json body")) return JSON.stringify({ body: st.body });
       if (a[0] === "pr" && a[1] === "edit") { st.body = a[a.indexOf("--body") + 1]; return ""; }

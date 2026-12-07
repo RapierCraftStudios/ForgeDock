@@ -24,6 +24,8 @@ import { ciGreenWait, addTiming, blockSetOf } from "./release-cigreen.mjs";
 
 /** Delta passes after a head move: past it the job blocks for the manual path. Fix rounds are `ci.fix.max_rounds` (release-fixloop.mjs, default 1, #5567). */
 export const MAX_DELTA_PASSES = 2;
+/** #6601: a panel where no reviewer completed (backend or usage failure) is dispatched again this many times before it counts as a failure. */
+export const EMPTY_PANEL_RETRIES = 2;
 const REVIEW_MS = 45 * 60_000, LANE_MS = 3 * 60 * 60_000;
 const CI_WAIT_MS = 10 * 60_000, CI_POLL_MS = 60_000; // #5779: bounded fail-late CI wait of the fix step
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -110,8 +112,8 @@ export function resolveSkillName(name, { configDir, read = (p) => readFileSync(p
   try { return /"forgedock(@[^"]*)?"\s*:/.test(read(join(configDir, "plugins", "installed_plugins.json"))) ? `forgedock:${name}` : name; } catch { return name; }
 }
 
-/** #6098: default reviewer fan-out on this host: max(2, cores / 2). */
-export const defaultReviewParallel = (cores = cpus().length || 1) => Math.max(2, Math.floor(cores / 2));
+/** #6098: default reviewer fan-out on this host: max(4, cores / 2). Reviewers wait on the model API, not the CPU; 2 at a time made an 11-reviewer panel 6 serial waves. */
+export const defaultReviewParallel = (cores = cpus().length || 1) => Math.max(4, Math.floor(cores / 2));
 /** #6098: forge.yaml `review.max_parallel` (a positive integer) read from raw text; null when absent or invalid. */
 export function reviewMaxParallel(raw) {
   const lines = String(raw ?? "").split("\n");
@@ -152,6 +154,11 @@ async function reviewRound({ seam, pr, def, delta }) {
   const attempt = (domain, note) => send(domain, note).catch((e) => { failures.set(domain, sessionFailure(e)); return null; });
   const cap = Math.max(1, Math.floor(Number(seam.maxParallel?.()) || 0)) || defaultReviewParallel(); // #6098: queue beyond the cap, never every reviewer at once
   await mapLimit(agents, cap, (a) => attempt(a.domain));
+  // #6601: every reviewer session threw (no reviewer completed): the backend failed, not the code. Dispatch the panel again, never a block verdict.
+  for (let i = 0; i < EMPTY_PANEL_RETRIES && agents.length && failures.size >= agents.length; i++) {
+    failures.clear();
+    await mapLimit(agents, cap, (a) => attempt(a.domain));
+  }
   // #5516: the missing-config guard of commands/test-gate.md is deterministic, so no session decides it; otherwise the gate
   // session gets a full tool set (Skill, Task, Bash) and the resolved skill name, never a bare `/test-gate`.
   const plan = await seam.testGatePlan();
@@ -166,9 +173,16 @@ async function reviewRound({ seam, pr, def, delta }) {
     if (headMoved(fin.lines)) return { moved: m.headSha };
     const missing = missingReviewers(fin.lines).filter((d) => prompts.has(d));
     if (!missing.length) return { fail: `finalize stopped (exit ${fin.code}): ${(fin.lines ?? []).slice(-2).join(" | ").slice(0, 300)}${failureNote(failures)}` };
-    // once: the same brief with the note the spec prescribes; a second miss is a degraded panel
-    await mapLimit(missing, cap, (d) => attempt(d, "structured findings block required: post your findings comment again, ending with the REVIEW-FINDINGS-START/END block."));
+    // once: the same brief with the note the spec prescribes; a second miss is a degraded panel. #6601: no reviewer delivered at all = a backend failure, re-asked up to EMPTY_PANEL_RETRIES more times.
+    const reask = (d) => attempt(d, "structured findings block required: post your findings comment again, ending with the REVIEW-FINDINGS-START/END block.");
+    await mapLimit(missing, cap, reask);
     fin = await seam.finalize({ pr, testGateOutput: gateFile });
+    for (let i = 0; i < EMPTY_PANEL_RETRIES && (fin.code !== 0 || !fin.data) && !headMoved(fin.lines); i++) {
+      const again = missingReviewers(fin.lines).filter((d) => prompts.has(d));
+      if (again.length < prompts.size) break;
+      await mapLimit(again, cap, reask);
+      fin = await seam.finalize({ pr, testGateOutput: gateFile });
+    }
     if (fin.code !== 0 || !fin.data) {
       if (headMoved(fin.lines)) return { moved: m.headSha };
       return { fail: `reviewer findings block still missing after one re-ask (${missing.join(", ")}): degraded panel${failureNote(failures)}` };
@@ -224,6 +238,8 @@ async function runReview({ seam, pr, def, delta = null, green = null, blockSet =
  * Every finding is filed (Phase 7) and nothing the review finds is fixed in the release PR. The `release.review_fixes` knob (default
  * off) restores the #5212 delta passes. @returns {{pr, head, verdict, marker, filed, blocking}|{blocked: true, reason: string}}
  */
+/** #6601: fix forward on a blocking finding (default); `release.fix_forward: false` restores the stop-and-queue verdict. */
+const fixForwardOn = (ctx) => ctx.config?.fixForward !== false;
 export const seamOf = (ctx) => ctx.io.review ?? (ctx.seam ??= realSeam(ctx));
 /**
  * #6443: the release self-filing bounds: the budget (release.max_filed_nonblocking, default 1) is per RELEASE, so every review pass of
@@ -245,8 +261,11 @@ export async function reviewStep(ctx) {
   if (g.blocked) return g;
   const legacy = Boolean(ctx.config?.reviewFixes);
   const seam = seamOf(ctx);
+  // #6601: a head that already carries a review verdict is never reviewed again in full.
+  const prior = ctx.state?.steps?.review?.result;
+  if (prior?.pr === pr && prior.marker && prior.head && prior.head === (await seam.headOf(pr))) return prior;
   const filing = filingOf(ctx, seam);
-  return timedReview(ctx, () => runReview({ seam, pr, def: ctx.def, green: () => ciGreenWait(ctx, pr), blockSet: blockSetOf(ctx.config), maxDelta: legacy ? MAX_DELTA_PASSES : 0, filing }));
+  return timedReview(ctx, () => runReview({ seam, pr, def: ctx.def, green: () => ciGreenWait(ctx, pr), blockSet: blockSetOf(ctx.config), maxDelta: legacy || fixForwardOn(ctx) ? MAX_DELTA_PASSES : 0, filing }));
 }
 /** Review minutes and passes of this release go to `state.timing` (read by release status and the ledger). */
 async function timedReview(ctx, fn) {
@@ -369,6 +388,8 @@ export async function fixStep(ctx) {
   }
   if (res.marker === "FORGE:GATE_PASS" && !res.blocking?.length && !res.guards?.length) return { verdict: res.verdict, head: res.head };
   if (res.blocking?.length || res.guards?.length) {
+    // #6601: fix forward: the fix lane starts now, its commits are picked onto the release branch and one delta review covers them (no recut).
+    if (fixForwardOn(ctx)) { ctx.state.steps.review = { ...ctx.state.steps.review, result: res }; return legacyFixStep(ctx); }
     const names = res.blocking?.length ? res.blocking.map((n) => `#${n}`).join(" ") : (res.guards ?? []).map((g) => g.name).join(", ");
     const queued = res.blocking?.length ? await seam.queueBlockers?.({ pr: res.pr, blockers: res.blocking }) : null;
     const closed = await seam.holdReleasePr?.({ pr: res.pr, blockers: res.blocking ?? [], guards: res.guards ?? [], queued, verdict: res.verdict });

@@ -88,6 +88,7 @@ async function stagingVersionBehind({ io, repo, staging, def }) {
 // to a Promise so .then(ok, fail) handlers see both a value and a thrown error.
 const ghAsync = (io, args) => Promise.resolve().then(() => io.gh(args));
 
+/** `{ok: true, head}` (no warning) means every check at the staging tip `head` is green: preflightStep records it as `state.stagingGreen` (#6603). */
 export async function stagingHealthStep(ctx) {
   const { io, repo, staging, config } = ctx;
   const behind = await stagingVersionBehind(ctx);

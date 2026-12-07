@@ -3,7 +3,11 @@
 // #6528: the base probe as a pool sandbox job with a router-cached verdict.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { makePoolProbe, probeSpec, probeJobId, routerVerdicts } from "./basered-pool.mjs";
+import { makePoolProbe, probeSpec, probeJobId, routerVerdicts, PROBE_PROGRAM } from "./basered-pool.mjs";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { tmpDir } from "../tests/_tmp.mjs";
 import { clearBaseVerdicts } from "./basered.mjs";
 
 const SHA = "b".repeat(40), SHA2 = "c".repeat(40);
@@ -88,5 +92,33 @@ describe("pool base probe (#6528)", () => {
     assert.equal(await routerVerdicts(async () => { throw new Error("down"); }).get({ ...base, sha: SHA }), null);
     assert.equal(await routerVerdicts(async () => ({ status: 200, data: { verdict: { sha: SHA2, red: false } } })).get({ ...base, sha: SHA }), null);
     await routerVerdicts(async () => { throw new Error("down"); }).put({ ...base, sha: SHA }, {});
+  });
+});
+
+describe("pool base probe parity with the host probe (release #6597 BUG-1)", () => {
+  it("the sandbox program runs guards with BASE_SHA and LANE_CHECK_BASE set to the probed sha", () => {
+    const dir = tmpDir("baseprobe-");
+    const g = (...a) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
+    g("init", "-q"); fs.writeFileSync(path.join(dir, "a"), "1"); g("add", "a"); g("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "a");
+    const sha = g("rev-parse", "HEAD"), out = path.join(dir, "res.json");
+    const spec = { sha, commands: ['test "$BASE_SHA" = "$LANE_CHECK_BASE" && echo "$BASE_SHA"'], timeoutMs: 10_000, out };
+    execFileSync(process.execPath, ["-e", PROBE_PROGRAM.replaceAll('"/work"', JSON.stringify(dir))], { env: { ...process.env, BASE_SHA: "", LANE_CHECK_BASE: "", BASEPROBE_SPEC: JSON.stringify(spec) } });
+    const res = JSON.parse(fs.readFileSync(out, "utf8"));
+    assert.equal(res.runs[0].rc, 0); assert.equal(res.runs[0].output.trim(), sha);
+  });
+
+  it("a red run that reports a missing tracked file is a broken probe tree: no red verdict is cached", async () => {
+    clearBaseVerdicts();
+    const cache = mkCache();
+    const t = { calls: { launch: [], destroy: [] }, async launch(spec) { this.calls.launch.push(spec); },
+      async result() { return { sha: SHA, runs: [{ command: "guard", rc: 1, output: "Error: ENOENT: no such file or directory, open 'scripts/guard.mjs'" }] }; },
+      async status() { return "exited"; }, async destroy() { return true; } };
+    const git = async (a) => (a[0] === "ls-tree" ? "scripts/guard.mjs\nREADME.md" : a[0] === "log" ? `${SHA}\x1ffix: x (#7)\x1f` : "");
+    const probe = makePoolProbe({ transport: t, verdicts: cache, sleep: async () => {} });
+    await probe({ ...base, readSha: async () => SHA, git });
+    await settle();
+    const v = await probe({ ...base, readSha: async () => SHA, git });
+    assert.equal(v?.red ?? false, false);
+    assert.ok(![...cache.m.values()].some((x) => x.red), "no red verdict shared through the router");
   });
 });

@@ -1,0 +1,54 @@
+name: Staging main-relative checks
+
+# FORGE:CI_BUDGET trigger=workflow_run-codeql-staging+schedule minutes=3 why=attribute-staging-alerts-to-introducing-pr-before-cut
+# #6604: keep staging releasable. After CodeQL finishes on a staging push, file every alert that is on staging
+# but not on main against the PR that introduced it (bin/staging-attribution.mjs), and check DCO sign-off of
+# origin/main..staging so neither surfaces first at release-PR time.
+
+on:
+  workflow_run:
+    workflows: ["CodeQL"]
+    types: [completed]
+    branches: [staging]
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  security-events: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  attribute:
+    name: Attribute staging alerts and check DCO
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout staging
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: staging
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: File new code-scanning alerts against their introducing PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node bin/staging-attribution.mjs --repo "$GITHUB_REPOSITORY" --staging staging --main main
+
+      - name: DCO sign-off of staging commits not on main
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          # Merge commits and bot commits carry no sign-off requirement; same policy surface as dco.yml (exempt authors live there).
+          bad=$(git log --no-merges --format='%H %ae' origin/main..HEAD | while read -r sha email; do
+            git log -1 --format=%B "$sha" | grep -qiE '^Signed-off-by: .+ <.+>' || echo "$sha $email"
+          done | grep -v -E 'yash.dubey803at@gmail.com|rapiercraftstudios@gmail.com|admin@ultranews.com|\[bot\]' || true)
+          if [ -n "$bad" ]; then echo "::warning::staging commits missing Signed-off-by:"; echo "$bad"; fi

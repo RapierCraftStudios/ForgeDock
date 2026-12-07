@@ -95,6 +95,19 @@ git -C "$SB/origin.git" branch -D chore/sync-version-1.11.0 >/dev/null 2>&1 || t
 if ! git -C "$SB/origin.git" rev-parse -q --verify chore/sync-version-1.11.0 >/dev/null && [ ! -s "$SB/gh.log" ]; then
   ok "failed commit pushes nothing and opens no PR"; else bad "failed commit pushes nothing and opens no PR"; fi
 
+# #6602: green-CI detection (behavioural, stub gh answering per SHA) and the non-red failure report.
+DET=$(awk '/- name: Detect green CI on this SHA/{f=1;next} f&&/^      - name: /{exit} f{print}' "$PUB" | awk '/^        run: \|/{g=1;next} g{sub(/^          /,"");print}')
+[ -n "$DET" ] && ok "publish.yml has the green-CI detect step" || bad "publish.yml has the green-CI detect step"
+DB="$SB/det"; mkdir -p "$DB/bin"
+printf '#!/bin/sh\ncase "$2" in *"/commits/$GREEN_SHA/check-runs"*) echo true;; *) echo false;; esac\n' > "$DB/bin/gh"
+chmod +x "$DB/bin/gh"
+runDet() { rm -f "$DB/env"; (cd "$SB/work" && PATH="$DB/bin:$PATH" GITHUB_ENV="$DB/env" GITHUB_REPOSITORY=o/r GITHUB_SHA="$1" GREEN_SHA="$2" bash -c "$DET") >/dev/null 2>&1; cat "$DB/env" 2>/dev/null; }
+HEADSHA=$(git -C "$SB/work" rev-parse HEAD)
+[ "$(runDet "$HEADSHA" "$HEADSHA")" = "CI_GREEN=true" ] && ok "green checks on the SHA set CI_GREEN=true" || bad "green checks on the SHA set CI_GREEN=true"
+[ "$(runDet "$HEADSHA" "deadbeef")" = "CI_GREEN=false" ] && ok "missing or red checks leave CI_GREEN=false (tests run)" || bad "missing or red checks leave CI_GREEN=false (tests run)"
+REPORT=$(awk '/- name: Report a failed staging sync/{f=1;print;next} f{print}' "$PUB")
+if grep -qE '^ +exit 1' <<<"$REPORT"; then bad "failed-sync report must not fail the run"; else ok "failed-sync report does not fail the run"; fi
+
 has "deploy-pr has the 2A.5 pre-flight" "### 2A.5: Version Sync Pre-flight" "$DEP"
 has "deploy-pr pre-flight compares package.json" "package.json" "$DEP"
 

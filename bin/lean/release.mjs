@@ -139,7 +139,9 @@ const json = (s) => JSON.parse(String(s || "null"));
 
 /** The bundle list of PRs merged into `base` since the last release PR (the newest merged head->base PR). */
 export async function bundleList({ io, repo, head, base }) {
-  const last = json(await io.gh(["pr", "list", "--repo", repo, "--base", base, "--head", head, "--state", "merged", "--limit", "1", "--json", "mergedAt"]))?.[0]?.mergedAt;
+  // the last release into base: a staging PR or a snapshot release/* branch (a --head staging lookup never saw snapshot releases, so every bundle hit the 200 cap)
+  const prior = json(await io.gh(["pr", "list", "--repo", repo, "--base", base, "--state", "merged", "--limit", "30", "--json", "mergedAt,headRefName"])) ?? [];
+  const last = prior.filter((p) => p.headRefName === head || /^release\//.test(String(p.headRefName))).map((p) => p.mergedAt).sort().pop();
   const merged = json(await io.gh(["pr", "list", "--repo", repo, "--base", head, "--state", "merged", "--limit", "200", "--json", "number,title,mergedAt,closingIssuesReferences"])) ?? [];
   return merged.filter((p) => !last || p.mergedAt > last).sort((a, b) => a.number - b.number);
 }
@@ -165,6 +167,7 @@ async function preflightStep(ctx) {
     ctx.save(); return { refused: health.refused, failed: health.failed }; }
   state.knownFailures = health.failed ?? [];
   const warn = health.warning ? { warning: health.warning } : {};
+  if (health.ok && !health.warning && health.head) state.stagingGreen = { sha: health.head }; // #6603: ci-green reuses it for a release head with the same tree
   if (isSnapshot(ctx.config)) return { snapshot: true, held: 0, ...warn };
   const lanes = await io.runningLanes(repo);
   if (lanes.length) return { refused: `lanes of ${repo} are running (${lanes.map((l) => `${l.batch}#${l.issue}`).join(", ")}); wait or cancel them` };
@@ -232,7 +235,9 @@ async function releasePrStep(ctx) {
 /** The per-release scorecard (#6084) as a PR-body section with its regressions line; "" on any error (never blocks the PR). */
 async function scorecardBody({ io, repo, state }) {
   try {
-    const sc = io.scorecard ? await io.scorecard({ repo, release: state.release?.version ?? state.id }) : await (await import("../stats/scorecard.mjs")).gatherScorecard({ repo, release: state.release?.version ?? state.id }, { gh: io.gh, useCache: false });
+    // the scorecard is a PR-body nicety: a repo-wide comment crawl took 27-68 min per release (past GitHub's 30k-comment cap), so it reads the cache and gets 60 s
+    const SCORECARD_MS = 60_000;
+    const sc = io.scorecard ? await io.scorecard({ repo, release: state.release?.version ?? state.id }) : await Promise.race([(await import("../stats/scorecard.mjs")).gatherScorecard({ repo, release: state.release?.version ?? state.id }, { gh: io.gh, useCache: true }), new Promise((r) => { const t = setTimeout(() => r(null), SCORECARD_MS); t.unref?.(); })]);
     if (!sc) return "";
     const { renderScorecard } = await import("../stats/scorecard.mjs");
     return `\n\n${renderScorecard(sc)}\n`;
@@ -250,7 +255,8 @@ export async function gateState({ io, repo, pr, head }) {
   const comments = json(await io.gh(["pr", "view", String(pr), "--repo", repo, "--json", "comments"]))?.comments ?? [];
   const bodies = comments.map((c) => String(c.body ?? ""));
   let marker = null;
-  for (const b of bodies) { if (b.includes("FORGE:GATE_PASS")) marker = "pass"; else if (b.includes("FORGE:GATE_FAILURE")) marker = "failure"; }
+  // #6605: only the final staging-review verdict is the pass, never a pre-check or test-gate comment.
+  for (const b of bodies) { if (b.includes("FORGE:GATE_PASS:TYPE=staging-review")) marker = "pass"; else if (b.includes("FORGE:GATE_FAILURE")) marker = "failure"; }
   const checks = json(await io.gh(["api", `repos/${repo}/commits/${head}/check-runs`, "--jq", "[.check_runs[] | {name, conclusion}]"])) ?? [];
   let gate = checks.find((c) => c.name === "forge/deploy-gate");
   // gate-marker-check.yml posts forge/deploy-gate as a commit STATUS (POST /statuses), not a check run: read the

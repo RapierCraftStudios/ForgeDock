@@ -229,3 +229,52 @@ describe("ci.on_request: a not-requested check is gated, not red (#6519)", () =>
     assert.deepEqual(parseOnRequest({ enabled: true }), OC);
   });
 });
+
+describe("ci-green reuses a green staging result for an identical tree (#6603)", () => {
+  const S = "s".repeat(40);
+  const named = (name, bucket) => ({ name, bucket, link: link(1) });
+  /** Release head H and staging S; `trees` maps sha -> tree; the release head's checks follow `headSnaps`, staging's are `stagingChecks`. */
+  function reuseSeam({ trees = { [H]: "T", [S]: "T" }, headSnaps, stagingChecks, required = ["build", "CodeQL"] }) {
+    const s = seam([]); let i = 0;
+    s.required = async () => required;
+    s.treeOf = async (sha) => trees[sha] ?? null;
+    s.checks = async ({ head }) => (head === S ? stagingChecks : headSnaps[Math.min(i++, headSnaps.length - 1)]);
+    return s;
+  }
+  const rctx = (s) => ctx(s, { state: { stagingGreen: { sha: S }, steps: { "release-pr": { done: true, result: { pr: 7 } } } } });
+  const green = [named("build", "pass"), named("CodeQL", "pass")];
+
+  it("reuses green staging checks when the release head tree equals the staging tree", async () => {
+    const s = reuseSeam({ headSnaps: [[named("build", "pending"), named("CodeQL", "pass")]], stagingChecks: green });
+    const c = rctx(s);
+    const r = await ciGreenWait(c, 7);
+    assert.equal(r.ok, true); assert.equal(s.log.filter((x) => x === "sleep").length, 0);
+    assert.equal(c.state.ciGreen.heads[H].reusedFrom, S);
+  });
+  it("still awaits base-relative checks on a reused tree", async () => {
+    const s = reuseSeam({ headSnaps: [[named("build", "pending"), named("CodeQL", "pending")], [named("build", "pending"), named("CodeQL", "pending")], [named("build", "pending"), named("CodeQL", "pass")]], stagingChecks: green });
+    const r = await ciGreenWait(rctx(s), 7);
+    assert.equal(r.ok, true); assert.equal(s.log.filter((x) => x === "sleep").length, 2);
+  });
+  it("a red base-relative check on the release head is not reused away", async () => {
+    const s = reuseSeam({ headSnaps: [[named("build", "pass"), named("CodeQL", "fail")]], stagingChecks: green });
+    const r = await ciGreenWait(rctx(s), 7, { noFix: true });
+    assert.equal(r.red, true); assert.deepEqual(r.failing, ["CodeQL"]);
+  });
+  it("waits as before for a different tree, no staging record, or a staging check that is not green", async () => {
+    const pend = [[named("build", "pending"), named("CodeQL", "pass")], [named("build", "pass"), named("CodeQL", "pass")]];
+    const sleeps = async (s, c) => { assert.equal((await ciGreenWait(c, 7)).ok, true); return s.log.filter((x) => x === "sleep").length; };
+    let s = reuseSeam({ trees: { [H]: "T1", [S]: "T2" }, headSnaps: pend, stagingChecks: green });
+    assert.equal(await sleeps(s, rctx(s)), 1);
+    s = reuseSeam({ headSnaps: pend, stagingChecks: green });
+    assert.equal(await sleeps(s, ctx(s)), 1);
+    s = reuseSeam({ headSnaps: pend, stagingChecks: [named("build", "fail"), named("CodeQL", "pass")] });
+    assert.equal(await sleeps(s, rctx(s)), 1);
+    s = reuseSeam({ headSnaps: pend, stagingChecks: green }); s.treeOf = async () => null;
+    assert.equal(await sleeps(s, rctx(s)), 1);
+  });
+  it("ci_green.base_relative_checks is read from forge.yaml", () => {
+    assert.deepEqual(ciGreenKeys({ ci_green: { base_relative_checks: ["sonar"] } }).ciGreen.baseRelative, ["sonar"]);
+    assert.equal(ciGreenKeys({}).ciGreen, undefined);
+  });
+});

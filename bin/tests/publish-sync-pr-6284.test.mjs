@@ -22,12 +22,30 @@ test("sync step fails loudly when no PR exists and does not exit 0 after the ret
 test("sync step enables auto-merge best effort", () => {
   assert.match(step, /gh pr merge "\$SYNC_PR" --auto --squash/);
 });
-test("a failed back-sync fails the run after the release with a run-summary entry", () => {
+test("a failed back-sync is reported after the release with a run-summary entry and does not fail the run (#6602)", () => {
   assert.match(step, /id: staging_sync/);
   assert.match(step, /continue-on-error: true/);
   const after = wf.slice(wf.indexOf("- name: Report a failed staging sync"));
   assert.match(after, /steps\.staging_sync\.outcome == 'failure'/);
   assert.match(after, /GITHUB_STEP_SUMMARY/);
-  assert.match(after, /exit 1/);
+  assert.doesNotMatch(after, /exit 1/);
+  assert.match(after, /::warning::staging version sync/);
   assert.ok(wf.indexOf("- name: Report a failed staging sync") > wf.indexOf("- name: Create GitHub Release"), "reported after the release is created");
+});
+
+// #6602: tests are skipped on a green SHA, npm is polled at a short interval.
+test("both test steps are gated on the documented green-CI condition", () => {
+  assert.match(wf, /- name: Detect green CI on this SHA/);
+  assert.match(wf, /checks: read/);
+  for (const cmd of ["npm test", "npm run test:sh"]) {
+    const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = wf.match(new RegExp(`      - name: [^\\n]+\\n        if: ${esc("env.CI_GREEN != 'true'")}\\n        run: ${esc(cmd)}\\n`));
+    assert.ok(m, `${cmd} is gated on CI_GREEN`);
+  }
+});
+test("npm availability is polled every 5s, bounded, with no 30s sleep", () => {
+  const w = wf.slice(wf.indexOf("- name: Wait for npm to serve this version"), wf.indexOf("- name: Set up Docker Buildx"));
+  assert.match(w, /seq 1 360/);
+  assert.match(w, /sleep 5\b/);
+  assert.doesNotMatch(w, /sleep 30/);
 });

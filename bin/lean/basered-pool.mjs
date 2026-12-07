@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // #6528: the dispatcher's base probe as a pool sandbox job, with the verdict cached per base sha in the router.
 // The heavy verify.invariants run in the sandbox; the dispatcher only launches, polls and classifies (no host runCommand).
-import { classifyBaseRed, attribute, cachedBaseVerdict, recordBaseVerdict, probeBase } from "./basered.mjs";
+import { classifyBaseRed, attribute, cachedBaseVerdict, recordBaseVerdict, probeBase, missingTrackedFile, MISSING_RC } from "./basered.mjs";
 
 const RESULT_FILE = "/result/baseprobe.json";
 const FAIL_RETRY_MS = 60_000;
@@ -11,7 +11,8 @@ const FAIL_RETRY_MS = 60_000;
 export const PROBE_PROGRAM = `
 const { execFileSync, spawnSync } = require("node:child_process"), fs = require("node:fs");
 const { sha, commands, timeoutMs, out } = JSON.parse(process.env.BASEPROBE_SPEC);
-const sh = (c) => spawnSync("sh", ["-c", c], { cwd: "/work", encoding: "utf8", timeout: timeoutMs, maxBuffer: 1 << 26 });
+// BASE_SHA / LANE_CHECK_BASE = the probed sha, as the host probe (runOnBase) sets them: diff-scoped guards then see an empty diff, not a false red
+const sh = (c) => spawnSync("sh", ["-c", c], { cwd: "/work", encoding: "utf8", timeout: timeoutMs, maxBuffer: 1 << 26, env: { ...process.env, BASE_SHA: sha, LANE_CHECK_BASE: sha } });
 try { execFileSync("git", ["checkout", "-q", "--detach", sha], { cwd: "/work" }); }
 catch { execFileSync("git", ["fetch", "-q", "origin", sha], { cwd: "/work" }); execFileSync("git", ["checkout", "-q", "--detach", sha], { cwd: "/work" }); }
 const run = (command) => { const r = sh(command); const rc = r.error ? (r.error.code === "ETIMEDOUT" ? 124 : 127) : (r.status ?? 1); return { command, rc, output: String((r.stdout ?? "") + (r.stderr ?? "")).slice(-4000) }; };
@@ -77,7 +78,12 @@ export function makePoolProbe({ transport = null, verdicts = null, fallback = {}
         await sleep(pollMs);
       }
       if (!res) throw new Error("no probe result");
-      const baseRuns = res.runs.map((r) => ({ command: r.command, rc: Number.isInteger(r.rc) ? r.rc : 1, output: String(r.output ?? "") }));
+      const baseRuns = [];
+      for (const r of res.runs) { // #6570 parity with runOnBase: a missing tracked file is a broken probe tree (rc 127, no verdict), not a red base
+        let rc = Number.isInteger(r.rc) ? r.rc : 1; const output = String(r.output ?? "");
+        if (rc !== 0 && git && await missingTrackedFile({ output, git, sha })) rc = MISSING_RC;
+        baseRuns.push({ command: r.command, rc, output });
+      }
       const { baseRed } = classifyBaseRed({ failed: commands.map((command) => ({ command })), baseRuns });
       const cmds = baseRed.map((f) => f.command);
       const att = cmds.length ? await attribute({ failed: baseRuns.filter((b) => cmds.includes(b.command)), git, base: sha }) : null;

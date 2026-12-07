@@ -241,5 +241,12 @@
     "timeout": 120,
     "for": "30d",
     "why": "#6482: a red staging push CI gets a staging-red fix issue at once; none may sit open past a day, so the release preflight never meets a red staging head"
+  },
+  "dco-no-startup-failure": {
+    "run": "test \"$(gh run list --workflow dco.yml --limit 30 --json conclusion,headBranch,createdAt --jq '[.[]|select(.conclusion==\"startup_failure\")|select(.headBranch|startswith(\"release/\"))|select(.createdAt > (now - 604800 | todate))]|length')\" -eq 0",
+    "pass": "exit 0",
+    "timeout": 120,
+    "for": "7d",
+    "why": "#6605: dco.yml must start on release PRs"
   }
 }
