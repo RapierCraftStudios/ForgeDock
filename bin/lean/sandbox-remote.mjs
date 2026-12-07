@@ -123,6 +123,7 @@ export function httpTransport({ endpoint, token = null, fetchFn = globalThis.fet
     async runlog(id) { const r = await call("GET", `${p(id)}/runlog`); return r.ok && r.data && typeof r.data === "object" ? { runLog: String(r.data.run_log ?? ""), tail: String(r.data.tail ?? "") } : null; },
     async usage(id) { const r = await call("GET", `${p(id)}/usage`); return r.ok && Number.isFinite(Number(r.data?.minutes)) ? { minutes: Number(r.data.minutes), ...(typeof r.data.agent === "string" && r.data.agent ? { agent: r.data.agent } : {}) } : null; }, // agent: #4549, optional
     async stop(id) { const r = await call("POST", `${p(id)}/stop`); if (r.ok) return true; if (r.status === 404 || r.status === 405) return false; throw fail("stop", r); },
+    async destroy(id) { const r = await call("DELETE", p(id)); if (r.ok || r.status === 404) return true; throw fail("destroy", r); },
     /** #6536: declare the sandbox lost (the agent is silent); the router keeps it on disk under a fenced key. False when refused (agent answering). */
     async fence(id) { const r = await call("POST", `${p(id)}/fence`); if (r.ok) return true; if (r.status === 404 || r.status === 409) return false; throw fail("fence", r); },
     /** #6536: the agent holding sandbox `id` (`GET /agents` -> `sandboxes`) and its seconds of poll silence ({agent, silent_for_s}; null silence when it is answering or unknown). */
