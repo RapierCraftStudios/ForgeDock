@@ -84,6 +84,39 @@ export function rateCi(S, M) {
   return [lo / M, hi / M];
 }
 
+export const MIN_BOOTSTRAP_DAYS = 7, BOOTSTRAP_DRAWS = 4000, BOOTSTRAP_SEED = 0x5eed;
+
+/** Small deterministic PRNG (mulberry32) so the bootstrap interval is reproducible. */
+function mulberry32(a) {
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Day-block bootstrap 95% intervals for m and m_eff: resample the active days with replacement (a day's merges and filings
+ * move together), recompute S/M, take the 2.5 / 97.5 percentiles. Filing is bursty (one review files several findings), so
+ * this is wider than the Poisson interval. `days` is an array of { merged, filed, filedCompleted }. Seeded.
+ */
+export function dayBlockCi(days, { draws = BOOTSTRAP_DRAWS, seed = BOOTSTRAP_SEED } = {}) {
+  const rnd = mulberry32(seed), n = days.length;
+  const m = [], mEff = [];
+  for (let d = 0; d < draws; d++) {
+    let M = 0, S = 0, C = 0;
+    for (let i = 0; i < n; i++) { const x = days[Math.floor(rnd() * n)]; M += x.merged; S += x.filed; C += x.filedCompleted; }
+    if (M) { m.push(S / M); mEff.push(C / M); }
+  }
+  const pct = (a) => {
+    if (!a.length) return [null, null];
+    a.sort((x, y) => x - y);
+    return [a[Math.floor(0.025 * (a.length - 1))], a[Math.ceil(0.975 * (a.length - 1))]];
+  };
+  return { m: pct(m), mEff: pct(mEff) };
+}
+
 /** subcritical: upper < 1; supercritical: lower > 1; near-critical otherwise. */
 export function regime([lo, hi]) {
   if (lo == null) return "n/a";
@@ -106,14 +139,26 @@ function summarise(prs, issues, mergedAt, reg, windowDays) {
     if (escapeCitation(i, mergedAt, windowDays) != null) escapes++;
   }
   const m = merged ? origin.self / merged : null, mEff = merged ? selfCompleted / merged : null;
-  const ci = rateCi(origin.self, merged), ciEff = rateCi(selfCompleted, merged);
+  let ci = rateCi(origin.self, merged), ciEff = rateCi(selfCompleted, merged), ciMethod = "garwood";
+  const byDay = new Map();
+  const day = (t) => { const k = String(t).slice(0, 10); if (!byDay.has(k)) byDay.set(k, { merged: 0, filed: 0, filedCompleted: 0 }); return byDay.get(k); };
+  for (const p of prs) day(p.mergedAt).merged++;
+  for (const i of issues) {
+    if (classifyIssue(i, reg) !== "self") continue;
+    const d = day(i.createdAt); d.filed++;
+    if (i.closedAt && i.stateReason !== "NOT_PLANNED") d.filedCompleted++;
+  }
+  if (merged && byDay.size >= MIN_BOOTSTRAP_DAYS) {
+    const b = dayBlockCi([...byDay.values()]);
+    if (b.m[0] != null && b.mEff[0] != null) { ci = b.m; ciEff = b.mEff; ciMethod = "day-block-bootstrap"; }
+  }
   const aiReviewed = c.filter((x) => x.aiReviewed).length;
   return {
     merged_prs: merged,
     agent_prs: c.filter((x) => x.agent).length,
     issues: issues.length,
     origin,
-    m: r3(m), m_ci95: ci.map(r3), m_eff: r3(mEff), m_eff_ci95: ciEff.map(r3),
+    m: r3(m), m_ci95: ci.map(r3), m_eff: r3(mEff), m_eff_ci95: ciEff.map(r3), ci_method: ciMethod,
     // JSON has no Infinity (it would serialise as null, indistinguishable from "no data"): flag unbounded W explicitly.
     W: Number.isFinite(W(m)) ? r3(W(m)) : null, W_unbounded: W(m) === Infinity,
     W_eff: Number.isFinite(W(mEff)) ? r3(W(mEff)) : null, W_eff_unbounded: W(mEff) === Infinity, regime: regime(ciEff),

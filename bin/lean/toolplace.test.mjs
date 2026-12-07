@@ -37,3 +37,10 @@ describe("#6523 lackedTools ignores capability names", () => {
     assert.deepEqual(lackedTools(c, ["netcup-monitor"]).tools, ["netcup-monitor"]);
   });
 });
+
+describe("#6571 repo modules are not lacked host tools", () => {
+  it("app.routers added by a deliverable is not lacked; a real tool still is", () => {
+    const c = { test_plan: [{ env: "app.routers, ruff" }], deliverables: [{ id: "D1", path: "services/api/app/routers/x.py" }] };
+    assert.deepEqual(lackedTools(c, ["app.routers", "ruff"]).tools, ["ruff"]);
+  });
+});

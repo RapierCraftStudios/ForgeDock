@@ -191,6 +191,8 @@ const WATCH_EVERY_MS = 60_000; // #4595
 export const MAX_REQUEUES = 2;
 // Deferrals other than a wait (UNCAPPED_DEFERRALS, usage limit) one issue may take before its deferred row is final.
 export const DEFAULT_MAX_DEFERRALS = 3;
+const OWNED_RETRY_S = 60; // #6572: re-check of an issue another live batch owns
+const OWNED_ELSEWHERE_AFTER = 2; // #6572: consecutive batch.owned deferrals of every pending issue after which a fixed-list batch ends owned-elsewhere
 // Relaunches of an issue whose lane ended engine-error.
 export const ENGINE_ERROR_RELAUNCHES = 1;
 // #5859: lanes of one pool agent lost without a result within the window that make it an agent restart (`sandbox.lost`), and their requeue delay
@@ -359,6 +361,16 @@ export function pickNext(ready, { classes, share, whenIdle = false, started = 0,
 const toObj = (m) => Object.fromEntries([...m].map(([k, v]) => [String(k), v]));
 /** #4525: how often a parked needs-human PR is re-synced with its base while the batch runs. */
 export const DEFAULT_SYNC_EVERY_MS = 10 * 60 * 1000;
+/** #6568: is the tracker checkbox for this dependent ticked? `line` (the requirement text) matches a checkbox line; without it, a checkbox line citing `#n`. */
+export const trackerLineTicked = (body, line, n) => {
+  const norm = (s) => String(s ?? "").replace(/^[\s>*-]*\[[ xX]\]\s*/, "").replace(/\s+/g, " ").trim().toLowerCase();
+  const want = norm(line);
+  const boxes = String(body ?? "").split("\n").filter((l) => /^\s*[-*]\s*\[[ xX]\]/.test(l));
+  const mine = boxes.filter((l) => (want ? norm(l).includes(want) : new RegExp(`#${n}(?!\\d)`).test(l)));
+  return mine.length > 0 && mine.every((l) => /\[[xX]\]/.test(l));
+};
+/** #6568: the issues named by the newest `FORGE:DEPENDENCY` "Dependency satisfied" comments (`#N` refs after the heading). */
+export const satisfiedDepsOf = (comments) => [...new Set((comments ?? []).filter((c) => /FORGE:DEPENDENCY/.test(String(c?.body ?? "")) && /##\s*Dependency satisfied/i.test(String(c.body))).flatMap((c) => [...String(c.body).split(/##\s*Dependency satisfied/i)[1].matchAll(/#(\d+)/g)].map((m) => Number(m[1]))))];
 const toMap = (o) => new Map(Object.entries(o ?? {}).map(([k, v]) => [Number(k), v]));
 
 /**
@@ -369,12 +381,13 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   classify = null, maintenance = null, limits = null, identity = () => "default", batchId = null, drift = null, integration = null, sched = null, priorityOf = null, remote = null, beforeAdmit = null, stagingRedHold = null, preflight = null, baseProbe = null, stagingRed = null,
   recovery = null, decide = () => {}, conflicting = null, relabelNeedsHuman = null, markRecovering = null, onExit = null, issueLabels = null, heldFacts = null, issueState = null, getCancelled = null, getHeld = null, expireHolds = null, getPause = null, expirePause = null, getHoldInfo = null, authProbe = null, onEscalate = null, quarantineAgent = null, reseedCache = null, suspendLane = null, getBlocked = null, trusted = null, getGates = null, stopLane = null, releaseLease = null, stopRetryMs = STOP_RETRY_MS, stopTimeoutMs = STOP_TIMEOUT_MS,
   estimate = null, starveMs = DEFAULT_STARVE_MS, setupConcurrency = DEFAULT_SETUP_CONCURRENCY, signal = null, dispatchCheck = null, syncParked = null, syncEveryMs = DEFAULT_SYNC_EVERY_MS, lifecycle = null,
-  getChildren = null, autoChildren = null, baseWait = null, rotator = null, stacking = "off", readPrReady = null, transientRetries = DEFAULT_TRANSIENT_RETRIES, overload = null, ghRate = null, version = null, onInterrupted = null, envHold = null, envIssue = null, logicalDeps = null, engineFiledCap = DEFAULT_ENGINE_FILED_CAP, isEngineFiledIssue = null,
+  getChildren = null, autoChildren = null, baseWait = null, rotator = null, stacking = "off", readPrReady = null, transientRetries = DEFAULT_TRANSIENT_RETRIES, overload = null, ghRate = null, version = null, onInterrupted = null, envHold = null, envIssue = null, logicalDeps = null, engineFiledCap = DEFAULT_ENGINE_FILED_CAP, isEngineFiledIssue = null, takeEdgeReleases = null, trackerLineTicked: lineTicked = null, satisfiedDeps = null, rtPollMs = 60000,
   train = null, trainEveryMs = DEFAULT_TRAIN_EVERY_MS, attempts = null }) {
   const saved = store?.load?.() ?? null;
   if (train && saved?.train) train.restore(saved.train); // #5836: the merge train resumes with the batch
   const order = saved ? [...saved.order] : [];
   const set = new Set(order);
+  const rtDeps = toMap(saved?.rtDeps); // #6568: dependent -> {dependency: tracker requirement line | ""}: the runtime edges added at dependency-open
   const deps = toMap(saved?.deps); // issue -> declared dependencies (any issue); only those in `set` are edges
   const lanes = toMap(saved?.lanes); // issue -> resolveLane result
   const crossSeen = new Set(saved?.crossSeen ?? []);
@@ -387,6 +400,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const notBefore = toMap(saved?.notBefore);
   const requeues = toMap(saved?.requeues);
   const deferrals = toMap(saved?.deferrals);
+  const ownedWaits = toMap(saved?.ownedWaits); // #6572: issue -> {code, count} while its last deferral is batch.owned / lease.held: a wait, never a dispatch stall
   const capReasons = toMap(saved?.capReasons); // #5938: issue -> the pool's last `sandbox.capacity` / host-disk reason (read by the batch health stall verdict)
   const capDefers = toMap(saved?.capDeferrals); // #5112: issue -> `sandbox.capacity` deferrals (uncapped, so not in `deferrals`)
   const capQuiet = new Set(); // #6204: issues whose current capacity wait was already logged once
@@ -504,7 +518,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if (!budgetLocal) return { where: "remote", reason: `retry remotely, host fallback off: recovering ${rec.code}` };
     }
     if (hostFallbackOn()) { // #5331: a frozen contract naming a tool the sandbox is known to lack runs on the host (`remote.lacks`, `remote.contractOf(n)`; both optional)
-      const lk = lackedTools(remote.contractOf?.(n), remote.lacks);
+      const lk = lackedTools(remote.contractOf?.(n), remote.lacks, { files: [] }); // #6571: repo modules resolve via the contract's deliverable paths (declaredEnv)
       if (lk.tools.length) return { where: "local", reason: `host tool: sandbox lacks ${lk.tools.join(", ")}` };
     }
     if (budgetLocal) return { where: "local", reason: `fallback to local: execution budget: ${budgetHit ?? "cap reached"}` };
@@ -572,8 +586,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   let halted = false; // #4454: stopped by `signal`; the batch's state is no longer this process's to write
   const save = () => {
     if (!store || halted) return;
-    store.save({ v: 1, ...(setup ? { phase: "setup", setup: { ...setup } } : {}), engineVersion: version, order, deps: toObj(deps), lanes: toObj(lanes), crossSeen: [...crossSeen], results: toObj(results), running: toObj(runRecs), ...(keptBoxes.size ? { kept: toObj(keptBoxes) } : {}),
-      pending, notBefore: toObj(notBefore), requeues: toObj(requeues), deferrals: toObj(deferrals), engineErrors: toObj(engineErrors), ...(transients.size ? { transientRetries: toObj(transients) } : {}), ...(quota.size ? { quota: toObj(quota) } : {}), ...(limitedAccounts.size ? { limitedAccounts: toObj(limitedAccounts) } : {}), ...(capDefers.size ? { capDeferrals: toObj(capDefers) } : {}), ...(capReasons.size ? { capReasons: toObj(capReasons) } : {}),
+    store.save({ v: 1, ...(setup ? { phase: "setup", setup: { ...setup } } : {}), engineVersion: version, order, deps: toObj(deps), ...(rtDeps.size ? { rtDeps: toObj(rtDeps) } : {}), lanes: toObj(lanes), crossSeen: [...crossSeen], results: toObj(results), running: toObj(runRecs), ...(keptBoxes.size ? { kept: toObj(keptBoxes) } : {}),
+      pending, notBefore: toObj(notBefore), requeues: toObj(requeues), deferrals: toObj(deferrals), engineErrors: toObj(engineErrors), ...(transients.size ? { transientRetries: toObj(transients) } : {}), ...(quota.size ? { quota: toObj(quota) } : {}), ...(limitedAccounts.size ? { limitedAccounts: toObj(limitedAccounts) } : {}), ...(capDefers.size ? { capDeferrals: toObj(capDefers) } : {}), ...(capReasons.size ? { capReasons: toObj(capReasons) } : {}), ...(ownedWaits.size ? { ownedWaits: toObj(ownedWaits) } : {}),
       prefilter: toObj(checked), errorTimes, breaker: tripped, ...(agentRestarts.length ? { agentRestarts, lostRequeued: [...lostOnce] } : {}), ...(budget ? { classes: toObj(classes), dispatch: { ...dispatch } } : {}),
       ...(reg ? { priorities: toObj(priorities) } : {}), ...(sandboxUse.size ? { sandbox: toObj(sandboxUse) } : {}),
       ...(recoveries.size || recovering.size ? { recoveries: toObj(recoveries), recovering: toObj(recovering), recoveryClasses: toObj(classUsed) } : {}),
@@ -1103,6 +1117,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     if (releaseLease && (cancelled || (r?.terminalReason ?? "engine-error") === "engine-error" || (r?.terminalReason === "deferred" && r?.code === "run.interrupted"))) { try { await releaseLease(n, rec); } catch { /* best effort: the lease expires */ } }
     // #4304: the pre-filter runs once per issue; a recovery pass's row adds the earlier attempt's cost, which already holds it.
     const pfCost = recovering.has(n) ? 0 : (pf?.cost_usd ?? 0);
+    if (!(r?.terminalReason === "deferred" && (r.code === "batch.owned" || r.code === "lease.held"))) ownedWaits.delete(n); // #6572: any other result ends the owned wait
     const row = { issue: n, outcome: r?.terminalReason ?? "engine-error", pr: r?.pr ?? null, cost_usd: (r?.cost_usd ?? 0) + pfCost, minutes: Math.round((now() - rec.startedAt) / 6000) / 10, detail: r?.detail, ...(r?.code ? { code: r.code } : {}), ...(r?.culprit ? { culprit: r.culprit } : {}), ...(pf ? { prefilter: pf } : {}), ...(rec?.stackedOn ? { stacked: true, stackedOn: rec.stackedOn } : {}),
       ...(() => { const w = capWait.take(n, r?.waits); return w && typeof w === "object" ? { waits: w } : {}; })(), ...(Number.isInteger(r?.heavyQueueMax) ? { heavyQueueMax: r.heavyQueueMax } : {}),
       ...(Number.isFinite(r?.wall_ms) ? { wall_ms: r.wall_ms } : {}), ...(Number.isFinite(r?.model_ms) ? { model_ms: r.model_ms } : {}), // #4451
@@ -1224,6 +1239,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       // A scheduling fact, not a failure: add the edge, pull the dependency in, and run this issue again after it.
       requeues.set(n, (requeues.get(n) ?? 0) + 1);
       deps.set(n, throughDecomposed([...(deps.get(n) ?? []), ...depList]));
+      rtDeps.set(n, { ...(rtDeps.get(n) ?? {}), ...Object.fromEntries(depList.map((d) => [d, typeof r?.depLine === "string" ? r.depLine : ""])) });
       await addIssues(depList);
       // Dependencies already done but still open on GitHub: a delay instead of a hot relaunch loop.
       const allDone = depList.every((d) => results.has(d) && SATISFIED.has(results.get(d).outcome));
@@ -1253,7 +1269,10 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       return;
     }
     if (row.outcome === "deferred") {
-      const pol = deferPolicy(r, { now: now(), deferrals: deferrals.get(n) ?? 0, maxDeferrals });
+      // #6572: another live batch owning the issue is an uncapped wait (re-checked every OWNED_RETRY_S), recorded so the stall evaluator skips it
+      const ownedNow = r?.code === "batch.owned" || r?.code === "lease.held";
+      if (ownedNow) ownedWaits.set(n, { code: r.code, count: (ownedWaits.get(n)?.count ?? 0) + 1 }); else ownedWaits.delete(n);
+      const pol = r?.code === "batch.owned" ? { delayMs: OWNED_RETRY_S * 1000, host: true } : deferPolicy(r, { now: now(), deferrals: deferrals.get(n) ?? 0, maxDeferrals });
       let capGated = false; // #4909: the pool reports free slots, so the slot (not the retry-in timer) gates the relaunch
       if (r?.code === "sandbox.unreachable") notePool(true, r.detail ?? "sandbox unreachable");
       if (r?.code === "base.red" && baseProbe && !baseRedHold) { // #5992: a lane's base.red result raises the one batch hold at once (its guardRed verdict is cached, so this runs no second probe)
@@ -1969,6 +1988,31 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     }
  }
   // #4773: re-read the issues carrying the blocked label; one decision and row per change. A failed read keeps the last set.
+  // #6568: a runtime edge is dropped when its tracker line is ticked, a Dependency-satisfied comment names it, or an operator --release asks; a held dependent returns to pending.
+  let rtAt = -Infinity;
+  const dropRtEdge = (n, d, why) => {
+    const m = rtDeps.get(n) ?? {}; delete m[d]; if (Object.keys(m).length) rtDeps.set(n, m); else rtDeps.delete(n);
+    const left = (deps.get(n) ?? []).filter((x) => x !== d); deps.set(n, left);
+    const r = results.get(n);
+    if (r?.outcome === "held" && r.root === d) { results.delete(n); if (!pending.includes(n)) requeue(n, 0); update({ issue: n, outcome: "readmitted", detail: `dependency #${d} ${why}`, trigger: d }); }
+    save(); decided({ issue: n, what: `dropped the runtime Depends on edge to #${d}: ${why}`, why, alternative: "keep waiting for the dependency to close" });
+  };
+  const refreshRtEdges = async () => {
+    if (!rtDeps.size) return; // a release is read only while an edge exists (it stays in the batch file until then)
+    let rel = []; try { rel = (takeEdgeReleases?.() ?? []).filter(Number.isSafeInteger); } catch { rel = []; }
+    for (const n of rel) for (const d of Object.keys(rtDeps.get(n) ?? {})) dropRtEdge(n, Number(d), "dropped by operator --release");
+    if (!rtDeps.size || now() - rtAt < rtPollMs) return;
+    rtAt = now();
+    for (const [n, m] of [...rtDeps]) {
+      if (running.has(n)) continue;
+      let sat = []; if (typeof satisfiedDeps === "function") { try { sat = (await satisfiedDeps(n)) ?? []; } catch { sat = []; } }
+      for (const [dk, line] of Object.entries(m)) {
+        const d = Number(dk); let why = sat.includes(d) ? "a Dependency satisfied comment names it" : null;
+        if (!why && typeof lineTicked === "function") { try { if (await lineTicked(d, line, n)) why = "its tracker line is ticked"; } catch { /* fail-open: keep waiting */ } }
+        if (why) dropRtEdge(n, d, why);
+      }
+    }
+  };
   const blockedHit = new Set(); // blocked issues that were pending this pass
   // #5031: `baseWait(n)` (async, default off) returns a detail string while a dependency's merge commit is not yet on n's base, else null.
   // The issue is admitted but not dispatched; it is re-checked every pass until released (a commit that landed stays landed). Fail-open.
@@ -2308,6 +2352,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       refreshPause();
       await authPass(); // #5988
       await refreshBlocked();
+      await refreshRtEdges();
       await refreshBaseWaits();
       checkGates();
       queueClock.tick(pending, (n) => { // #6203: why each pending issue waits right now (the order is the precedence)
@@ -2535,6 +2580,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if ((pfAll || pfRemote || baseRedHold || baseProbePending || redTracker) && pending.length) wake = Math.min(wake ?? pollMs, pollMs); // #4866
       if (baseWait && pending.length && baseHeld.size) wake = Math.min(wake ?? pollMs, pollMs); // #5031: a landed commit releases on the next tick
       if (getBlocked && pending.length && blockedHit.size) wake = Math.min(wake ?? pollMs, pollMs); // #4773: a removed label releases on the next tick
+      if (rtDeps.size) wake = Math.min(wake ?? pollMs, Math.max(pollMs, Math.min(rtPollMs, 1000))); // #6568: re-check the tracker lines
       if (getHeld && running.size) wake = Math.min(wake ?? pollMs, pollMs); // #4592: a release while only lanes run
       if (syncParked && running.size && parkedPrs().length) wake = Math.min(wake ?? syncEveryMs, Math.max(0, syncEveryMs - (t - (lastParkedSync ?? t)))); // #4525
       if (running.size && watchable()) wake = Math.min(wake ?? WATCH_EVERY_MS, WATCH_EVERY_MS); // #4595: re-check the blockers of skipped rows
@@ -2548,6 +2594,13 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         if (wake === null) await race(running.values());
         else { const ac = new AbortController(); await race([...running.values(), sleep(wake, ac.signal)]); ac.abort(); }
       } else if (started) continue; // only lane-refused rows settled (synchronously): re-resolve skips first
+      else if (!select && pending.length && pending.every((n) => ownedWaits.get(n)?.code === "batch.owned" && ownedWaits.get(n).count >= OWNED_ELSEWHERE_AFTER)) { // #6572: everything left is owned by another live batch: end, don't poll forever
+        for (const n of pending.splice(0)) {
+          const row = { issue: n, outcome: "owned-elsewhere", pr: null, cost_usd: 0, minutes: 0, detail: `owned by another live batch; not run here (${ownedWaits.get(n).count} checks)` };
+          results.set(n, row); ownedWaits.delete(n); notBefore.delete(n); update(row);
+        }
+        save();
+      }
       else if (train?.size()) await nap(wake ?? trainEveryMs); // #5836: only train-held PRs are left: poll the train
       else if (pending.length && offered.size) await nap(wake); // waiting for a host slot
       else if (pending.length && (pfAll || pfRemote || baseRedHold || baseProbePending || redHeld.size)) await nap(Math.min(wake ?? pollMs, pollMs)); // #4866: a failing lane preflight is re-checked on the next poll
