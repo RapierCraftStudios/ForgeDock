@@ -1,0 +1,164 @@
+{
+ "requirements": [
+  {
+   "id": "R1",
+   "quote": "When a live runner owns the batch (owner pid alive, or batch lock held), `--add` only writes the add file. No reopen, no resume.",
+   "disposition": "deliver",
+   "verify": "in_lane"
+  },
+  {
+   "id": "R2",
+   "quote": "`requeueLost` must not requeue a lane whose remote record is younger than N s or whose owner pid is alive.",
+   "disposition": "deliver",
+   "verify": "in_lane"
+  },
+  {
+   "id": "R3",
+   "quote": "The same issue can run twice.",
+   "disposition": "deliver",
+   "verify": "in_lane"
+  },
+  {
+   "id": "R4",
+   "quote": "`bin/lean/schedd.mjs:419-424`: `reopen` is true because `hosted.has(id)` is false (the schedd registry held only #43155), so it calls `hostBounded --resume`.",
+   "disposition": "guidance",
+   "why": "follow: root cause confirmed; reopen is gated on a live runner claim"
+  }
+ ],
+ "deliverables": [
+  {
+   "id": "D1",
+   "path": "bin/lean/batch.mjs",
+   "change": "add runner claim helpers (write/read/clear, liveness via isLaneAlive with pid-reuse and host guard) and a young-record grace predicate",
+   "requirements": [
+    "R1",
+    "R2"
+   ]
+  },
+  {
+   "id": "D2",
+   "path": "bin/lean/schedd.mjs",
+   "change": "add and requeue ops: skip reopen when a live foreign runner claim owns the batch; respond reopened:false, hosted:true",
+   "requirements": [
+    "R1",
+    "R3"
+   ]
+  },
+  {
+   "id": "D3",
+   "path": "bin/lean/orchestrate.mjs",
+   "change": "wiring only (import + calls): write the claim at dispatcher start, clear at end; adopt loop keeps records that are young or owned by another live runner instead of calling requeueLost",
+   "requirements": [
+    "R2",
+    "R3"
+   ]
+  },
+  {
+   "id": "D4",
+   "path": "bin/lean/schedd.test.mjs",
+   "change": "regression: add and requeue on a live-runner batch write the file and do not reopen",
+   "requirements": [
+    "R1",
+    "R3"
+   ]
+  },
+  {
+   "id": "D5",
+   "path": "bin/lean/batch.test.mjs",
+   "change": "runner claim helper tests (alive, dead, reused pid, cleared)",
+   "requirements": [
+    "R1",
+    "R2"
+   ]
+  },
+  {
+   "id": "D6",
+   "path": "bin/lean/orchestrate-owned.test.mjs",
+   "change": "regression: resume does not requeue a fresh or live-owned running record; an old dead-owner record is still requeued",
+   "requirements": [
+    "R2",
+    "R3"
+   ]
+  },
+  {
+   "id": "D7",
+   "path": "schedd.test.mjs",
+   "change": "test for R1 named by its test_plan row",
+   "requirements": [
+    "R1"
+   ]
+  },
+  {
+   "id": "D8",
+   "path": "orchestrate-owned.test.mjs",
+   "change": "test for R2 named by its test_plan row",
+   "requirements": [
+    "R2",
+    "R3"
+   ]
+  }
+ ],
+ "preserve": [
+  {
+   "id": "P1",
+   "what": "add reopening a finished, unhosted batch with no live runner (bin/lean/schedd.test.mjs:316)"
+  },
+  {
+   "id": "P2",
+   "what": "requeueLost still requeues records of a dead dispatcher after the grace (bin/lean/orchestrate.mjs:1625)"
+  },
+  {
+   "id": "P3",
+   "what": "requeue op reopen of a finished unhosted batch (bin/lean/schedd.test.mjs:290)"
+  },
+  {
+   "id": "P4",
+   "what": "schedd-hosted run counts as hosted for add (bin/lean/schedd.test.mjs:513)"
+  }
+ ],
+ "validate": [
+  {
+   "id": "V1",
+   "command": "cd bin/lean && node --test --test-concurrency=1 batch.test.mjs schedd.test.mjs orchestrate-owned.test.mjs"
+  }
+ ],
+ "decisions": [
+  {
+   "id": "K1",
+   "choice": "reuse isLaneAlive for the claim owner liveness check instead of a new pid probe",
+   "justification": "bin/lean/batch.mjs:455 already does kill(0), cmdline marker and zombie checks",
+   "source": "precedent"
+  }
+ ],
+ "repro_test": {
+  "path": "bin/lean/schedd.test.mjs",
+  "id": "live runner claim: add does not reopen",
+  "command": "cd bin/lean && node --test --test-concurrency=1 --test-name-pattern=\"live runner claim\" schedd.test.mjs"
+ },
+ "test_plan": [
+  {
+   "requirement": "R1",
+   "proof": "add on a batch with a live foreign runner claim writes the add file, reopened:false, no runBatch call",
+   "level": "integration",
+   "level_reason": "exercises the real schedd daemon op with a stub runBatch",
+   "repro": "live runner claim: add does not reopen",
+   "command": "cd bin/lean && node --test --test-concurrency=1 --test-name-pattern=\"live runner claim\" schedd.test.mjs"
+  },
+  {
+   "requirement": "R2",
+   "proof": "today a second dispatcher resuming a batch logs run.interrupted and re-queues a lane admitted seconds ago by a live runner → assert the fresh record stays running with no deferral row",
+   "level": "integration",
+   "level_reason": "drives orchestrateFromCli resume over a seeded state.json",
+   "repro": "live runner claim: resume keeps fresh record",
+   "command": "cd bin/lean && node --test --test-concurrency=1 --test-name-pattern=\"live runner claim\" orchestrate-owned.test.mjs"
+  },
+  {
+   "requirement": "R3",
+   "proof": "the same two tests assert no second dispatcher and the lane is not queued again",
+   "level": "integration",
+   "level_reason": "covered by R1 and R2 tests",
+   "repro": "live runner claim: resume keeps fresh record",
+   "command": "cd bin/lean && node --test --test-concurrency=1 --test-name-pattern=\"live runner claim\" orchestrate-owned.test.mjs"
+  }
+ ]
+}

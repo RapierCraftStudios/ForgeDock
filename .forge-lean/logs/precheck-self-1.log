@@ -1,0 +1,36 @@
+CI_LOCAL_JOB: fail gha:check-commands:spec-markers | Spec marker / placeholder check | 180.4s | steps=2/2 cached=1 wait=0.0s
+CI_LOCAL_FAIL: gha:check-commands:spec-markers | step: Check Skill-loaded specs for positional-arg placeholders ($0-$9) in fenced blocks | exit 1
+CI_LOCAL_FAIL_COMMAND: bash scripts/check-spec-bash.test.sh
+  | check-spec-bash.test.sh: passed=36 failed=0
+  | check-branch-ancestry tests: 12 passed, 0 failed
+  | check-blast-radius.test.sh: 33 passed, 0 failed
+  | ci-local.test.sh: 348 passed, 0 failed
+  | check-edge-cases.test.sh: 26 passed, 0 failed
+  | consumer-sweep.test.sh: 86 passed, 0 failed
+  | spec-no-worktree-script tests: pass=13 fail=0
+  | review-pr-arguments: 72 passed, 0 failed
+  | review-pr-domain-map: 75 passed, 0 failed
+  | review-pr-changed-verification.test.sh: 17 passed, 0 failed
+  | PASS: link: lowest open trusted rollup
+  | PASS: untrusted author skipped, next candidate used
+  | PASS: closed issue and PR ignored: empty, rc 0
+  | PASS: no rollup: empty, rc 0
+  | PASS: lookup failure: empty, rc 0
+  | PASS: other lane marker does not match
+  | PASS: missing --repo: exit 2
+  | passed=7 failed=0
+  | review-roster: 195 passed, 0 failed
+  | selfreview-plan: 34 passed, 0 failed
+  | review-prepare tests: 212 passed, 0 failed
+  | code-index tests: 25 passed, 0 failed
+  | structure-delta.test.sh: 21 passed, 0 failed
+  | symbol-index.test.sh: TS-parser cases skipped (set SYMBOL_INDEX_TS_NODE_MODULES)
+  | symbol-index.test.sh: 46 passed, 0 failed
+  | refactor-verify.test.sh: 34 passed, 0 failed
+  | symbol-move.test.sh: 87 passed, 0 failed
+  | FAIL: ts-morph required (SYMBOL_MOVE_REQUIRE_TS_MORPH=1) but SYMBOL_MOVE_TS_NODE_MODULES has no ts-morph
+  | symbol-move-ts.test.sh: ts-morph cases skipped (set SYMBOL_MOVE_TS_NODE_MODULES)
+  | symbol-move-ts.test.sh: 12 passed, 1 failed
+CI_LOCAL_CHECK: job=gha:check-commands:spec-markers step=1 selector=unscoped selected= total= cache=hit duration_ms=0 widen=none wait_ms=2
+CI_LOCAL_CHECK: job=gha:check-commands:spec-markers step=2 selector=unscoped:complex-shell selected= total= cache=miss duration_ms=180358 widen=none wait_ms=2
+CI_LOCAL_RESULT: FAIL jobs_run=1 jobs_deferred=0 jobs_failed=1 jobs_degraded=0 jobs_skipped=0 checks=2 cache_hits=1 narrowed=0 widened=0 selected=0 total=0 duration_ms=180379 wait_ms=2 dedup=0
