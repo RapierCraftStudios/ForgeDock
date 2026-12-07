@@ -32,7 +32,7 @@ const SCAN = stepScript("Scan PR comments for gate markers");
 const HEAD = "a".repeat(40), OLD = "b".repeat(40), BOT = "forge-bot";
 const at = (m) => `2026-10-31T12:${String(m).padStart(2, "0")}:00Z`;
 const comment = (m, body, login = BOT) => ({ createdAt: at(m), author: { login }, body });
-const preDispatchPass = (m) => comment(m, "<!-- FORGE:GATE_PASS -->\n## Deploy Gate: PASSED\n<!-- FORGE:GATE_PASS:TYPE=open-review-finding -->");
+const preDispatchPass = (m) => comment(m, "<!-- FORGE:OPEN_FINDING_PASS -->\n## Open-finding pre-check: passed\n<!-- FORGE:OPEN_FINDING_PASS:TYPE=open-review-finding -->");
 const finalMarker = (m, kind, head) => comment(m, `<!-- FORGE:GATE_${kind} -->\n## Staging review\n**Head**: \`${head}\`\n<!-- FORGE:GATE_${kind}:TYPE=staging-review|BUNDLE=1 2 -->`);
 
 /** marker_found after scanning `comments` with the PR head at `head`. */
