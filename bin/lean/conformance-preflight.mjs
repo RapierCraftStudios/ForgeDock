@@ -62,7 +62,9 @@ export function preflightFindings({ contract: frozen, result = null, validate = 
   }
   if (Array.isArray(result?.requirements)) { // the builder reported done: every deliver row must be closed in-session (#4149)
     const matrix = requirementMatrix(contract, result);
-    for (const m of matrix.filter((x) => x.empty.length)) out.push({ code: CONFORMANCE_MATRIX_EMPTY, kind: m.missing ? "requirement_no_status" : "matrix_empty", ...(m.missing ? { reqId: m.id, quote: m.quote } : {}), detail: `${m.id}: requirement -> file:line -> test row is missing ${m.empty.join(" and ")} (matrix: ${matrix.map((x) => `${x.id}=${x.evidence || "-"}=>${x.test || "-"}`).join("; ")}); fill ${m.id}'s status row in result.json`, section: SECTION[CONFORMANCE_MATRIX_EMPTY] });
+    // a row the builder reported deferred is the deferral gate's (tracked or untracked), not an empty matrix row
+    const deferred = new Set(result.requirements.filter((x) => x?.status === "deferred").map((x) => x.id));
+    for (const m of matrix.filter((x) => x.empty.length && !deferred.has(x.id))) out.push({ code: CONFORMANCE_MATRIX_EMPTY, kind: m.missing ? "requirement_no_status" : "matrix_empty", ...(m.missing ? { reqId: m.id, quote: m.quote } : {}), detail: `${m.id}: requirement -> file:line -> test row is missing ${m.empty.join(" and ")} (matrix: ${matrix.map((x) => `${x.id}=${x.evidence || "-"}=>${x.test || "-"}`).join("; ")}); fill ${m.id}'s status row in result.json`, section: SECTION[CONFORMANCE_MATRIX_EMPTY] });
   }
   return out;
 }
