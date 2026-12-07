@@ -17,7 +17,7 @@ import { jsonStore } from "./store.mjs";
 import { makeWarm } from "./warm.mjs";
 import { resolveLaneImage, laneImageNow, laneToolsTag, isLaneToolsTagOf } from "./lane-tools.mjs";
 import { projectLayerTag, projectLayerImageNow, isProjectLayerTagOf } from "./project-layer.mjs";
-import { hostDiskFree, hostMemFree, ensureNatPin, netState } from "./health.mjs";
+import { hostDiskFree, hostMemFree, ensureNatPin, netState, bridgeGateways, isLoopbackHost, probeSandboxReach } from "./health.mjs";
 import { laneDiskUsedGb, planDiskCap, fstrimDue, runFstrim } from "./disk.mjs";
 import { step as laneStep, drainState, pressured } from "./lane-target.mjs";
 import { makeMirrorSeed, dockerRunner } from "./mirror-seed.mjs";
@@ -150,7 +150,11 @@ export function readLaneFile(path) {
   if (fd === null) return "";
   try { return readFileSync(fd, "utf8"); } catch { return ""; } finally { try { closeSync(fd); } catch { /* closed */ } }
 }
-export function createAgent(cfg, { docker, now = () => Date.now(), log = console, live = liveHeadroom, hostDisk = null, hostMem = null, net = netState, vm = vmSize, trim = runFstrim, mirrorRunner = null, fetchDigest = fetchLaneDigest } = {}) {
+export function createAgent(cfg, { docker, now = () => Date.now(), log = console, live = liveHeadroom, hostDisk = null, hostMem = null, net = netState, vm = vmSize, trim = runFstrim, mirrorRunner = null, fetchDigest = fetchLaneDigest, reach = undefined } = {}) {
+  // #6530: sandboxes reach this agent via the docker bridge gateway; probed from the host (cached) and a failing host takes no lanes. Off with an injected docker unless `reach` is given.
+  const reachProbe = reach ?? (docker ? null : () => probeSandboxReach({ gateways: bridgeGateways(), port: cfg.listen.port, get: call }));
+  let reachState = null, reachAt = 0;
+  const refreshReach = async () => { if (!reachProbe || (reachState && now() - reachAt < (cfg.reach_probe_ttl_s ?? 30) * 1000)) return; try { reachState = await reachProbe(); } catch (e) { reachState = { ok: false, host: null, error: String(e.message).slice(0, 120) }; } reachAt = now(); if (!reachState.ok) log.warn?.(`sandbox->agent unreachable (${reachState.host ?? "?"}:${cfg.listen.port}): ${reachState.error}; bind listen.host to 0.0.0.0 with a firewall or fix docker0`); };
   const stateDir = cfg.state_dir;
   const store = jsonStore(join(stateDir, "state.json"), { sandboxes: {} });
   const sb = () => store.data.sandboxes;
@@ -530,7 +534,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     const active = Object.values(sb()).filter((s) => s.state !== "exited").length;
     const e = effectiveCapacity();
     const h = live(cfg);
-    return { host: cfg.name ?? hostname(), usage_summary: usageSummary(Object.values(sb()).filter((r) => r.state !== "exited").map(usageView)), ...running, ...imageView(), vm: e.vm, ...(pendingUpgrade ? { pending_upgrade: true } : {}), ...(pendingResize ? { pending_resize: { cpus: pendingResize.cpus, mem_gb: pendingResize.mem_gb } } : {}), upgrading: upgrade.state, ...(upgrade.log && upgrade.state === "failed" ? { upgrade_log: upgrade.log } : {}), ...(upgrade.error ? { upgrade_error: upgrade.error } : {}), ...(prepull.error ? { prepull_error: prepull.error } : {}), ...(cacheErr.size ? { cache_sweep_error: [...cacheErr.values()][0] } : {}), ...(cacheInfo.size ? { cache_volumes: Object.fromEntries([...cacheInfo].map(([v, i]) => [v, { size_gb: Math.round(i.size_bytes / 107374182.4) / 10, ...(i.depcache_bytes ? { depcache_gb: Object.fromEntries(Object.entries(i.depcache_bytes).map(([k, b]) => [k, Math.round(b / 107374182.4) / 10])) } : {}) }])) } : {}), cpus_total: e.cpus, mem_total_gb: e.mem, cpus_free: r2(e.cpus - u.cpus - coTenant.cpus), mem_free_gb: r2(e.mem - u.mem - coTenant.mem_gb), configured: { cpus: cfg.allow_cpus, mem_gb: cfg.allow_mem_gb }, clamped: e.clamped, ...(coTenant.cpus || coTenant.mem_gb ? { cotenant: { cpus: r2(coTenant.cpus), mem_gb: r2(coTenant.mem_gb) } } : {}), active, ...priorityView(), ...throttleView(h), ...diskView(), ...laneDiskView(), ...hostDiskView(active), ...hostMemView(), ...heavyView(), runners: Object.entries(runners()).map(([name, r]) => ({ name, label: r.label })), net: (() => { const rx = netRx(now()); const n = readNet(); return rx ? { ...(n ?? {}), ...rx } : n; })(), paused: Boolean(cfg.paused || ownerPaused || policyPaused || dnsHold > 0), owner_paused: ownerPaused, ...laneTargetView(), ...(Number.isFinite(h?.load_per_core) ? { load_per_core: h.load_per_core } : {}), ...(Number.isFinite(h?.mem_available_gb) ? { mem_available_gb: h.mem_available_gb } : {}), live: h, usage: Object.fromEntries(Object.values(sb()).filter((r) => r.usage?.samples).map((r) => [r.issue ?? r.id, { ...usageView(r), state: r.state }])) };
+    return { host: cfg.name ?? hostname(), usage_summary: usageSummary(Object.values(sb()).filter((r) => r.state !== "exited").map(usageView)), ...running, ...imageView(), vm: e.vm, ...(reachState ? { sandbox_reach: reachState } : {}), ...(pendingUpgrade ? { pending_upgrade: true } : {}), ...(pendingResize ? { pending_resize: { cpus: pendingResize.cpus, mem_gb: pendingResize.mem_gb } } : {}), upgrading: upgrade.state, ...(upgrade.log && upgrade.state === "failed" ? { upgrade_log: upgrade.log } : {}), ...(upgrade.error ? { upgrade_error: upgrade.error } : {}), ...(prepull.error ? { prepull_error: prepull.error } : {}), ...(cacheErr.size ? { cache_sweep_error: [...cacheErr.values()][0] } : {}), ...(cacheInfo.size ? { cache_volumes: Object.fromEntries([...cacheInfo].map(([v, i]) => [v, { size_gb: Math.round(i.size_bytes / 107374182.4) / 10, ...(i.depcache_bytes ? { depcache_gb: Object.fromEntries(Object.entries(i.depcache_bytes).map(([k, b]) => [k, Math.round(b / 107374182.4) / 10])) } : {}) }])) } : {}), cpus_total: e.cpus, mem_total_gb: e.mem, cpus_free: r2(e.cpus - u.cpus - coTenant.cpus), mem_free_gb: r2(e.mem - u.mem - coTenant.mem_gb), configured: { cpus: cfg.allow_cpus, mem_gb: cfg.allow_mem_gb }, clamped: e.clamped, ...(coTenant.cpus || coTenant.mem_gb ? { cotenant: { cpus: r2(coTenant.cpus), mem_gb: r2(coTenant.mem_gb) } } : {}), active, ...priorityView(), ...throttleView(h), ...diskView(), ...laneDiskView(), ...hostDiskView(active), ...hostMemView(), ...heavyView(), runners: Object.entries(runners()).map(([name, r]) => ({ name, label: r.label })), net: (() => { const rx = netRx(now()); const n = readNet(); return rx ? { ...(n ?? {}), ...rx } : n; })(), paused: Boolean(cfg.paused || ownerPaused || policyPaused || dnsHold > 0), owner_paused: ownerPaused, ...laneTargetView(), ...(Number.isFinite(h?.load_per_core) ? { load_per_core: h.load_per_core } : {}), ...(Number.isFinite(h?.mem_available_gb) ? { mem_available_gb: h.mem_available_gb } : {}), live: h, usage: Object.fromEntries(Object.values(sb()).filter((r) => r.usage?.samples).map((r) => [r.issue ?? r.id, { ...usageView(r), state: r.state }])) };
   }
 
   /** The image a spec's lanes run (the per-repo lane_tools tag when tools are listed), without building it. */
@@ -609,6 +613,8 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     const h = live(cfg);
     const heavyRemote = elastic() ? await laneHasRemoteHeavy(spec.image ?? image) : false; // #6235
     if (dnsHold > 0 && !c.paused) return { status: 503, body: { error: "paused: docker DNS repair in progress", code: "pool.paused", capacity: capacity() }, retryAfter: 60 }; // #6244: a hold taken during the await above must stop this launch too
+    await refreshReach();
+    if (reachState && !reachState.ok) return { status: 503, body: { error: `sandboxes cannot reach the agent at ${reachState.host ?? "the docker bridge"}:${cfg.listen.port} (${reachState.error}); lanes would fail gh/cs-cred`, code: "pool.sandbox_unreachable", sandbox_reach: reachState }, retryAfter: 60 };
     const adm = admit({ prio, cpus: charge(cpus, mem_gb, undefined, heavyRemote).cpus, mem_gb: charge(cpus, mem_gb, undefined, heavyRemote).mem, reservation, h }); // #6204
     if (pendingUpgrade && !c.paused) return { status: 503, body: { error: "draining: upgrade pending (restarts when the active sandboxes finish)", code: "pool.draining", capacity: c }, retryAfter: 60 }; // #6290
     if (c.draining && !c.paused) return { status: 503, body: { error: `draining: ${c.draining_reason}`, code: "pool.draining", capacity: c }, retryAfter: 60 }; // #6061: finish running lanes, accept none
@@ -1380,6 +1386,13 @@ export function startAgent(cfg, deps) {
   const agent = createAgent(cfg, deps);
   const server = createServer(agent.handle);
   server.listen(cfg.listen.port, cfg.listen.host);
+  // #6530: a loopback bind is invisible to lanes (host.docker.internal is the bridge gateway), so listen there too.
+  const extra = isLoopbackHost(cfg.listen.host) ? (deps?.gateways ?? bridgeGateways()).map((gw) => {
+    const s = createServer(agent.handle);
+    s.on("error", (e) => console.error(`bridge listener ${gw}:${cfg.listen.port} failed: ${e.message}`));
+    s.listen(cfg.listen.port, gw);
+    return s;
+  }) : [];
   const timer = setInterval(() => agent.reap().catch((e) => console.error("reap failed", e)), (cfg.reap_interval_s ?? 30) * 1000);
   agent.reap().catch((e) => console.error("startup reap failed", e));
   sweepIpv4Pins({ log: console });
@@ -1389,5 +1402,5 @@ export function startAgent(cfg, deps) {
     .finally(() => agent.prepullImages());
   // #5882: outbound mode keeps the local listener for the lanes' credential calls (bind it to the docker bridge, not a public interface).
   const poll = cfg.outbound ? startPoll(cfg, { log: deps?.log }) : null;
-  return { agent, server, close: () => { clearInterval(timer); poll?.stop(); server.close(); } };
+  return { agent, server, close: () => { clearInterval(timer); poll?.stop(); server.close(); for (const s of extra) s.close(); }, extra };
 }

@@ -68,8 +68,14 @@ export function makeGhReader({ gh, repo, ttlMs = READER_TTL_MS, chunk = READER_C
     if (!e) throw new Error(`issue #${n} not found in ${repo}`);
     return e;
   };
+  /** #6529: of `numbers`, the open issues carrying `label`: one batched refresh (a chunk is one GraphQL call), served from the cache after. Throws when the refresh fails. */
+  const withLabel = async (label, numbers) => {
+    const list = [...new Set((numbers ?? []).map(Number).filter(Number.isInteger))];
+    await refresh(list);
+    return list.filter((n) => { const e = cache.get(n); return e && String(e.state).toUpperCase() === "OPEN" && e.labels.includes(label); });
+  };
   return {
-    refresh, get, spawn,
+    refresh, get, spawn, withLabel, trackedIssues: () => [...tracked],
     labels: async (n) => (await get(n)).labels,
     milestone: async (n) => (await get(n)).milestone,
     beginPass() { passSpawns = 0; },
