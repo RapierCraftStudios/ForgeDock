@@ -520,7 +520,7 @@ export function realReleaseIo({ env = process.env, exec = execFileSync, print = 
     startBatch: async (nums, repo) => {
       const before = new Set(listBatches(root));
       const args = [fileURLToPath(new URL("../forgedock.mjs", import.meta.url)), "orchestrate", ...nums.map(String), ...(repo ? ["--repo", repo] : [])];
-      spawn(process.execPath, args, { cwd, env, detached: true, stdio: "ignore" }).unref();
+      spawn(process.execPath, args, { cwd, env, detached: true, stdio: "ignore", windowsHide: true }).unref();
       for (const until = Date.now() + 30_000; Date.now() < until; await new Promise((r) => setTimeout(r, 500))) {
         const id = listBatches(root).find((x) => !before.has(x) && nums.every((n) => (openBatch(root, x).readPlan()?.argv ?? []).map(String).includes(String(n))));
         if (id) return id;
