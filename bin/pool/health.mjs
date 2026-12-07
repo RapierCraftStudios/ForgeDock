@@ -191,3 +191,24 @@ export function netState({ osrelease = readRelease, read = (p) => readFileSync(p
     return { mirrored: true, port_range: range ? `${range[0]}-${range[1]}` : null, nat_pin: pinned, degraded: !pinned };
   } catch { return off; }
 }
+
+/** #6530: lanes reach the agent at host.docker.internal = host-gateway = the default bridge's gateway (IPv4). Falls back to docker0's usual address. */
+export function bridgeGateways({ run = sh } = {}) {
+  const out = (run("docker", ["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", "bridge"]) ?? "").split(/\s+/).filter((g) => /^\d+\.\d+\.\d+\.\d+$/.test(g));
+  return out.length ? out : ["172.17.0.1"];
+}
+
+export const isLoopbackHost = (h) => !h || h === "localhost" || h === "::1" || /^127\./.test(h);
+
+/** Can a sandbox reach the agent? GET /health on each bridge gateway from the host; `{ ok, host, error? }`. `get` is injectable for tests. */
+export async function probeSandboxReach({ gateways, port, get }) {
+  let last = { ok: false, host: null, error: "no bridge gateway" };
+  for (const host of gateways) {
+    try {
+      const r = await get(`http://${host}:${port}`, "GET", "/health", { timeoutMs: 3000 });
+      if (r?.status === 200) return { ok: true, host };
+      last = { ok: false, host, error: `HTTP ${r?.status}` };
+    } catch (e) { last = { ok: false, host, error: String(e?.code ?? e?.message ?? e).slice(0, 120) }; }
+  }
+  return last;
+}
