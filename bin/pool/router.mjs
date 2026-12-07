@@ -48,6 +48,24 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
     if (!Number.isInteger(since) || since < 0 || !Number.isFinite(waitS) || waitS < 0 || waitS > MAX_WAIT_S) return { status: 400, body: { error: `since must be a non-negative integer and wait 0-${MAX_WAIT_S}` } };
     return { q: { repo, ...(sha ? { sha } : {}), ...(pr ? { pr: Number(pr) } : {}) }, since, waitS };
   };
+  // #6528: base-probe verdicts per (repo, base, sha): a rebuildable cache (a miss only costs one probe job), newest 64 kept.
+  const baseVerdicts = () => (store.data.baseVerdicts ??= {});
+  const baseVerdictKey = (url) => { const q = (k) => url.searchParams.get(k) ?? ""; return /^[0-9a-f]{40}$/.test(q("sha")) && q("base") ? `${q("repo")}\u0000${q("base")}\u0000${q("sha")}` : null; };
+  const baseVerdictGet = (url) => {
+    const k = baseVerdictKey(url);
+    if (!k) return { status: 400, body: { error: "repo, base and a 40-hex sha are required" } };
+    const v = own(baseVerdicts(), k);
+    return v ? { status: 200, body: { verdict: v.verdict } } : { status: 404, body: { error: "no verdict" } };
+  };
+  const baseVerdictPut = (url, body) => {
+    const k = baseVerdictKey(url), v = body?.verdict;
+    if (!k || v?.sha !== url.searchParams.get("sha") || typeof v?.red !== "boolean") return { status: 400, body: { error: "a verdict for the exact sha is required" } };
+    const m = baseVerdicts();
+    m[k] = { at: now(), verdict: v };
+    for (const old of Object.keys(m).sort((a, b) => m[b].at - m[a].at).slice(64)) delete m[old];
+    store.save();
+    return { status: 200, body: { ok: true } };
+  };
   const lane = { cpus: cfg.lane?.cpus ?? 2, mem_gb: cfg.lane?.mem_gb ?? 3 };
   const abandonMs = (cfg.abandon_after_s ?? 1800) * 1000;
   const codes = () => (store.data.codes ??= {});
@@ -695,6 +713,8 @@ bash "$TMP/pool/install/install-agent-$OS.sh" "$@" --token "$CODE" --bundle "$TM
   const fd = (fn) => ({ fn, auth: "forgedock" });
   const routes = [
     [route("GET", "/health"), { fn: async () => ({ status: 200, body: { ok: true, agents: Object.keys(agents()).length, sandboxes: Object.keys(sbx()).length } }), auth: "none" }],
+    [route("GET", "/basered"), fd(async (_p, _b, url) => baseVerdictGet(url))], // #6528
+    [route("PUT", "/basered"), fd(async (_p, body, url) => baseVerdictPut(url, body))],
     [route("POST", "/sandboxes"), fd(async (_p, body) => launch(body))],
     [route("POST", "/sandboxes/claim"), fd(async (_p, body) => claim(body))],
     [route("GET", "/sandboxes/:id/mirrors"), fd(async ({ id }, _b, url) => seedForward(id, "GET", `/mirrors?${new URLSearchParams([...[...url.searchParams].filter(([k]) => ["slug", "cache_key", "upload"].includes(k)), ["uploader", id]])}`, undefined, url.searchParams.get("slug")))], // #5949; uploader: per-sandbox part file (concurrent identical bundles)
