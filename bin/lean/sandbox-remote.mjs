@@ -123,7 +123,15 @@ export function httpTransport({ endpoint, token = null, fetchFn = globalThis.fet
     async runlog(id) { const r = await call("GET", `${p(id)}/runlog`); return r.ok && r.data && typeof r.data === "object" ? { runLog: String(r.data.run_log ?? ""), tail: String(r.data.tail ?? "") } : null; },
     async usage(id) { const r = await call("GET", `${p(id)}/usage`); return r.ok && Number.isFinite(Number(r.data?.minutes)) ? { minutes: Number(r.data.minutes), ...(typeof r.data.agent === "string" && r.data.agent ? { agent: r.data.agent } : {}) } : null; }, // agent: #4549, optional
     async stop(id) { const r = await call("POST", `${p(id)}/stop`); if (r.ok) return true; if (r.status === 404 || r.status === 405) return false; throw fail("stop", r); },
-    async destroy(id) { const r = await call("DELETE", p(id)); if (r.ok || r.status === 404) return true; throw fail("destroy", r); },
+    /** #6536: declare the sandbox lost (the agent is silent); the router keeps it on disk under a fenced key. False when refused (agent answering). */
+    async fence(id) { const r = await call("POST", `${p(id)}/fence`); if (r.ok) return true; if (r.status === 404 || r.status === 409) return false; throw fail("fence", r); },
+    /** #6536: the agent holding sandbox `id` (`GET /agents` -> `sandboxes`) and its seconds of poll silence ({agent, silent_for_s}; null silence when it is answering or unknown). */
+    async agentSilence(id) {
+      const r = await call("GET", "/agents");
+      const host = r.ok ? r.data?.sandboxes?.[id]?.agent : null;
+      const a = typeof host === "string" && Array.isArray(r.data?.agents) ? r.data.agents.find((x) => x?.name === host) : null;
+      return typeof host === "string" ? { agent: host, silent_for_s: a && a.ok !== true && Number.isFinite(a.silent_for_s) ? a.silent_for_s : null } : null;
+    },
     /** #5422: the sandboxes the router knows (`GET /agents` -> `sandboxes`, id -> {agent, issue, batch}) as [{id, issue}]. Anything but a well-formed answer throws: an unknown list is never an empty one. */
     async inventory() {
       const r = await call("GET", "/agents");
@@ -403,6 +411,13 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
       if (typeof transport.agentOnline !== "function") return null;
       return transport.agentOnline(typeof h?.agent === "string" && h.agent ? h.agent : null);
     },
+    /** #6536: {agent, ms}: how long the pool agent holding this sandbox has been silent (ms null when answering or unknown). Never throws. */
+    async agentSilentMs(h) {
+      if (typeof transport.agentSilence !== "function" || !h?.id) return null;
+      try { const x = await transport.agentSilence(h.id); return x ? { agent: x.agent, ms: Number.isFinite(x.silent_for_s) ? x.silent_for_s * 1000 : null } : null; } catch { return null; }
+    },
+    /** #6536: fence the handle's sandbox on the router (re-keyed, kept on the agent). */
+    async fence(h) { return typeof transport.fence === "function" ? (await transport.fence(h.id)) === true : false; },
     async capacity() {
       // #5048: no capacity() is unknown (null); a transport error propagates, so the caller can report the pool down
       if (typeof transport.capacity !== "function") return null;
