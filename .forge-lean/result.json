@@ -1,0 +1,159 @@
+{
+ "status": "fixed",
+ "summary": "staging-red tracker holds lane admission and merges into staging (label from branches.staging_red_label), fail-open, auto-resume",
+ "requirements": [
+  {
+   "id": "R1",
+   "status": "implemented",
+   "evidence": "bin/lean/staging-red-hold.mjs:9; bin/lean/lean.mjs merge.staging_red gate; bin/lean/orchestrate.mjs isReady"
+  },
+  {
+   "id": "R2",
+   "status": "implemented",
+   "evidence": "bin/lean/staging-red-hold.mjs:37"
+  },
+  {
+   "id": "R3",
+   "status": "implemented",
+   "evidence": "bin/lean/lean.mjs merge.staging_red loop; orchestrate.mjs redHeld/heldDetail"
+  },
+  {
+   "id": "R4",
+   "status": "implemented",
+   "evidence": "bin/lean/staging-red-hold.mjs:15,34 exempt()"
+  },
+  {
+   "id": "R5",
+   "status": "implemented",
+   "evidence": "bin/lean/staging-red-hold.mjs:36 fail-open warning"
+  },
+  {
+   "id": "R6",
+   "status": "implemented",
+   "evidence": "bin/lean/staging-red-resume.test.mjs:9"
+  },
+  {
+   "id": "R7",
+   "status": "implemented",
+   "evidence": "bin/lean/lane.mjs readBranches stagingRedLabel; docs/CONFIG.md"
+  },
+  {
+   "id": "R8",
+   "status": "implemented",
+   "evidence": "bin/lean/lean.test.mjs #6525 tests"
+  },
+  {
+   "id": "R9",
+   "status": "implemented",
+   "evidence": "guidance row; merge-step gate in lean.mjs"
+  }
+ ],
+ "validation": [
+  {
+   "id": "V1",
+   "command": "node --test bin/lean/staging-red-hold.test.mjs bin/lean/lane.test.mjs bin/lean/release-merge-hold.test.mjs bin/lean/stagingred.test.mjs bin/lean/orchestrate-stagingred.test.mjs",
+   "exit": 0
+  },
+  {
+   "id": "V2",
+   "command": "node --test --test-name-pattern='staging-red|staging_red' bin/lean/lean.test.mjs",
+   "exit": 0
+  }
+ ],
+ "tests": [
+  {
+   "command": "node --test bin/lean/lean.test.mjs",
+   "result": "pass",
+   "fails_without_fix": true
+  }
+ ],
+ "self_review": [
+  {
+   "question": "1",
+   "answer": "yes",
+   "evidence": "every R mapped above"
+  },
+  {
+   "question": "2",
+   "answer": "yes",
+   "evidence": "full lean.test.mjs 879 pass; readBranches deepEquals updated"
+  },
+  {
+   "question": "3",
+   "answer": "yes",
+   "evidence": "validates green; preserve files untouched"
+  },
+  {
+   "question": "4",
+   "answer": "yes",
+   "evidence": "only deliverables, tests and one added test file"
+  }
+ ],
+ "amendments": [
+  {
+   "kind": "add-deliverable",
+   "path": "bin/lean/staging-red-resume.test.mjs",
+   "requirements": [
+    "R6"
+   ],
+   "why": "conformance needs a test deliverable linked to R6 (never closes the tracker, auto-resume)"
+  },
+  {
+   "kind": "environment-limitation",
+   "path": "scripts/symbol-move-ts.test.sh",
+   "why": "precheck spec-markers failed only on symbol-move-ts.test.sh, which requires ts-morph (SYMBOL_MOVE_REQUIRE_TS_MORPH=1) that this host lacks; the branch does not touch scripts/, and the script passes 12/0 when run without the requirement"
+  }
+ ],
+ "not_members": [
+  {
+   "symbol": "staging-red-hold",
+   "test": "bin/lean/batch.test.mjs",
+   "why": "line 36 is a stub-lane script fixture, not a list of lean modules"
+  },
+  {
+   "symbol": "staging-red-hold",
+   "test": "bin/lean/checks.test.mjs",
+   "why": "turbo scoping test, no module list"
+  },
+  {
+   "symbol": "staging-red-hold",
+   "test": "bin/lean/ci-budget.test.mjs",
+   "why": "list is release-path modules (release*.mjs); staging-red-hold is not a release path"
+  },
+  {
+   "symbol": "staging-red-hold",
+   "test": "bin/lean/conformance.test.mjs",
+   "why": "resolvingIo wrapper test, no module list"
+  },
+  {
+   "symbol": "staging-red-hold",
+   "test": "bin/lean/context.test.mjs",
+   "why": "pitfall fixtures, no module list"
+  },
+  {
+   "symbol": "staging-red-hold",
+   "test": "bin/lean/execution.e2e.test.mjs",
+   "why": "stub lane fixture, no module list"
+  },
+  {
+   "symbol": "staging-red-hold",
+   "test": "bin/lean/execution.test.mjs",
+   "why": "ledger live-lane count test, no module list"
+  },
+  {
+   "symbol": "staging-red-hold",
+   "test": "bin/lean/fixround.test.mjs",
+   "why": "MECHANICAL_KINDS list of fix kinds, not modules"
+  },
+  {
+   "symbol": "staging-red-hold",
+   "test": "bin/lean/guardgate.test.mjs",
+   "why": "git fixture helper, no module list"
+  },
+  {
+   "symbol": "staging-red-hold",
+   "test": "bin/lean/ledger.test.mjs",
+   "why": "ledger round-trip test, no module list"
+  }
+ ]
+}
