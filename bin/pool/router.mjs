@@ -304,7 +304,19 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   const engineRank = (c, target) => (engineBelow(c, target) ? 1 : 0); // 0 = on (or above) the orchestrator's engine, 1 = behind it
   const byEngine = (target) => (a, b) => engineRank(a, target) - engineRank(b, target);
   /** R2: with spec.min_lane_engine set, agents below it are dropped; unset keeps lower agents as the fallback. */
-  const minEngine = (spec) => (typeof spec?.min_lane_engine === "string" && spec.min_lane_engine ? spec.min_lane_engine : null);
+  const minEngine = (spec) => {
+    if (typeof spec?.min_lane_engine === "string" && spec.min_lane_engine) return spec.min_lane_engine;
+    const mm = /^v?(\d+\.\d+)/.exec(String(targetVersion() ?? ""))?.[1]; // #6537: unset = the router's own engine (major.minor), so a stale agent is never placed
+    return mm ? `${mm}.0` : null;
+  };
+  /** #6537: an agent's optional `upgrade_window` {start,end} ("HH:MM" UTC, may wrap midnight); no window = always open. */
+  const inUpgradeWindow = (a) => {
+    const w = a?.upgrade_window, hm = (x) => { const m = /^(\d{1,2}):(\d{2})$/.exec(String(x ?? "")); return m ? Number(m[1]) * 60 + Number(m[2]) : null; };
+    const s0 = hm(w?.start), e0 = hm(w?.end);
+    if (s0 === null || e0 === null) return true;
+    const d = new Date(now()), t = d.getUTCHours() * 60 + d.getUTCMinutes();
+    return s0 <= e0 ? t >= s0 && t < e0 : t >= s0 || t < e0;
+  };
   const engineOld = (spec, below) => ({ status: 503, body: { error: `no host runs lane engine ${minEngine(spec)} or newer`, code: "pool.engine_old", min_lane_engine: minEngine(spec), agents: below.map((c) => ({ name: c.name, version: engineOf(c) })) }, retryAfter: cfg.engine_old_retry_after_s ?? cfg.retry_after_s ?? 60 });
   /** Agent liveness for the scheduler (#4547): an agent is online when it answers and is not paused. */
   async function status(repo) {
@@ -403,7 +415,8 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
     for (const [k, v] of seedPick) if (now() - v.at >= 30 * 60000) seedPick.delete(k);
     const spec = slug ? { repo: { slug } } : null; // the repo is known from the seed request when it names one
     const tv = targetVersion();
-    const fits = (await capacities()).filter((c) => c.ok && !c.paused && placeable(c, spec) && c.host_disk_low !== true && c.disk_capped !== true).sort((a, b) => byEngine(tv)(a, b) || b.cpus_free - a.cpus_free || b.mem_free_gb - a.mem_free_gb);
+    const min = minEngine(spec);
+    const fits = (await capacities()).filter((c) => c.ok && !c.paused && placeable(c, spec) && !(min && engineBelow(c, min)) && c.host_disk_low !== true && c.disk_capped !== true).sort((a, b) => byEngine(tv)(a, b) || b.cpus_free - a.cpus_free || b.mem_free_gb - a.mem_free_gb);
     if (!fits.length) return null;
     seedPick.set(id, { agent: fits[0].name, at: now() });
     return fits[0].name;
@@ -761,6 +774,7 @@ bash "$TMP/pool/install/install-agent-$OS.sh" "$@" --token "$CODE" --bundle "$TM
       // #6290: the same safety check on every host (shared or not): active > 0 refuses (or drains with wait:true) unless force:true,
       // and an unreadable capacity is not "idle". The agent re-checks under its own count (a lane may start in between).
       const force = body?.force === true, wait = body?.wait === true;
+      if (!inUpgradeWindow(a)) return { status: 423, body: { error: `agent ${name} is outside its upgrade_window; not restarted`, code: "pool.upgrade_window_closed", upgrade_window: a.upgrade_window } }; // #6537: never restarted outside the window, not even forced
       if (!force) {
         const cap = await agentCall(a, "GET", "/capacity", undefined, 5000).catch(() => null);
         const g = upgradeGate({ active: cap?.data?.active, force, wait });

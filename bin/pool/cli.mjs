@@ -297,26 +297,26 @@ export async function runPoolCli(argv, deps = {}) {
       const clock = deps.now ?? Date.now;
       const agentsNow = async () => (await call(base, "GET", "/agents", { token: cfg.forgedock_token })).data?.agents ?? [];
       const list = await agentsNow();
+      const failures = [];
       for (const a of list.filter((x) => !only || x.name === only)) {
-        // #6290: every host, shared or not: upgrading restarts the agent under live sandboxes, so refuse unless asked (--wait drains, --now forces).
-        // An unreported count is posted as is: the router and the agent re-check it (upgradeGate) and refuse when they cannot tell.
-        const active = a.active;
-        // #6395: with --wait the POST goes first (no pre-poll): the host stops admitting while it drains, and the pending branch below waits for idle
-        if (Number(active) > 0 && !now && !wait) {
-          throw new Error(`${a.name}: ${active} active sandbox(es); not upgraded. Use --wait to wait for idle, or --now to force.`);
-        }
-        const r = await call(base, "POST", `/agents/${encodeURIComponent(a.name)}/upgrade`, { body: now ? { force: true } : wait ? { wait: true } : undefined, token: cfg.forgedock_token, timeoutMs: 30000 });
-        if (r.status === 409) throw new Error(`${a.name}: ${r.data?.active ?? "some"} active sandbox(es); not upgraded (HTTP 409)`);
+        // #6290: upgrading restarts the agent under live sandboxes. #6537: a busy agent is never skipped: it is told to drain (no new lanes, restart when idle)
+        // and a 409 is retried, so it does not stay stale and the loop goes on to the next agent. --now forces; --wait also blocks until idle.
+        const post = () => call(base, "POST", `/agents/${encodeURIComponent(a.name)}/upgrade`, { body: now ? { force: true } : { wait: true }, token: cfg.forgedock_token, timeoutMs: 30000 });
+        let r = await post();
+        for (let i = 0; r.status === 409 && i < 3; i++) { await sleep(deps.retryMs ?? 5000); r = await post(); }
+        if (r.status === 423) { console.log(`${a.name}: outside its upgrade_window, not restarted (${r.data?.error ?? "HTTP 423"})`); continue; }
+        if (r.status === 409) { failures.push(`${a.name}: ${r.data?.active ?? "some"} active sandbox(es); not upgraded after retries (HTTP 409); re-run pool upgrade`); continue; }
         console.log(`${a.name}: HTTP ${r.status} ${JSON.stringify(r.data)}`);
-        if (r.data?.pending && wait) { // #6290: the agent stopped admitting and restarts itself once its sandboxes finish: wait for that, as above
+        if (r.data?.pending && !wait) console.log(`${a.name}: ${r.data.draining ?? "some"} active sandbox(es); draining, no new lanes admitted, upgrade starts when idle`);
+        if (r.data?.pending && wait) { // #6290: the agent stopped admitting and restarts itself once its sandboxes finish: wait for that
           const deadline = clock() + timeoutS * 1000;
           let left = r.data.draining;
           while (Number(left) > 0) {
-            if (clock() >= deadline) throw new Error(`${a.name}: still ${left} active sandbox(es) after ${timeoutS}s; the upgrade stays pending on the agent (no new lanes are admitted)`);
+            if (clock() >= deadline) { failures.push(`${a.name}: still ${left} active sandbox(es) after ${timeoutS}s; the upgrade stays pending on the agent (no new lanes are admitted)`); break; }
             await sleep(deps.pollMs ?? 10000);
             left = (await agentsNow()).find((x) => x.name === a.name)?.active;
           }
-          console.log(`${a.name}: idle, upgrade started`);
+          if (!(Number(left) > 0)) console.log(`${a.name}: idle, upgrade started`);
         }
       }
       // R5: name the agents still on an older engine once the pushes are done (an agent restarts asynchronously, so this can lag briefly).
@@ -326,6 +326,7 @@ export async function runPoolCli(argv, deps = {}) {
         return agentsLeftBehind((await get("/status"))?.data?.agents, target).map((r) => ({ ...r, target }));
       })();
       if (behind.length) console.log(leftBehindLine(behind, behind[0].target));
+      if (failures.length) throw new Error(failures.join("; "));
       break;
     }
     case "remove": {

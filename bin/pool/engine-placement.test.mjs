@@ -40,12 +40,19 @@ test("launch prefers the agent on the orchestrator engine over one with more fre
   assert.equal(r.body.agent, "new");
 });
 
-test("only the old agent free and min_lane_engine unset: the lane runs there and says its engine", async () => {
-  const { router } = fixture({ newFree: false });
+test("stale agent is never placed: min_lane_engine unset, the old agent has more room, the lane goes to the current agent", async () => {
+  const { router, posts } = fixture();
+  for (const id of ["s1", "s2"]) assert.equal((await router.launch(spec(id))).body.agent, "new");
+  assert.ok(posts.every((p) => p.startsWith("new/")), posts.join());
+});
+
+test("stale agent is never placed: only the old agent free defers with pool.engine_old and POSTs nothing", async () => {
+  const { router, posts } = fixture({ newFree: false });
   const r = await router.launch(spec("l2"));
-  assert.equal(r.status, 201);
-  assert.equal(r.body.agent, "old");
-  assert.equal(r.body.engine_version, "1.66.0");
+  assert.equal(r.status, 503);
+  assert.equal(r.body.code, "pool.engine_old");
+  assert.ok(r.retryAfter > 0);
+  assert.deepEqual(posts, []);
 });
 
 test("min_lane_engine above the only free agent defers with pool.engine_old", async () => {

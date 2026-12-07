@@ -3,7 +3,7 @@
 // #6399: pure helpers for the engine_skew re-admit pin, the repeat stop and the stale-agent report.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { isSkewSig, skewPin, staleAgents, staleText, skewRepeats, failedUpgradeLines } from "./engine-skew.mjs";
+import { isSkewSig, skewPin, staleAgents, staleText, skewRepeats, failedUpgradeLines, allStaleLine } from "./engine-skew.mjs";
 
 describe("#6399 engine-skew", () => {
   it("pins to the host major.minor, so a patch difference is not skew", () => {
@@ -38,5 +38,18 @@ describe("#6399 engine-skew", () => {
     const lines = failedUpgradeLines([{ name: "a", engine_version: "1.74.0", upgrading: "failed", upgrade_error: "exit 6" }, { name: "b", engine_version: "1.74.0", upgrading: "idle" }]);
     assert.deepEqual(lines, ["agent a upgrade failed (engine v1.74.0): exit 6"]);
     assert.deepEqual(failedUpgradeLines(undefined), []);
+  });
+
+  it("#6537 allStaleLine names the upgrade command only when every pool agent is stale", () => {
+    const stale = [{ name: "a", engine_version: "1.78.0" }, { name: "b", engine_version: "1.78.1" }];
+    assert.match(allStaleLine(stale, 2), /all 2 pool agent\(s\) are stale.*forgedock pool upgrade --wait/);
+    assert.equal(allStaleLine(stale, 3), "", "one agent is current");
+    assert.equal(allStaleLine([], 0), "");
+    assert.equal(allStaleLine(undefined, 2), "");
+  });
+
+  it("#6537 the dispatcher default pin is its major.minor.0 and refuses an older agent", () => {
+    assert.equal(skewPin("1.79.2"), "1.79.0");
+    assert.equal(skewPin(undefined), null);
   });
 });
