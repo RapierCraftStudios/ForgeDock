@@ -4,6 +4,7 @@
 // so a finding is filed when its PR merges and not at release-cut time. Pure logic plus a thin gh CLI entry used by
 // .github/workflows/staging-main-relative.yml.
 import { execFileSync } from "node:child_process";
+import { stampBody } from "./lean/origin-stamp.mjs";
 
 /** Identity of an alert across branches: rule + file + start line (instance commit differs per ref). */
 export const alertKey = (a) => `${a.rule?.id ?? a.rule ?? ""}|${a.most_recent_instance?.location?.path ?? a.path ?? ""}|${a.most_recent_instance?.location?.start_line ?? a.line ?? ""}`;
@@ -54,7 +55,7 @@ export function main(argv) {
   for (const g of groups) {
     const { title, body } = renderIssue(g);
     if (dry) { console.log(title); continue; }
-    gh(["issue", "create", "-R", repo, "--title", title, "--body", body, "--label", "review-finding"]);
+    gh(["issue", "create", "-R", repo, "--title", title, "--body", stampBody(body, "staging-attribution"), "--label", "review-finding"]);
     if (g.pr) gh(["pr", "comment", String(g.pr), "-R", repo, "--body", `Code scanning found ${g.alerts.length} alert(s) on staging introduced by this PR; filed ahead of the release cut.`]);
   }
   console.log(`staging-attribution: ${groups.reduce((n, g) => n + g.alerts.length, 0)} new alert(s) in ${groups.length} group(s)`);
