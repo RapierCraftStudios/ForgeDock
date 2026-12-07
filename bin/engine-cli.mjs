@@ -2497,6 +2497,12 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
     const { stagingRedPass } = await import("./lean/stagingred.mjs"), stagingRef = readBranches(cwd).staging, stagingState = {};
     stagingRed = () => stagingRedPass({ gh: (a) => leanIo.gh(a), repo, staging: stagingRef, state: stagingState });
   }
+  // #6525: with forge.yaml branches.staging_red_label set, an open tracker holds admission of staging lanes (the lane's merge gate re-checks it)
+  let stagingRedGate = deps.stagingRedHold === undefined ? null : deps.stagingRedHold;
+  if (deps.stagingRedHold === undefined && !testDeps && readBranches(cwd).stagingRedLabel) {
+    const { stagingRedHold } = await import("./lean/staging-red-hold.mjs"), br = readBranches(cwd);
+    stagingRedGate = { staging: br.staging || "staging", check: () => stagingRedHold({ gh: (a) => leanIo.gh(a), repo, label: br.stagingRedLabel }) };
+  }
   const { hostMissingTools } = await import("./lean/toolplace.mjs");
   const envHold = deps.envHold !== undefined ? deps.envHold : testDeps ? null : {
     version: () => scheddMod.readInstalledVersion() ?? ENGINE_VERSION,
@@ -2562,6 +2568,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       ...(preflight ? { preflight } : {}),
       ...(baseProbe ? { baseProbe } : {}),
       ...(stagingRed ? { stagingRed } : {}),
+      ...(stagingRedGate ? { stagingRedHold: stagingRedGate } : {}),
       ...(orch.blockedLabel ? { getBlocked: makeBlockedPoll({ reader, label: orch.blockedLabel, issues: () => [...issues, ...batch.readAdded(), ...reader.trackedIssues()], fallback: async () => JSON.parse(await leanIo.gh(["issue", "list", "-R", repo, "--label", orch.blockedLabel, "--state", "open", "--limit", "200", "--json", "number"])).map((x) => x.number) }) } : {}), // #4773, #6529: one GraphQL batch per tick, the list read as fallback
       trusted: (n) => trustedOf.get(n) === true,
       autoChildren,

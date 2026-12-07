@@ -376,6 +376,17 @@ describe("#5988: breaker scoped by signature and agent", () => {
     assert.ok(r.updates.some((u) => u.outcome === "agent-quarantine"));
   });
 
+  it("#6517 credential fetch failed engine-errors on one agent quarantine it, not the batch breaker", async () => {
+    const issues = [...Array.from({ length: 12 }, (_, i) => i + 1), 50], quarantined = [];
+    const sick = (n) => ({ terminalReason: "engine-error", detail: `credential fetch failed (claude) (run ${n})`, agent: "vm-a" });
+    const script = Object.fromEntries(issues.slice(0, 12).map((n) => [n, [sick(n)]]));
+    const r = await harness({ script, issues, parallel: 1, envHold: undefined,
+      extra: { envHold: null, breaker: { errors: 3, window_min: 10 }, quarantineAgent: (q) => quarantined.push(q) } });
+    assert.ok(quarantined.length > 0 && quarantined.every((q) => q.agent === "vm-a" && q.signature === "credential"), "that agent only, as a credential failure");
+    assert.ok(!r.updates.some((u) => u.outcome === "breaker"), "the batch breaker never trips");
+    assert.equal(r.byIssue[50].outcome, "merged", "another agent's work keeps admitting");
+  });
+
   it("without placement callbacks the agent is still quarantined in-batch: its lanes are requeued, the breaker stays closed", async () => {
     const sick = (n) => ({ terminalReason: "engine-error", code: "sandbox.exited", detail: `sandbox.exited (run ${n})`, agent: "vm-a" });
     const r = await harness({ script: { 1: [sick(1), MERGED], 2: [sick(2), MERGED], 3: [sick(3), MERGED], 4: [sick(4), MERGED] }, issues: [1, 2, 3, 4, 50], parallel: 1, envHold: undefined,
