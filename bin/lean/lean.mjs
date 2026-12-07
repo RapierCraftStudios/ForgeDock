@@ -1631,7 +1631,7 @@ export async function runCore(o) {
       try { await post("FORGE:DEPENDENCY", `## ${blocked ? "Blocked by" : "Waiting on"} ${refs(blocked ? b.blockers : b.issues)}\n${detail}\n\n_${usageLine()}_`); } catch { /* best effort */ }
       return blocked
         ? await finish("dependency-blocked", detail, { code: OUTCOME_CODES.DEPENDENCY_BLOCKED, dependencies: b.issues, blockers: b.blockers }, OUTCOME_CODES.DEPENDENCY_BLOCKED)
-        : await finish("dependency-open", detail, { code: OUTCOME_CODES.DEPENDENCY_OPEN, dependencies: b.issues }, OUTCOME_CODES.DEPENDENCY_OPEN);
+        : await finish("dependency-open", detail, { code: OUTCOME_CODES.DEPENDENCY_OPEN, dependencies: b.issues, ...(typeof b.line === "string" && b.line.trim() ? { depLine: b.line.trim() } : {}) }, OUTCOME_CODES.DEPENDENCY_OPEN); // #6568: the tracker requirement line keys the runtime edge
     }
     if (b.kind === "design-invalidated") { // #5342: one amendment issue, siblings held behind it, decision superseded
       const epic = epicOf(b, iss?.body);
