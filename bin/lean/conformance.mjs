@@ -1358,6 +1358,22 @@ export function reaskable(problems = []) {
 const reviewedFiles = (changedFiles, ignore) => changedFiles.filter((x) => !ignore.some((pre) => x.startsWith(pre)));
 
 /**
+ * #6516: how much of the diff the reviewer itself examined. A changed file counts when a reviewer-written (not engine-filled)
+ * row cites it (scope.file, requirement/regression evidence) or `files_reviewed` lists it; `extra` adds files other reviewer calls (shards) covered.
+ */
+export function reviewCoverage(rv, changedFiles = [], ignore = [], extra = []) {
+  const files = reviewedFiles(changedFiles, ignore), cited = new Set([...extra, ...(Array.isArray(rv?.files_reviewed) ? rv.files_reviewed : [])].map(String));
+  for (const r of Array.isArray(rv?.scope) ? rv.scope : []) if (r && !r.filled && r.file) cited.add(String(r.file));
+  for (const r of [...(Array.isArray(rv?.requirements) ? rv.requirements : []), ...(Array.isArray(rv?.regressions) ? rv.regressions : [])]) {
+    if (!r || r.filled) continue;
+    const e = evidencePathLine(r.evidence);
+    if (e) cited.add(normalizeEvidencePath(e.path, { changedFiles, repoFiles: changedFiles }));
+  }
+  const uncited = files.filter((f) => !cited.has(f));
+  return { changed: files.length, reviewed: files.length - uncited.length, ratio: files.length ? (files.length - uncited.length) / files.length : 1, uncited };
+}
+
+/**
  * The rows the engine can fill itself, so bookkeeping is never "incomplete": a scope row per changed file from the
  * contract's own authorization ("none" when unauthorized, still scope creep), a preserve row per id as "unverified"
  * (still preserve_violated), and implemented evidence rewritten to `path:line` with the repo path. Returns a new object.
@@ -1589,6 +1605,11 @@ export function decide(raw, ctx) {
   const rv = fillEngineRows(raw, ctx);
   const comp = checkCompleteness(rv, ctx);
   if (!comp.complete) return { state: "review.incomplete", failures: comp.problems.map((d) => ({ code: C.REVIEW_INCOMPLETE, detail: d })), missing: comp.missing, review: rv };
+  // #6516: a repaired review of a large diff must reach the files it skipped; a re-emit of rows alone cannot complete it
+  if (ctx.coverageGate) {
+    const cov = reviewCoverage(rv, ctx.changedFiles, ctx.ignore ?? [], ctx.coverageGate.extra ?? []);
+    if (cov.ratio < (ctx.coverageGate.min ?? 0.8)) return { state: "review.incomplete", coverage: cov, failures: [{ code: C.REVIEW_INCOMPLETE, detail: `the review cites ${cov.reviewed} of ${cov.changed} changed files; uncited: ${cov.uncited.slice(0, 20).join(", ")}${cov.uncited.length > 20 ? ", ..." : ""}` }], missing: ["files_reviewed"], review: rv };
+  }
   const f = [], converted = [];
   const amendedOf = (ids) => (ctx.contract.requirements ?? []).find((r) => r.amendment?.text && (ids ?? []).includes(r.id));
   // #6051: an amendment citing a frozen decision (D#/K#) is weighed against it, not rejected outright

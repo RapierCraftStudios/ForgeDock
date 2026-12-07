@@ -1308,6 +1308,7 @@ describe("per-kind modes and requirement evidence", () => {
 
 import { mutationTargets, mutationFailures, runMutationCheck, MUTATION_SURVIVED } from "./conformance.mjs";
 import { alreadyFixedOnBase, sourceDeliverableFailures } from "./conformance.mjs";
+import { reviewCoverage } from "./conformance.mjs";
 
 describe("mutation check (#4913)", () => {
   const c = {
@@ -2311,5 +2312,32 @@ describe("#6331 vitest no test files found is a contract defect", () => {
     const pc = precheck({ contract: c, result: { ...good, validation: [{ id: "V1", exit: 1 }] }, changedFiles: files, validateRuns: { V1: { rc: 1, output: out } } });
     assert.ok(codes(pc).includes("contract.invalid_command"));
     assert.ok(!pc.failures.some((x) => x.kind === "validate_failed"));
+  });
+});
+
+describe("#6516 review coverage of a large diff", () => {
+  const FILES = Array.from({ length: 134 }, (_, i) => `src/f${i}.js`);
+  const contract = { requirements: [], deliverables: FILES.map((path, i) => ({ id: `D${i + 1}`, path, change: "adopted", requirements: [] })), preserve: [], validate: [] };
+  const issueText = "foo must handle a null argument without throwing.";
+  const rows = (patch = {}) => ({ issue_coverage: [{ quote: issueText, contract_ids: [], status: "covered" }], requirements: [], scope: [], preserve: [], regressions: [], verdict: "CONFORMS", summary: "ok", ...patch });
+  const ctx = { contract, changedFiles: FILES, issueText, ignore: [] };
+  it("#6516 reviewCoverage counts reviewer rows and files_reviewed, never engine-filled rows", () => {
+    const rv = rows({ scope: [{ file: "src/f0.js", authorized_by: "D1" }, { file: "src/f1.js", authorized_by: "D2", filled: true }], files_reviewed: ["src/f2.js"], regressions: [{ at: "src/f3.js:4", failure: "x", evidence: "src/f3.js:4" }] });
+    const c = reviewCoverage(rv, FILES, []);
+    assert.equal(c.changed, 134); assert.equal(c.reviewed, 3); assert.ok(c.uncited.includes("src/f1.js"));
+    assert.equal(reviewCoverage(rv, FILES, [], FILES).ratio, 1);
+    assert.equal(reviewCoverage(null, [], []).ratio, 1);
+  });
+  it("#6516 a repaired review of 134 files that cites none of them stays review.incomplete", () => {
+    const d = decide(rows(), { ...ctx, coverageGate: { min: 0.8 } });
+    assert.equal(d.state, "review.incomplete");
+    assert.match(d.failures[0].detail, /cites 0 of 134 changed files/);
+    assert.equal(d.coverage.uncited.length, 134);
+  });
+  it("#6516 without the gate (a small diff or a first reply) the same review is not held back", () => {
+    assert.notEqual(decide(rows(), ctx).state, "review.incomplete");
+  });
+  it("#6516 a repaired review that cites the skipped files passes the gate", () => {
+    assert.notEqual(decide(rows({ files_reviewed: FILES }), { ...ctx, coverageGate: { min: 0.8 } }).state, "review.incomplete");
   });
 });
