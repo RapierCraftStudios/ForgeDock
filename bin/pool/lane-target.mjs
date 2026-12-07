@@ -32,10 +32,11 @@ export function step({ target, ceiling, live, refused = false, now = Date.now(),
 }
 
 /** `{ draining, reason }`: paused (owner, policy or config), or the host busy for `drainAfterMs`. */
-export function drainState({ paused = false, ownerPaused = false, policyPaused = false, busyForMs = 0, drainAfterMs = DRAIN_AFTER_MS } = {}) {
+export function drainState({ paused = false, ownerPaused = false, policyPaused = false, busyForMs = 0, drainAfterMs = DRAIN_AFTER_MS, onBattery = false } = {}) {
   if (ownerPaused) return { draining: true, reason: "paused by owner" };
   if (policyPaused) return { draining: true, reason: "paused by policy" };
   if (paused) return { draining: true, reason: "paused" };
+  if (onBattery) return { draining: true, reason: "on_battery" }; // #6518
   if (busyForMs >= drainAfterMs) return { draining: true, reason: `host busy for ${Math.round(busyForMs / 60000)}m` };
   return { draining: false, reason: null };
 }

@@ -62,3 +62,20 @@ describe("#6137 a base merge into the lane branch is never a human gate", () => 
     assert.equal(baseMergeOnlyBlock("product-decision", "which pagination style?"), false);
   });
 });
+
+describe("#6539 shell test failures outside the diff", () => {
+  it("names a *.test.sh the diff does not touch -> outside; touched -> not", () => {
+    const out = "FAIL: wait ticket order (ci-local.test.sh)\nscripts/ci-local.test.sh: 3 failed";
+    assert.equal(failureOutsideDiff(out, ["bin/lean/x.mjs"]), true);
+    assert.equal(failureOutsideDiff(out, ["scripts/ci-local.test.sh"]), false);
+    assert.equal(failureOutsideDiff("bats: tests/api.bats failed", ["bin/lean/x.mjs"]), true);
+  });
+});
+
+describe("#6539 shell-test matcher negatives", () => {
+  it("non-test shell scripts and lookalike names do not count as test files", () => {
+    assert.equal(failureOutsideDiff("scripts/build.sh: line 3: boom", ["a.js"]), false);
+    assert.equal(failureOutsideDiff("scripts/install.sh exited 1; latest.sh missing", ["a.js"]), false);
+    assert.equal(failureOutsideDiff("see docs/bats-guide.md and testing.sh", ["a.js"]), false);
+  });
+});
