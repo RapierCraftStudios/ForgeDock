@@ -271,8 +271,14 @@ export function investigationVerdict(md) {
   return m ? m[1].toUpperCase() : null;
 }
 
+/** R4: the frozen preserve rows as a final checklist, so a preserve_violated finding is caught before hand-off ("" when none). */
+export function preserveChecklist(preserve) {
+  const rows = (Array.isArray(preserve) ? preserve : []).filter((p) => p?.id && p?.what);
+  return rows.length ? `\nFinal checklist, preserve rows (confirm each is intact in your diff before reporting done):\n${rows.map((p) => `- [ ] ${p.id}: ${String(p.what).slice(0, 300)}`).join("\n")}` : "";
+}
+
 /** Builder call 2, same session: implement the frozen contract. */
-export function builderImplementPrompt(mode = "local", { toolchain = null, sparse = null, facts = null, stamp = null } = {}) {
+export function builderImplementPrompt(mode = "local", { toolchain = null, sparse = null, facts = null, stamp = null, preserve = null } = {}) {
   const remote = mode === "ci" || mode === "hybrid";
   return `The engine froze ${CONTRACT_FILE}; it is now the authority. Implement it exactly: change only deliverable paths (tests are always allowed), keep every preserve item intact, add a regression test, ${remote ? VERIFY_RUN[mode] : "run every validate command"}, run the repo's formatter on the files you changed, and commit. Do not push or touch GitHub.
 
@@ -310,7 +316,7 @@ Finally write ${RESULT_FILE}: {"status":"fixed","summary":"one line","requiremen
 Optional "facts":{"decisions":[],"rejected":[{"approach":"","why":""}],"hotspots":[{"at":"file:line","why":""}],"conventions":[]}; rejected: approaches you dropped, with why.
 Docker: start containers with docker run --rm; pass --label for each entry of $FORGE_DOCKER_LABELS on every docker run, volume create, network create and build (compose: override file labels on services, volumes, networks; keep $COMPOSE_PROJECT_NAME); tear down via trap/finally.
 If you started Docker containers or volumes that are still there, list their names in ${RESULT_FILE} as "resources":{"containers":[],"volumes":[]} so the engine removes them when the lane ends.
-If you find you are blocked, write "status":"blocked" with a typed "block" instead.`;
+If you find you are blocked, write "status":"blocked" with a typed "block" instead.${preserveChecklist(preserve)}`;
 }
 
 /**

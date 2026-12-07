@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { oldRanges, selectGuards, runGuards, commandFor, basePathOf, failingNames, guardFailures, supersessionComment, supersededIds, loadGuards, weakGuardNotes } from "./guardgate.mjs";
 import { applyAmendments, precheck } from "./conformance.mjs";
-import { builderImplementPrompt, conformanceResumePrompt } from "./prompts.mjs";
+import { builderImplementPrompt, conformanceResumePrompt, preserveChecklist } from "./prompts.mjs";
 import { tmpDir } from "../tests/_tmp.mjs";
 
 const sh = (cwd, ...a) => execFileSync("git", a, { cwd, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
@@ -375,4 +375,10 @@ test("#5752: a mechanism amendment reaches supersededIds only for guards whose t
   assert.match(ids[1].why, /mechanism keyword triage removed: replaced by the scorer/);
   assert.deepEqual(supersededIds({ supersedes: [] }, sel, ["src/a.test.mjs"]), [], "no mechanism: deleted tests retire nothing");
   assert.deepEqual(supersededIds(contract, sel).map((s) => s.guard), ["#9"], "no removed paths: per-guard rows only");
+});
+
+test("the implement prompt's final checklist lists each preserve row (R4)", () => {
+  const p = builderImplementPrompt("local", { preserve: [{ id: "P1", what: "bin/a.mjs keeps its export" }, { id: "P2", what: "stats fields stay" }] });
+  assert.match(p, /Final checklist, preserve rows[^\n]*\n- \[ \] P1: bin\/a\.mjs keeps its export\n- \[ \] P2: stats fields stay/);
+  for (const none of [null, [], [{ id: "P3" }]]) { assert.equal(preserveChecklist(none), ""); assert.doesNotMatch(builderImplementPrompt("local", { preserve: none }), /Final checklist/); }
 });

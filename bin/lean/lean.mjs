@@ -18,7 +18,7 @@ import { isAbsPath } from "./winspawn.mjs";
 import { hostname as osHostname, tmpdir as osTmpdir } from "node:os";
 import { appendEvent } from "../engine/runlog.mjs";
 import { testAdequacyRows, testAdequacyFailures, testAdequacyTelemetry, adequacyCounts, regressionRan } from "./testadequacy.mjs";
-import { readSelfReview, compareSelfReview, firstReviewRecord, selfCheckFailures } from "./selfreview.mjs";
+import { readSelfReview, compareSelfReview, firstReviewRecord, selfCheckFailures, CONFORMANCE_MATRIX_EMPTY } from "./selfreview.mjs";
 import { codeForTerminalReason, parkedLabel, OUTCOME_CODES, ENV_VALIDATE_TIMEOUT, ENV_VALIDATE_PLACEMENT, ENV_ENGINE_OWNED_CODES } from "../engine/outcome-codes.mjs";
 import { ciPollDelayMs, ENGINE_VERSION, DEFAULT_MAX_SESSION_LIMIT_PAUSES, DEFAULT_SESSION_LIMIT_WAIT_MS, parseLeaseHolder, sanitizeLeaseHost } from "../engine.mjs";
 import { openDependency, laneMergedPrs, dependencyOnLane, isTrustedComment, decomposedSubissues, isDecomposedRecord, reopenRevokedDecomposition } from "../engine/phases.mjs";
@@ -985,6 +985,7 @@ export async function runCore(o) {
     { key: "implementation", file: IMPLEMENTATION_FILE, marker: ["FORGE:IMPLEMENTATION"], render: (md, ctx) => renderImplementation(md, ctx.result, { branch, files: ctx.files }) },
   ];
   const posted = {}; // key -> comment url (or "" when posted without a link)
+  let frozenPreserve = null; // R4: the frozen contract's preserve rows, rendered into the implement prompt's final checklist
   let stampHash = null; // #5333: the frozen contract hash the stage notes are stamped with (set before the implement call)
   const stageBad = {}; // key -> true while the stage file on disk carries another issue's or contract's stamp
   const readStage = async (st) => {
@@ -1295,7 +1296,7 @@ export async function runCore(o) {
 
   /** A timeout restart starts a fresh session; by default it continues the implementation against the frozen contract. */
   let facts = null; // #4272: path of an optional .forge/repo-facts.json (worktree, then main checkout), cited in builder prompts
-  const tcOpts = () => ({ toolchain: toolchain?.summary ?? null, sparse, ...(facts ? { facts } : {}), stamp: stampText({ issue, hash: stampHash }) });
+  const tcOpts = () => ({ toolchain: toolchain?.summary ?? null, sparse, ...(facts ? { facts } : {}), stamp: stampText({ issue, hash: stampHash }), preserve: frozenPreserve });
   let hotFacts = null; // forge#4195: scripts/hotspots.sh facts for the files the issue names, read once before the plan call
   let enumList = []; // #4322: tests enumerating the members of the paths the issue names, read once before the plan call
   let bindNote = ""; // #6335: the approved FORGE:DESIGN_SPEC and decisions for a fresh plan, carried into the implement prompt
@@ -2859,7 +2860,7 @@ export async function runCore(o) {
         liveKeys = ["implementation"]; stage = "implement"; phaseLedger.enter("implement");
         tb.setSize(recoverySize(laneSize({ labels: (iss?.labels ?? []).map((l) => l?.name ?? l) }), recover)); // #4505
         const lightBase = pagesConfig ? String(await git(["ls-tree", "-r", "-z", "--name-only", base]).catch(() => "")).split("\0").filter(Boolean) : null; // #5648: pages already on the base are modified, not new
-        const lr = await runLightStep({ title: iss.title, issueText, riskPaths, predictedFiles: lightPred ?? namedPaths(iss.body ?? ""), cfg: o.light ?? {}, validate: (c) => validateContract(c, issueText, { repro: reproOn(), pages: pagesConfig, baseFiles: lightBase, testPlan: reproOn() }),
+        const lr = await runLightStep({ title: iss.title, issueText, riskPaths, predictedFiles: lightPred ?? namedPaths(iss.body ?? ""), cfg: o.light ?? {}, validate: (c) => validateContract(c, issueText, { repro: reproOn(), pages: pagesConfig, design: designConfig, baseFiles: lightBase, testPlan: reproOn() }),
           build: () => builder(++attemptN, (ffGo ? FF_BUILD_LEAD : "") + lightBuildPrompt(issue, tcOpts()) + hotspotBuildRule(hotFacts) + enumeratingBuildRule(enumList) + invariantsBuildRule(vcfg.invariants), ffGo ? sessionId : null, true, undefined, { trigger: "build" }),
           readResult, checkpoint: () => checkpoint("light build"), changedFiles, reproOf, numstat: () => git(["diff", "--numstat", `${base}...HEAD`]),
           runTests: async (cmds) => (io.runCommand ? runLightTests({ commands: mergeChecks(vcfg.invariants ?? [], cmds).commands, parallelism: Number(verifyParallelism()) || 1, now, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, acquire: () => heavyAcquire("precheck"), // #4451: host-capped
@@ -2964,8 +2965,8 @@ export async function runCore(o) {
         await classifyStage(sessionId ? (problems) => builder(++attemptN, `${contractCorrectionPrompt(problems)}\nThis concerns .forge-lean/classification.json: fix only the invalid fields.`, sessionId, false, planPrompt, { trigger: "contract_correction" }) : null);
         const wtRead = (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } }; // #5585: noindex pages are not public
         const freezeBase = pagesConfig ? String(await git(["ls-tree", "-r", "-z", "--name-only", base]).catch(() => "")).split("\0").filter(Boolean) : null; // #5648
-        let vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe });
-        { const tp = await toolProbeStep(contract); if (tp !== contract) { contract = snapContract(tp); vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe }); } } // #6269: resolve every validate tool in the lane image first
+        let vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, design: designConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe });
+        { const tp = await toolProbeStep(contract); if (tp !== contract) { contract = snapContract(tp); vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, design: designConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe }); } } // #6269: resolve every validate tool in the lane image first
         const found0 = await preflightValidates(contract); // #4328: validate commands the host cannot run share the one correction
         probeSeed = null;
         let missed = found0;
@@ -2976,7 +2977,7 @@ export async function runCore(o) {
           if (rw.applied.length) {
             contract = snapContract(rw.contract);
             for (const x of rw.applied) T.decisions.push(`validate catalogue rewrote unrunnable ${x.id}: \`${x.from}\` -> \`${x.to}\``);
-            vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe });
+            vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, design: designConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe });
             missed = await preflightValidates(contract);
           }
         }
@@ -2997,7 +2998,7 @@ export async function runCore(o) {
           await persistGenChecks();
           await refreshIssue("contract validation");
           contract = snapContract(contract);
-          vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe });
+          vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, design: designConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe });
         };
         for (const adv of realInfraAdvisories(contract)) T.decisions.push(`Real-infra advisory (shadow, #6494): ${adv}`);
         const hostOnly = () => hostOnlyProblems(contract); // #5749: a host-only wrapper or busy loop in a frozen command is corrected at freeze
@@ -3200,6 +3201,7 @@ export async function runCore(o) {
         if (rs.length) { ev({ event: "SEQUENCE_RESERVED", reservations: rs }); T.decisions.push(`Sequence numbers reserved at build start: ${rs.map((r) => `${r.cls ?? r.dir}=${r.numbers.join(",")}`).join("; ")}`); }
       }
       stampHash = hash; // #5333
+      frozenPreserve = frozen?.preserve ?? null;
       await claimSurfaceSlots(frozen); // #5340: the full and recovered paths reach the builder here with the contract settled
       if (!ctxPack && packP) ctxPack = await packP.catch(() => null); // #5434: a pack that missed the plan wait still reaches the build
       const openPaths = (frozen?.deliverables ?? []).map((d) => d?.path); // #5347: facts for the build's opening batch
@@ -3286,6 +3288,7 @@ export async function runCore(o) {
         let rec = null; try { rec = JSON.parse(await io.fs.read(`${wt}/${SELF_CHECK_FILE}`)); } catch { /* none recorded */ }
         const red = (await selfCheckNow()) === "red" ? selfCheckFailures(rec) : [];
         if (red.length) ev({ event: "SELF_CHECK_RED", codes: red.map((f) => f.code) });
+        if (red.some((f) => f.code === CONFORMANCE_MATRIX_EMPTY)) ev({ event: "HANDOFF_MATRIX_EMPTY", rows: red.filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY).map((f) => String(f.detail).split(":")[0]) }); // R2: handoff refused until every requirement row is closed
         if (red.length) await fixRound("conformance", conformanceResumePrompt(red, vcfg.mode, lane), red, "conformance", failureLog(red));
         if (red.length) result = (await readResult()) ?? result;
       }

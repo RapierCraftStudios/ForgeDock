@@ -9,6 +9,7 @@ import { parseExperiment, assignArm } from "../experiment.mjs";
 import assert from "node:assert/strict";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { CHECKS_CLI } from "./prompts.mjs"; // #5727
+import { selfCheckFailures, CONFORMANCE_MATRIX_EMPTY } from "./selfreview.mjs";
 import { normaliseDecision, writeDecisionIndex } from "./decisions.mjs"; // #5338
 import { execFileSync } from "node:child_process";
 import { writeFileSync, existsSync, readFileSync, mkdirSync, symlinkSync, readdirSync, chmodSync } from "node:fs";
@@ -10342,7 +10343,7 @@ describe("#5469: --adopt takes over a hand-built open PR", () => {
 
 describe("design gate routing in the lane (#5330 R11, R13, R15)", () => {
   const PAGE = "web/app/hands/page.tsx";
-  const pageContract = { ...CONTRACT, deliverables: [{ id: "D1", path: PAGE, change: "new hands page", requirements: ["R1"] }] };
+  const pageContract = { ...CONTRACT, deliverables: [{ id: "D1", path: PAGE, change: "new hands page", requirements: ["R1"] }], test_plan: [{ requirement: "R1", proof: "the hands page renders", level: "e2e", level_reason: "browser", repro: "no-repro", reason: "ui", command: "npx playwright test e2e/hands.spec.ts" }] }; // R3: a user-visible deliverable names its e2e proof at freeze
   const dg = (gate = "blocking") => ({ system: [], routes: ["web/app/**/page.tsx"], exclude: [], gate, specLabel: "design:approved", neededLabel: "design:needed", viewports: [390, 1440], requireVisual: true });
   const mk = (o = {}) => world({ contract: pageContract, changed: [PAGE, "test/foo.test.js"], reviews: [conf({}, pageContract, [PAGE, "test/foo.test.js"])], ...o });
 
@@ -11174,5 +11175,14 @@ describe("#6425 untyped block escalation ladder", () => {
     const r = await run(w, opts(dir));
     assert.equal(r.code, "contract.invalid_command");
     assert.deepEqual(events(dir, "BLOCK_ESCALATION").map((e) => [e.kind, e.action]), [["contract", "contract"]]);
+  });
+});
+
+describe("hand-off refused on an empty requirement row (R1, R2)", () => {
+  it("lean.mjs resumes the builder through the SELF_CHECK_RED path on a matrix finding", () => {
+    const src = readFileSync(new URL("./lean.mjs", import.meta.url), "utf8");
+    assert.match(src, /red = \(await selfCheckNow\(\)\) === "red" \? selfCheckFailures\(rec\)/);
+    assert.match(src, /CONFORMANCE_MATRIX_EMPTY\)\) ev\(\{ event: "HANDOFF_MATRIX_EMPTY"/);
+    assert.deepEqual(selfCheckFailures({ conformance: [{ code: CONFORMANCE_MATRIX_EMPTY, detail: "R2: missing" }] }).map((f) => f.code), [CONFORMANCE_MATRIX_EMPTY]);
   });
 });

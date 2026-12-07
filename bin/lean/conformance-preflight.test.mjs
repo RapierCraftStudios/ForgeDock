@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { preflightFindings, CONFORMANCE_UNVERIFIED } from "./conformance-preflight.mjs";
+import { preflightFindings, requirementMatrix, CONFORMANCE_UNVERIFIED } from "./conformance-preflight.mjs";
 import { unverifiedRequirements } from "./conformance.mjs";
-import { selfReviewFindings } from "./selfreview.mjs";
+import { selfReviewFindings, selfCheckFailures, CONFORMANCE_MATRIX_EMPTY } from "./selfreview.mjs";
 
 const contract = (over = {}) => ({
   requirements: [{ id: "R1", quote: "the parser rejects empty input", disposition: "deliver" }],
@@ -54,5 +54,27 @@ describe("preflightFindings (in-session conformance preflight)", () => {
   });
   it("no contract, no findings", () => {
     assert.deepEqual(preflightFindings({}), []);
+  });
+});
+
+describe("requirement -> file:line -> test matrix (R1, R2)", () => {
+  const done = (rows) => ({ status: "fixed", requirements: rows });
+  it("a closed row has no finding; an empty row is named with what is missing", () => {
+    assert.deepEqual(preflightFindings({ contract: contract(), result: done([{ id: "R1", evidence: "src/p.js:12", validated_by: "V1" }]), validate: [{ id: "V1", rc: 0 }] }), []);
+    for (const row of [{ id: "R1", evidence: "done", validated_by: "V1" }, { id: "R1", evidence: "src/p.js:12", validated_by: "" }]) {
+      const f = preflightFindings({ contract: contract(), result: done([row]), validate: [{ id: "V1", rc: 0 }] });
+      assert.equal(f.length, 1);
+      assert.equal(f[0].code, CONFORMANCE_MATRIX_EMPTY);
+      assert.match(f[0].detail, /^R1: requirement -> file:line -> test row is missing/);
+    }
+  });
+  it("a missing status row is an empty row; no result yet is not judged; out-of-band needs no test id", () => {
+    assert.equal(preflightFindings({ contract: contract(), result: done([]), validate: [{ id: "V1", rc: 0 }] }).filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY).length, 1);
+    assert.equal(requirementMatrix(contract(), null)[0].empty.length, 2);
+    assert.deepEqual(requirementMatrix(contract({ requirements: [{ id: "R1", disposition: "deliver", verify: "out_of_band" }] }), done([{ id: "R1", evidence: "a/b.js:3" }]))[0].empty, []);
+  });
+  it("the matrix finding makes the builder's red self-check record fail the hand-off", () => {
+    const rec = { conformance: [{ code: CONFORMANCE_MATRIX_EMPTY, detail: "R1: ..." }, { code: CONFORMANCE_UNVERIFIED, detail: "x" }] };
+    assert.deepEqual(selfCheckFailures(rec).map((f) => f.code), [CONFORMANCE_MATRIX_EMPTY]);
   });
 });
