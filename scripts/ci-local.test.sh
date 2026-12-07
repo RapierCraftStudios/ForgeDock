@@ -1247,5 +1247,54 @@ eq "other-event roots (issue, inputs) still read as null" runnable "$(state "$P"
 run_ "$r"
 eq "CI_BASE_REF takes the lane base" 0 "$RC"
 
+# #6565: a failing job with an un-run setup step (python pip install; node install with node_modules present) names the gap
+r=$(blank); mkdir -p "$r/.github/workflows"
+cat > "$r/.github/workflows/ci.yml" <<'YML'
+name: ci
+on: [pull_request]
+jobs:
+  spec:
+    name: Spec marker
+    runs-on: ubuntu-latest
+    steps:
+      - run: python3 -m pip install --user libcst
+      - run: exit 1
+YML
+echo s > "$r/s.txt"; commit_base "$r"; echo x >> "$r/s.txt"
+run_ "$r"
+eq "python job missing its pip install step fails" 1 "$RC"
+has "python setup gap is named" "$OUT" "CI_LOCAL_SETUP_GAP: gha:ci:spec | step 1 | python3 -m pip install --user libcst"
+r=$(blank); mkdir -p "$r/.github/workflows" "$r/node_modules"
+cat > "$r/.github/workflows/ci.yml" <<'YML'
+name: ci
+on: [pull_request]
+jobs:
+  tool:
+    name: Tool
+    runs-on: ubuntu-latest
+    steps:
+      - run: npm install
+      - run: "echo 'Error: Cannot find module ts-morph' >&2; exit 1"
+YML
+echo s > "$r/s.txt"; echo x > "$r/node_modules/.keep"; printf 'node_modules\n' > "$r/.gitignore"; commit_base "$r"; echo x >> "$r/s.txt"
+run_ "$r"
+eq "node job missing its install fails" 1 "$RC"
+has "node setup gap is named" "$OUT" "CI_LOCAL_SETUP_GAP: gha:ci:tool | step 1 | npm install"
+r=$(blank); mkdir -p "$r/.github/workflows"
+cat > "$r/.github/workflows/ci.yml" <<'YML'
+name: ci
+on: [pull_request]
+jobs:
+  real:
+    name: Real
+    runs-on: ubuntu-latest
+    steps:
+      - run: python3 -m pip install --user libcst
+      - run: "echo 'AssertionError: boom' >&2; exit 1"
+YML
+echo s > "$r/s.txt"; commit_base "$r"; echo x >> "$r/s.txt"
+run_ "$r"
+hasnt "a real assertion failure emits no setup gap" "$OUT" "CI_LOCAL_SETUP_GAP"
+
 echo "ci-local.test.sh: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

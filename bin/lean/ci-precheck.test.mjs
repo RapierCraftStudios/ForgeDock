@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
-import { parseCiPrecheckConfig, classifyJob, requiredFor, selectCiPrecheck, deriveCiPrecheck, ciPrecheckCommand, ciPrecheckOutcome, missingToolOnly, CI_PRECHECK_DIR, DEFAULT_MAX_JOBS } from "./ci-precheck.mjs";
+import { parseCiPrecheckConfig, classifyJob, requiredFor, selectCiPrecheck, deriveCiPrecheck, ciPrecheckCommand, ciPrecheckOutcome, missingToolOnly, setupGapOnly, CI_PRECHECK_DIR, DEFAULT_MAX_JOBS } from "./ci-precheck.mjs";
 
 const step = (command, extra = {}) => ({ name: command, command, cwd: ".", kind: "check", ...extra });
 const job = (key, name, cmds, extra = {}) => ({ id: `gha:ci:${key}`, source: "github-actions", name, workflow: ".github/workflows/ci.yml", steps: [step("pnpm install --frozen-lockfile", { kind: "install" }), ...cmds.map((c) => step(c))], services: [], needs: [], ...extra });
@@ -164,6 +164,23 @@ describe("#5820 derive + outcome", () => {
     assert.equal(ciPrecheckOutcome({ rc: 1, output: "FAIL: something required but missing" }).status, "fail");
     assert.equal(missingToolOnly("all good"), "");
     assert.equal(ciPrecheckOutcome({ rc: 0, output: guard }).status, "pass");
+  });
+  it("#6565 setup gap: a failing job whose un-run setup step explains it is unrunnable env.setup_step, naming the step (python and node)", () => {
+    const py = "CI_LOCAL_FAIL: gha:check:spec | step: bash scripts/check-spec-markers.sh | exit 1\nCI_LOCAL_SETUP_GAP: gha:check:spec | python3 -m pip install libcst | python3 -m pip install --user libcst\nCI_LOCAL_RESULT: FAIL";
+    const o = ciPrecheckOutcome({ rc: 1, output: py });
+    assert.equal(o.status, "unrunnable");
+    assert.match(o.reason, /^env\.setup_step: python3 -m pip install libcst/);
+    const node = "  | Error: Cannot find module 'ts-morph'\nCI_LOCAL_FAIL: j | step: node t.js | exit 1\nCI_LOCAL_SETUP_GAP: j | npm ci | npm ci";
+    assert.match(ciPrecheckOutcome({ rc: 1, output: node }).reason, /^env\.setup_step: npm ci/);
+  });
+  it("#6565 negative: a gap line next to real failure evidence, or no gap line, stays a fail", () => {
+    const gap = "CI_LOCAL_FAIL: j | step: s | exit 1\nCI_LOCAL_SETUP_GAP: j | pip install x | pip install x";
+    for (const extra of ["not ok 3 - a", "AssertionError: x", "FAILED tests/a.py::t", "  | FAIL: tmp VIOLATION in a"]) {
+      assert.equal(ciPrecheckOutcome({ rc: 1, output: `${gap}\n${extra}` }).status, "fail", extra);
+    }
+    assert.equal(ciPrecheckOutcome({ rc: 1, output: "  | ModuleNotFoundError: No module named 'x'\nCI_LOCAL_FAIL: j | step: s | exit 1" }).status, "fail");
+    assert.equal(setupGapOnly("all good"), "");
+    assert.equal(ciPrecheckOutcome({ rc: 0, output: gap }).status, "pass");
   });
   it("starts the plan build and the required-check lookups together; promises are accepted; a rejected lookup is null", async () => {
     const order = []; let release;

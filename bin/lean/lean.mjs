@@ -3422,7 +3422,8 @@ export async function runCore(o) {
         }
         precheckMs += round$.ms; phaseLedger.addStep("precheck", "checks", round$.ms); precheckDeferred += deferred.length;
         if (deferred.length) T.anomalies.push(`deferred-to-ci: pre-PR check budget ${totalMs / 1000} s reached; left to CI: ${deferred.map((c) => `\`${c}\``).join(", ")}`);
-        const { failed, timedOut } = splitPrecheckResults(results); // #5332: rc 124 is host load, never a failing check
+        let { failed, timedOut } = splitPrecheckResults(results); // #5332: rc 124 is host load, never a failing check
+        failed = await ciBaseRed(failed, round); // #6565
         const roundFailed = failed.length > 0 || timedOut.length > 0;
         ev({ event: "PRECHECK_COMMANDS", round, results: [...results.map(({ command, rc, ms }) => ({ command, rc, ms })), ...deferred.map((command) => ({ command, status: "deferred-to-ci" }))],
           ms: round$.ms, parallelism, workers, ...(picked.source !== "learned" ? { source: picked.source } : {}), ...(roundFailed ? { self_check: timedOut.length ? "timed_out" : await selfCheckNow() } : {}) });
@@ -3746,6 +3747,29 @@ export async function runCore(o) {
         if ((String(await git(["rev-parse", "HEAD"])).trim()) === before) { T.anomalies.push(`Post-merge check(s) failing and the builder made no new commit for them: ${names}`); break; }
       }
       return { fixed, stuck: results.filter((r) => r.rc !== 0 && guardFailing([r])), ran: results.map(({ command, rc }) => `${command}: ${rc === 0 ? "pass" : `fail (exit ${rc})`}`).join("; ") };
+    }
+    /** #6565: a failed CI-derived row is run once on the merge base (its plan minus the repo pin); red there too (no env signature), it is the base's, recorded and spent no fix round. */
+    async function ciBaseRed(failed, round) {
+      const ci = failed.filter((f) => ciDerived.has(f.command));
+      if (!ci.length || !io.runCommand || !io.fs?.read || !io.fs?.write) return failed;
+      const baseCmd = new Map();
+      for (const f of ci) {
+        const m = /(\.forge-lean\/ci-precheck\/)([^\s'"]+\.json)/.exec(f.command);
+        if (!m) continue;
+        try {
+          const plan = JSON.parse(await io.fs.read(`${wt}/${m[1]}${m[2]}`)); delete plan.repo;
+          await io.fs.write(`${wt}/${m[1]}base-${m[2]}`, `${JSON.stringify(plan)}\n`);
+          baseCmd.set(f.command, f.command.replace(m[0], `${wt}/${m[1]}base-${m[2]}`));
+        } catch { /* no base command: the failure stays the lane's */ }
+      }
+      if (!baseCmd.size) return failed;
+      const runs = await heavyStep("precheck", () => runOnBase({ commands: [...baseCmd.values()], git, runCommand: io.runCommand, mergeBase: base, cwd: wt, env: laneEnv(), timeoutMs: vcfg.precheckTimeoutSeconds * 1000 }));
+      const baseRuns = ci.filter((f) => baseCmd.has(f.command)).map((f) => ({ ...runs.find((b) => b.command === baseCmd.get(f.command)), command: f.command }));
+      const { baseRed } = classifyBaseRed({ failed: ci, baseRuns });
+      if (!baseRed.length) return failed;
+      ev({ event: "CI_PRECHECK_BASE_RED", round, jobs: baseRed.map((f) => ciDerived.get(f.command).job) });
+      T.decisions.push(`CI_PRECHECK_BASE_RED: CI job(s) ${baseRed.map((f) => `"${ciDerived.get(f.command).name}"`).join(", ")} fail identically on ${base}; recorded as the base's, no builder fix round spent`);
+      return failed.filter((f) => !baseRed.includes(f));
     }
     /** #5239: verify.invariants are the pre-merge guard set; blocking unless verify.guard_block is false. */
     function guardOn() { return vcfg.guardBlock !== false && (vcfg.invariants ?? []).length > 0; }

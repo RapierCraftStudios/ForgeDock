@@ -62,7 +62,7 @@ export function ciFailurePrompt(failures, mode = "local") {
 /** The repo's declared check commands (forge.yaml learned.test_commands) failed before the PR (#4240): fixed in-session. */
 export function precheckFailurePrompt(failures, mode = "local") {
   const list = failures.slice(0, 10).map((f) => `#### \`${f.command}\` (exit ${f.rc})\n${f.output ? `\`\`\`\n${f.output}\n\`\`\`` : "(no output)"}`).join("\n\n");
-  return `The repo's declared check commands failed in this worktree, before the PR is opened:\n\n${list}\n\nFix the cause in the code (or record a typed amendment with a why in ${RESULT_FILE}). Re-run each failing command, ${mode === "ci" ? `${LIGHT} otherwise, ` : ""}commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub.`;
+  return `The repo's declared check commands failed in this worktree, before the PR is opened:\n\n${list}\n\nFix the cause in the code (or record a typed amendment with a why in ${RESULT_FILE}). Re-run each failing command, ${mode === "ci" ? `${LIGHT} otherwise, ` : ""}commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub. Never commit a note, doc or comment recording an environmental failure (a missing tool, an un-run setup step, an uninstallable package): that is an engine decision, not a repo change; report it in ${RESULT_FILE} only.`;
 }
 
 /** #4406: the tree after merging the base fails the post-merge check commands (verify.post_merge or the scoped typecheck). */
