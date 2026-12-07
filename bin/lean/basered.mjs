@@ -15,6 +15,9 @@ import { liveOverload } from "./hostload.mjs";
 import { ensureFiledIssueDetailed, findFiledIssues, findFiledIssuesStrict } from "./filed-issue.mjs";
 
 import { stampBody } from "./origin-stamp.mjs";
+// #6570: one base probe per repo at a time across processes (a pid lock file), and probe worktrees abandoned by a dead process are swept.
+const OWNER_SUFFIX = ".owner", LOCK_WAIT_MS = 15 * 60 * 1000, LOCK_POLL_MS = 500, ORPHAN_AGE_MS = 60 * 60 * 1000;
+const pidAlive = (pid) => { try { process.kill(Number(pid), 0); return true; } catch (e) { return e?.code === "EPERM"; } };
 const TIMEOUT_RC = 124, MISSING_RC = 127;
 const FILE_RE = /(?:^|[\s"'`(=:])((?:\.{0,2}\/)?[\w.-]+(?:\/[\w.-]+)+\.(?:py|mjs|cjs|js|jsx|ts|tsx|go|rs|rb|sh|ya?ml|json))\b/g;
 const ENV_RE = /ModuleNotFoundError|ImportError|fail(?:s|ed)? closed|unknown revision|bad revision|not a valid ref|Needed a single revision|failed to open file [`'\"]?[^\n]*[\\/]hostconfig[\\/]/i;
@@ -131,9 +134,6 @@ async function missingTrackedFile({ output, git, sha }) {
   } catch { return false; }
 }
 
-// #6570: one base probe per repo at a time across processes (a pid lock file), and probe worktrees abandoned by a dead process are swept.
-const OWNER_SUFFIX = ".owner", LOCK_WAIT_MS = 15 * 60 * 1000, LOCK_POLL_MS = 500, ORPHAN_AGE_MS = 60 * 60 * 1000;
-const pidAlive = (pid) => { try { process.kill(Number(pid), 0); return true; } catch (e) { return e?.code === "EPERM"; } };
 const lockFile = (key) => join(tmpdir(), `baselock-${createHash("sha1").update(String(key ?? "")).digest("hex").slice(0, 16)}`);
 
 /** Take the per-repo probe lock; resolves to a release function. A lock owned by a dead pid is stale and taken over; after `waitMs` the probe proceeds unlocked rather than hang. */

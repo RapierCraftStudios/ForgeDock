@@ -7,6 +7,7 @@ import { issueAssociation } from "./gh-assoc.mjs";
 import { isTrustedActor } from "../engine/phases.mjs";
 
 import { stampBody } from "./origin-stamp.mjs";
+const parseStrict = (raw) => { const r = JSON.parse(String(raw)); if (!Array.isArray(r)) throw new Error("issue list is not an array"); return r; };
 const DAY_MS = 86_400_000;
 export const REOPEN_WITHIN_MS = 30 * DAY_MS;
 const WAITERS_RE = /<!-- FORGE:WAITERS ([\d,]*) -->/;
@@ -48,7 +49,6 @@ export async function findFiledIssuesStrict({ ghc, repo, key }) {
   if (hits.length) return hits;
   return trustedRows({ ghc, repo, rows: local(parseStrict(await ghc(["issue", "list", "-R", repo, ...cols]))) });
 }
-const parseStrict = (raw) => { const r = JSON.parse(String(raw)); if (!Array.isArray(r)) throw new Error("issue list is not an array"); return r; };
 
 /** Same lookup, empty on failure. */
 export async function findFiledIssues(args) {
