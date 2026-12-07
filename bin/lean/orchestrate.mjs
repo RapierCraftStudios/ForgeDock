@@ -201,7 +201,7 @@ export const AUTH_PROBE_MS = 5 * 60000;
 export const AUTH_ESCALATE_MS = 30 * 60000;
 export const HOLD_RAMP_STEP_MS = 30000; // #5988: hold-expiry release ramp: one more lane per step
 /** #5988: a cause that belongs to one placement host: errors are counted per (signature, agent), not batch-wide. */
-const hostSignature = (r, detail) => (/\bsandbox\.exited\b/.test(`${r?.code ?? ""} ${detail ?? ""}`) ? "sandbox.exited" : null);
+const hostSignature = (r, detail) => { const text = `${r?.code ?? ""} ${detail ?? ""}`; return /\bsandbox\.exited\b/.test(text) ? "sandbox.exited" : /credential fetch failed/.test(text) ? "credential" : null; }; // #6517: a credential-fetch failure is the agent's, not the batch's
 export const HOST_BUSY_RETRY_S = 60;
 // #4528: a busy host or a full sandbox pool is a wait, not a failure: requeued after its retry-in, never capped.
 // A lane that could not be resolved because gh/git failed (network blip) is the same kind of wait (#4791).
@@ -1356,7 +1356,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         update({ ...row, outcome: "requeued", detail: `requeued: agent ${ag} is quarantined (${hs}); retried in ${Math.round(AGENT_LOST_REQUEUE_MS / 1000)}s` });
         return;
       }
-      const errAt = hs && !sc?.quarantined ? undefined : noteEngineError(r?.detail);
+      const errAt = hs && (!sc?.quarantined || typeof quarantineAgent === "function") ? undefined : noteEngineError(r?.detail); // #6517: with placement callbacks a quarantined agent is isolated there, never counted batch-wide
       if (lostNow) lostNow.err = errAt;
       // #5161: a transient failure (gateway 5xx, reset) waits out the outage with backoff instead of the single immediate relaunch.
       if (transientMax > 0 && isTransientEngineError(row.detail)) {
@@ -2258,7 +2258,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if (!pending.length && !running.size && !train?.size()) {
         if (closeRetries.size && !signal?.aborted) { await nap(Math.max(1000, Math.min(pollMs * 6, Math.min(...[...closeRetries.values()].map((e) => e.due)) - now()))); continue; } // a close is still being retried
         if (envWaiting() && !signal?.aborted) { await nap(ehWatchMs); continue; } // #5805: only engine/env holds remain: keep re-checking them
-        if (reconcile && !signal?.aborted && !cancelled && !tripped) { await nap(reconcile.everyMs ?? RECONCILE_MS); continue; } // #5978: a standing order stays open: the next reconcile may bring issues
+        if (reconcile && !signal?.aborted && !cancelled) { await nap(reconcile.everyMs ?? RECONCILE_MS); continue; } // #5978: a standing order stays open (#6517: even with a tripped breaker, which may clear): the next reconcile may bring issues
         break;
       }
       // #6426: an issue an operator labelled forge:hold is never launched; read once per issue (fail-open), skipped as `held`, not a stall.
@@ -2456,7 +2456,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       }
       if (reg) withdrawExcept(wanted);
       // #4685: a breaker tripped only by link failures (a router restart) closes itself after a cooldown
-      if (tripped?.transport && now() - tripped.at >= TRANSPORT_COOLDOWN_MS) { tripped = null; errorTimes = []; transportErrors = 0; save(); }
+      if (tripped?.transport && now() - tripped.at >= TRANSPORT_COOLDOWN_MS) { tripped = null; errorTimes = []; transportErrors = 0; save(); continue; } // #6517: admission already ran this pass: re-run it so the cleared batch resumes instead of skipping its pending as unrunnable
       // #5978: a standing order's breaker closes itself after a cooldown when the failures were environmental and the pool is healthy
       if (tripped && !tripped.transport) { // #6042: every batch, not only a standing order
         let healthy = true; try { healthy = reconcile?.poolHealthy ? reconcile.poolHealthy() !== false : true; } catch { healthy = true; }
@@ -2481,7 +2481,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         }
       }
       // #6042: a breaker pauses admission; it ends the run only when nothing can clear it (a non-environmental trip with no hosted clear channel)
-      const breakerClearable = Boolean(tripped && pending.length && !cancelled && !budgetStop && !signal?.aborted && (tripped.environmental || tripped.transport || getClearBreaker));
+      const breakerClearable = Boolean(tripped && (pending.length || reconcile) && !cancelled && !budgetStop && !signal?.aborted && (tripped.environmental || tripped.transport || getClearBreaker));
       if (tripped && !running.size && breakerClearable) { await nap(pollMs); continue; }
       if (tripped && !running.size) { await drainAdds(); break; } // breaker: let running lanes finish, keep the rest pending for a resume
       if (cancelled && !running.size) { await drainAdds(); break; } // #4376: cancel: the rest end held for a resume
