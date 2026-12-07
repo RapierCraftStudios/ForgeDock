@@ -51,6 +51,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     permissions:
       contents: write
+      checks: read  # green-CI detection (check-runs API) before the post-merge test steps
       id-token: write
       packages: write
       pull-requests: write  # staging version back-sync opens a PR (staging is protected)
@@ -110,10 +111,27 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
+      # #6602: documented skip condition. Both required CI jobs (ci.yml: "Unit tests (node --test)", "Shell tests (scripts/*.test.sh)")
+      # concluded success on this SHA, or on its second parent (a release-PR merge commit has no checks of its own; the PR head does).
+      # Anything else (missing, red, pending, API error) leaves CI_GREEN=false and the tests run.
+      - name: Detect green CI on this SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          green=false
+          for sha in "$GITHUB_SHA" "$(git rev-parse -q --verify "$GITHUB_SHA^2" 2>/dev/null || true)"; do
+            [ -n "$sha" ] || continue
+            ok=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?per_page=100" --jq '[.check_runs[] | select(.conclusion == "success") | .name] | (index("Unit tests (node --test)") != null and index("Shell tests (scripts/*.test.sh)") != null)' 2>/dev/null) || ok=false
+            if [ "$ok" = "true" ]; then echo "required CI checks already green on $sha — skipping post-merge tests"; green=true; break; fi
+          done
+          echo "CI_GREEN=$green" >> "$GITHUB_ENV"
+
       - name: Run tests
+        if: env.CI_GREEN != 'true'
         run: npm test
 
       - name: Run shell tests
+        if: env.CI_GREEN != 'true'
         run: npm run test:sh
 
       - name: Determine version bump type
@@ -226,9 +244,10 @@ jobs:
         if: env.SKIP_PUBLISH != 'true' && steps.lane.outputs.recipe != ''
         continue-on-error: true
         run: |
-          for i in $(seq 1 60); do
+          # Poll every 5s (bounded: 360 tries = 30 min) so the build starts the moment npm serves the version.
+          for i in $(seq 1 360); do
             if [ "$(npm view "forgedock@${VERSION}" version --prefer-online 2>/dev/null)" = "${VERSION}" ]; then echo "npm serves forgedock@${VERSION}"; exit 0; fi
-            sleep 30
+            sleep 5
           done
           echo "::error::npm did not serve forgedock@${VERSION} within 30 min; rebuild the image later with the lane-image workflow"; exit 1
 
@@ -403,8 +422,7 @@ jobs:
       - name: Report a failed staging sync
         if: always() && env.SKIP_PUBLISH != 'true' && steps.staging_sync.outcome == 'failure'
         run: |
-          # The release is already published and the GitHub Release created: turn the run red so the missed back-sync is visible (#6284).
+          # The release is already published and the GitHub Release created, so the run stays green (#6602); the missed back-sync is surfaced as a warning and a run summary (#6284).
           echo "### Staging version sync FAILED for ${VERSION}" >> "$GITHUB_STEP_SUMMARY"
           echo "No PR to staging exists for chore/sync-version-${VERSION}. Run: gh pr create --base staging --head chore/sync-version-${VERSION}. If it repeats, enable Settings > Actions > 'Allow GitHub Actions to create and approve pull requests'." >> "$GITHUB_STEP_SUMMARY"
-          echo "::error::staging version sync for ${VERSION} failed; the next release PR fails the version-regression check until staging carries it"
-          exit 1
+          echo "::warning::staging version sync for ${VERSION} failed; the next release PR fails the version-regression check until staging carries it"
