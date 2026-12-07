@@ -2477,7 +2477,19 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       try { const m = String(await gitIn(["ls-remote", "origin", `refs/heads/${baseRef}`])).trim().split(/\s+/)[0]; if (/^[0-9a-f]{40}$/.test(m)) { await gitIn(["fetch", "origin", baseRef]).catch(() => ""); return m; } } catch { /* offline: the local ref */ }
       return gitIn(["rev-parse", `origin/${baseRef}`]);
     };
-    baseProbe = () => probeBase({ repo, base: baseRef, commands: guardCmds, readSha, git: gitIn, runCommand: runCheckCommand, cwd, env, timeoutMs: (vcfg.precheckTimeoutSeconds ?? 300) * 1000 });
+    const hostProbe = () => probeBase({ repo, base: baseRef, commands: guardCmds, readSha, git: gitIn, runCommand: runCheckCommand, cwd, env, timeoutMs: (vcfg.precheckTimeoutSeconds ?? 300) * 1000 });
+    baseProbe = hostProbe;
+    // #6528: with a pool router the probe runs as a sandbox job and its verdict is cached per base sha in the router; no router keeps the host probe.
+    if (["pool", "remote"].includes(execMode())) {
+      try {
+        const { poolRouterConfig } = await import("./lean/execution.mjs"), rt = poolRouterConfig({ env });
+        if (rt?.endpoint) {
+          const { httpTransport } = await import("./lean/sandbox-remote.mjs"), { makePoolProbe, routerVerdicts, routerHttp } = await import("./lean/basered-pool.mjs");
+          const poolProbe = makePoolProbe({ transport: httpTransport({ endpoint: rt.endpoint, token: rt.token }), verdicts: routerVerdicts(routerHttp(rt)) });
+          baseProbe = () => poolProbe({ repo, base: baseRef, commands: guardCmds, readSha, git: gitIn, timeoutMs: (vcfg.precheckTimeoutSeconds ?? 300) * 1000 });
+        }
+      } catch { baseProbe = hostProbe; }
+    }
   }
   // #6482: a red staging push CI on a lane merge files one fix issue linked to the merging PR (once per dispatcher pass at most, throttled there).
   let stagingRed = deps.stagingRed === undefined ? null : deps.stagingRed;

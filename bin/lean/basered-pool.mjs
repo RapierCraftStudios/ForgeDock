@@ -1,0 +1,113 @@
+// SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// #6528: the dispatcher's base probe as a pool sandbox job, with the verdict cached per base sha in the router.
+// The heavy verify.invariants run in the sandbox; the dispatcher only launches, polls and classifies (no host runCommand).
+import { classifyBaseRed, attribute, cachedBaseVerdict, recordBaseVerdict, probeBase } from "./basered.mjs";
+
+const RESULT_FILE = "/result/baseprobe.json";
+const FAIL_RETRY_MS = 60_000;
+
+/** The node program a probe sandbox runs: checks out `sha` in /work, runs each command, re-runs the red ones once (#6327), writes the runs to RESULT_FILE. */
+export const PROBE_PROGRAM = `
+const { execFileSync, spawnSync } = require("node:child_process"), fs = require("node:fs");
+const { sha, commands, timeoutMs, out } = JSON.parse(process.env.BASEPROBE_SPEC);
+const sh = (c) => spawnSync("sh", ["-c", c], { cwd: "/work", encoding: "utf8", timeout: timeoutMs, maxBuffer: 1 << 26 });
+try { execFileSync("git", ["checkout", "-q", "--detach", sha], { cwd: "/work" }); }
+catch { execFileSync("git", ["fetch", "-q", "origin", sha], { cwd: "/work" }); execFileSync("git", ["checkout", "-q", "--detach", sha], { cwd: "/work" }); }
+const run = (command) => { const r = sh(command); const rc = r.error ? (r.error.code === "ETIMEDOUT" ? 124 : 127) : (r.status ?? 1); return { command, rc, output: String((r.stdout ?? "") + (r.stderr ?? "")).slice(-4000) }; };
+let runs = commands.map(run);
+const red = runs.filter((r) => r.rc !== 0).map((r) => r.command);
+if (red.length) runs = [...runs.filter((r) => !red.includes(r.command)), ...red.map(run)];
+fs.writeFileSync(out + ".tmp", JSON.stringify({ sha, runs })); fs.renameSync(out + ".tmp", out);
+`;
+
+export const probeJobId = (repo, base, sha) => `baseprobe-${String(repo ?? "r").replace(/[^A-Za-z0-9]+/g, "-").slice(0, 40)}-${String(base).replace(/[^A-Za-z0-9]+/g, "-").slice(0, 20)}-${String(sha).slice(0, 12)}`;
+
+/** The sandbox spec for one probe job; the id is deterministic so concurrent dispatchers join the same job. */
+export function probeSpec({ repo, base, sha, commands, timeoutMs, env = {} }) {
+  const spec = { sha, commands, timeoutMs, out: RESULT_FILE };
+  return {
+    id: probeJobId(repo, base, sha), batch: null, priority: "borrow", image: null,
+    repo: { slug: repo ?? null, url: repo ? `https://github.com/${repo}.git` : null, ref: sha },
+    cache: null, env: { ...env, BASEPROBE_SPEC: JSON.stringify(spec) },
+    command: ["node", "-e", PROBE_PROGRAM], result_file: RESULT_FILE,
+  };
+}
+
+/** Router verdict-cache client over any `http(method, path, body) -> {status, data}`. Errors are a miss, never thrown. */
+export function routerVerdicts(http) {
+  const path = ({ repo, base, sha }) => `/basered?${new URLSearchParams({ repo: repo ?? "", base, sha })}`;
+  return {
+    async get(k) { try { const r = await http("GET", path(k)); return r.status === 200 && r.data?.verdict?.sha === k.sha ? r.data.verdict : null; } catch { return null; } },
+    async put(k, verdict) { try { await http("PUT", path(k), { verdict }); } catch { /* a cache: the next dispatcher recomputes */ } },
+  };
+}
+
+/** `http(method, path, body)` for the router's verdict cache: bearer from the router config, JSON in and out. */
+export function routerHttp({ endpoint, token = null }, fetchFn = globalThis.fetch) {
+  const root = String(endpoint ?? "").replace(/\/+$/, "");
+  return async (method, path, body) => {
+    const res = await fetchFn(`${root}${path}`, { method, headers: { accept: "application/json", ...(body ? { "content-type": "application/json" } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    let data = null; try { const t = await res.text(); data = t ? JSON.parse(t) : null; } catch { data = null; }
+    return { status: res.status, data };
+  };
+}
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Pool-backed counterpart of probeBase. Returns the verdict for the exact current base sha, `{pending: true, sha, red: false}` while the
+ * sandbox job runs (admission waits, no stale verdict is served), or null when no evidence exists. Without a transport it is probeBase.
+ * Order: local cache, router cache, in-flight job, new job.
+ */
+export function makePoolProbe({ transport = null, verdicts = null, fallback = {}, maxWaitMs = 30 * 60_000, pollMs = 5000, sleep = sleepMs, now = () => Date.now(), env = {} } = {}) {
+  const jobs = new Map();
+  async function work({ repo, base, commands, sha, git, timeoutMs }, key) {
+    const spec = probeSpec({ repo, base, sha, commands, timeoutMs, env });
+    try {
+      await transport.launch(spec);
+      const t0 = now();
+      let res = null;
+      while (now() - t0 < maxWaitMs) {
+        res = await transport.result(spec.id).catch(() => null);
+        if (Array.isArray(res?.runs) && res.sha === sha) break;
+        res = null;
+        const st = await transport.status(spec.id).catch(() => "running");
+        if (st !== "running") { res = await transport.result(spec.id).catch(() => null); if (Array.isArray(res?.runs) && res.sha === sha) break; res = null; break; }
+        await sleep(pollMs);
+      }
+      if (!res) throw new Error("no probe result");
+      const baseRuns = res.runs.map((r) => ({ command: r.command, rc: Number.isInteger(r.rc) ? r.rc : 1, output: String(r.output ?? "") }));
+      const { baseRed } = classifyBaseRed({ failed: commands.map((command) => ({ command })), baseRuns });
+      const cmds = baseRed.map((f) => f.command);
+      const att = cmds.length ? await attribute({ failed: baseRuns.filter((b) => cmds.includes(b.command)), git, base: sha }) : null;
+      const outputs = Object.fromEntries(baseRuns.filter((b) => cmds.includes(b.command)).map((b) => [b.command, b.output]));
+      const verdict = recordBaseVerdict({ repo, base, sha, red: cmds.length > 0, att, commands: cmds, outputs, now: now() });
+      await verdicts?.put({ repo, base, sha }, verdict);
+      jobs.set(key, { sha, verdict });
+    } catch {
+      jobs.set(key, { sha, failedAt: now() }); // no evidence: not a red base
+    } finally { transport.destroy?.(spec.id).catch?.(() => {}); }
+  }
+  return async function poolProbe({ repo, base, commands = [], readSha, git, timeoutMs } = {}) {
+    try {
+      if (!commands.length) return null;
+      if (!transport) return await probeBase({ repo, base, commands, readSha, git, timeoutMs, ...fallback });
+      const sha = String((await readSha()) ?? "").trim();
+      if (!sha) return null;
+      const local = cachedBaseVerdict({ repo, base, sha, now: now() });
+      if (local) return local;
+      const shared = verdicts ? await verdicts.get({ repo, base, sha }) : null;
+      if (shared) return recordBaseVerdict({ ...shared, repo, base, now: now() });
+      const key = `${repo ?? ""}\u0000${base}`, job = jobs.get(key);
+      if (job?.sha === sha) {
+        if (job.verdict) return job.verdict;
+        if (job.pending) return { pending: true, red: false, sha };
+        if (now() - job.failedAt < FAIL_RETRY_MS) return null;
+      }
+      jobs.set(key, { sha, pending: true });
+      void work({ repo, base, commands, sha, git, timeoutMs }, key);
+      return { pending: true, red: false, sha };
+    } catch { return null; }
+  };
+}
