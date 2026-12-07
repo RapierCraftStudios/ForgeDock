@@ -45,7 +45,7 @@ import { toolMisses } from "./toolplace.mjs";
 import { loadImageManifest, manifestProvides } from "../pool/image-manifest.mjs";
 import { hasRecipe, installLaneTools, genericInstallCommands, missingPythonModules, RECIPES } from "../pool/lane-tools.mjs";
 import { probeValidateTools, toolProbeEvent } from "./toolprobe.mjs"; // #6269
-import { testRunnerProblems, hostOnlyProblems, preflightProbes, preflightProblems, hostEnvDefects, unsetEnvVars, runPreflight, knownToContract, declaredEnv, envProbeCommand, depInstallFailures, toolMissingInstalls, testRunSummary, projectBinDirs, withLocalBins, manifestDepOwner, collectOnlyCommand, collectImportMiss, contractCommands } from "./preflight.mjs";
+import { testRunnerProblems, hostOnlyProblems, preflightProbes, preflightProblems, hostEnvDefects, unsetEnvVars, runPreflight, knownToContract, declaredEnv, resolvesInRepo, envProbeCommand, depInstallFailures, toolMissingInstalls, testRunSummary, projectBinDirs, withLocalBins, manifestDepOwner, collectOnlyCommand, collectImportMiss, contractCommands } from "./preflight.mjs";
 import { resolveLane, isDefaultLane, isShippedLane, DEFAULT_STAGING_BRANCH } from "./lane.mjs";
 import { splitGate, rationaleLine } from "./decompose.mjs";
 import { ceilingFor, ceilingInfo, modelInfo, restartDecision, DEFAULT_CEILING, WINDOW_SHARE, RESTART_COST_USD, CACHE_READ_USD, REAL_LIMIT_SHARE, predictRestart, handoffFacts, routeHandoff, buildReadsOf, NARROW_NOTE } from "./ceiling.mjs";
@@ -3074,6 +3074,7 @@ export async function runCore(o) {
             ev({ event: "TESTPLAN_ENV_PROVISIONED", remaining: envMiss });
           } catch { /* keep the original miss */ }
         }
+        { const inRepo = envMiss.filter((t) => resolvesInRepo(t, deps5683.files)); if (inRepo.length) { envMiss = envMiss.filter((t) => !inRepo.includes(t)); T.anomalies.push(`Test-plan env ${inRepo.join(", ")} resolves inside the repo (a module, not a host tool); not an env.tool_missing park (#6571)`); } }
         if (envMiss.length) return await needsHuman(`This host lacks ${envMiss.join(", ")}, which the contract's test plan declares in env; the lane is re-placed on a host that has it before the builder implements.`, OUTCOME_CODES.ENV_TOOL_MISSING);
       }
       { // #5450: the frozen validate entries' `env` names verify.sandboxes; none declared: no provider call
