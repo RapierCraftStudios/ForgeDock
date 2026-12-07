@@ -47,7 +47,7 @@ import { hasRecipe, installLaneTools, genericInstallCommands, missingPythonModul
 import { probeValidateTools, toolProbeEvent } from "./toolprobe.mjs"; // #6269
 import { testRunnerProblems, hostOnlyProblems, preflightProbes, preflightProblems, hostEnvDefects, unsetEnvVars, runPreflight, knownToContract, declaredEnv, resolvesInRepo, envProbeCommand, depInstallFailures, toolMissingInstalls, testRunSummary, projectBinDirs, withLocalBins, manifestDepOwner, collectOnlyCommand, collectImportMiss, contractCommands } from "./preflight.mjs";
 import { resolveLane, isDefaultLane, isShippedLane, DEFAULT_STAGING_BRANCH } from "./lane.mjs";
-import { splitGate, rationaleLine } from "./decompose.mjs";
+import { splitGate, rationaleLine, decomposeDecision, DEFAULT_MAX_REQUIREMENTS } from "./decompose.mjs";
 import { ceilingFor, ceilingInfo, modelInfo, restartDecision, DEFAULT_CEILING, WINDOW_SHARE, RESTART_COST_USD, CACHE_READ_USD, REAL_LIMIT_SHARE, predictRestart, handoffFacts, routeHandoff, buildReadsOf, NARROW_NOTE } from "./ceiling.mjs";
 import { dockerLabels, LEDGER_TTL_MS } from "./ledger.mjs";
 import { batchImageCache, envNamesOf, provisionSandboxes } from "./testsandbox.mjs";
@@ -57,6 +57,7 @@ import { laneConfigEnv } from "./hostconfig.mjs"; // #5917
 import { prepareToolchain } from "./toolchain.mjs";
 import { toolStats } from "./toolstats.mjs";
 import { readTestMap, readTestMapAtRef, selectCommands, mergeChecks, factsPath, TEST_MAP_FILE } from "./testmap.mjs";
+import { affectedCommands } from "./affected-tests.mjs";
 import { deriveCiPrecheck, ciPrecheckOutcome, parseCiPrecheckConfig } from "./ci-precheck.mjs";
 import { attestConfigSync, attestationDecision, attestStale, postAttestations } from "./ci-budget.mjs";
 import { runChecks, runWithTimeoutRetry, splitPrecheckResults, timedOutDetail, planPrecheck, worktreeFingerprint, selfCheckState, quietFailure, checkFailureTail, CHECK_PLAN_FILE, SELF_CHECK_FILE, CHECK_LOG_DIR } from "./precheck.mjs";
@@ -85,6 +86,7 @@ import { writeDigest } from "./lane-digest.mjs";
 import { enumLiteralFindings, describeViolation } from "./enumconstraints.mjs";
 import { CHECKS_CLI, FORGEDOCK_CLI, REVIEWER_SYSTEM, LEAN_DIR, RESULT_FILE, INVESTIGATION_FILE, IMPLEMENTATION_FILE, CONTRACT_FILE, builderPlanPrompt, builderImplementPrompt, contractCorrectionPrompt, contractCorrectionApiPrompt, CONTRACT_CORRECTION_SYSTEM, apiEditPrompt, API_EDIT_SYSTEM, conformanceResumePrompt, reviewerPrompt, investigationVerdict, decisionNote, reviewerRepairPrompt, reviewShards, reviewShardPrompt, REVIEW_DIFF_MAX_BYTES, blockCorrectionPrompt, HUMAN_BLOCK_REASONS, structurePrompt, hotspotPlanNote, hotspotBuildRule, reproPlanNote, unrunnableValidateNote, pagePlanNote, contextPackNote, buildOpeningNote, sequenceBuildRule, ciFailurePrompt, ciUnavailablePrompt, precheckFailurePrompt, contextRestartPrompt, routeDigestPrompt, turnBudgetWrapupPrompt, syncChecks, GROUPING_SYSTEM, enumeratingPlanNote, enumeratingBuildRule, invariantsPlanNote, invariantsBuildRule, missingEntriesPrompt, sequencePrompt, sequenceSyncNote, sequenceSyncPrompt, fixSessionPrompt, postMergeFailurePrompt, duplicateExportsPrompt, execBitsPrompt, migrationGeneratorPrompt, i18nCopiesPrompt, enumLiteralsPrompt, narrowFixPrompt } from "./prompts.mjs";
 import { autoRepairContract } from "./contract-repair.mjs";
+import { segmentSpans, spanPromptBlock } from "./skeleton.mjs"; // #6562
 import { postMergeCommands } from "./postmerge.mjs";
 import { reportParityGaps, splitParityGaps, classifyBaseRed, diffTouchesGuard, attribute as attributeBaseRed, runOnBase, reportBaseRed, recordBaseVerdict, bypassesGuard } from "./basered.mjs"; // #5239
 import { guardAfterMerge, withHistoryRows } from "./guards.mjs";
@@ -398,7 +400,7 @@ export async function runCore(o) {
   const ghMeter = makeGhMeter(), ghBudgetAtStart = o.io?.ghBudget?.stats?.() ?? null; // GH_CALLS: this lane's gh calls by kind (requested) next to what reached GitHub
   if (typeof o.io?.gh === "function") { const rawIo = o.io; o = { ...o, io: new Proxy(rawIo, { get: (t, k, r) => (k === "gh" ? ghMeter.wrap(Reflect.get(t, k, r).bind(t)) : Reflect.get(t, k, r)) }) }; }
   const { issue, repo, lane: requestedLane = null, laneOverride = false, branches = {}, cwd, dir, io, builderModel = null, reviewerModel = DEFAULT_REVIEWER_MODEL, fixModel = null,
-    toolchainOverride = null, testRunners = null, coupledFiles = null, validateRecipes = null, validateRegenerate = null, validateCatalogSources = null, routeReachability = null, docsConfig = null, launchSurfaces = null, outcomeEvidenceConfig = null, ciBudget = null, pagesConfig = null, designConfig = null, prodParity = null, envSetup = null, ciMaxMinutes = 360, mergeTrain = "off", holdMergesDuringReleaseCi = true, conformance = "shadow", conformanceKinds = null, conformanceMutation = "off", reviewIncomplete = "needs-human", reviewShardFiles = 40, reviewMinCoverage = 0.8, reproTest = "prefer", reproQuality = "shadow", closeParent = false, mergeWait = "required", maxSessionLimitPauses = DEFAULT_MAX_SESSION_LIMIT_PAUSES, cliIdleMinutes = 15, cliMaxMinutes = 180, cliBusyMinutes = 45, contextCeilingTokens = null, contextWindowShare = WINDOW_SHARE, contextRestartCostUsd = RESTART_COST_USD, contextCeilingBySize = null, routeHandoffTokens: routeHandoffCfg = null, splitPlan = false, turnBudgets = null, laneLimits = null, maxMergeRetries = 5, contractMaxCorrections = 3, reviewMaxResumes = 3, sessionLimitMaxWaitMs = DEFAULT_SESSION_LIMIT_WAIT_MS, contextWaitSeconds = 5, onProgress = () => {}, emitTelemetry = null, random = Math.random } = o;
+    toolchainOverride = null, testRunners = null, coupledFiles = null, validateRecipes = null, validateRegenerate = null, validateCatalogSources = null, routeReachability = null, docsConfig = null, launchSurfaces = null, outcomeEvidenceConfig = null, ciBudget = null, pagesConfig = null, designConfig = null, prodParity = null, envSetup = null, ciMaxMinutes = 360, mergeTrain = "off", holdMergesDuringReleaseCi = true, conformance = "shadow", conformanceKinds = null, conformanceMutation = "off", reviewIncomplete = "needs-human", reviewShardFiles = 40, reviewMinCoverage = 0.8, reproTest = "prefer", reproQuality = "shadow", closeParent = false, maxRequirements = DEFAULT_MAX_REQUIREMENTS, mergeWait = "required", maxSessionLimitPauses = DEFAULT_MAX_SESSION_LIMIT_PAUSES, cliIdleMinutes = 15, cliMaxMinutes = 180, cliBusyMinutes = 45, contextCeilingTokens = null, contextWindowShare = WINDOW_SHARE, contextRestartCostUsd = RESTART_COST_USD, contextCeilingBySize = null, routeHandoffTokens: routeHandoffCfg = null, splitPlan = false, turnBudgets = null, laneLimits = null, maxMergeRetries = 5, contractMaxCorrections = 3, reviewMaxResumes = 3, sessionLimitMaxWaitMs = DEFAULT_SESSION_LIMIT_WAIT_MS, contextWaitSeconds = 5, onProgress = () => {}, emitTelemetry = null, random = Math.random } = o;
   // #6207: one builder session by default. The plan session is always resumed by the build (no digest restart); `engine.split_plan: true` restores the
   // two-session path, where a plan above engine.route_handoff_tokens (default 40000) hands the build a digest. An explicit route_handoff_tokens wins.
   const routeHandoffTokens = routeHandoffCfg ?? (splitPlan === true ? 40000 : 0);
@@ -1580,6 +1582,35 @@ export async function runCore(o) {
     if (!open.length) return { kind: "untyped", problem: `its dependencies ${b.issues.map((n) => `#${n}`).join(", ")} are not open` };
     return { kind: "dependency", issues: open, blockers };
   }
+  /** Files a split's sub-issues, posts FORGE:DECOMPOSED and ends the lane "decomposed" (the builder block of #4396 and the up-front decision of #6563). */
+  async function fileSplit(b, s, refs) {
+      const filed = [];
+      try {
+        for (const sub of b.subissues) {
+          const lines = [`**Parent**: #${issue}`, ...sub.dependsOn.map((j) => `**Depends on**: #${filed[j]}`)];
+          // #4153: the parent's milestone, so each sub-issue derives the parent's lane before any lane runs.
+          const out = String(await ghw(["issue", "create", "-R", repo, "--title", sub.title, "--body", stampBody(`${sub.body.trim()}\n\n${lines.join("\n")}`, "decompose", { parent: issue }), ...(milestone ? ["--milestone", milestone] : [])]));
+          const n = Number(/\/issues\/(\d+)/.exec(out)?.[1]);
+          if (!Number.isSafeInteger(n)) throw new Error(`cannot parse the sub-issue number from: ${out.slice(0, 200)}`);
+          filed.push(n);
+        }
+      } catch (e) { return await finish("engine-error", `filing sub-issues failed after ${refs(filed) || "none"}: ${e?.message ?? e}`, { subissues: filed }); }
+      const why = rationaleLine(b.rationale);
+      T.decisions.push(`Builder block: split into ${refs(filed)} (${why})`);
+      for (const e of b.serialized ?? []) T.decisions.push(`Serialised sub-issue #${filed[e.from]} behind #${filed[e.to]}: both edit ${e.files.slice(0, 5).join(", ")} (#4385)`);
+      let marked = false;
+      try { await post("FORGE:DECOMPOSED", `## Split into sub-issues\n${filed.map((n, i) => `- #${n} ${b.subissues[i].title}`).join("\n")}\n\nRationale: ${why}\n\n${s}`); marked = true; } catch { /* best effort */ }
+      // #4337: with decomposition.close_parent, the tracker closes only once its trail and label exist: dependents then wait on the sub-issues, not on it.
+      if (await label("decomposed") && marked && closeParent) {
+        try {
+          // #5152: the scope moved to the sub-issues, it was not dropped: `completed`, never `not planned`
+          await ghw(["issue", "close", String(issue), "-R", repo, "--reason", "completed", "--comment",
+            `Decomposed into ${refs(filed)}; this tracker is closed and its dependents wait on the sub-issues. A trusted \`FORGE:DECOMPOSED:REVOKED\` reopens it.`]);
+          T.decisions.push(`Closed the decomposed parent (completed; scope moved to sub-issues); tracked by ${refs(filed)}`);
+        } catch { /* best effort: the parent stays open, as before #4337 */ }
+      }
+      return await finish("decomposed", `split into ${refs(filed)}`, { code: OUTCOME_CODES.DECOMPOSED, subissues: filed, decomposition: b.rationale });
+  }
   /** Ends a run whose builder stayed blocked: only a typed human reason is needs-human. */
   async function endBlocked(b, summary) {
     const s = summary ?? "(no summary)";
@@ -1634,7 +1665,7 @@ export async function runCore(o) {
       try { await post("FORGE:DEPENDENCY", `## ${blocked ? "Blocked by" : "Waiting on"} ${refs(blocked ? b.blockers : b.issues)}\n${detail}\n\n_${usageLine()}_`); } catch { /* best effort */ }
       return blocked
         ? await finish("dependency-blocked", detail, { code: OUTCOME_CODES.DEPENDENCY_BLOCKED, dependencies: b.issues, blockers: b.blockers }, OUTCOME_CODES.DEPENDENCY_BLOCKED)
-        : await finish("dependency-open", detail, { code: OUTCOME_CODES.DEPENDENCY_OPEN, dependencies: b.issues }, OUTCOME_CODES.DEPENDENCY_OPEN);
+        : await finish("dependency-open", detail, { code: OUTCOME_CODES.DEPENDENCY_OPEN, dependencies: b.issues, ...(typeof b.line === "string" && b.line.trim() ? { depLine: b.line.trim() } : {}) }, OUTCOME_CODES.DEPENDENCY_OPEN); // #6568: the tracker requirement line keys the runtime edge
     }
     if (b.kind === "design-invalidated") { // #5342: one amendment issue, siblings held behind it, decision superseded
       const epic = epicOf(b, iss?.body);
@@ -1646,34 +1677,7 @@ export async function runCore(o) {
       if (b.paths.length) try { await recordDecisions([{ choice: `${b.decision} no longer holds; replaced by the amendment`, why: b.why, anchors: b.paths, ...(b.supersedes ? { supersedes: b.supersedes } : {}) }], { issue: f.amendment, repo, post }); } catch { /* the register is best effort */ }
       return await finish("dependency-open", `design invalidated; waiting on amendment #${f.amendment}`, { code: OUTCOME_CODES.DESIGN_INVALIDATED, dependencies: [f.amendment], amendment: f.amendment, epic }, OUTCOME_CODES.DESIGN_INVALIDATED);
     }
-    if (b.kind === "split") {
-      const filed = [];
-      try {
-        for (const sub of b.subissues) {
-          const lines = [`**Parent**: #${issue}`, ...sub.dependsOn.map((j) => `**Depends on**: #${filed[j]}`)];
-          // #4153: the parent's milestone, so each sub-issue derives the parent's lane before any lane runs.
-          const out = String(await ghw(["issue", "create", "-R", repo, "--title", sub.title, "--body", stampBody(`${sub.body.trim()}\n\n${lines.join("\n")}`, "decompose", { parent: issue }), ...(milestone ? ["--milestone", milestone] : [])]));
-          const n = Number(/\/issues\/(\d+)/.exec(out)?.[1]);
-          if (!Number.isSafeInteger(n)) throw new Error(`cannot parse the sub-issue number from: ${out.slice(0, 200)}`);
-          filed.push(n);
-        }
-      } catch (e) { return await finish("engine-error", `filing sub-issues failed after ${refs(filed) || "none"}: ${e?.message ?? e}`, { subissues: filed }); }
-      const why = rationaleLine(b.rationale);
-      T.decisions.push(`Builder block: split into ${refs(filed)} (${why})`);
-      for (const e of b.serialized ?? []) T.decisions.push(`Serialised sub-issue #${filed[e.from]} behind #${filed[e.to]}: both edit ${e.files.slice(0, 5).join(", ")} (#4385)`);
-      let marked = false;
-      try { await post("FORGE:DECOMPOSED", `## Split into sub-issues\n${filed.map((n, i) => `- #${n} ${b.subissues[i].title}`).join("\n")}\n\nRationale: ${why}\n\n${s}`); marked = true; } catch { /* best effort */ }
-      // #4337: with decomposition.close_parent, the tracker closes only once its trail and label exist: dependents then wait on the sub-issues, not on it.
-      if (await label("decomposed") && marked && closeParent) {
-        try {
-          // #5152: the scope moved to the sub-issues, it was not dropped: `completed`, never `not planned`
-          await ghw(["issue", "close", String(issue), "-R", repo, "--reason", "completed", "--comment",
-            `Decomposed into ${refs(filed)}; this tracker is closed and its dependents wait on the sub-issues. A trusted \`FORGE:DECOMPOSED:REVOKED\` reopens it.`]);
-          T.decisions.push(`Closed the decomposed parent (completed; scope moved to sub-issues); tracked by ${refs(filed)}`);
-        } catch { /* best effort: the parent stays open, as before #4337 */ }
-      }
-      return await finish("decomposed", `split into ${refs(filed)}`, { code: OUTCOME_CODES.DECOMPOSED, subissues: filed, decomposition: b.rationale });
-    }
+    if (b.kind === "split") return await fileSplit(b, s, refs);
     return await needsHuman(`Builder is blocked without a valid typed reason after one correction (${b.problem}): ${s}`, OUTCOME_CODES.BUILDER_BLOCK_UNTYPED);
   }
 
@@ -2837,7 +2841,7 @@ export async function runCore(o) {
         if (!depsDone && left > 0) await within(depsP, left);
         const f = await toolStop(toolFiles()); if (f) return f;
       }
-      const planPrompt = (base = builderPlanPrompt) => base(issue, tcOpts()) + uiBuildRule(uiOn = uiOn || uiIssue(iss ?? {}), designConfig) + hotspotPlanNote(hotFacts) + enumeratingPlanNote(enumList) + invariantsPlanNote(vcfg.invariants) + reproPlanNote(reproOn()) + pagePlanNote(pagesConfig) + unrunnableValidateNote(testRunners) + explorePlanRule(exploreCfg) + (ctxCfg.mode === "on" ? contextPackNote(ctxPack) : "");
+      const planPrompt = (base = builderPlanPrompt) => base(issue, tcOpts()) + uiBuildRule(uiOn = uiOn || uiIssue(iss ?? {}), designConfig) + hotspotPlanNote(hotFacts) + enumeratingPlanNote(enumList) + invariantsPlanNote(vcfg.invariants) + reproPlanNote(reproOn()) + pagePlanNote(pagesConfig) + unrunnableValidateNote(testRunners) + spanPromptBlock(segmentSpans(issueText)) + explorePlanRule(exploreCfg) + (ctxCfg.mode === "on" ? contextPackNote(ctxPack) : "");
       let lightDone = false, lightCommits = false;
       let ffPlan = "full", ffGo = false, lightElig = elig, lightPred = null, ffTriage = null; // #5426: how the plan call runs; ffGo = fast-forward to the light step
       const ffTriageOf = async (raw) => parseTriage(raw, await io.fs.read(`${wt}/${INVESTIGATION_FILE}`).catch(() => ""));
@@ -2958,7 +2962,7 @@ export async function runCore(o) {
         const snapContract = (c) => { // #5244: a near-verbatim quote snaps to the issue's exact sentence instead of ending needs-human
           const sq = snapQuotes(c, issueText);
           for (const x of sq.snapped) { ev({ event: "CONTRACT_QUOTE_SNAPPED", id: x.id }); T.decisions.push(`Contract quote ${x.id} snapped to the issue sentence "${x.to.slice(0, 120)}"`); }
-          const repaired = autoRepairContract(sq.contract); // deterministic fixes before any contract_correction attempt
+          const repaired = autoRepairContract(sq.contract, { spans: segmentSpans(issueText), testRunners, fillRows: reproOn() }); // deterministic fixes before any contract_correction attempt
           if (Object.keys(repaired).length) { ev({ event: "CONTRACT_AUTOREPAIR", rules: repaired }); void emit({ event: "CONTRACT_AUTOREPAIR", rules: repaired }); T.decisions.push(`Contract auto-repaired by the engine (no model attempt): ${Object.entries(repaired).map(([k, n]) => `${k} x${n}`).join(", ")}`); }
           return sq.contract;
         };
@@ -3042,6 +3046,18 @@ export async function runCore(o) {
         ev({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: deferredN, named_files: namedPaths(iss.body ?? "").length });
         await emit({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: deferredN, named_files: namedPaths(iss.body ?? "").length });
         T.decisions.push(`Contract frozen (${hash}): ${frozen.requirements.length} requirement(s), ${deferredN} deferred pending review`);
+        { // #6563: requirement count is a size signal: a large frozen contract in disjoint path clusters is split before implement
+          const child = /^\*\*Parent\*\*:\s*#\d+/m.test(iss?.body ?? "") || (iss?.comments ?? []).some((c) => String(c?.body ?? c).trimStart().startsWith("<!-- FORGE:DECOMPOSED"));
+          const dd = child ? null : decomposeDecision(frozen, { maxRequirements, maxSubissues: MAX_SUBISSUES });
+          if (dd) {
+            ev({ event: "DECOMPOSE_DECISION", count: dd.count, clusters: dd.clusters.length, verdict: dd.verdict, reason: dd.reason, coupled: dd.coupled });
+            if (dd.verdict === "split") return await fileSplit({ kind: "split", rationale: dd.rationale, subissues: dd.subissues, serialized: [] }, `The frozen contract has ${dd.count} requirements in ${dd.clusters.length} disjoint path clusters (decomposition.max_requirements ${maxRequirements}).`, (ns) => ns.map((n) => `#${n}`).join(", "));
+            if (dd.coupled) {
+              T.decisions.push(`Decompose decision: ${dd.count} requirements stay one lane (${dd.reason}); work the contract as an ordered checklist, one requirement at a time`);
+              await checkpoint("decompose-checklist"); // a context restart resumes from this commit instead of redoing work
+            }
+          }
+        }
       } else {
         T.validate = lightDone ? "light lane (no plan session)" : resumed ? "resumed (existing branch)" : "recovered (frozen contract)";
       }
@@ -3338,7 +3354,7 @@ export async function runCore(o) {
         const { acknowledged, remaining } = splitParityGaps({ gaps: p.parity, accepted: o.precheck?.parity?.accepted, noLocalCi: o.precheck?.parity?.noLocalCi }); // #6481
         if (acknowledged.length) ev({ event: "CI_PRECHECK_PARITY_ACKNOWLEDGED", round, release: releaseBranch, gaps: acknowledged });
         if (!round) {
-          const issues = remaining.length ? await reportParityGaps({ ghc, repo, release: releaseBranch, gaps: remaining }) : [];
+          const issues = remaining.length ? await reportParityGaps({ ghc, repo, release: releaseBranch, gaps: remaining, log: (d) => ev({ event: "CI_PRECHECK_PARITY_DEDUPE_UNVERIFIED", round, release: releaseBranch, ...d }) }) : [];
           if (acknowledged.length) T.decisions.push(`Lane-check parity gap(s) vs ${releaseBranch} acknowledged by forge.yaml: ${acknowledged.map((g) => g.context).join(", ")}`);
           if (remaining.length) T.decisions.push(`Lane-check parity gap(s) vs ${releaseBranch}: ${remaining.map((g) => g.context).join(", ")}${issues.length ? ` (filed ${issues.map((n) => `#${n}`).join(", ")})` : ""}`);
         }
@@ -3380,7 +3396,17 @@ export async function runCore(o) {
       const sy = await syncBaseForChecks("before the recovery's first check run", { parkOnConflict: true }); if (sy.ended) return sy.ended;
     }
     let ciCommands = await ciPrecheckPlan(0);
-    const pickChecks = () => planPrecheck({ testMap, files, learned: [...learnedCommands, ...ciCommands], maxMinutes: o.precheck?.maxMinutes, verify: vcfg });
+    // #6558: the tests that import a changed file ride the same round (budget, timeout, builder fix round); cached per changed-file set
+    let affectedKey = null, affected = { commands: [] };
+    const affectedNow = () => {
+      const key = files.join("\0");
+      if (key !== affectedKey) {
+        affectedKey = key; affected = affectedCommands({ cwd: wt, changed: files.filter((f) => !f.startsWith(".forge-lean/")), covered: [...learnedCommands, ...ciCommands] });
+        if (affected.commands.length) T.decisions.push(`Pre-PR checks add ${affected.tests.length} test file(s) importing the change (${affected.commands.length} command(s)${affected.dropped ? `; ${affected.dropped} farther importers left to CI` : ""})`);
+      }
+      return affected.commands;
+    };
+    const pickChecks = () => planPrecheck({ testMap, files, learned: [...learnedCommands, ...ciCommands, ...affectedNow()], maxMinutes: o.precheck?.maxMinutes, verify: vcfg });
     let picked = pickChecks();
     // #4270: the last result of each deterministic gate, as computed below; only reportVerify (verify.check_run) reads it
     const verifyFacts = { commands: null, structure: null, undeclaredEdges: [], docs: null, precheck: null, amendments: [], hotspots: false };
@@ -3548,6 +3574,7 @@ export async function runCore(o) {
         missing = await missingNow();
       }
       if (!missing.length) await gatePassed("enumerating");
+      if (missing.length) T.decisions.push(`Enumerating detector still flags ${missing.slice(0, 5).map((m) => m.symbol).join(", ")} after the mechanical pass; recorded in the run log, no repo commit`); // #6566
       if (missing.length) T.anomalies.push(`Enumerating test(s) still miss new symbol(s): ${missing.slice(0, 5).map((m) => `${m.symbol} → ${m.test}`).join(", ")}`);
     }
     /**

@@ -400,9 +400,13 @@ export function openBatch(root, id) {
       self.clearPause();
       return { ...p, ownerGone: ownerGone(p) };
     },
+    /** #6568: the issues whose runtime dependency edges an operator `--release` asked to drop; read and cleared by the runner. */
+    takeEdgeReleases: () => { const got = readAdded(f("edge-release")); if (got.length) put(f("edge-release"), "[]\n"); return got; },
     /** Remove `list` from the `hold` file. @returns {number[]} the issues that were held */
     releaseIssues: (list) => {
       const have = new Set(readAdded(f("hold")));
+      const asked = [...new Set(ints(list))]; // #6568: a release also drops the runtime dependency edges of these issues (the runner takes them from `edge-release`)
+      if (asked.length) put(f("edge-release"), JSON.stringify([...new Set([...readAdded(f("edge-release")), ...asked])].sort((a, b) => a - b)) + "\n");
       const freed = [...new Set(ints(list))].filter((n) => have.has(n)).sort((a, b) => a - b);
       if (freed.length) put(f("hold"), JSON.stringify([...have].filter((n) => !freed.includes(n)).sort((a, b) => a - b)) + "\n");
       const info = readHoldInfo(f("hold-info"));

@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { PREFLIGHT_LOG_FILE, CONTRACT_SELFCHECK_EVENT, preflightRecord } from "./preflight-log.mjs";
 import { validateContract } from "./conformance.mjs";
 import { autoRepairContract } from "./contract-repair.mjs";
+import { segmentSpans } from "./skeleton.mjs";
 
 const USAGE = "usage: forgedock check contract [FILE] [--issue-file F] [--test-plan] [--json]   (FILE defaults to .forge-lean/contract.json)";
 
@@ -17,7 +18,7 @@ const USAGE = "usage: forgedock check contract [FILE] [--issue-file F] [--test-p
 export function checkContractText(text, { issueText = null, testPlan = false } = {}) {
   let c;
   try { c = JSON.parse(text); } catch (e) { return { ok: false, problems: [`contract is not valid JSON: ${e.message}`], repaired: {} }; }
-  const repaired = autoRepairContract(c);
+  const repaired = autoRepairContract(c, { spans: issueText == null ? null : segmentSpans(issueText), fillRows: testPlan });
   const issue = issueText ?? (Array.isArray(c?.requirements) ? c.requirements.map((r) => r?.quote ?? "").join("\n") : "");
   const v = validateContract(c, issue, { repro: testPlan, testPlan });
   return { ok: v.ok, problems: v.problems, repaired };
