@@ -239,7 +239,7 @@ describe("forgedock audit: review notes SYN-1..3", () => {
     const code = await runAudit(["--repo", "o/r", "--since", "2026-01-01", "--until", "2026-01-31", "--out", f], { gh, log: () => {}, write: () => {} });
     assert.equal(code, 1); assert.equal(rfs(f, "utf8"), '{"previous":true}');
   });
-  it("day-block bootstrap docs: AUDIT.md Known limits describe the bootstrap and ci_method, not a Poisson-only interval", () => {
+  it("day-block bootstrap docs (R5, #6460): AUDIT.md Known limits describe the bootstrap and ci_method, not a Poisson-only interval", () => {
     const doc = rfs(new URL("../../docs/AUDIT.md", import.meta.url), "utf8");
     assert.doesNotMatch(doc, /treats self-filed issues as a Poisson count/);
     assert.match(doc, /day-block bootstrap/);
