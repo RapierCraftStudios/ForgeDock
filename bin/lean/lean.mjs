@@ -30,7 +30,7 @@ import { parseRecurrenceConfig } from "./recurrence.mjs"; // #5751: hot-area loc
 import { areaOf, acquireHotArea } from "./hotarea.mjs"; // #5751
 import { isEnvValidateFailure, outputTail, contractRuleCounts, onlyTestPlanProblems, isTestPath, applyValidateRecipes, rewriteProjectDirCommand, deferChecklessPostDeploy, autoPostDeployE2e, applyRequirementDecisions, dedupeAddRequirements, loneE2eRows, reproEnvMiss, resolveForgedockPaths, resolvingIo, portableForgedockPaths, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, describesUnrunnableCommand, removedPathsOf, TRACKED, normalizeKindModes, blockingFailures, splitAdvisory, unverifiedRequirements, mutationTargets, mutationFailures, runMutationCheck, MUTATION_SURVIVED, isBugIssue, scopeText, explainFailures, inIssue, validateContract, snapQuotes, cliUsageError, normalizeRunnerCommand, applyAmendments, baseFailingIds, precheck, alreadyFixedOnBase, READONLY_PROD_RE, EXTERNAL_NEED_RE, intakeHostWork, repoTracks, dropScopeValidates, tagOutOfBand, parseReview, decide, mergeReviewRows, reaskable, criterionLines, closePlan, followupItems, renderPendingFollowups, bucketTally, pendingTracking, unnamedEdges, structureNote, convertDelivered } from "./conformance.mjs";
 import { checkAdmission, hostParallelism, quotaCores, ADMISSION_RETRY_SECONDS } from "./admission.mjs";
-import { namedPaths, isTrustedIssueComment, prodFailureSignal } from "./prefilter.mjs";
+import { namedPaths, isTrustedIssueComment, prodFailureSignal, sandboxVerdict } from "./prefilter.mjs";
 import { createStageReporter, fixReason } from "./stage.mjs";
 import { writeStatus, postUpsert, postKeyed, isKeyedPost, isStatusPost, isUpsertPost, hasSection, clearPipelineLabels, IN_PLACE_MARKERS, commentId, contractKey } from "./statuscomment.mjs";
 import { decidePost } from "./commentstate.mjs"; // #5979
@@ -2779,6 +2779,15 @@ export async function runCore(o) {
         const rec = { event: "BUILDER_PREROUTE", mode: preRoute.mode, class: preRoute.class, tier: preRoute.tier, model: preRoute.model ?? "default", reason: preRoute.reason, risk: preRoute.risk };
         ev(rec); await emit(rec);
         T.decisions.push(`Pre-contract sessions provisionally routed to the ${preRoute.tier} tier (${preRoute.class}: ${preRoute.reason})`);
+      }
+      if (typeof o.prefilter === "function" && !recover) { // #6529: a sandbox lane runs the pre-filter here, in its first stage, not on the dispatcher; fail-open
+        let pf = null; try { pf = await o.prefilter(issue, lane); } catch { pf = null; }
+        const v = sandboxVerdict(pf);
+        if (v) {
+          T.decisions.push(`Pre-filter (first stage): ${v.detail}`);
+          if (v.outcome === "needs-human") return await needsHuman(v.detail, OUTCOME_CODES[v.codeKey]);
+          return await finish(v.outcome, v.detail, v.outcome === "deferred" ? { code: v.code, retryInSeconds: v.retryInSeconds } : {}, v.code ?? null);
+        }
       }
       { // #6206: the admit probe: base health, login, contract dry-run and the failure fingerprint, before any builder or plan session (zero builder spend, no LLM)
         const stop = await admitProbe(frozen);

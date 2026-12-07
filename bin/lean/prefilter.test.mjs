@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { prefilterIssue, flakyReason, prodFailureSignal, outcomeOf, outcomeMarker, makePrefilter, postDeployGate, postDeployOnly, deferredFrom, formatParkedLine, lazyDefaultBranch, ownLogins, resolveOwnLogins, formatPrefilterSummary, claimsFix, ciFailureRun, namedPaths, isTrustedIssueComment, DEFAULT_PREFILTER_MODEL, parseMinAge, itemWindowsMs, landedAt, itemDueMs, hasDecisionItem, deferredFromAll, itemDueAnchors } from "./prefilter.mjs";
+import { prefilterIssue, flakyReason, prodFailureSignal, outcomeOf, outcomeMarker, makePrefilter, postDeployGate, postDeployOnly, deferredFrom, formatParkedLine, lazyDefaultBranch, ownLogins, resolveOwnLogins, formatPrefilterSummary, claimsFix, ciFailureRun, namedPaths, isTrustedIssueComment, DEFAULT_PREFILTER_MODEL, parseMinAge, itemWindowsMs, landedAt, itemDueMs, hasDecisionItem, deferredFromAll, itemDueAnchors, sandboxVerdict } from "./prefilter.mjs";
 import { writeFileSync } from "node:fs";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { execFileSync } from "node:child_process";
@@ -758,5 +758,19 @@ describe("design gate at admission (#6285)", () => {
     const row = res.find((x) => x.issue === 7);
     assert.ok(row);
     assert.equal(row.outcome, "needs-human"); assert.equal(row.code, "design.spec_required"); assert.equal(row.cost_usd, 0);
+  });
+});
+
+describe("sandbox pre-filter verdict (#6529)", () => {
+  it("maps a closed result to invalid and a design/northstar park to needs-human", () => {
+    assert.equal(sandboxVerdict({ closed: true, detail: "fixed by #5" }).outcome, "invalid");
+    assert.match(sandboxVerdict({ closed: true, detail: "fixed by #5" }).detail, /^pre-filter: fixed by #5/);
+    assert.equal(sandboxVerdict({ parked: true, kind: "design-spec-required", detail: "d" }).codeKey, "DESIGN_SPEC_REQUIRED");
+    assert.equal(sandboxVerdict({ parked: true, kind: "northstar-review", detail: "n" }).codeKey, "NORTHSTAR_REVIEW");
+  });
+  it("defers other parks and lets a normal or missing result through", () => {
+    assert.equal(sandboxVerdict({ parked: true, kind: "awaiting-promotion", detail: "x" }).outcome, "deferred");
+    assert.equal(sandboxVerdict({ closed: false, candidate: false, detail: "ok" }), null);
+    assert.equal(sandboxVerdict(null), null);
   });
 });
