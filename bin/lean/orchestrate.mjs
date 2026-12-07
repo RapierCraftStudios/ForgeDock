@@ -191,6 +191,8 @@ const WATCH_EVERY_MS = 60_000; // #4595
 export const MAX_REQUEUES = 2;
 // Deferrals other than a wait (UNCAPPED_DEFERRALS, usage limit) one issue may take before its deferred row is final.
 export const DEFAULT_MAX_DEFERRALS = 3;
+const OWNED_RETRY_S = 60; // #6572: re-check of an issue another live batch owns
+const OWNED_ELSEWHERE_AFTER = 2; // #6572: consecutive batch.owned deferrals of every pending issue after which a fixed-list batch ends owned-elsewhere
 // Relaunches of an issue whose lane ended engine-error.
 export const ENGINE_ERROR_RELAUNCHES = 1;
 // #5859: lanes of one pool agent lost without a result within the window that make it an agent restart (`sandbox.lost`), and their requeue delay
@@ -387,6 +389,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const notBefore = toMap(saved?.notBefore);
   const requeues = toMap(saved?.requeues);
   const deferrals = toMap(saved?.deferrals);
+  const ownedWaits = toMap(saved?.ownedWaits); // #6572: issue -> {code, count} while its last deferral is batch.owned / lease.held: a wait, never a dispatch stall
   const capReasons = toMap(saved?.capReasons); // #5938: issue -> the pool's last `sandbox.capacity` / host-disk reason (read by the batch health stall verdict)
   const capDefers = toMap(saved?.capDeferrals); // #5112: issue -> `sandbox.capacity` deferrals (uncapped, so not in `deferrals`)
   const capQuiet = new Set(); // #6204: issues whose current capacity wait was already logged once
@@ -573,7 +576,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const save = () => {
     if (!store || halted) return;
     store.save({ v: 1, ...(setup ? { phase: "setup", setup: { ...setup } } : {}), engineVersion: version, order, deps: toObj(deps), lanes: toObj(lanes), crossSeen: [...crossSeen], results: toObj(results), running: toObj(runRecs), ...(keptBoxes.size ? { kept: toObj(keptBoxes) } : {}),
-      pending, notBefore: toObj(notBefore), requeues: toObj(requeues), deferrals: toObj(deferrals), engineErrors: toObj(engineErrors), ...(transients.size ? { transientRetries: toObj(transients) } : {}), ...(quota.size ? { quota: toObj(quota) } : {}), ...(limitedAccounts.size ? { limitedAccounts: toObj(limitedAccounts) } : {}), ...(capDefers.size ? { capDeferrals: toObj(capDefers) } : {}), ...(capReasons.size ? { capReasons: toObj(capReasons) } : {}),
+      pending, notBefore: toObj(notBefore), requeues: toObj(requeues), deferrals: toObj(deferrals), engineErrors: toObj(engineErrors), ...(transients.size ? { transientRetries: toObj(transients) } : {}), ...(quota.size ? { quota: toObj(quota) } : {}), ...(limitedAccounts.size ? { limitedAccounts: toObj(limitedAccounts) } : {}), ...(capDefers.size ? { capDeferrals: toObj(capDefers) } : {}), ...(capReasons.size ? { capReasons: toObj(capReasons) } : {}), ...(ownedWaits.size ? { ownedWaits: toObj(ownedWaits) } : {}),
       prefilter: toObj(checked), errorTimes, breaker: tripped, ...(agentRestarts.length ? { agentRestarts, lostRequeued: [...lostOnce] } : {}), ...(budget ? { classes: toObj(classes), dispatch: { ...dispatch } } : {}),
       ...(reg ? { priorities: toObj(priorities) } : {}), ...(sandboxUse.size ? { sandbox: toObj(sandboxUse) } : {}),
       ...(recoveries.size || recovering.size ? { recoveries: toObj(recoveries), recovering: toObj(recovering), recoveryClasses: toObj(classUsed) } : {}),
@@ -1103,6 +1106,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     if (releaseLease && (cancelled || (r?.terminalReason ?? "engine-error") === "engine-error" || (r?.terminalReason === "deferred" && r?.code === "run.interrupted"))) { try { await releaseLease(n, rec); } catch { /* best effort: the lease expires */ } }
     // #4304: the pre-filter runs once per issue; a recovery pass's row adds the earlier attempt's cost, which already holds it.
     const pfCost = recovering.has(n) ? 0 : (pf?.cost_usd ?? 0);
+    if (!(r?.terminalReason === "deferred" && (r.code === "batch.owned" || r.code === "lease.held"))) ownedWaits.delete(n); // #6572: any other result ends the owned wait
     const row = { issue: n, outcome: r?.terminalReason ?? "engine-error", pr: r?.pr ?? null, cost_usd: (r?.cost_usd ?? 0) + pfCost, minutes: Math.round((now() - rec.startedAt) / 6000) / 10, detail: r?.detail, ...(r?.code ? { code: r.code } : {}), ...(r?.culprit ? { culprit: r.culprit } : {}), ...(pf ? { prefilter: pf } : {}), ...(rec?.stackedOn ? { stacked: true, stackedOn: rec.stackedOn } : {}),
       ...(() => { const w = capWait.take(n, r?.waits); return w && typeof w === "object" ? { waits: w } : {}; })(), ...(Number.isInteger(r?.heavyQueueMax) ? { heavyQueueMax: r.heavyQueueMax } : {}),
       ...(Number.isFinite(r?.wall_ms) ? { wall_ms: r.wall_ms } : {}), ...(Number.isFinite(r?.model_ms) ? { model_ms: r.model_ms } : {}), // #4451
@@ -1253,7 +1257,10 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       return;
     }
     if (row.outcome === "deferred") {
-      const pol = deferPolicy(r, { now: now(), deferrals: deferrals.get(n) ?? 0, maxDeferrals });
+      // #6572: another live batch owning the issue is an uncapped wait (re-checked every OWNED_RETRY_S), recorded so the stall evaluator skips it
+      const ownedNow = r?.code === "batch.owned" || r?.code === "lease.held";
+      if (ownedNow) ownedWaits.set(n, { code: r.code, count: (ownedWaits.get(n)?.count ?? 0) + 1 }); else ownedWaits.delete(n);
+      const pol = r?.code === "batch.owned" ? { delayMs: OWNED_RETRY_S * 1000, host: true } : deferPolicy(r, { now: now(), deferrals: deferrals.get(n) ?? 0, maxDeferrals });
       let capGated = false; // #4909: the pool reports free slots, so the slot (not the retry-in timer) gates the relaunch
       if (r?.code === "sandbox.unreachable") notePool(true, r.detail ?? "sandbox unreachable");
       if (r?.code === "base.red" && baseProbe && !baseRedHold) { // #5992: a lane's base.red result raises the one batch hold at once (its guardRed verdict is cached, so this runs no second probe)
@@ -2548,6 +2555,13 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         if (wake === null) await race(running.values());
         else { const ac = new AbortController(); await race([...running.values(), sleep(wake, ac.signal)]); ac.abort(); }
       } else if (started) continue; // only lane-refused rows settled (synchronously): re-resolve skips first
+      else if (!select && pending.length && pending.every((n) => ownedWaits.get(n)?.code === "batch.owned" && ownedWaits.get(n).count >= OWNED_ELSEWHERE_AFTER)) { // #6572: everything left is owned by another live batch: end, don't poll forever
+        for (const n of pending.splice(0)) {
+          const row = { issue: n, outcome: "owned-elsewhere", pr: null, cost_usd: 0, minutes: 0, detail: `owned by another live batch; not run here (${ownedWaits.get(n).count} checks)` };
+          results.set(n, row); ownedWaits.delete(n); notBefore.delete(n); update(row);
+        }
+        save();
+      }
       else if (train?.size()) await nap(wake ?? trainEveryMs); // #5836: only train-held PRs are left: poll the train
       else if (pending.length && offered.size) await nap(wake); // waiting for a host slot
       else if (pending.length && (pfAll || pfRemote || baseRedHold || baseProbePending || redHeld.size)) await nap(Math.min(wake ?? pollMs, pollMs)); // #4866: a failing lane preflight is re-checked on the next poll

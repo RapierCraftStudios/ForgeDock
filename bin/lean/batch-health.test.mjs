@@ -204,6 +204,20 @@ describe("#5314 dispatch stall and first-hour report", () => {
   const st = (extra = {}) => ({ order: [1, 2, 3], deps: { 3: [1] }, results: { 1: { outcome: "merged" } }, running: {}, pending: [2, 3], parallel: 2, ...extra });
   const stall = (state, o = {}) => evaluateDispatchStall(state, { lastProgressMs: NOW - 12 * MIN, now: NOW, windowMin: 10, ...o });
 
+  it("#6572: owned wait is not a stall (batch.owned / lease.held), and an unowned ready issue still is", () => {
+    assert.equal(stall(st({ ownedWaits: { 2: { code: "batch.owned", count: 3 }, 3: { code: "lease.held", count: 1 } } }), { hosted: true }), null);
+    assert.deepEqual(stall(st({ ownedWaits: { 2: { code: "batch.owned", count: 1 } } }), { hosted: true }).ready, [3]);
+    assert.ok(stall(st(), { hosted: true }), "no owned wait: still a stall");
+  });
+
+  it("#6572: a hosted batch is re-hosted at most once per 30 min, flagged capped", () => {
+    const stl = stall(st(), { hosted: true });
+    const rec = (agoMin) => ({ sig: "2", at: new Date(NOW - agoMin * MIN).toISOString(), action: "rehost", count: 1 });
+    const early = decideStallAction(stl, { recovery: rec(20), hosted: true, now: NOW, windowMin: 3 });
+    assert.deepEqual([early.action, early.capped], ["wait", true]);
+    assert.equal(decideStallAction(stl, { recovery: rec(31), hosted: true, now: NOW, windowMin: 3 }).action, "rehost");
+  });
+
   it("#5745: gates name the preflight check holding admission; without gates the detail is unchanged", () => {
     const plain = stall(st());
     assert.equal(plain.gates, undefined); assert.ok(!plain.detail.includes("admission held by"));
@@ -300,7 +314,7 @@ describe("#5806 setup/dispatch stall: 3-min threshold, one auto-recovery, then a
     // the daemon restarted meanwhile: the decision reads health.json, not memory
     const early = decideStallAction(s, { recovery: rec, hosted: true, probe: ok, now: NOW + 60_000 });
     assert.equal(early.action, "wait", "inside the backoff nothing acts and nothing alerts");
-    const later = decideStallAction(s, { recovery: rec, hosted: true, probe: ok, now: NOW + 4 * 60_000 });
+    const later = decideStallAction(s, { recovery: rec, hosted: true, probe: ok, now: NOW + 31 * 60_000 }); // #6572: re-host is capped at one per 30 min
     assert.equal(later.action, "rehost", "the same stall persisting past the backoff is healed again, no operator");
     assert.equal(decideStallAction(s, { recovery: { ...rec, count: 3 }, hosted: false, now: NOW + 3 * 3600_000 }).action, "resume");
   });

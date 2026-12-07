@@ -106,3 +106,17 @@ describe("live runner claim (#6526)", () => {
     assert.equal(existsSync(join(b.dir, "runner")), false, "released at the end");
   });
 });
+
+describe("#6572 owned elsewhere", () => {
+  it("a fixed-list batch whose every issue another live batch owns ends owned-elsewhere, runs no lane, and is never a stall", async () => {
+    const c = { t: 1_000_000 }, rows = [], ran = [];
+    const out = await orchestrate({ issues: [5, 6], parallel: 2, pollMs: 1000, readBody: async () => "", trusted: () => true, now: () => c.t,
+      sleep: async (ms) => { c.t += Math.max(1, Number(ms) || 0); },
+      dispatchCheck: async () => ({ outcome: "deferred", code: "batch.owned", detail: "owned by bSel" }),
+      runOne: async (n) => { ran.push(n); return { terminalReason: "merged" }; }, onUpdate: (x) => rows.push(x) });
+    assert.deepEqual(ran, []);
+    assert.deepEqual(out.map((r) => [r.issue, r.outcome]).sort(), [[5, "owned-elsewhere"], [6, "owned-elsewhere"]]);
+    assert.ok(!rows.some((x) => /gave up/.test(x.detail ?? "")), "an owned wait is uncapped, never gave up");
+  });
+});
+

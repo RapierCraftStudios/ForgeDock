@@ -314,6 +314,7 @@ export const appendBatchLog = (dir, text) => { try { appendFileSync(join(dir, BA
 export const DEFAULT_STALL_MIN = 3;
 /** #5806: auto-recoveries one batch gets in total (one per distinct ready set); past it every stall alerts. */
 export const MAX_STALL_RECOVERIES = 6;
+export const MIN_REHOST_GAP_MIN = 30; // #6572: no more than one re-host per batch in this many minutes
 /** #5745: `; admission held by <code>: <detail>` for each failing preflight gate, "" when none. Pure. */
 export const holdGateDetail = (gates) => (Array.isArray(gates) ? gates : []).filter((g) => g?.code).map((g) => `; admission held by ${g.code}: ${g.detail ?? "failing"}`).join("");
 /** #5938: `{running, k, local, remote, text}`: the live lanes of a saved state against K; a run record with `remote` is a pool lane. Pure. */
@@ -336,7 +337,8 @@ export function evaluateDispatchStall(state, { held = [], parallel = null, hoste
   const running = Object.keys(state.running ?? {}).length;
   const k = Number.isInteger(parallel) && parallel > 0 ? parallel : Number.isInteger(state.parallel) && state.parallel > 0 ? state.parallel : 1;
   const live = new Set(Object.keys(state.running ?? {}).map(Number)); // #5938: a recovery lane keeps its issue in `pending`
-  const ready = (state.pending ?? []).map(Number).filter((n) => !live.has(n) && !heldSet.has(n) && results[n] === undefined && !(Number(state.notBefore?.[n]) > now)
+  const owned = state.ownedWaits ?? {}; // #6572: last deferral batch.owned / lease.held: a wait on another live batch, not a stall
+  const ready = (state.pending ?? []).map(Number).filter((n) => !live.has(n) && !heldSet.has(n) && !owned[n] && results[n] === undefined && !(Number(state.notBefore?.[n]) > now)
     && (state.deps?.[n] ?? []).every((d) => !order.has(Number(d)) || Number(d) === n || GOOD_END.has(results[d]?.outcome)));
   const idleMin = Math.floor((now - lastProgressMs) / 60000);
   if (!ready.length || running >= k || idleMin < windowMin) return null;
@@ -369,6 +371,7 @@ export function decideStallAction(stall, { recovery = null, probe = null, hosted
   // #6082: a repeat stall is recovered again once the backoff (one window, doubling per recovery, capped at an hour) has passed
   const at = Date.parse(recovery?.at ?? ""), cooldownMs = Math.min(60, windowMin * 2 ** Math.max(0, count - 1)) * 60000;
   if (recovery && Number.isFinite(at) && now - at < cooldownMs) return { action: "wait", sig, cause: `recovered ${recovery.action} at ${recovery.at}; next attempt after the backoff` };
+  if (hosted && recovery && Number.isFinite(at) && now - at < MIN_REHOST_GAP_MIN * 60000) return { action: "wait", sig, cause: `re-host cap: last recovery ${recovery.at}, at most one per ${MIN_REHOST_GAP_MIN} min`, capped: true };
   return { action: hosted ? "rehost" : "resume", sig, cause: null };
 }
 

@@ -255,6 +255,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
   const runs = new Map(); // every runBatch in flight (hosted or not yet started) -> its AbortController (#4454)
   const starting = new Map(); // batch id -> host() promise of a start-up resume not yet hosted (#4503: an attach waits for it)
   let closing = null, resolveClosed, keepSock = false, stopCode = null, rehosted = null;
+  const capLogged = new Map(); // #6572: batch id -> ready-set sig whose re-host cap was logged
   let idleTimer, lockTimer, lagTimer, stallTimer, dueTimer; // assigned below; close() clears them
   let lastActive = Date.now();
   const touch = () => { lastActive = Date.now(); };
@@ -742,6 +743,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
         let probe = null;
         try { probe = plan.env ? probeEnv(mergeEnv(process.env, plan.env)) : null; } catch { probe = null; }
         const decision = decideStallAction(stall, { recovery: readHealth(b.dir)?.stallRecovery ?? null, probe, hosted: isHosted, now, windowMin: stallMin });
+        if (decision.action === "wait" && decision.capped && capLogged.get(id) !== sig) { capLogged.set(id, sig); log(`schedd: batch ${id} stall-recovery skipped: ${decision.cause}`); } // #6572: one line per capped ready set
         if (decision.action === "wait") continue; // #6082: a capacity wait or a recovery still inside its backoff
         if (decision.action === "alert") {
           if (recordStallAlert(b, stall, { cause: decision.cause })) log(`schedd: batch ${id} needs you: ${stall.detail}${decision.cause ? `; probed: ${decision.cause}` : ""}`);
