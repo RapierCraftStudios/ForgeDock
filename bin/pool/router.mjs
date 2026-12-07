@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { bearerOk, call, readJson, route, sameSecret, send } from "./http.mjs";
 import { createCiEvents, MAX_WAIT_S } from "./ci-events.mjs";
 import { createAutoscaler } from "./ci-autoscale.mjs";
@@ -20,6 +21,21 @@ import { cmpVersion, versionOf, upgradeGate } from "./version.mjs";
 export const AGENT_BUNDLE_PATHS = Object.freeze(["package.json", "bin/pool", "bin/lean/concurrency.mjs", "bin/lean/depcache.mjs", "bin/lean/ledger.mjs", "bin/engine/sandbox-end.mjs", "bin/engine/outcome-codes.mjs", "bin/lean/engine-skew.mjs", "pool"]); // engine-skew.mjs: imported by pool/cli.mjs (#6537; it has no static imports); sandbox-end.mjs+outcome-codes.mjs: end-reason typing in pool/agent.mjs (#6538; outcome-codes has no imports); depcache.mjs+ledger.mjs: pool/project-layer.mjs (#6038); concurrency.mjs: thresholds imported by pool/lane-target.mjs (#6061); it has no imports
 
 const run = promisify(execFile);
+
+/**
+ * #6615: the bundle manifest of the tree at `root`, read in a fresh node process so a router started on version N and
+ * serving an N+1 tree (after npm install -g) ships N+1's list, never its own in-memory one. Falls back to `fallback`
+ * when the tree cannot be read or the list is malformed.
+ */
+export async function bundlePathsOf(root, fallback = AGENT_BUNDLE_PATHS) {
+  try {
+    const code = `const m = await import(${JSON.stringify(pathToFileURL(join(root, "bin/pool/router.mjs")).href)}); console.log(JSON.stringify(m.AGENT_BUNDLE_PATHS));`;
+    const { stdout } = await run(process.execPath, ["--input-type=module", "-e", code], { timeout: 30000 });
+    const list = JSON.parse(stdout.trim().split("\n").pop());
+    if (Array.isArray(list) && list.length && list.every((x) => typeof x === "string" && x && !x.startsWith("/") && !x.split("/").includes(".."))) return list;
+  } catch { /* unreadable tree: the in-memory list */ }
+  return [...fallback];
+}
 
 /** #5274: an agent destroy (docker rm, volume rm, wipe) outlasts the 15s call default; DELETE would 502 while the destroy still succeeded. */
 const DESTROY_TIMEOUT_MS = 180000;
@@ -750,8 +766,8 @@ bash "$TMP/pool/install/install-agent-$OS.sh" "$@" --token "$CODE" --bundle "$TM
     save.on("error", () => res.destroy());
   }
 
-  function sendBundle(res) {
-    const tar = spawn("tar", ["-czf", "-", "-C", cfg.repo_root, ...AGENT_BUNDLE_PATHS]);
+  async function sendBundle(res) {
+    const tar = spawn("tar", ["-czf", "-", "-C", cfg.repo_root, ...(await bundlePathsOf(cfg.repo_root))]); // #6615
     res.writeHead(200, { "content-type": "application/gzip" });
     tar.stdout.pipe(res);
     tar.on("error", () => res.destroy());
