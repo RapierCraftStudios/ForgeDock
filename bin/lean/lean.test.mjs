@@ -1898,6 +1898,43 @@ describe("review row skeleton and targeted retry (#4160)", () => {
   });
 });
 
+describe("#6516: large diffs are reviewed in shards and adopt enforces review coverage", () => {
+  const FILES = Array.from({ length: 100 }, (_, i) => `src/f${i}.js`);
+  const first = () => fence({ issue_coverage: [{ quote: "foo must handle a null argument without throwing.", contract_ids: [], status: "covered" }], requirements: [], scope: [], preserve: [], regressions: [], verdict: "CONFORMS", summary: "conforms" });
+  const shardReply = (fs) => fence({ files_reviewed: fs, regressions: [] });
+  const adopt = (reviews) => { const w = world({ changed: FILES, reviews }); w.prList = [{ number: 55, headRefName: "hand/fix-7", baseRefName: "staging", body: "Fixes #7", closingIssuesReferences: [{ number: 7 }] }]; return w; };
+  it("#6516 an adopted 100-file diff gets one reviewer call per shard, logs REVIEW_COVERAGE and merges at full coverage", async () => {
+    const dir = tmpDir("cov-");
+    const w = adopt([first(), shardReply(FILES.slice(0, 40)), shardReply(FILES.slice(40, 80)), shardReply(FILES.slice(80))]);
+    const r = await run(w, { adopt: true, dir });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(reviewers(w).length, 4);
+    assert.match(reviewers(w)[2][4], /shard 2 of 3/);
+    const e = readLog(dir, 7).find((x) => x.event === "REVIEW_COVERAGE");
+    assert.equal(e.files_changed, 100); assert.equal(e.files_reviewed, 100); assert.equal(e.shards, 3);
+  });
+  it("#6516 an adopted large diff whose shards read too few files ends needs-human review.coverage_low and nothing merges", async () => {
+    const w = adopt([first(), shardReply(FILES.slice(0, 10)), shardReply([]), shardReply([])]);
+    const r = await run(w, { adopt: true });
+    assert.equal(r.code, "review.coverage_low");
+    assert.equal(w.merges.length, 0);
+  });
+  it("#6516 an incomplete first reply on a large diff is repaired with the uncited files listed, and a repair that cites none stays review.incomplete", async () => {
+    const w = adopt([genericPass(), shardReply([]), shardReply([]), shardReply([]), first(), first()]);
+    const r = await run(w, { adopt: true });
+    assert.equal(r.code, "review.incomplete");
+    assert.equal(w.merges.length, 0);
+    assert.match(reviewers(w)[4][4], /<uncited_files>[\s\S]*src\/f99\.js/);
+  });
+  it("#6516 a small diff keeps the single-call review (no shards, no coverage event)", async () => {
+    const dir = tmpDir("cov-small-");
+    const w = world();
+    assert.equal((await run(w, { dir })).terminalReason, "merged");
+    assert.equal(reviewers(w).length, 1);
+    assert.ok(!readLog(dir, 7).some((x) => x.event === "REVIEW_COVERAGE"));
+  });
+});
+
 describe("worktree salvage and orphaned processes (#4162)", () => {
   const T1 = "1".repeat(40), T2 = "2".repeat(40);
   const salvageRefs = (w) => w.calls.filter((c) => c[0] === "git" && c[1] === "update-ref").map((c) => c[2]);

@@ -636,10 +636,23 @@ export function reviewerPrompt({ issue, comments = [], contract, result, files =
  * #4160: the targeted re-ask after an incomplete or inconsistent reply. Only the missing or invalid ids are asked
  * for, with the exact problems and the reviewer's previous reply; no diff is re-sent (the worktree still holds the change).
  */
-export function reviewerRepairPrompt({ missing = [], problems = [], rows = null, criteria = [] }) {
+export function reviewerRepairPrompt({ missing = [], problems = [], rows = null, criteria = [], uncited = [] }) {
   // #5164: a coverage misquote is re-asked with the issue's criterion lines verbatim, so the quote is copied, not retyped
   const crit = (criteria ?? []).length ? `\n\n<issue_criteria>\nCopy every issue_coverage quote exactly (character for character, including #numbers and plurals) from one of these issue lines:\n${criteria.slice(0, 80).map((c) => `- ${String(c).slice(0, 400)}`).join("\n")}\n</issue_criteria>` : "";
-  return `Your conformance review is incomplete. The engine keeps your other rows; answer ONLY for these ids or sections: ${missing.join(", ") || "(see the problems)"}.\n\n<previous_reply_problems>\nYour previous reply was rejected as incomplete. Fix exactly these:\n${problems.slice(0, 60).map((p) => `- ${String(p).slice(0, 300)}`).join("\n")}\n</previous_reply_problems>${crit}\n\n<previous_reply>\n${cap(JSON.stringify(rows ?? {}), 20000)}\n</previous_reply>\n\nRead the changed files in your worktree as needed. Output ONLY a JSON object in a json code fence with just the rows for those ids (requirements rows by id, preserve rows by id, scope rows by file, issue_coverage in full if it is listed) plus "verdict":"CONFORMS|NONCONFORMING" consistent with all rows. Evidence is a backtick-quoted repo-relative path:line copied verbatim (e.g. \`apps/web/app/(console)/layout.tsx:12\`); for an evidence path reported as not existing, give the full repo-relative path of that file from the changed files or the repository.`;
+  return `Your conformance review is incomplete. The engine keeps your other rows; answer ONLY for these ids or sections: ${missing.join(", ") || "(see the problems)"}.\n\n<previous_reply_problems>\nYour previous reply was rejected as incomplete. Fix exactly these:\n${problems.slice(0, 60).map((p) => `- ${String(p).slice(0, 300)}`).join("\n")}\n</previous_reply_problems>${crit}${(uncited ?? []).length ? `\n\n<uncited_files>\nYou cited none of these changed files. Read each one and list every file you read in a "files_reviewed" array (add rows for any problem found):\n${uncited.slice(0, 200).map((f) => `- ${f}`).join("\n")}\n</uncited_files>` : ""}\n\n<previous_reply>\n${cap(JSON.stringify(rows ?? {}), 20000)}\n</previous_reply>\n\nRead the changed files in your worktree as needed. Output ONLY a JSON object in a json code fence with just the rows for those ids (requirements rows by id, preserve rows by id, scope rows by file, issue_coverage in full if it is listed) plus "verdict":"CONFORMS|NONCONFORMING" consistent with all rows. Evidence is a backtick-quoted repo-relative path:line copied verbatim (e.g. \`apps/web/app/(console)/layout.tsx:12\`); for an evidence path reported as not existing, give the full repo-relative path of that file from the changed files or the repository.`;
+}
+
+/** #6516: split the reviewed files into shards of at most `size` files. */
+export function reviewShards(files = [], size = 40) {
+  const n = Math.max(1, Math.floor(size) || 1), out = [];
+  for (let i = 0; i < files.length; i += n) out.push(files.slice(i, i + n));
+  return out;
+}
+
+/** #6516: one read-only reviewer call over a slice of a large diff; it reports the files it read and any defect, never the contract rows. */
+export function reviewShardPrompt({ shard = [], index = 0, total = 1, diff = "", stat = "", base = "" }) {
+  const body = stat ? `[diff is ${Buffer.byteLength(diff, "utf-8")} bytes, over the ${REVIEW_DIFF_MAX_BYTES}-byte budget; stat only, read the files yourself]\n${stat}` : diff;
+  return `You review shard ${index + 1} of ${total} of a large change against ${base || "the base"}. Read every file listed below in your worktree (the diff slice is a guide) and look for defects: broken callers, missing validation, security or auth holes, regressions.\n\n<shard_files>\n${shard.map((f) => `- ${f}`).join("\n")}\n</shard_files>\n\n<diff>\n${body}\n</diff>\n\nOutput ONLY a JSON object in a json code fence: {"files_reviewed":["<every shard file you read>"],"regressions":[{"at":"path:line","failure":"<defect>"}]} with an empty regressions array when you found none.`;
 }
 
 /** Pre-filter (#4123): one read-only, single-turn check of an issue a cheap signal flagged as possibly already fixed. */
