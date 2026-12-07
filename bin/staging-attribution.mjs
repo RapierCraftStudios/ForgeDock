@@ -13,7 +13,7 @@ export const alertKey = (a) => `${a.rule?.id ?? a.rule ?? ""}|${a.most_recent_in
  *   filed: alert keys already filed (marker in an existing issue), never re-filed.
  * @returns {{pr: number|null, alerts: object[]}[]} open alerts new relative to main, grouped by introducing PR (null = unattributed, one group).
  */
-export function attribute({ stagingAlerts = [], mainAlerts = [], prOfCommit, filed = [] }) {
+export function attributeAlerts({ stagingAlerts = [], mainAlerts = [], prOfCommit, filed = [] }) {
   const onMain = new Set(mainAlerts.filter((a) => a.state === "open").map(alertKey));
   const done = new Set(filed);
   const groups = new Map();
@@ -50,7 +50,7 @@ export function main(argv) {
   const alerts = (ref) => JSON.parse(gh(["api", "--paginate", "--slurp", `repos/${repo}/code-scanning/alerts?state=open&per_page=100&ref=refs/heads/${ref}`])).flat();
   const prOfCommit = (sha) => JSON.parse(gh(["api", `repos/${repo}/commits/${sha}/pulls`]))[0]?.number ?? null;
   const bodies = JSON.parse(gh(["issue", "list", "-R", repo, "--state", "all", "--search", "FORGE:STAGING_ALERT in:body", "--json", "body", "--limit", "200"])).map((i) => i.body);
-  const groups = attribute({ stagingAlerts: alerts(staging), mainAlerts: alerts(main), prOfCommit, filed: filedKeys(bodies) });
+  const groups = attributeAlerts({ stagingAlerts: alerts(staging), mainAlerts: alerts(main), prOfCommit, filed: filedKeys(bodies) });
   for (const g of groups) {
     const { title, body } = renderIssue(g);
     if (dry) { console.log(title); continue; }
