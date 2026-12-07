@@ -110,8 +110,8 @@ export function resolveSkillName(name, { configDir, read = (p) => readFileSync(p
   try { return /"forgedock(@[^"]*)?"\s*:/.test(read(join(configDir, "plugins", "installed_plugins.json"))) ? `forgedock:${name}` : name; } catch { return name; }
 }
 
-/** #6098: default reviewer fan-out on this host: max(2, cores / 2). */
-export const defaultReviewParallel = (cores = cpus().length || 1) => Math.max(2, Math.floor(cores / 2));
+/** #6098: default reviewer fan-out on this host: max(4, cores / 2). Reviewers wait on the model API, not the CPU; 2 at a time made an 11-reviewer panel 6 serial waves. */
+export const defaultReviewParallel = (cores = cpus().length || 1) => Math.max(4, Math.floor(cores / 2));
 /** #6098: forge.yaml `review.max_parallel` (a positive integer) read from raw text; null when absent or invalid. */
 export function reviewMaxParallel(raw) {
   const lines = String(raw ?? "").split("\n");
