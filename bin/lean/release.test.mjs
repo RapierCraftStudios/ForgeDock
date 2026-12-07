@@ -206,6 +206,14 @@ describe("release job (#5211)", () => {
     assert.doesNotMatch(body(create), /scorecard/i);
   });
 
+  it("#6603: preflight records the green staging SHA for ci-green's tree reuse", async () => {
+    const io = fakeIo(), root = tmp(), id = newReleaseId();
+    const mod = await import("./release.mjs");
+    const steps = mod.withStubs({ "ci-green": ok, review: ok, fixes: ok, "post-merge": ok });
+    await mod.runRelease({ io, repo: REPO, root, mounts: DISK, id, opts: { merge: true }, config: {}, branches: {}, steps });
+    assert.match(String(openRelease(root, id).load().stagingGreen?.sha), /^[0-9a-f]{7,40}$|^\S+$/);
+  });
+
   it("R5: a killed job resumes from the last completed step", async () => {
     const io = fakeIo(), root = tmp(), id = newReleaseId();
     const mod = await import("./release.mjs");

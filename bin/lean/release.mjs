@@ -167,6 +167,7 @@ async function preflightStep(ctx) {
     ctx.save(); return { refused: health.refused, failed: health.failed }; }
   state.knownFailures = health.failed ?? [];
   const warn = health.warning ? { warning: health.warning } : {};
+  if (health.ok && !health.warning && health.head) state.stagingGreen = { sha: health.head }; // #6603: ci-green reuses it for a release head with the same tree
   if (isSnapshot(ctx.config)) return { snapshot: true, held: 0, ...warn };
   const lanes = await io.runningLanes(repo);
   if (lanes.length) return { refused: `lanes of ${repo} are running (${lanes.map((l) => `${l.batch}#${l.issue}`).join(", ")}); wait or cancel them` };
