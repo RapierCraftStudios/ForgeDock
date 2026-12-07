@@ -17,7 +17,7 @@ import { jsonStore } from "./store.mjs";
 import { makeWarm } from "./warm.mjs";
 import { resolveLaneImage, laneImageNow, laneToolsTag, isLaneToolsTagOf } from "./lane-tools.mjs";
 import { projectLayerTag, projectLayerImageNow, isProjectLayerTagOf } from "./project-layer.mjs";
-import { hostDiskFree, hostMemFree, ensureNatPin, netState, bridgeGateways, isLoopbackHost, probeSandboxReach } from "./health.mjs";
+import { hostDiskFree, hostMemFree, hostPower as probeHostPower, ensureNatPin, netState, bridgeGateways, isLoopbackHost, probeSandboxReach } from "./health.mjs";
 import { laneDiskUsedGb, planDiskCap, fstrimDue, runFstrim } from "./disk.mjs";
 import { step as laneStep, drainState, pressured } from "./lane-target.mjs";
 import { makeMirrorSeed, dockerRunner } from "./mirror-seed.mjs";
@@ -150,7 +150,7 @@ export function readLaneFile(path) {
   if (fd === null) return "";
   try { return readFileSync(fd, "utf8"); } catch { return ""; } finally { try { closeSync(fd); } catch { /* closed */ } }
 }
-export function createAgent(cfg, { docker, now = () => Date.now(), log = console, live = liveHeadroom, hostDisk = null, hostMem = null, net = netState, vm = vmSize, trim = runFstrim, mirrorRunner = null, fetchDigest = fetchLaneDigest, reach = undefined } = {}) {
+export function createAgent(cfg, { docker, now = () => Date.now(), log = console, live = liveHeadroom, hostDisk = null, hostMem = null, hostPower = null, net = netState, vm = vmSize, trim = runFstrim, mirrorRunner = null, fetchDigest = fetchLaneDigest, reach = undefined } = {}) {
   // #6530: sandboxes reach this agent via the docker bridge gateway; probed from the host (cached) and a failing host takes no lanes. Off with an injected docker unless `reach` is given.
   const reachProbe = reach ?? (docker ? null : () => probeSandboxReach({ gateways: bridgeGateways(), port: cfg.listen.port, get: call }));
   let reachState = null, reachAt = 0;
@@ -314,6 +314,15 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     if (!hm || !Number.isFinite(hm.free_gb)) return memPausedRecs().length ? { host_mem_low: true, host_mem_floor_gb: memFloorGb(), mem_paused: memPausedRecs().length } : {}; // #6270: a paused sandbox refuses admission even when the reading is gone
     return { host_mem_free_gb: hm.free_gb, host_mem_low: hm.free_gb < memFloorGb() || memPausedRecs().length > 0, host_mem_floor_gb: memFloorGb(), ...(Number.isFinite(hm.win_free_gb) ? { host_mem_win_free_gb: hm.win_free_gb, host_mem_guest_reclaimable_gb: hm.guest_reclaimable_gb } : {}), ...(Array.isArray(hm.vmmem) && hm.vmmem.length ? { vmmem: hm.vmmem } : {}), ...(memPausedRecs().length ? { mem_paused: memPausedRecs().length } : {}) };
   }
+  // #6518: host power (null off a battery host or unreadable: no field, no gate). On battery new launches are refused (drain reason on_battery); below cfg.battery_floor_pct (50) reap drains running lanes.
+  let hostPowerCache = { at: -Infinity, v: null };
+  const readHostPower = () => {
+    if (now() - hostPowerCache.at >= 30000) hostPowerCache = { at: now(), v: (hostPower ?? probeHostPower)() };
+    return hostPowerCache.v;
+  };
+  const powerNow = () => { try { const p = readHostPower(); return p && typeof p.on_battery === "boolean" ? p : null; } catch { return null; } };
+  const batteryFloor = () => cfg.battery_floor_pct ?? 50;
+  const powerView = () => { const p = powerNow(); return p ? { power: { on_battery: p.on_battery, percent: p.percent ?? null, floor_pct: batteryFloor(), ...(p.source ? { source: p.source } : {}) } } : {}; };
   let netCache = { at: -Infinity, v: null };
   const readNet = () => { if (now() - netCache.at > 60000) netCache = { at: now(), v: net() }; return netCache.v; };
   // #5884: lane disk cap (cfg.lane_disk_cap_gb, unset = off, nothing added to /capacity): sandbox dirs plus cache volumes.
@@ -534,7 +543,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     const active = Object.values(sb()).filter((s) => s.state !== "exited").length;
     const e = effectiveCapacity();
     const h = live(cfg);
-    return { host: cfg.name ?? hostname(), usage_summary: usageSummary(Object.values(sb()).filter((r) => r.state !== "exited").map(usageView)), ...running, ...imageView(), vm: e.vm, ...(reachState ? { sandbox_reach: reachState } : {}), ...(pendingUpgrade ? { pending_upgrade: true } : {}), ...(pendingResize ? { pending_resize: { cpus: pendingResize.cpus, mem_gb: pendingResize.mem_gb } } : {}), upgrading: upgrade.state, ...(upgrade.log && upgrade.state === "failed" ? { upgrade_log: upgrade.log } : {}), ...(upgrade.error ? { upgrade_error: upgrade.error } : {}), ...(prepull.error ? { prepull_error: prepull.error } : {}), ...(cacheErr.size ? { cache_sweep_error: [...cacheErr.values()][0] } : {}), ...(cacheInfo.size ? { cache_volumes: Object.fromEntries([...cacheInfo].map(([v, i]) => [v, { size_gb: Math.round(i.size_bytes / 107374182.4) / 10, ...(i.depcache_bytes ? { depcache_gb: Object.fromEntries(Object.entries(i.depcache_bytes).map(([k, b]) => [k, Math.round(b / 107374182.4) / 10])) } : {}) }])) } : {}), cpus_total: e.cpus, mem_total_gb: e.mem, cpus_free: r2(e.cpus - u.cpus - coTenant.cpus), mem_free_gb: r2(e.mem - u.mem - coTenant.mem_gb), configured: { cpus: cfg.allow_cpus, mem_gb: cfg.allow_mem_gb }, clamped: e.clamped, ...(coTenant.cpus || coTenant.mem_gb ? { cotenant: { cpus: r2(coTenant.cpus), mem_gb: r2(coTenant.mem_gb) } } : {}), active, ...priorityView(), ...throttleView(h), ...diskView(), ...laneDiskView(), ...hostDiskView(active), ...hostMemView(), ...heavyView(), runners: Object.entries(runners()).map(([name, r]) => ({ name, label: r.label })), net: (() => { const rx = netRx(now()); const n = readNet(); return rx ? { ...(n ?? {}), ...rx } : n; })(), paused: Boolean(cfg.paused || ownerPaused || policyPaused || dnsHold > 0), owner_paused: ownerPaused, ...laneTargetView(), ...(Number.isFinite(h?.load_per_core) ? { load_per_core: h.load_per_core } : {}), ...(Number.isFinite(h?.mem_available_gb) ? { mem_available_gb: h.mem_available_gb } : {}), live: h, usage: Object.fromEntries(Object.values(sb()).filter((r) => r.usage?.samples).map((r) => [r.issue ?? r.id, { ...usageView(r), state: r.state }])) };
+    return { host: cfg.name ?? hostname(), usage_summary: usageSummary(Object.values(sb()).filter((r) => r.state !== "exited").map(usageView)), ...running, ...imageView(), vm: e.vm, ...(reachState ? { sandbox_reach: reachState } : {}), ...(pendingUpgrade ? { pending_upgrade: true } : {}), ...(pendingResize ? { pending_resize: { cpus: pendingResize.cpus, mem_gb: pendingResize.mem_gb } } : {}), upgrading: upgrade.state, ...(upgrade.log && upgrade.state === "failed" ? { upgrade_log: upgrade.log } : {}), ...(upgrade.error ? { upgrade_error: upgrade.error } : {}), ...(prepull.error ? { prepull_error: prepull.error } : {}), ...(cacheErr.size ? { cache_sweep_error: [...cacheErr.values()][0] } : {}), ...(cacheInfo.size ? { cache_volumes: Object.fromEntries([...cacheInfo].map(([v, i]) => [v, { size_gb: Math.round(i.size_bytes / 107374182.4) / 10, ...(i.depcache_bytes ? { depcache_gb: Object.fromEntries(Object.entries(i.depcache_bytes).map(([k, b]) => [k, Math.round(b / 107374182.4) / 10])) } : {}) }])) } : {}), cpus_total: e.cpus, mem_total_gb: e.mem, cpus_free: r2(e.cpus - u.cpus - coTenant.cpus), mem_free_gb: r2(e.mem - u.mem - coTenant.mem_gb), configured: { cpus: cfg.allow_cpus, mem_gb: cfg.allow_mem_gb }, clamped: e.clamped, ...(coTenant.cpus || coTenant.mem_gb ? { cotenant: { cpus: r2(coTenant.cpus), mem_gb: r2(coTenant.mem_gb) } } : {}), active, ...priorityView(), ...throttleView(h), ...diskView(), ...laneDiskView(), ...hostDiskView(active), ...hostMemView(), ...powerView(), ...heavyView(), runners: Object.entries(runners()).map(([name, r]) => ({ name, label: r.label })), net: (() => { const rx = netRx(now()); const n = readNet(); return rx ? { ...(n ?? {}), ...rx } : n; })(), paused: Boolean(cfg.paused || ownerPaused || policyPaused || dnsHold > 0), owner_paused: ownerPaused, ...laneTargetView(), ...(Number.isFinite(h?.load_per_core) ? { load_per_core: h.load_per_core } : {}), ...(Number.isFinite(h?.mem_available_gb) ? { mem_available_gb: h.mem_available_gb } : {}), live: h, usage: Object.fromEntries(Object.values(sb()).filter((r) => r.usage?.samples).map((r) => [r.issue ?? r.id, { ...usageView(r), state: r.state }])) };
   }
 
   /** The image a spec's lanes run (the per-repo lane_tools tag when tools are listed), without building it. */
@@ -968,6 +977,14 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
       log.error?.(`stopped ${victim.id} (sandbox.disk_pressure): host free ${free} GB < ${hard} GB`);
     }
   }
+  // #6518: below the battery floor drain every running lane (SIGTERM checkpoint, r.drained) so the router/dispatcher requeues it before a hard shutdown.
+  async function hostPowerPressure() {
+    hostPowerCache.at = -Infinity;
+    const p = powerNow();
+    if (!p?.on_battery || !Number.isFinite(p.percent) || p.percent >= batteryFloor()) return;
+    for (const r of activeRecs()) await drainOne(r, `on battery ${p.percent}%`);
+    store.save();
+  }
   // #5967: runtime host-memory control, once per reap. Below floor/2 pause the newest running sandbox (lease kept); at floor + margin resume.
   async function hostMemPressure(t) {
     hostMemCache.at = -Infinity;
@@ -1019,7 +1036,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   // Draining refuses new launches only; running lanes are never stopped here (drainOne stays for idle_only borrowed lanes).
   function laneDrain() {
     const paused = Boolean(cfg.paused || ownerPaused || policyPaused);
-    return drainState({ paused, ownerPaused, policyPaused, busyForMs: laneS.busySince === null ? 0 : now() - laneS.busySince, drainAfterMs: (cfg.drain_busy_s ?? 300) * 1000 });
+    return drainState({ paused, ownerPaused, policyPaused, onBattery: powerNow()?.on_battery === true, busyForMs: laneS.busySince === null ? 0 : now() - laneS.busySince, drainAfterMs: (cfg.drain_busy_s ?? 300) * 1000 });
   }
   function laneTargetView() {
     const d = laneDrain();
@@ -1045,6 +1062,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     }
     await hostDiskPressure(t); // #5891
     await hostMemPressure(t); // #5967
+    await hostPowerPressure(); // #6518
     const known = new Set(Object.values(sb()).flatMap((r) => [r.name, dindName(r.name)]));
     for (const name of await docker.listLabelled(OWN)) if (!known.has(name)) { await docker.remove(name); log.info?.(`removed orphan container ${name}`); }
     await sweepRunners().catch((e) => log.warn?.(`runner sweep: ${e.message}`));
