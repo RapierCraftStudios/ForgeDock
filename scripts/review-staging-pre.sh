@@ -365,7 +365,6 @@ scope_one_pr() {
   # Capture each gh read into a variable FIRST and test its own exit status: in a pipeline `||` only sees the last stage (no pipefail),
   # so a failed gh read piped into another command would silently look like "no comments" / "no files".
   _CM=$(gh_retry gh api --paginate "repos/$GH_REPO/issues/$pr/comments" 2>/dev/null) || { _degrade "comments read failed"; return 0; }
-  _FILES=$(gh_retry gh pr diff "$pr" -R $GH_REPO --name-only 2>/dev/null) || { _degrade "file list read failed"; return 0; }
   # Reviewed = trusted FORGE:REVIEW_ROUTE (a real review mode) whose sha is the PR's FINAL head, plus at least one review-agent comment
   # carrying the full-length `Reviewed-SHA: <head>` line and a findings block (same predicate as review-pr.md Phase 5; a 7-char substring or a comment with no findings block never counts), and no degraded/blocked review marker. A PR pushed to after its review has a stale sha: the exact-head gate gives it no credit, and only the delta branch below (shared resolver `scripts/review-delta.sh`) may credit the commits an earlier trusted complete panel covered or a trusted `FORGE:REVIEW-CARRIED` base sync carried; everything else stays UNREVIEWED.
   _ROUTE=$(printf '%s' "$_CM" | bash "$TRUSTED_SCRIPT" count "^<!-- FORGE:REVIEW_ROUTE mode=(?!spec-evolution-blocked)[^ ]+ spec=review-pr.md sha=${_HEAD7} -->") || { _degrade "marker count failed"; return 0; }
@@ -375,9 +374,15 @@ scope_one_pr() {
   _NC=$(printf '%s' "$_J" | jq '.commits|length') || { _degrade "unreadable commit list"; return 0; }
   _ALLC=$(printf '%s' "$_J" | jq -r '[.commits[].oid, .mergeCommit.oid // empty] | join(" ")') || { _degrade "unreadable commit list"; return 0; }
   _MERGEC=$(printf '%s' "$_J" | jq -r '.mergeCommit.oid // empty') || { _degrade "unreadable commit list"; return 0; }
-  _REV=0; _COMMITS=""; _MERGES=""
+  # Lane review (#6604): a trusted lean `FORGE:REVIEW` comment with a passing verdict (CONFORMS, or shadow "would PASS") credits the PR's own commits as a trusted summary.
+  # Its merge commit stays UNREVIEWED: conflict-resolution content is what the lane review never saw.
+  _LANE=$(printf '%s' "$_CM" | bash "$TRUSTED_SCRIPT" count "^(?=[\\s\\S]*(\\*\\*Verdict:\\*\\* CONFORMS|\\*\\*Gate verdict:\\*\\* would PASS))<!-- FORGE:REVIEW -->") || { _degrade "marker count failed"; return 0; }
+  case "$_LANE" in ''|*[!0-9]*) _degrade "malformed marker count"; return 0 ;; esac
+  _REV=0; _COMMITS=""; _MERGES=""; _LANEC=0
   if [ "$_ROUTE" -ge 1 ] && [ "$_AGENT" -ge 1 ] && [ "$_DEGRADED" -eq 0 ] && [ "$_NC" -lt 100 ]; then
     _REV=1; _COMMITS="$_ALLC"; _MERGES="$_MERGEC"
+  elif [ "$_LANE" -ge 1 ] && [ "$_DEGRADED" -eq 0 ] && [ "$_NC" -lt 100 ]; then
+    _REV=1; _LANEC=1; _COMMITS=$(printf '%s' "$_J" | jq -r '[.commits[].oid] | join(" ")') || { _degrade "unreadable commit list"; return 0; }
   elif [ "$_DEGRADED" -eq 0 ] && [ "$_NC" -lt 100 ]; then
     # Stale head: the exact-head gate failed, so ask the shared resolver how much of the PR an earlier trusted complete panel covered. Additive only: it can move commits out of UNREVIEWED, never into it.
     bundle_delta_credit
@@ -385,6 +390,12 @@ scope_one_pr() {
     elif [ -n "$DELTA_COMMITS" ]; then _COMMITS="$DELTA_COMMITS"   # the PR's merge commit is not credited: it contains the post-review commits
     fi
   fi
+  # File list: a lane-credited merged PR is read from git (no per-PR gh diff crawl); everything else uses gh and degrades on failure.
+  _FILES=""
+  if [ "$_LANEC" -eq 1 ] && [ -n "$_MERGEC" ] && git cat-file -e "${_MERGEC}^{commit}" 2>/dev/null && git rev-parse -q --verify "${_MERGEC}^2" >/dev/null 2>&1; then
+    _FILES=$(git diff --name-only "${_MERGEC}^1" "$_MERGEC" 2>/dev/null) || _FILES=""
+  fi
+  if [ -z "$_FILES" ]; then _FILES=$(gh_retry gh pr diff "$pr" -R $GH_REPO --name-only 2>/dev/null) || { _degrade "file list read failed"; return 0; }; fi
   printf '%s\n' "$_REV" > "$_D/reviewed"; printf '%s' "$_COMMITS" > "$_D/commits"; printf '%s' "$_MERGES" > "$_D/merges"
   printf '%s\n' "$_FILES" | sort -u | sed "s|^|$pr |" > "$_D/pf"
   echo ok > "$_D/status"
