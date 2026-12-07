@@ -32,6 +32,7 @@ import { decomposedSubissues, isDecomposedRecord, isTrustedActor, parseDependsOn
 import { readLog, readLogFile, deriveState, runLogPath, migrateRunLogs, attachRunLog } from "./engine/runlog.mjs";
 import { assertOpenCodeNativeRuntime } from "./runner.mjs";
 import { parseForgeYaml } from "./forge-utils.mjs";
+import { affectedCommands } from "./lean/affected-tests.mjs";
 import { parseRecurrenceConfig } from "./lean/recurrence.mjs"; // #5751
 import { makeEmitTelemetry } from "./engine/telemetry-seam.mjs";
 import { makeEventEmitter, probeSweepEvents, experimentEvent } from "./engine/events.mjs";
@@ -3315,7 +3316,10 @@ export async function precheckCheckFromCli(argv, deps = {}) {
       writeFile: async (rel, text) => { await fsp.mkdir(dirname(join(repo, rel)), { recursive: true }); await fsp.writeFile(join(repo, rel), text); } });
   }
   const ciDerived = new Map(derived.commands.map((c) => [c.command, c]));
-  const picked = pre.planPrecheck({ testMap, files, learned: [...learned, ...derived.commands.map((c) => c.command)], maxMinutes, verify });
+  const ciCmds = derived.commands.map((c) => c.command);
+  // #6558: the same affected-test commands the engine's round adds (lean.mjs pickChecks)
+  const affected = affectedCommands({ cwd: repo, changed: files.filter((f) => !f.startsWith(".forge-lean/")), covered: [...learned, ...ciCmds] }).commands;
+  const picked = pre.planPrecheck({ testMap, files, learned: [...learned, ...ciCmds, ...affected], maxMinutes, verify });
   const par = String(env.FORGE_HOST_PARALLELISM ?? "").trim(), pinned = /^\d+$/.test(par) && Number(par) > 0;
   const runCommand = deps.runCommand ?? (await import("./lean/effects.mjs")).runCheckCommand;
   const round = await pre.runChecks({ commands: picked.commands, parallelism: pinned ? Number(par) : 1, budgetMs: picked.budgetMs, perCommandMs: picked.perCommandMs, now: deps.now,
