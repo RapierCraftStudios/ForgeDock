@@ -142,8 +142,8 @@ test("fenced return preserved", async () => {
   await down.router.tick();
   assert.ok(!down.lines().some((l) => l.startsWith("DELETE ")), "a fenced sandbox is never destroyed");
   // the agent: fence stops the lane, keeps the directory, refuses a lease and a relaunch
-  const docker = { runs: [], kills: [], async run(a) { this.runs.push(a); return "cid"; }, async inspect() { return { running: true, exitCode: 0, startedAt: new Date().toISOString(), finishedAt: "" }; }, async kill(n, s) { this.kills.push([n, s]); return true; },
-    async pause() {}, async unpause() {}, async remove() {}, async listLabelled() { return []; }, async wipe() {}, async removeWorkDir() {}, async pruneWorkDirs() {}, async listVolumes() { return []; } };
+  const docker = { runs: [], kills: [], removed: [], async run(a) { this.runs.push(a); return "cid"; }, async inspect() { return { running: true, exitCode: 0, startedAt: new Date().toISOString(), finishedAt: "" }; }, async kill(n, s) { this.kills.push([n, s]); return true; },
+    async pause() {}, async unpause() {}, async remove(n) { this.removed.push(n); }, async listLabelled() { return []; }, async wipe() {}, async removeWorkDir() {}, async pruneWorkDirs() {}, async listVolumes() { return []; } };
   let now = 1_000_000;
   const agent = createAgent({ name: "a1", listen: { host: "127.0.0.1", port: 7711 }, router_url: "http://r:7710", state_dir: tmpDir("adopt-grace-agent-"), allow_cpus: 16, allow_mem_gb: 32, lease_ttl_s: 600, token: "t", fstrim: false },
     { docker, trim: async () => ({ ok: true }), now: () => now, log: quiet, live: () => ({ ok: true, load_per_core: 0.2, mem_available_gb: 20 }), vm: () => ({ cpus: 64, mem_gb: 256, swap_gb: 0 }), hostDisk: () => null, hostMem: () => null });
@@ -153,7 +153,9 @@ test("fenced return preserved", async () => {
   assert.equal((await request(agent.handle, "POST", "/sandboxes/fdrsbx-b-1/lease", "t", {})).status, 409, "a fenced sandbox is not renewed");
   now += 10_000_000; // lease long expired
   await agent.reap();
-  assert.ok(agent.store.data.sandboxes?.["fdrsbx-b-1"] ?? Object.keys(agent.store.data).length, "the sandbox record survives the reaper");
+  const after = await request(agent.handle, "GET", "/sandboxes/fdrsbx-b-1", "t");
+  assert.equal(after.status, 200, "the sandbox record survives the reaper (an expired lease would have destroyed it: 404 gone)");
+  assert.equal(docker.removed.length, 0, "no container was removed by the reaper");
   assert.equal((await agent.launch({ spec: spec("fdrsbx-b-1"), cpus: 1, mem_gb: 1 })).status, 409, "a relaunch of the fenced id is refused");
 });
 
