@@ -127,7 +127,7 @@ fi
 
 ### 0B-2: Request-gated CI (`ci.on_request`)
 
-When `.forge/release.yaml` has `ci.on_request.enabled: true` (the config `forgedock release` reads), CI on this PR runs only while it carries `ci.on_request.label`. Keep the label on while fixing, so every push keeps running CI; `forgedock release cancel` removes it. A failed check whose log contains `ci.on_request.not_requested_marker` (default `CI not requested`), or any red check while the PR lacks the label, is **not requested**, not a failure: do not diagnose, rerun or fix it. Report that CI was not requested and stop; the release flow requests it. Disabled or absent: skip this step.
+With `ci.on_request.enabled` (`.forge/release.yaml`) keep its label on while fixing. A check failing with `not_requested_marker`, or red without the label, is not requested: don't fix or rerun it; stop.
 
 ### 0C: Check initial CI status
 
