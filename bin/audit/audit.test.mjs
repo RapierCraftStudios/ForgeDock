@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { classifyIssue, classifyPr, escapeCitation, rateCi, regime, auditReport } from "./metrics.mjs";
+import { classifyIssue, classifyPr, escapeCitation, rateCi, regime, auditReport, dayBlockCi } from "./metrics.mjs";
 import { makeRegistry, normLogin } from "./registry.mjs";
 import { crawlWindowed } from "./collect.mjs";
 import { parseArgs, runAudit, checkWritable } from "./index.mjs";
@@ -36,6 +36,47 @@ describe("forgedock audit: classification", () => {
     assert.deepEqual(classifyPr(pr, reg), { agent: true, aiReviewed: true, inPrResponse: true, revert: true });
     const selfReview = { author: "claude", headRefName: "x", title: "t", reviews: [{ author: "claude", submittedAt: D("01-02") }], commitDates: [] };
     assert.equal(classifyPr(selfReview, reg).aiReviewed, false);
+  });
+});
+
+describe("forgedock audit: day-block bootstrap interval", () => {
+  const dayStr = (i) => `2026-03-${String(i + 1).padStart(2, "0")}T12:00:00Z`;
+  // `days` days, `perDay` merged PRs each; filings[i] self-filed (completed) issues on day i.
+  const fixture = (days, perDay, filings) => {
+    const prs = [], issues = [];
+    for (let i = 0; i < days; i++) {
+      for (let k = 0; k < perDay; k++) prs.push({ number: prs.length + 1, mergedAt: dayStr(i), author: "a", title: "t" });
+      for (let k = 0; k < filings[i]; k++) issues.push({ number: 1000 + issues.length, createdAt: dayStr(i), closedAt: dayStr(i), labels: ["review-finding"], author: "a" });
+    }
+    return auditReport({ repo: "o/r", since: "2026-03-01T00:00:00Z", until: "2026-04-01T00:00:00Z", prs, issues, registry: reg }).overall;
+  };
+  const width = ([lo, hi]) => hi - lo;
+  it("bursty filing on one day is wider than the same count spread evenly, and the bootstrap is used", () => {
+    const bursty = fixture(14, 3, [42, ...Array(13).fill(0)]);
+    const even = fixture(14, 3, Array(14).fill(3));
+    assert.equal(bursty.ci_method, "day-block-bootstrap");
+    assert.equal(bursty.m_eff, even.m_eff);
+    assert.ok(width(bursty.m_eff_ci95) > width(even.m_eff_ci95) * 3, `${bursty.m_eff_ci95} vs ${even.m_eff_ci95}`);
+    assert.ok(width(bursty.m_eff_ci95) > width(rateCi(42, 42)) * 3, "far wider than Poisson");
+    assert.ok(width(bursty.m_ci95) > width(rateCi(42, 42)) * 3, "m interval uses the same method");
+  });
+  it("uniform daily filing with Poisson-like spread gives an interval close to Garwood", () => {
+    const f = Array.from({ length: 40 }, (_, i) => [2, 8, 4, 6, 5][i % 5]);
+    const o = fixture(40, 5, f);
+    const g = rateCi(f.reduce((a, b) => a + b, 0), 200);
+    const ratio = width(o.m_eff_ci95) / width(g);
+    assert.ok(ratio > 0.6 && ratio < 1.5, `${o.m_eff_ci95} vs ${g}`);
+  });
+  it("fewer than 7 active days falls back to Garwood", () => {
+    const o = fixture(6, 3, [18, 0, 0, 0, 0, 0]);
+    assert.equal(o.ci_method, "garwood");
+    assert.deepEqual(o.m_eff_ci95, rateCi(18, 18).map((x) => Math.round(x * 1000) / 1000));
+  });
+  it("is seeded: identical data gives identical intervals", () => {
+    const days = Array.from({ length: 10 }, (_, i) => ({ merged: 3, filed: i % 4, filedCompleted: i % 3 }));
+    assert.deepEqual(dayBlockCi(days), dayBlockCi(days));
+    const a = fixture(10, 3, [9, 0, 0, 3, 0, 0, 0, 1, 0, 0]), b = fixture(10, 3, [9, 0, 0, 3, 0, 0, 0, 1, 0, 0]);
+    assert.deepEqual(a.m_eff_ci95, b.m_eff_ci95);
   });
 });
 
