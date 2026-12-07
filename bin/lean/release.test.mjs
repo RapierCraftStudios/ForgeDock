@@ -647,6 +647,8 @@ describe("default ci-green flow in the conductor (#6164)", () => {
     assert.equal(readReleaseConfig("release:\n  auto_merge: true\n").ciGreen, undefined);
     assert.equal(readReleaseConfig("release:\n  auto_merge: true\n").reviewFixes, undefined, "review fix lanes are off unless release.review_fixes: true (compatibility)");
     assert.equal(readReleaseConfig("release:\n  review_fixes: true\n").reviewFixes, true);
+    assert.equal(readReleaseConfig("release:\n  auto_merge: true\n").fixForward, undefined, "fix-forward is on unless release.fix_forward: false (#6601)");
+    assert.equal(readReleaseConfig("release:\n  fix_forward: false\n").fixForward, false);
   });
 });
 

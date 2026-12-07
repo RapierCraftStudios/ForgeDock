@@ -643,7 +643,7 @@ describe("#5516 makeLeanRunner fullSession", () => {
 });
 
 describe("default flow (v1.0 contract, dcfb86bf): one review pass, nothing found by review is fixed in the release PR (#6164)", () => {
-  const def = (seam, steps = {}) => ctx(seam, steps, { config: {} });
+  const def = (seam, steps = {}) => ctx(seam, steps, { config: { fixForward: false } });
   const blockFin = fin({ toFile: [{ id: "A", title: "leak", severity: "HIGH" }, { id: "B", title: "nit", severity: "MEDIUM" }], confirmedIds: ["A", "B"] });
   const bad = { code: 0, data: { verdict: "BLOCK DEPLOY", marker: "FORGE:GATE_FAILURE", ciFailing: 0 }, lines: [] };
   it("reviews once, files every finding, and a confirmed HIGH is the only blocker", async () => {
@@ -856,5 +856,50 @@ describe("#6443 release self-filing budget and m halt (NORTHSTAR rule 1)", () =>
     const r = await reviewStep(c);
     assert.ok(r.blocked);
     assert.equal(c.state.selfFilingUsed, 1);
+  });
+});
+
+describe("fix-forward (#6601)", () => {
+  const dflt = (seam, steps = {}) => ctx(seam, steps, { config: {} });
+  const blocked = { pr: 7, head: H1, verdict: "BLOCK DEPLOY", marker: "FORGE:GATE_FAILURE", blocking: [101], filed: [101], items: [{ id: "A", title: "leak", severity: "HIGH", blocking: true, filed: true }], ciFailing: 0 };
+  it("fix-forward: a blocking finding is fixed and delta-reviewed without a recut", async () => {
+    const s = fakeSeam({ heads: [H2] });
+    let queued = 0, held = 0;
+    s.queueBlockers = async () => { queued++; return { batch: "b" }; };
+    s.holdReleasePr = async () => { held++; return { closed: true }; };
+    const r = await fixStep(dflt(s, { review: { done: true, result: blocked } }));
+    assert.equal(r.verdict, "APPROVE FOR DEPLOY");
+    assert.deepEqual(s.log.filter((e) => ["fix-issue", "lane", "pre"].includes(e[0])).map((e) => e[0] === "pre" ? ["pre", e[1]] : e[0]), ["fix-issue", "lane", ["pre", H1]], "fix lane at once, then a delta review from the reviewed head only");
+    assert.equal(queued + held, 0, "the release is neither queued nor held");
+  });
+  it("fix-forward: release.fix_forward false keeps the stop-at-blocker verdict", async () => {
+    const s = fakeSeam({ heads: [H2] });
+    const r = await fixStep(ctx(s, { review: { done: true, result: blocked } }, { config: { fixForward: false } }));
+    assert.equal(r.held, true);
+    assert.equal(s.log.filter((e) => e[0] === "lane").length, 0);
+  });
+  it("fix-forward: an empty panel is retried", async () => {
+    const s = fakeSeam();
+    let calls = 0;
+    const total = (await s.pre({})).data.briefs.length + SPEC_PANEL.length;
+    s.runAgent = async (a) => { s.agentCalls.push(a); if (calls++ < total) throw new Error("backend down"); return { text: "ok" }; };
+    const r = await reviewStep(dflt(s));
+    assert.equal(r.blocked, undefined);
+    assert.equal(r.marker, "FORGE:GATE_PASS");
+    assert.ok(s.agentCalls.filter((a) => a.role !== "release-test-gate").length > total, "the panel was dispatched again");
+  });
+  it("fix-forward: a head with a trusted verdict is not re-reviewed", async () => {
+    const s = fakeSeam({ heads: [H1] });
+    const prior = { pr: 7, head: H1, verdict: "APPROVE FOR DEPLOY", marker: "FORGE:GATE_PASS", filed: [], blocking: [] };
+    const r = await reviewStep(dflt(s, { review: { done: true, result: prior } }));
+    assert.deepEqual(r, prior);
+    assert.equal(s.log.filter((e) => e[0] === "pre").length, 0);
+    assert.equal(s.agentCalls.length, 0);
+  });
+  it("fix-forward: head move gets a delta pass instead of a block", async () => {
+    const s = fakeSeam({ heads: [H2, H2, H2, H2] });
+    const r = await reviewStep(dflt(s));
+    assert.ok(!/moved during the review/.test(r.reason ?? ""), "not the one-pass block");
+    assert.ok(s.log.filter((e) => e[0] === "pre").length >= 2, "a delta review ran");
   });
 });

@@ -35,6 +35,7 @@ export function ciGreenKeys(r) {
   const sev = String(r?.block_severity ?? "").trim().toUpperCase();
   if (SEVERITY_ORDER.includes(sev)) out.blockSeverity = sev;
   if (/^(true|on|yes|1)$/i.test(String(r?.review_fixes ?? ""))) out.reviewFixes = true; // compatibility knob, default off: the #5212 review fix lanes and delta passes
+  if (/^(false|off|no|0)$/i.test(String(r?.fix_forward ?? ""))) out.fixForward = false; // #6601: default on (fix forward on a blocking finding); off restores the stop-at-blocker verdict
   Object.assign(out, filingKeys(r)); // #6443: release self-filing budget and m halt (NORTHSTAR rule 1)
   return out;
 }
