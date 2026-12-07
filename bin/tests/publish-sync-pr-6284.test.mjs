@@ -38,7 +38,8 @@ test("both test steps are gated on the documented green-CI condition", () => {
   assert.match(wf, /- name: Detect green CI on this SHA/);
   assert.match(wf, /checks: read/);
   for (const cmd of ["npm test", "npm run test:sh"]) {
-    const m = wf.match(new RegExp(`      - name: [^\n]+\n        if: env\.CI_GREEN != 'true'\n        run: ${cmd}\n`));
+    const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = wf.match(new RegExp(`      - name: [^\\n]+\\n        if: ${esc("env.CI_GREEN != 'true'")}\\n        run: ${esc(cmd)}\\n`));
     assert.ok(m, `${cmd} is gated on CI_GREEN`);
   }
 });
