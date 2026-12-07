@@ -132,7 +132,8 @@ function makeWorld(dir, script) {
 
 // ---- builder and reviewer scripts ----
 const fix = (t, rs) => t.write(Object.fromEntries([...rs.map((r) => [`src/routes/${r}.js`, route(r, true)]), ["test/leak.test.js", leakTest(rs)]]));
-const claimAll = (k) => k.requirements.map((r) => ({ id: r.id, status: r.disposition === "deliver" ? "implemented" : "deferred", evidence: D[r.id] ? `${D[r.id].path}:7` : "" }));
+// #6564: a done builder fills every deliver row's requirement -> file:line -> test matrix (R4 lives in each route's deliverable)
+const claimAll = (k) => k.requirements.map((r) => { const d = (k.deliverables ?? []).find((x) => x.requirements.includes(r.id)); return { id: r.id, status: r.disposition === "deliver" ? "implemented" : "deferred", evidence: d ? `${d.path}:7` : "", ...(r.disposition === "deliver" ? { validated_by: "V1" } : {}) }; });
 function builderScript(cs) {
   let res = null;
   const finish = (t) => { res.validation = [{ id: "V1", command: V1, exit: t.run(V1) }]; t.lean("implementation.md", `### Approach\nrelease in a catch\n\n### Changes\n${t.changed().map((f) => `- ${f}`).join("\n")}\n\n### Acceptance Criteria Status\n- see result\n\n### Verification\n- ${V1}\n\n### Notes\nnone`); t.lean("result.json", res); };
