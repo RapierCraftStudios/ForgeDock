@@ -1526,6 +1526,11 @@ const suspendMarker = (projector, batchId) => async (n, on, reason) => {
   if (on) { const at = new Date().toISOString(); await projector.writeState(n, { ...cur, suspend: { reason, batch: batchId, at }, parked: parkedFromSuspend(reason, at) }); }
   else if (cur.suspend || cur.parked) { const { suspend: _s, parked: _p, ...rest } = cur; await projector.writeState(n, rest); }
 };
+/** #6575: asks a lane the dispatcher must stop (halt, handover) to commit and push a WIP checkpoint: a `checkpoint` request on its FORGE:STATE, which the lane acts on at its next lease renewal. */
+const checkpointMarker = (projector, batchId) => async (n) => {
+  const cur = (await projector.readState(n)) ?? {};
+  await projector.writeState(n, { ...cur, checkpoint: { reason: "dispatcher stop", batch: batchId, at: new Date().toISOString() } });
+};
 async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   const batchMod = await import("./lean/batch.mjs"), { selectArgs, parseSelected } = await import("./lean/reconcile.mjs");
   if (!id || String(id).startsWith("--")) throw new Error(ORCH_USAGE);
@@ -2279,7 +2284,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       const ledgerFor = deps.sandboxLedger ?? ((n) => makeLedger({ batch: batch.id, lane: `sandbox-${n}`, owner: `orch_${process.pid}`, issue: n }));
       const bud = exec.budget ?? {};
       const holdId = execMod.remoteHoldId(provider); // #5095: the pool account's usage-limit hold key
-      const remoteLanes = execMod.providerLanes({ provider, laneArgs, ...(leanIo?.projector ? { suspendKept: (n) => suspendMarker(leanIo.projector, batch.id)(n, true, "kept for adopt"), resumeKept: (n) => suspendMarker(leanIo.projector, batch.id)(n, false, "adopted") } : {}), ...(typeof provider.agentOnline === "function" ? { agentOnline: (h) => provider.agentOnline(h) } : {}), ledgerFor, env, secrets: exec.secrets, costPerMinute: bud.costPerMinute ?? 0, holdId,
+      const remoteLanes = execMod.providerLanes({ provider, laneArgs, ...(leanIo?.projector ? { checkpointKept: (n) => checkpointMarker(leanIo.projector, batch.id)(n), suspendKept: (n) => suspendMarker(leanIo.projector, batch.id)(n, true, "kept for adopt"), resumeKept: (n) => suspendMarker(leanIo.projector, batch.id)(n, false, "adopted") } : {}), ...(typeof provider.agentOnline === "function" ? { agentOnline: (h) => provider.agentOnline(h) } : {}), ledgerFor, env, secrets: exec.secrets, costPerMinute: bud.costPerMinute ?? 0, holdId,
         ...(Number.isFinite(exec.unreachableWindowMin) ? { unreachableWindowMs: exec.unreachableWindowMin * 60000 } : {}),
         adoptGraceMs: (Number.isFinite(exec.adoptGraceMin) ? exec.adoptGraceMin : 10) * 60000, // #6536
         onReplaced: async ({ issue, oldHost, newHost, offlineMs }) => { // #6536: one decision per re-placed lane
@@ -2346,10 +2351,14 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
     const { killLedgerPid } = await import("./lean/effects.mjs");
     const stopLane = deps.stopLane ?? ((n, rec) => (rec?.remote || rec?.handle ? remoteStop?.(n, rec) ?? false : rec?.pid ? killLedgerPid(rec.pid, batch.resultFile(n)) : false));
     // #5241: a cancelled lane that ended gives its issue lease back, unless a live lane of another batch runs the issue.
-    const releaseLease = deps.releaseLease ?? (leanIo?.projector ? async (n) => { await clearLease({ projector: leanIo.projector, issue: n, shouldClear: () => !batchMod.batchesOwning(root, repo, n, { exceptId: batch.id }).some((o) => !o.cancelled && o.running) }); } : null);
+    const releaseLease = deps.releaseLease ?? (leanIo?.projector ? async (n, _rec, why = {}) => { // #6575: fenced on the lane's lease holder when known; another live batch's lane is never released, logged as LEASE_RELEASED
+      await clearLease({ projector: leanIo.projector, issue: n, holder: why.holder ?? null,
+        onReleased: ({ issue, holder }) => batch.store.log({ outcome: "lease-released", event: "LEASE_RELEASED", issue, holder, reason: why.reason ?? "ended" }),
+        shouldClear: () => !batchMod.batchesOwning(root, repo, n, { exceptId: batch.id }).some((o) => !o.cancelled && o.running) }); } : null);
+    const leaseHolderOf = deps.leaseHolderOf ?? (leanIo?.projector ? async (n) => { const l = (await leanIo.projector.readState(n))?.lease; return l?.batch === batch.id && l.until > Date.now() ? l.by ?? null : null; } : null); // #6575: the lane's lease token, read from its FORGE:STATE
     // #6008: hold/pause/keep reach a kept sandbox through the `suspend` marker on the issue's FORGE:STATE (the sandbox cannot read batch files)
     const suspendLane = deps.suspendLane ?? (leanIo?.projector ? suspendMarker(leanIo.projector, batch.id) : null);
-    lanes = { ...lanes, stopLane, releaseLease, suspendLane };
+    lanes = { ...lanes, stopLane, releaseLease, leaseHolderOf, suspendLane };
   }
   const orch = deps.orchestration ?? readOrchestration(cwd);
   const train = orch.mergeTrain === "on" ? (deps.train ?? (await import("./lean/mergetrain.mjs")).createMergeTrain({ gh: (a) => leanIo.gh(a), repo, batchSize: orch.mergeTrainBatch ?? 4,

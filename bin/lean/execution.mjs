@@ -729,13 +729,14 @@ const HALTED = { terminalReason: "deferred", detail: "batch halted (schedd hando
  * (`backendId`; the sandbox's own id kept as `laneBackendId`), so orchestrate can place lanes away from a limited pool.
  */
 export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env, secrets = [], pollMs = 5000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
-  costPerMinute = 0, now = () => Date.now(), unreachableWindowMs = 300000, logTail = null, holdId = null, agentOnline = null, suspendKept = null, resumeKept = null, phaseOf = null, adoptGraceMs = 0, onReplaced = null }) {
+  costPerMinute = 0, now = () => Date.now(), unreachableWindowMs = 300000, logTail = null, holdId = null, agentOnline = null, suspendKept = null, resumeKept = null, checkpointKept = null, phaseOf = null, adoptGraceMs = 0, onReplaced = null }) {
   // #6008: a sandbox kept for adopt keeps running with no dispatcher: record it (issue, since, phase) and tell it to suspend (the lane refuses push/merge until adopted)
   const keepNote = (r, n, h) => {
     if (!Number.isInteger(n)) return r;
     let phase = null; try { phase = phaseOf?.(n) ?? null; } catch { phase = null; }
     const kept = { issue: n, since: now(), phase, ...(h?.id ? { id: h.id } : {}) };
     try { Promise.resolve(suspendKept?.(n, kept)).catch(() => {}); } catch { /* best effort */ }
+    try { Promise.resolve(checkpointKept?.(n, kept)).catch(() => {}); } catch { /* best effort */ } // #6575: the lane commits and pushes a WIP checkpoint before the dispatcher is gone
     return { ...r, kept };
   };
   const cpm = nonNeg(Number(costPerMinute)) ?? 0;

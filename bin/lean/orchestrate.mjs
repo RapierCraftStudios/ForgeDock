@@ -379,7 +379,7 @@ const toMap = (o) => new Map(Object.entries(o ?? {}).map(([k, v]) => [Number(k),
 export async function orchestrate({ issues, parallel = 3, runOne, readBody, prefilter = null, sandboxPrefilter = false, resolveLane = null, now = () => Date.now(), blockedRefreshMs = 60000, onUpdate = () => {}, onCrossLane = () => {},
   store = null, adopt = null, getParallel = null, usageRows = null, repoSlug = null, repoOf = null, getAdded = null, getRequeued = null, reconcile = null, select = null, breaker = null, maxDeferrals = DEFAULT_MAX_DEFERRALS, sleep = cancellableSleep, pollMs = 5000, getClearBreaker = null, consumeClearBreaker = null, ackClearBreaker = null,
   classify = null, maintenance = null, limits = null, identity = () => "default", batchId = null, drift = null, integration = null, sched = null, priorityOf = null, remote = null, beforeAdmit = null, stagingRedHold = null, preflight = null, baseProbe = null, stagingRed = null,
-  recovery = null, decide = () => {}, conflicting = null, relabelNeedsHuman = null, markRecovering = null, onExit = null, issueLabels = null, heldFacts = null, issueState = null, getCancelled = null, getHeld = null, expireHolds = null, getPause = null, expirePause = null, getHoldInfo = null, authProbe = null, onEscalate = null, quarantineAgent = null, reseedCache = null, suspendLane = null, getBlocked = null, trusted = null, getGates = null, stopLane = null, releaseLease = null, stopRetryMs = STOP_RETRY_MS, stopTimeoutMs = STOP_TIMEOUT_MS,
+  recovery = null, decide = () => {}, conflicting = null, relabelNeedsHuman = null, markRecovering = null, onExit = null, issueLabels = null, heldFacts = null, issueState = null, getCancelled = null, getHeld = null, expireHolds = null, getPause = null, expirePause = null, getHoldInfo = null, authProbe = null, onEscalate = null, quarantineAgent = null, reseedCache = null, suspendLane = null, getBlocked = null, trusted = null, getGates = null, stopLane = null, releaseLease = null, leaseHolderOf = null, stopRetryMs = STOP_RETRY_MS, stopTimeoutMs = STOP_TIMEOUT_MS,
   estimate = null, starveMs = DEFAULT_STARVE_MS, setupConcurrency = DEFAULT_SETUP_CONCURRENCY, signal = null, dispatchCheck = null, syncParked = null, syncEveryMs = DEFAULT_SYNC_EVERY_MS, lifecycle = null,
   getChildren = null, autoChildren = null, baseWait = null, rotator = null, stacking = "off", readPrReady = null, transientRetries = DEFAULT_TRANSIENT_RETRIES, overload = null, ghRate = null, version = null, onInterrupted = null, envHold = null, envIssue = null, logicalDeps = null, engineFiledCap = DEFAULT_ENGINE_FILED_CAP, isEngineFiledIssue = null, takeEdgeReleases = null, trackerLineTicked: lineTicked = null, satisfiedDeps = null, rtPollMs = 60000,
   train = null, trainEveryMs = DEFAULT_TRAIN_EVERY_MS, attempts = null }) {
@@ -1098,6 +1098,11 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if (Number.isInteger(comments)) ledgers.set(n, { ...l, comments });
     } catch { /* the ledger is best effort: a failed write never changes the lane's outcome */ }
   };
+  // #6575: the lane's lease token (`by`) is recorded on its run record the first time the dispatcher can read it, so the release when the lane ends is fenced on it
+  const noteLeaseHolder = (n, rec) => {
+    if (!leaseHolderOf || !rec || rec.leaseHolder) return;
+    Promise.resolve().then(() => leaseHolderOf(n)).then((by) => { if (typeof by === "string" && by && !rec.leaseHolder) { rec.leaseHolder = by; save(); } }).catch(() => {});
+  };
   // Apply one lane's result: requeue it (deferred, dependency-open, engine-error) or record its final row.
   const settleLane = async (n, r, rec, pf) => {
     if (halted) return; // #4454: a resume adopts the lane and settles it
@@ -1114,7 +1119,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       r = { ...r, terminalReason: "deferred", code: OUTCOME_CODES.NET_TRANSIENT, retryInSeconds: Math.round(transientRetryDelayMs(k) / 1000), detail: r.detail };
     }
     // #5241: the lane ended: its lease goes with it. #5654: also an interrupted or engine-error end, which is requeued at once
-    if (releaseLease && (cancelled || (r?.terminalReason ?? "engine-error") === "engine-error" || (r?.terminalReason === "deferred" && r?.code === "run.interrupted"))) { try { await releaseLease(n, rec); } catch { /* best effort: the lease expires */ } }
+    if (releaseLease && (cancelled || (r?.terminalReason ?? "engine-error") === "engine-error" || (r?.terminalReason === "deferred" && r?.code === "run.interrupted"))) { try { await releaseLease(n, rec, { holder: rec?.leaseHolder ?? null, reason: cancelled ? "cancelled" : r?.code === "run.interrupted" ? "run.interrupted" : "engine-error" }); } catch { /* best effort: the lease expires */ } }
     // #4304: the pre-filter runs once per issue; a recovery pass's row adds the earlier attempt's cost, which already holds it.
     const pfCost = recovering.has(n) ? 0 : (pf?.cost_usd ?? 0);
     if (!(r?.terminalReason === "deferred" && (r.code === "batch.owned" || r.code === "lease.held"))) ownedWaits.delete(n); // #6572: any other result ends the owned wait
@@ -1627,11 +1632,11 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       else {
         try {
           r = await runOne(n, lane, { ...(signal ? { signal } : {}), remote: !!rec.remote, ...(skewPins.has(n) ? { minLaneEngine: skewPins.get(n) } : {}), ...(rec.placement ? { placement: rec.placement } : {}), ...(plan ? { plan: true } : planned.has(n) ? { planned: planned.get(n) } : {}), ...(rec.stackedOn ? { stackedOn: rec.stackedOn } : {}), ...(recovering.has(n) ? { recover: { code: recovering.get(n).code, attempt: recovering.get(n).attempt, final: recovering.get(n).attempt >= (recovering.get(n).max ?? recoveryMax) } } : {}), onStart: (info) => {
-            Object.assign(rec, info ?? {}); save();
+            Object.assign(rec, info ?? {}); save(); noteLeaseHolder(n, rec);
             if (rec.remote && remoteRun.has(n)) noteRemote(n, rec.handle);
             if (cancelled) stop(n, rec); // #4376: launched while the cancel arrived
             if (reg && slotted.has(n) && info?.pid) reg.setLanePid(keyOf(n), info.pid);
-          }, onStage: (s) => { rec.stage = s; save(); } }); // #6245: the lane's current sub-phase, for status
+          }, onStage: (s) => { rec.stage = s; save(); noteLeaseHolder(n, rec); } }); // #6245: the lane's current sub-phase, for status
         }
         catch (e) { r = { terminalReason: "engine-error", detail: e?.message ?? String(e) }; }
       }
@@ -1652,7 +1657,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     runRecs.delete(n);
     if (pending.includes(n) || results.has(n)) return;
     // #5654: the lost lane's own lease would defer the requeue as lease.held for its whole TTL
-    if (releaseLease) { try { await releaseLease(n, rec); } catch { /* best effort: the lease expires */ } }
+    if (releaseLease) { try { await releaseLease(n, rec, { holder: rec?.leaseHolder ?? null, reason: `lane lost (${why})` }); } catch { /* best effort: the lease expires */ } } // #6575: fenced, logged as LEASE_RELEASED by the seam; the requeue below starts in this pass
     if (pending.includes(n) || results.has(n)) return;
     pending.unshift(n); enqueued.set(n, now());
     update({ issue: n, outcome: "deferred", code: "run.interrupted", pr: null, cost_usd: 0, minutes: 0, detail: `interrupted: ${interruptCause}; ${why}; requeued` });
@@ -1663,9 +1668,10 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const adopting = [...runRecs].map(([n, rec]) => {
     // #5204: a remote record that lost its handle still adopts: the remote seam finds the sandbox through its ledger.
     if (!adopt || !(rec?.pid || rec?.handle || rec?.remote)) return { n, rec, live: false, p: Promise.resolve(null) };
+    noteLeaseHolder(n, rec);
     let onLive;
     const isLive = new Promise((r) => { onLive = () => r(true); });
-    const p = Promise.resolve().then(() => adopt(n, rec, { onLive, onStage: (s) => { rec.stage = s; save(); }, ...(signal ? { signal } : {}) })).catch((e) => { adoptErrors.set(n, `adopt failed: ${firstLine(e?.message ?? e)}`); return null; });
+    const p = Promise.resolve().then(() => adopt(n, rec, { onLive, onStage: (s) => { rec.stage = s; save(); noteLeaseHolder(n, rec); }, ...(signal ? { signal } : {}) })).catch((e) => { adoptErrors.set(n, `adopt failed: ${firstLine(e?.message ?? e)}`); return null; });
     return { n, rec, p, first: Promise.race([p.then(() => false), isLive]) };
   });
   for (const a of adopting) a.live = a.first ? await a.first : false;
