@@ -23,6 +23,7 @@ import { step as laneStep, drainState, pressured } from "./lane-target.mjs";
 import { makeMirrorSeed, dockerRunner } from "./mirror-seed.mjs";
 import { planIdleEviction, CACHE_LABEL, agentLabel } from "./cache-sweep.mjs";
 import { cpuQuotaEnv } from "./docker.mjs";
+import { classifySandboxEnd } from "../engine/sandbox-end.mjs";
 
 const LABEL = "computeshare=1";
 /** #5695: ephemeral CI runner containers; a different label than LABEL so the orphan reaper never removes them. */
@@ -164,7 +165,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   };
   let pendingResize = null;
   let pendingUpgrade = null; // #6290: `/admin/update` with sandboxes active and wait:true: admit nothing, restart once idle
-  const view = (r) => ({ id: r.id, state: r.state, issue: r.issue, cpus: r.cpus, mem_gb: r.mem_gb, started_at: new Date(r.startedAt).toISOString(), ...imageView(), ...(r.error ? { error: r.error } : {}), ...(r.diskPaused ? { status_detail: "paused (disk)" } : {}), ...(r.memPaused ? { status_detail: "paused (host memory)" } : {}), ...(r.diskPressure ? { code: "sandbox.disk_pressure", status_detail: "stopped (disk pressure): worktree kept for resume" } : {}), ...(r.memPressure ? { code: "sandbox.mem_pressure", status_detail: "stopped (host memory pressure): worktree kept for resume" } : {}) });
+  const view = (r) => ({ id: r.id, state: r.state, issue: r.issue, cpus: r.cpus, mem_gb: r.mem_gb, started_at: new Date(r.startedAt).toISOString(), ...imageView(), ...(r.error ? { error: r.error } : {}), ...(r.endReason ? { exit_code: r.exitCode ?? null, end_reason: r.endReason.reason, ...(r.endReason.code ? { code: r.endReason.code } : {}) } : {}), ...(r.diskPaused ? { status_detail: "paused (disk)" } : {}), ...(r.memPaused ? { status_detail: "paused (host memory)" } : {}), ...(r.diskPressure ? { code: "sandbox.disk_pressure", status_detail: "stopped (disk pressure): worktree kept for resume" } : {}), ...(r.memPressure ? { code: "sandbox.mem_pressure", status_detail: "stopped (host memory pressure): worktree kept for resume" } : {}) });
   let warm; // assigned below once launch/destroy exist
   const activeRecs = () => Object.values(sb()).filter((s) => s.state !== "exited");
   // Sandbox ids come from requests: read own keys only, so "__proto__" or "constructor" never resolves to an inherited member (#4566).
@@ -757,8 +758,8 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   async function refresh(r) {
     if (r.state === "exited") return r;
     const s = await docker.inspect(r.name);
-    if (!s) { r.state = "exited"; r.finishedAt ??= now(); }
-    else if (!s.running && r.state !== "starting") { r.state = "exited"; r.exitCode = s.exitCode; r.finishedAt = Date.parse(s.finishedAt) || now(); }
+    if (!s) { r.state = "exited"; r.finishedAt ??= now(); r.endReason = classifySandboxEnd({ gone: true }); } // #6538
+    else if (!s.running && r.state !== "starting") { r.state = "exited"; r.exitCode = s.exitCode; r.endReason = classifySandboxEnd({ exitCode: s.exitCode, oomKilled: s.oomKilled, error: s.error }); r.finishedAt = Date.parse(s.finishedAt) || now(); }
     else if (s.running) r.state = r.diskPaused || r.memPaused ? "paused" : "running";
     return r;
   }
@@ -1271,7 +1272,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     [route("GET", "/sandboxes/:id"), async ({ id }) => { const r = own(id); if (!r) return { status: 404, body: { state: "gone" } }; await refresh(r); store.save(); return { status: 200, body: view(r) }; }],
     [route("GET", "/sandboxes/:id/logs"), async ({ id }, _b, url) => { const r = own(id), g = !r && grave(id); return r ? { status: 200, body: readLog(r, url.searchParams.get("cursor")) } : g ? { status: 200, body: graveLog(g, url.searchParams.get("cursor")) } : { status: 404, body: { text: "", cursor: 0 } }; }],
     [route("GET", "/sandboxes/:id/runlog"), async ({ id }) => { const e = await evidence(id); return e ? { status: 200, body: e } : { status: 404, body: { error: "no run log" } }; }], // #6117
-    [route("GET", "/sandboxes/:id/result"), async ({ id }) => { const r = own(id); const x = r ? readResult(r) : grave(id)?.result; if (!x && r?.drained) return { status: 200, body: { drained: true, reason: r.drained } }; if (!x && r?.diskPressure) return { status: 200, body: { disk_pressure: true, code: "sandbox.disk_pressure", reason: "host drive below the hard floor" } }; /* #5891 */ if (!x && r?.memPressure) return { status: 200, body: { mem_pressure: true, code: "sandbox.mem_pressure", reason: "host memory stayed below the floor past the max pause" } }; /* #6270 */ return x ? { status: 200, body: x } : { status: 404, body: { error: "no result" } }; }], // #5856: a drained lane without its own result is reported so the dispatcher reschedules it
+    [route("GET", "/sandboxes/:id/result"), async ({ id }) => { const r = own(id); const x = r ? readResult(r) : grave(id)?.result; if (!x && r) await refresh(r).catch(() => {}); /* #6538 */ if (!x && r?.drained) return { status: 200, body: { drained: true, reason: r.drained } }; if (!x && r?.diskPressure) return { status: 200, body: { disk_pressure: true, code: "sandbox.disk_pressure", reason: "host drive below the hard floor" } }; /* #5891 */ if (!x && r?.memPressure) return { status: 200, body: { mem_pressure: true, code: "sandbox.mem_pressure", reason: "host memory stayed below the floor past the max pause" } }; /* #6270 */ if (!x && r?.endReason) return { status: 200, body: { end_reason: r.endReason.reason, exit_code: r.exitCode ?? null, ...(r.endReason.code ? { code: r.endReason.code } : {}) } }; /* #6538 */ return x ? { status: 200, body: x } : { status: 404, body: { error: "no result" } }; }], // #5856: a drained lane without its own result is reported so the dispatcher reschedules it
     [route("GET", "/sandboxes/:id/usage"), async ({ id }) => { const r = own(id); return r ? { status: 200, body: { minutes: Math.round((((r.finishedAt ?? now()) - r.startedAt) / 60000) * 10) / 10 } } : { status: 404, body: {} }; }],
     [route("POST", "/sandboxes/:id/lease"), async ({ id }) => { const r = own(id); if (!r) return { status: 404, body: { state: "gone" } }; r.lease = now(); store.save(); return { status: 200, body: { ok: true } }; }],
     // #5274: SIGTERM the lane (PID 1) so its teardown checkpoints and reports deferred run.interrupted; the sandbox is kept, never destroyed.
