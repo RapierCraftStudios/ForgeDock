@@ -3335,7 +3335,7 @@ export async function runCore(o) {
         const { acknowledged, remaining } = splitParityGaps({ gaps: p.parity, accepted: o.precheck?.parity?.accepted, noLocalCi: o.precheck?.parity?.noLocalCi }); // #6481
         if (acknowledged.length) ev({ event: "CI_PRECHECK_PARITY_ACKNOWLEDGED", round, release: releaseBranch, gaps: acknowledged });
         if (!round) {
-          const issues = remaining.length ? await reportParityGaps({ ghc, repo, release: releaseBranch, gaps: remaining }) : [];
+          const issues = remaining.length ? await reportParityGaps({ ghc, repo, release: releaseBranch, gaps: remaining, log: (d) => ev({ event: "CI_PRECHECK_PARITY_DEDUPE_UNVERIFIED", round, release: releaseBranch, ...d }) }) : [];
           if (acknowledged.length) T.decisions.push(`Lane-check parity gap(s) vs ${releaseBranch} acknowledged by forge.yaml: ${acknowledged.map((g) => g.context).join(", ")}`);
           if (remaining.length) T.decisions.push(`Lane-check parity gap(s) vs ${releaseBranch}: ${remaining.map((g) => g.context).join(", ")}${issues.length ? ` (filed ${issues.map((n) => `#${n}`).join(", ")})` : ""}`);
         }
