@@ -4889,6 +4889,28 @@ describe("usage limit, lease takeover, worktree setup, run tmp (#4101-#4104)", (
     assert.equal(w.leaseWrites.at(-1).lease, null, "lease released");
   });
 
+  it("#6575 a dispatcher checkpoint request commits and pushes the WIP at the next lease renewal, once; a rerun then resumes from that branch", async () => {
+    const w = world({ dirty: true }); w.leaseWrites = [];
+    const req = { reason: "dispatcher stop", batch: "b1", at: "2026-12-07T12:00:00.000Z" };
+    w.io.projector = { readState: async () => ({ v: 1, checkpoint: req }), writeState: async (_i, st) => { w.leaseWrites.push(st); } };
+    const orig = w.io.runner;
+    w.io.runner = async (c) => { if (c.role === "builder") await new Promise((r) => setTimeout(r, 120)); return orig(c); }; // the lease timer fires while the builder works
+    await run(w, { batchId: "b1", leaseRenewMs: 10 });
+    const commits = w.calls.filter((c) => c[0] === "git" && c[1] === "commit" && c.includes("wip(forge): checkpoint after dispatcher stop"));
+    assert.equal(commits.length, 1, "one checkpoint commit per request, however often the lease renews");
+    assert.ok(w.pushes >= 1, "the checkpoint is pushed to the lane branch");
+    // negative: another batch's request is not this lane's
+    const x = world({ dirty: true }); x.io.projector = { readState: async () => ({ v: 1, checkpoint: { ...req, batch: "other" } }), writeState: async () => {} };
+    const o2 = x.io.runner; x.io.runner = async (c) => { if (c.role === "builder") await new Promise((r) => setTimeout(r, 120)); return o2(c); };
+    await run(x, { batchId: "b1", leaseRenewMs: 10 });
+    assert.equal(x.calls.some((c) => c[0] === "git" && c[1] === "commit" && c.includes("wip(forge): checkpoint after dispatcher stop")), false);
+    // the relaunch: HEAD is a checkpoint commit on the pushed branch, so the lane resumes from origin/<branch> and continues
+    const re = world({ prList: [], remote: "abc\trefs/heads/feat/issue-7-lean", lastSubject: "wip(forge): checkpoint after dispatcher stop" });
+    await run(re);
+    assert.ok(re.calls.some((c) => c[0] === "git" && c[1] === "worktree" && c[2] === "add" && c.includes("origin/feat/issue-7-lean")));
+    assert.match(builders(re)[0][4], /This is a rerun/);
+  });
+
   it("#5762 a CLI exit that never reached the API defers backend.cli_failed with the result text and account", async () => {
     const w = world(); projector(w, null);
     const cliErr = Object.assign(new Error("claude CLI exited with status 1. Output: {\"duration_api_ms\":0"), { code: "CLI_BACKEND_FAILED", cliFailed: true, cliResult: "spawn EAGAIN", cliIsError: true });
