@@ -179,3 +179,15 @@ test("a reserved launch refused by the disk gate neither throttles nor drains bo
   assert.deepEqual(touched, [], "no borrower was throttled or stopped for a launch that is refused anyway");
   assert.equal(Object.values(agent.store.data.sandboxes).filter((s) => s.drained).length, 0);
 });
+
+test("pooled disk seed admits the 12th lane (#6531)", async () => {
+  const { agent } = agentFixture(() => ({ gb: 53.3, path: "/mnt/c" }), { min_host_disk_free_gb: 25, sandbox_disk_growth_gb: 3.5, disk_min_samples: 3 });
+  // another repo's measured peaks (MB): this repo has none of its own, so it borrows the pooled p90 (~0.5 GB), not the 3.5 GB default.
+  agent.store.data.disk_hist = { "o/other": [400, 450, 500, 500, 520, 500] };
+  for (let i = 1; i <= 12; i++) assert.equal((await agent.launch({ spec: spec(`p${i}`), cpus: 0.5, mem_gb: 0.5 })).status, 201, `lane ${i}`);
+  // no pooled samples anywhere: the static default still applies (53.3 - 3.5 x 9 < 25)
+  const { agent: bare } = agentFixture(() => ({ gb: 53.3, path: "/mnt/c" }), { min_host_disk_free_gb: 25, sandbox_disk_growth_gb: 3.5 });
+  let ok = 0;
+  for (let i = 1; i <= 12; i++) if ((await bare.launch({ spec: spec(`b${i}`), cpus: 0.5, mem_gb: 0.5 })).status === 201) ok++;
+  assert.equal(ok, 8);
+});

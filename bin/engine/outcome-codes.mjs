@@ -71,6 +71,10 @@ export const OUTCOME_CODES = Object.freeze({
   SANDBOX_MEM_PRESSURE: "sandbox.mem_pressure", // forge#6270: the agent stopped a lane paused past host_mem_max_pause_s; the worktree is kept, the requeued lane adopts it
   SANDBOX_AUTH: "sandbox.auth", // forge#4685: the sandbox provider refused or lacked the credential (HTTP 401/403, no token); deferred, never needs-human
   SANDBOX_UNREACHABLE: "sandbox.unreachable", // forge#4672: the sandbox provider stayed unreachable past execution.unreachable_window_min; deferred, the sandbox is kept for adopt
+  SANDBOX_OOM: "sandbox.oom", // forge#6538: the container was OOM-killed before writing a result; deferred and re-placed, never an engine-error
+  SANDBOX_KILLED: "sandbox.killed", // forge#6538: the container ended on a signal (137/143/139...) with no OOM flag; deferred and re-placed
+  SANDBOX_DISK_FULL: "sandbox.disk_full", // forge#6538: the container or its host ran out of disk (ENOSPC); deferred and re-placed
+  SANDBOX_AGENT_RESTART: "sandbox.agent_restart", // forge#6538: the container vanished on its pool agent (agent restart or removal); deferred and re-placed
   SANDBOX_LOST: "sandbox.lost", // forge#5859: 3+ sandboxes on one pool agent ended without a result within 60s (agent/VM restart); deferred and requeued once, never counted by the breaker or the engine-error relaunch
   SANDBOX_REPO_MISSING: "sandbox.repo_missing", // forge#5890: the lane repo cwd is missing, not a git repo, or git could not spawn there (ENOENT/EACCES); deferred and requeued, never breaker-counted or relaunched as an engine-error
   NET_TRANSIENT: "net.transient", // forge#5947: a git clone/fetch hit a transport failure (curl 56/28, early EOF, invalid index-pack output, unexpected disconnect); deferred with backoff, never breaker-counted or relaunched as an engine-error

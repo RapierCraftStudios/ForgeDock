@@ -127,6 +127,7 @@ branches:
 | `default` | string | **Yes** | Default branch (`main` or `master`). Used as fallback PR base |
 | `staging` | string | **Yes** | Staging branch for fast-lane PRs (issues without a milestone). Set to `main` if you have no staging branch |
 | `feature_pattern` | string | **Yes** | Pattern for feature branches. `{slug}` is the milestone title in kebab-case. Example: `milestone/{slug}` → `milestone/user-auth-v2` |
+| `staging_red_label` | string | No | #6525: while an open issue carries this label (the staging-red tracker), lane PRs into `staging` are neither admitted nor merged; a PR labelled `fixes-staging-red` or referencing the tracker number (`#N`) in its body is exempt. Set `true` for the default label `staging-red`, or a label name. Unset = off. A lookup error fails open (warning logged); merges resume when no open issue has the label |
 
 **Lane routing logic** (from `work-on.md`):
 - Issue has no milestone → fast lane → PR targets `branches.staging`

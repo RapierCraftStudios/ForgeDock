@@ -4734,6 +4734,42 @@ describe("base-sync (#4100)", () => {
     assert.equal((await run(h, { ciMaxMinutes: 1 })).terminalReason, "ci-pending");
     assert.equal(h.merges.length, 0);
   });
+  // #6525: merge.staging_red: an open staging-red tracker holds the lane merge into staging
+  const redWorld = ({ tracker, prBody = "", prLabels = [], fail = false }) => {
+    const w = world({ releasePrs: [] }), gh = w.io.gh, state = { calls: 0, tracker };
+    w.io.gh = async (a, opts) => {
+      if (a[0] === "issue" && a[1] === "list" && a.includes("staging-red")) { state.calls++; if (fail) throw new Error("gh down"); return JSON.stringify(typeof state.tracker === "function" ? state.tracker(state.calls) : state.tracker); }
+      if (a[0] === "pr" && a[1] === "view" && a.includes("body,labels")) return JSON.stringify({ body: prBody, labels: prLabels });
+      return gh(a, opts);
+    };
+    return { w, state };
+  };
+  const RED = { branches: { staging: "staging", stagingRedLabel: "staging-red" } };
+  const TRACKER = [{ number: 43145, url: "https://x/issues/43145" }];
+  it("#6525 merge.staging_red: an open tracker holds the merge (ci-pending), naming the tracker URL", async () => {
+    const { w } = redWorld({ tracker: TRACKER }), progress = [];
+    const r = await run(w, { ...RED, ciMaxMinutes: 1, onProgress: (p) => progress.push(p) });
+    assert.equal(r.terminalReason, "ci-pending");
+    assert.equal(w.merges.length, 0);
+    assert.ok(progress.some((p) => /merge\.staging_red: .*https:\/\/x\/issues\/43145/.test(p.detail ?? "")));
+  });
+  it("#6525 merge.staging_red: closing the tracker resumes the merge", async () => {
+    const { w } = redWorld({ tracker: (n) => (n <= 2 ? TRACKER : []) });
+    assert.equal((await run(w, { ...RED })).terminalReason, "merged");
+    assert.equal(w.merges.length, 1);
+  });
+  it("#6525 merge.staging_red: a fixes-staging-red label or a tracker reference in the body merges", async () => {
+    assert.equal((await run(redWorld({ tracker: TRACKER, prLabels: [{ name: "fixes-staging-red" }] }).w, { ...RED })).terminalReason, "merged");
+    assert.equal((await run(redWorld({ tracker: TRACKER, prBody: "Fixes the jobs of #43145" }).w, { ...RED })).terminalReason, "merged");
+  });
+  it("#6525 merge.staging_red: a gh error fails open with a warning; no label set makes no lookup", async () => {
+    const warns = [], f = redWorld({ tracker: TRACKER, fail: true });
+    assert.equal((await run(f.w, { ...RED, onProgress: (p) => p.event === "warning" && warns.push(p) })).terminalReason, "merged");
+    assert.ok(warns.length === 1 && /gh down/.test(warns[0].detail));
+    const off = redWorld({ tracker: TRACKER });
+    assert.equal((await run(off.w, {})).terminalReason, "merged");
+    assert.equal(off.state.calls, 0);
+  });
   it("#5709 no release PR, or the hold disabled, leaves merge behaviour unchanged", async () => {
     assert.equal((await run(world({ releasePrs: [] }))).terminalReason, "merged");
     const w = world({ releasePrs: RELEASE_PENDING });

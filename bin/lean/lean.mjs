@@ -7,6 +7,7 @@
  */
 import { routeEscalation, ROUTES } from "./escalation-route.mjs";
 import { releaseMergeHold, ledgerIoFromGh } from "./release-merge-hold.mjs";
+import { stagingRedHold } from "./staging-red-hold.mjs";
 import { issuePrMarker, supersedeOlderPrs, openPrBlockingClose } from "./orphan-pr.mjs";
 import { siblingDedupeMode, siblingDuplicates, mergedDuplicate, supersededComment } from "./sibling-dup.mjs"; // #6337
 import { resolveFindingLabel } from "./findinglabel.mjs";
@@ -5168,6 +5169,23 @@ export async function runCore(o) {
         onProgress({ event: "phase_paused", phase: "merge", detail: `merge.held_release: ${hold.reason}` });
         await sleep(30000);
         await renew();
+      }
+      { // #6525: a lane PR into staging does not merge while the repo's staging-red tracker is open (fail-open on a lookup error)
+        let redSince = null, warned = false;
+        for (;;) {
+          const target = String(resumed?.base ?? lane ?? "");
+          if (!branches?.stagingRedLabel || target !== (branches.staging || DEFAULT_STAGING_BRANCH)) break;
+          let pv = {};
+          try { pv = JSON.parse(String(await ghc(["pr", "view", String(pr), "-R", repo, "--json", "body,labels"])) || "{}"); } catch { pv = {}; }
+          const red = await stagingRedHold({ gh: ghc, repo, label: branches.stagingRedLabel, prBody: pv.body ?? "", prLabels: pv.labels ?? [] });
+          if (red.warning && !warned) { warned = true; T.decisions.push(`merge.staging_red: ${red.warning}`); onProgress({ event: "warning", detail: red.warning }); }
+          if (!red.held) break;
+          if (redSince === null) { redSince = now(); T.merge = [policyText, "merge.staging_red"]; T.decisions.push(`merge.staging_red: ${red.reason}; PR #${pr} stays open and green`); ev({ event: "MERGE_HELD_STAGING_RED", pr, tracker: red.number, url: red.url }); }
+          if (now() - redSince >= ciMaxMinutes * 60000) return await finish("ci-pending", `PR #${pr} merge held ${ciMaxMinutes} min (${red.reason}); rerun resumes the PR`, { pr });
+          onProgress({ event: "phase_paused", phase: "merge", detail: `merge.staging_red: ${red.reason}` });
+          await sleep(30000);
+          await renew();
+        }
       }
       if (stackedState) { // #5832 engine guard merge.stacked_base: a stacked PR never merges while its base is not the lane or its dependency is unmerged
         let prBase = "";

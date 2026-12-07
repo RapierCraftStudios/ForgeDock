@@ -85,8 +85,16 @@ describe("lane resolution (#4125)", () => {
   it("readBranches reads forge.yaml branches; missing keys are null", () => {
     const d = tmpDir("lane-");
     writeFileSync(`${d}/forge.yaml`, 'branches:\n  default: "main"\n  staging: "develop"\n  feature_pattern: "milestone/{slug}"\n');
-    assert.deepEqual(readBranches(d), { default: "main", staging: "develop", featurePattern: "milestone/{slug}" });
-    assert.deepEqual(readBranches(tmpDir("lane-")), { default: null, staging: null, featurePattern: null });
+    assert.deepEqual(readBranches(d), { default: "main", staging: "develop", featurePattern: "milestone/{slug}", stagingRedLabel: null });
+    assert.deepEqual(readBranches(tmpDir("lane-")), { default: null, staging: null, featurePattern: null, stagingRedLabel: null });
+  });
+
+  it("#6525 staging_red_label: absent = off, true = staging-red, string = itself, false = off", () => {
+    const label = (line) => { const d = tmpDir("lane-"); writeFileSync(`${d}/forge.yaml`, `branches:\n  staging: "staging"\n${line}`); return readBranches(d).stagingRedLabel; };
+    assert.equal(label(""), null);
+    assert.equal(label("  staging_red_label: true\n"), "staging-red");
+    assert.equal(label('  staging_red_label: "ci-red"\n'), "ci-red");
+    assert.equal(label("  staging_red_label: false\n"), null);
   });
 
   it("#4791 a failed gh/git command is transient; a genuine refusal is not", async () => {
