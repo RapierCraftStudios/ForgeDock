@@ -5,7 +5,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { reviewStagingFromCli, parseArgs, renderBrief, buildManifest, stagingVerdict, classifyChecks, cancelOnlyChecks, requiredSet, readConfig, CI_EXCLUDED_CHECKS, ciState } from "../review-staging.mjs";
+import { scopeSection, reviewStagingFromCli, parseArgs, renderBrief, buildManifest, stagingVerdict, classifyChecks, cancelOnlyChecks, requiredSet, readConfig, CI_EXCLUDED_CHECKS, ciState } from "../review-staging.mjs";
 
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const FROM = "fedcba9876543210fedcba9876543210fedcba98";
@@ -878,5 +878,18 @@ describe("pre-dispatch refuses until CI is green (#6164)", () => {
     const w = world({ ciCode: 1, ci: "" });
     assert.equal(await reviewStagingFromCli(["42"], w.io), 1);
     assert.equal(await reviewStagingFromCli(["42", "--summary", "--allow-ci-pending"], world().io), 2);
+  });
+});
+
+describe("scopeSection bound (#6604)", () => {
+  const scope = (n) => ({ scope_mode: "scoped", reviewed_pr_count: n, reviewed_commits: Array.from({ length: n * 3 }, (_, i) => `r${i}`.padEnd(40, "0")), unreviewed_commits: ["u1", "u2"], cross_pr_files: ["a.js"], deploy_wiring_files: [] });
+  it("prompt size is independent of the reviewed bundle size (10 vs 200 PRs)", () => {
+    const a = scopeSection(scope(10), null, "h"), b = scopeSection(scope(200), null, "h");
+    assert.ok(Math.abs(a.length - b.length) < 30, `${a.length} vs ${b.length}`);
+    assert.ok(b.includes("UNREVIEWED_COMMITS: u1 u2") && !b.includes("r599"), "only the unreviewed set is listed");
+  });
+  it("a huge unreviewed set is capped", () => {
+    const s = scopeSection({ ...scope(1), unreviewed_commits: Array.from({ length: 500 }, (_, i) => `u${i}`) }, null, "h");
+    assert.ok(s.includes("+300 more") && !s.includes("u499"));
   });
 });
