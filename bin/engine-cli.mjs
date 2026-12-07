@@ -704,9 +704,10 @@ export function readParityAck(cwd = process.cwd()) {
       if (/^ci_local:\s*(#.*)?$/.test(t)) { ci = true; key = null; continue; }
       if (!ci) continue;
       if (key && indent > kIndent && t.startsWith("-")) { lists[key].push(unq(t.slice(1))); continue; }
-      const m = /^(accepted_parity_gaps|include_jobs):\s*(.*)$/.exec(t);
+      const m0 = /^(accepted_parity_gaps|release_only_checks|include_jobs):\s*(.*)$/.exec(t);
       key = null;
-      if (!m) continue;
+      if (!m0) continue;
+      const m = [m0[0], m0[1] === "release_only_checks" ? "accepted_parity_gaps" : m0[1], m0[2]]; // #6569: alias
       const flow = /^\[(.*)\]\s*(#.*)?$/.exec(m[2].trim());
       if (flow) lists[m[1]].push(...flow[1].split(",").map(unq).filter(Boolean));
       else if (!m[2].trim() || m[2].trim().startsWith("#")) { key = m[1]; kIndent = indent; }

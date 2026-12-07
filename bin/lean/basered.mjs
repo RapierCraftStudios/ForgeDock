@@ -11,7 +11,7 @@ import * as nodeFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { liveOverload } from "./hostload.mjs";
-import { ensureFiledIssueDetailed, findFiledIssues } from "./filed-issue.mjs";
+import { ensureFiledIssueDetailed, findFiledIssues, findFiledIssuesStrict } from "./filed-issue.mjs";
 
 import { stampBody } from "./origin-stamp.mjs";
 const TIMEOUT_RC = 124, MISSING_RC = 127;
@@ -250,15 +250,18 @@ export function splitParityGaps({ gaps = [], accepted = [], noLocalCi = false } 
  * keyed on the context name: an open or recent issue gets no second copy. #6481: the newest issue closed as not planned
  * acknowledges the gap until its reason changes. Never throws; returns the issue numbers filed.
  */
-export async function reportParityGaps({ ghc, repo, release, gaps = [] }) {
+export async function reportParityGaps({ ghc, repo, release, gaps = [], lockDir = join(tmpdir(), "forge-parity-locks"), log = () => {}, lockWaitMs = 30_000 }) {
   const filed = [];
   for (const g of gaps) {
     const key = `<!-- FORGE:PARITY_GAP ${String(g.context).replace(/[^\w .:/()-]/g, "_")} -->`;
+    let lock = null;
     try {
+      lock = await acquireParityLock({ dir: lockDir, name: `${repo}:${g.context}`, waitMs: lockWaitMs });
+      if (!lock) { log({ context: g.context, why: "lock busy" }); continue; } // retried on a later lane
       const mark = parityReasonMark(g.reason);
       const body = `${key}\n${mark}\n## Lane-check parity gap\nThe required check \`${g.context}\` on \`${release}\` has no lane equivalent, so a lane cannot catch its failures before the release PR: ${g.reason}.`;
       const title = `ci: required release check ${g.context} has no lane pre-PR check`;
-      const latest = (await findFiledIssues({ ghc, repo, key }))[0];
+      const latest = (await findFiledIssuesStrict({ ghc, repo, key }))[0]; // #6569: a failed lookup throws: nothing is filed
       if (latest && notPlanned(latest)) {
         if (String(latest.body ?? "").includes(mark)) continue; // closed on purpose, same reason: acknowledged
         const url = String(await ghc(["issue", "create", "-R", repo, "--title", title.slice(0, 120), "--body", stampBody(body, "basered")])).trim(); // reason changed: re-armed
@@ -268,7 +271,27 @@ export async function reportParityGaps({ ghc, repo, release, gaps = [] }) {
       }
       const r = await ensureFiledIssueDetailed({ ghc, repo, key, body, title, occurrence: "" });
       if (r.created && r.number) filed.push(r.number);
-    } catch { /* best effort */ }
+    } catch (e) { log({ context: g.context, why: `dedupe unverified: ${e?.message ?? e}` }); } finally { lock?.release(); }
   }
   return filed;
+}
+
+/** #6569: host-local pid lock (wx file, dead-pid takeover) serializing filing per repo+context across engine processes; a serialization aid, GitHub stays the register. */
+async function acquireParityLock({ dir, name, waitMs }) {
+  nodeFs.mkdirSync(dir, { recursive: true });
+  const p = join(dir, createHash("sha256").update(name).digest("hex").slice(0, 24));
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try {
+      nodeFs.writeFileSync(p, String(process.pid), { flag: "wx" });
+      return { release: () => { try { nodeFs.unlinkSync(p); } catch { /* gone */ } } };
+    } catch (e) { if (e?.code !== "EEXIST") throw e; }
+    let pid = 0;
+    try { pid = Number(nodeFs.readFileSync(p, "utf8")); } catch { continue; }
+    let alive = true;
+    if (pid !== process.pid || !pid) { try { process.kill(pid, 0); } catch (e) { alive = e?.code === "EPERM"; } }
+    if (!alive || !pid) { try { nodeFs.unlinkSync(p); } catch { /* raced */ } continue; }
+    if (Date.now() >= deadline) return null;
+    await new Promise((r) => setTimeout(r, 25));
+  }
 }
