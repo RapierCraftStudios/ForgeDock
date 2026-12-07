@@ -3488,7 +3488,7 @@ describe("comment templates", () => {
 
   it("plan and implement prompts carry the stage templates and the contract schema within budget", () => {
     const plan = builderPlanPrompt(7), impl = builderImplementPrompt();
-    assert.ok(approxTokens(plan) <= 2800, `plan prompt is ${approxTokens(plan)} tokens`); // 2800: #6310 // 2700: #5750 (outcome vs guidance split) on top of 2650; 2550: first-pass check-id + dependency-block rule; 2500: #5445 (Test plan heading); 2475: staging; 2375: #5432 (duplicate rule); 2075: #5284 (prod_parity plan line); 2050: #4769 (activation-row rule); 2000: #4730 (owner-step remainder); 1950: #4724 (deferred-row bucket rule) // 2325: #5333 (git stash rule + stage stamp line)
+    assert.ok(approxTokens(plan) <= 2900, `plan prompt is ${approxTokens(plan)} tokens`); // 2900: #6496 CHECK-constraint preserve line (+44) // 2800: #6310 // 2700: #5750 (outcome vs guidance split) on top of 2650; 2550: first-pass check-id + dependency-block rule; 2500: #5445 (Test plan heading); 2475: staging; 2375: #5432 (duplicate rule); 2075: #5284 (prod_parity plan line); 2050: #4769 (activation-row rule); 2000: #4730 (owner-step remainder); 1950: #4724 (deferred-row bucket rule) // 2325: #5333 (git stash rule + stage stamp line)
     assert.ok(approxTokens(impl) <= 2150, `implement prompt is ${approxTokens(impl)} of 2150 tokens`); // 2150: staging #6377 grew the prompt to 2103 (#6080) // 2100: #6310 // 2050: #5979; 2000: #5752 // 1650: #4726 e2e rule; 1550: #4596 i18n translate rule // 1850: #5333 (git stash rule + stage stamp) // 1900: #5760 (CI budget rule)
     for (const h of ["### What Was Claimed", "### What We Found", "### Root Cause", "### Affected Files", "### Sibling Sweep", "### History", "### Recommendation", "### Related Issues", "### Test plan",
       "investigation.md", "contract.json", "PLANNING ONLY", '"requirements"', '"deliverables"', '"preserve"', '"validate"', "verbatim", "defer", "post-deploy"]) assert.ok(plan.includes(h), h);
@@ -5262,7 +5262,7 @@ describe("batch robustness (#4112-#4115)", () => {
   it("#4115a the builder prompt pins targeted tests, no extra checkouts, no browsers, scratch in $TMPDIR (within budget)", () => {
     for (const p of [builderPlanPrompt(7), builderImplementPrompt()]) {
       for (const needle of ["run only targeted tests", "never the full suite", "Never create extra checkouts, copies or base clones", "git show or git diff origin/<base>", "Never install browsers", "$TMPDIR"]) assert.ok(p.includes(needle), needle);
-      assert.ok(approxTokens(p) <= 2800, `builder prompt is ${approxTokens(p)} tokens`);
+      assert.ok(approxTokens(p) <= 2900, `builder prompt is ${approxTokens(p)} tokens`);
     }
   });
 
@@ -7028,7 +7028,7 @@ describe("host-aware verification concurrency (#4182)", () => {
   it("#4182 both builder prompts tell verification to cap workers at $FORGE_HOST_PARALLELISM (within budget)", () => {
     for (const p of [builderPlanPrompt(7), builderImplementPrompt()]) {
       for (const needle of ["$FORGE_HOST_PARALLELISM", "turbo --concurrency", "--maxWorkers", "playwright --workers", "--test-concurrency", "eslint via turbo"]) assert.ok(p.includes(needle), needle);
-      assert.ok(approxTokens(p) <= 2800, `builder prompt is ${approxTokens(p)} tokens`);
+      assert.ok(approxTokens(p) <= 2900, `builder prompt is ${approxTokens(p)} tokens`);
     }
   });
 
@@ -7143,7 +7143,7 @@ describe("shared dependency cache wiring (#4220)", () => {
   it("#4220 both builder prompts tell the builder how to treat a shared read-only node_modules/.venv (within budget)", () => {
     for (const p of [builderPlanPrompt(7), builderImplementPrompt()]) {
       for (const needle of ["hardlinked read-only from a shared cache", "rm -rf", "EACCES"]) assert.ok(p.includes(needle), needle);
-      assert.ok(approxTokens(p) <= 2800, `builder prompt is ${approxTokens(p)} tokens`);
+      assert.ok(approxTokens(p) <= 2900, `builder prompt is ${approxTokens(p)} tokens`);
     }
   });
 
@@ -9497,7 +9497,7 @@ describe("#4395 lane profile", () => {
       assert.match(p, /Read each file's ranges once .* and keep notes; don't re-read it\./);
     }
     assert.ok(approxTokens(builderImplementPrompt()) <= 2150, `implement prompt is ${approxTokens(builderImplementPrompt())} of 2150 tokens`); // 2150: #6080 (staging #6377) // 2100: #6310 // 2050: #5979; 1900: #5760; 2000: #5752
-    assert.ok(approxTokens(builderPlanPrompt(7)) <= 2800, `plan prompt is ${approxTokens(builderPlanPrompt(7))} of 2800 tokens`);
+    assert.ok(approxTokens(builderPlanPrompt(7)) <= 2900, `plan prompt is ${approxTokens(builderPlanPrompt(7))} of 2900 tokens`);
   });
 
   it("runCliBackendAsync reports the first stream turn's context as baselineTokens; makeLeanRunner drops it on resume", async () => {
