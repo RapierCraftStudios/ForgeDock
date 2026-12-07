@@ -41,6 +41,8 @@ export function compareSelfReview(self, decision) {
 
 // ---- #5345 clean-first-review: the reviewer's deterministic checks, run by the builder before it finishes ----
 /** (selfReviewFindings, firstReviewRecord, sectionOfKind, FINDING_PITFALLS: precheck() subset + preserve-touch; the first-round record riding on RUN_TERMINAL) */
+/** Preflight finding: a deliver requirement row of the requirement -> file:line -> test matrix is empty at hand-off. */
+export const CONFORMANCE_MATRIX_EMPTY = "conformance.matrix_empty";
 /** The contract section a finding kind traces to (measures which section of the plan first-round findings map to). */
 export const KIND_SECTION = Object.freeze({
   "conformance.omission": "requirements",
@@ -50,9 +52,14 @@ export const KIND_SECTION = Object.freeze({
   "conformance.scope_creep": "deliverables",
   "conformance.preserve_violated": "preserve",
   "conformance.regression": "validate",
+  [CONFORMANCE_MATRIX_EMPTY]: "requirements",
   "review.incomplete": "reviewer",
 });
 export const sectionOfKind = (code) => KIND_SECTION[code] ?? "other";
+
+/** R5: kinds the builder's own `forgedock conformance check` raises in-session, so a reviewer finding of that kind was builder-catchable. */
+export const BUILDER_CATCHABLE = Object.freeze(new Set(["conformance.omission", "conformance.unimplemented", "conformance.untracked_deferral", "conformance.unjustified_deferral", "conformance.scope_creep", "conformance.preserve_violated", CONFORMANCE_MATRIX_EMPTY]));
+export const isBuilderCatchable = (code) => BUILDER_CATCHABLE.has(code);
 
 /** Builder pitfall per recurring finding kind (the three that are 80% of first-round findings). */
 export const FINDING_PITFALLS = Object.freeze({
@@ -122,10 +129,11 @@ export function firstReviewRecord({ rounds = [], firstReply = null, labels = [],
   if (!rounds.length) return null;
   const first = rounds[0];
   const kinds = [...new Set((first.failures ?? []).filter(Boolean))].sort();
-  return { state: first.state, kinds, rounds: rounds.length, clean: first.state === "conforms", incomplete: firstReply === "review.incomplete" || first.state === "review.incomplete", type: changeTypeOf(labels), surfaces: surfacesOf(files) };
+  return { state: first.state, kinds, catchable: kinds.filter(isBuilderCatchable), rounds: rounds.length, clean: first.state === "conforms", incomplete: firstReply === "review.incomplete" || first.state === "review.incomplete", type: changeTypeOf(labels), surfaces: surfacesOf(files) };
 }
 
 /** The failures a builder's own red `forgedock check` record holds (the review section), as resume failures; [] when none. */
 export function selfCheckFailures(record) {
-  return (Array.isArray(record?.review) ? record.review : []).filter((f) => f?.code && f?.detail).map((f) => ({ code: f.code, detail: String(f.detail) }));
+  const matrix = (Array.isArray(record?.conformance) ? record.conformance : []).filter((f) => f?.code === CONFORMANCE_MATRIX_EMPTY && f?.detail); // an empty requirement row is as red as a review finding
+  return [...(Array.isArray(record?.review) ? record.review : []), ...matrix].filter((f) => f?.code && f?.detail).map((f) => ({ code: f.code, detail: String(f.detail) }));
 }

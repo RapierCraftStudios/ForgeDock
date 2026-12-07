@@ -4,7 +4,8 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { toolMisses } from "./toolplace.mjs";
-import { outcomePurpose, outcomeRows, BINDING, builderOutcomeDeferral, GUIDANCE, guidanceStance, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, portableForgedockPaths, resolvingIo, testPlanProblems, proofEchoesDeliverable, outputTail, isEnvValidateFailure, removedPathsOf, shellSyntaxError, unrunnableValidate, describesUnrunnableCommand, baseFailingIds, unrelatedClaimProblem, vitestQuietFlag, vitestRootFlag, normalizeRunnerCommand, cliUsageError, validateContract, applyAmendments, precheck, reproFailures, reproQualityFailures, isBugIssue, parseReview, checkCompleteness, decide, closePlan, isInvestigation, formatShadowSummary, followupItems, inIssue, snapQuote, snapQuotes, isTestPath, normalizeEvidencePath, mergeReviewRows, reviewSkeleton, missingIds, resolveEvidencePath, movingBaseDiff, scopeText, evidencePathLine, evidencePathOnly, reaskable, matchCriterion, criterionLines, fillEngineRows, explainFailures, resolveForgedockPaths, missingTool, repoTracks, tmpdirInputs, isScopeCheck, isPureScopeCheck, dropScopeValidates, tagOutOfBand, outOfBandRequirements, isOutOfBand, followupMap, renderPendingFollowups, VERIFY_MODES, OUT_OF_BAND_RE, FOLLOWUP_CLASSES, followupClass, inLaneDeferral, pendingTracking, BUCKETS, bucketKind, bucketProblems, bucketTally, isE2eCommand, e2eVerified, applyValidateRecipes, deferChecklessPostDeploy, reproEnvMiss, ORCHESTRATOR_BUCKET, ownerRoute, weakenedE2eDecisions, guessedUvEnv, envProvisioningCommand, assertionFailure, projectDirPathMiss, rewriteProjectDirCommand, convertDelivered, mockedDeliverable, proofEchoDetail, contractRuleCounts, onlyTestPlanProblems } from "./conformance.mjs";
+import { parseDesignConfig } from "./design-gate.mjs";
+import { outcomePurpose, outcomeRows, BINDING, builderOutcomeDeferral, GUIDANCE, guidanceStance, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, portableForgedockPaths, resolvingIo, testPlanProblems, proofEchoesDeliverable, outputTail, isEnvValidateFailure, removedPathsOf, shellSyntaxError, unrunnableValidate, describesUnrunnableCommand, baseFailingIds, unrelatedClaimProblem, vitestQuietFlag, vitestRootFlag, normalizeRunnerCommand, cliUsageError, validateContract, applyAmendments, precheck, reproFailures, reproQualityFailures, isBugIssue, parseReview, checkCompleteness, decide, closePlan, isInvestigation, formatShadowSummary, followupItems, inIssue, snapQuote, snapQuotes, isTestPath, normalizeEvidencePath, mergeReviewRows, reviewSkeleton, missingIds, resolveEvidencePath, movingBaseDiff, scopeText, evidencePathLine, evidencePathOnly, reaskable, matchCriterion, criterionLines, fillEngineRows, explainFailures, resolveForgedockPaths, missingTool, repoTracks, tmpdirInputs, isScopeCheck, isPureScopeCheck, dropScopeValidates, tagOutOfBand, outOfBandRequirements, isOutOfBand, followupMap, renderPendingFollowups, VERIFY_MODES, OUT_OF_BAND_RE, FOLLOWUP_CLASSES, followupClass, inLaneDeferral, pendingTracking, BUCKETS, bucketKind, bucketProblems, bucketTally, isE2eCommand, e2eVerified, applyValidateRecipes, deferChecklessPostDeploy, reproEnvMiss, ORCHESTRATOR_BUCKET, ownerRoute, weakenedE2eDecisions, guessedUvEnv, envProvisioningCommand, assertionFailure, projectDirPathMiss, rewriteProjectDirCommand, convertDelivered, mockedDeliverable, proofEchoDetail, contractRuleCounts, onlyTestPlanProblems, userVisibleE2eProblems } from "./conformance.mjs";
 
 const ISSUE = "## Requirements\n1. The scrape route must release the spend reservation on 429.\n2. The search route must release the spend reservation on 429.\n\n- [ ] Billing pricing is unchanged.";
 const Q1 = "The scrape route must release the spend reservation on 429.";
@@ -2339,6 +2340,28 @@ describe("#6516 review coverage of a large diff", () => {
   });
   it("#6516 a repaired review that cites the skipped files passes the gate", () => {
     assert.notEqual(decide(rows({ files_reviewed: FILES }), { ...ctx, coverageGate: { min: 0.8 } }).state, "review.incomplete");
+  });
+});
+
+describe("freeze: user-visible requirements name their e2e proof (R3, R7)", () => {
+  const TS = parseDesignConfig({ routes: ["app/**"] }), PY = parseDesignConfig({ routes: ["web/templates/**/*.vue", "web/pages/**"] });
+  const withUi = (path, extra = {}) => ({ ...C, deliverables: [{ id: "D1", path, requirements: ["R1"] }, { id: "D2", path: "src/search.js", requirements: ["R2"] }], ...extra });
+  it("freeze rejects user-visible requirement without e2e proof (TS repo)", () => {
+    const v = validateContract(withUi("app/scrape/page.tsx"), ISSUE, { design: TS });
+    assert.equal(v.ok, false);
+    assert.match(v.problems.join("\n"), /R1: its deliverable app\/scrape\/page\.tsx \(route \/scrape\) is user-visible/);
+    assert.doesNotMatch(v.problems.join("\n"), /R2:/);
+  });
+  it("a Python repo's template deliverable needs the same proof", () => {
+    const v = validateContract(withUi("web/pages/scrape.vue"), ISSUE, { design: PY });
+    assert.match(v.problems.join("\n"), /R1: .*user-visible/);
+  });
+  it("an e2e test_plan row or an e2e validate closes it", () => {
+    assert.deepEqual(validateContract(withUi("app/scrape/page.tsx", { test_plan: [{ requirement: "R1", level: "e2e" }] }), ISSUE, { design: TS }).problems.filter((p) => /user-visible/.test(p)), []);
+    assert.deepEqual(validateContract(withUi("app/scrape/page.tsx", { validate: [{ id: "V1", command: "npx playwright test e2e/scrape.spec.ts" }] }), ISSUE, { design: TS }).problems.filter((p) => /user-visible/.test(p)), []);
+  });
+  it("negative: backend files, tests and a repo without design routes are never flagged", () => {
+    for (const [path, design] of [["src/scrape.js", TS], ["app/scrape/page.test.tsx", TS], ["app/scrape/page.tsx", null], ["app/scrape/page.tsx", parseDesignConfig({ routes: [] })]]) assert.deepEqual(userVisibleE2eProblems(withUi(path), design), []);
   });
 });
 

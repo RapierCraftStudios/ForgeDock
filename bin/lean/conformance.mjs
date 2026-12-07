@@ -55,6 +55,7 @@ import { fakeOnlyRuntimeRows } from "./realinfra.mjs";
 import { normaliseDecision, deadAnchors, anchorMatches, parseRequirementDecision } from "./decisions.mjs";
 import { globToRegex } from "../../scripts/ci-local/lib.mjs";
 import { contractBriefProblems } from "./pagegate.mjs"; // #5428
+import { designFiles, routeOf } from "./design-gate.mjs"; // R3: user-visible deliverables are the design-gate's route files, not a keyword match
 import { AMEND_KINDS } from "./amendment-schema.mjs"; // #5979
 const C = OUTCOME_CODES;
 
@@ -574,7 +575,7 @@ export function testPlanProblems(c, { required = false } = {}) {
 
 /** #5448: a requirement that starts as an imperative build verb is development work, not a prod-only measurement. */
 const DEV_WORK_RE = /^\W*(?:\w+\s+){0,2}?(?:find|fix|implement|develop|build|write|patch|add|change)\b/i;
-export function validateContract(c, issueText, { repro = false, pages = null, testPlan = false, readFile = null, baseFiles = null, reproRecipe = false } = {}) {
+export function validateContract(c, issueText, { repro = false, pages = null, testPlan = false, readFile = null, baseFiles = null, reproRecipe = false, design = null } = {}) {
   const problems = [];
   if (!c || typeof c !== "object" || Array.isArray(c)) return { ok: false, problems: ["contract.json is missing or not a JSON object"] };
   linkTestPlanDeliverables(c); // #6266: a test_plan row's test file is linked to its requirement before the checks run
@@ -652,9 +653,31 @@ export function validateContract(c, issueText, { repro = false, pages = null, te
     }
   }
   problems.push(...testPlanProblems(c, { required: testPlan }));
+  problems.push(...userVisibleE2eProblems(c, design));
   if (JSON.stringify(c).length > MAX_CONTRACT_CHARS) problems.push(`the contract is over ${MAX_CONTRACT_CHARS} characters; keep quotes to the requirement sentence and descriptions short`);
   if (pages) problems.push(...contractBriefProblems(c, pages, { readFile, baseFiles })); // #5428: page deliverables need page_gate briefs
   return { ok: problems.length === 0, problems };
+}
+
+/**
+ * R3: a deliver requirement whose linked deliverables are user-visible route files (forge.yaml design.routes, via design-gate designFiles)
+ * must name its e2e proof at freeze: a test_plan row at level e2e|live, or a validate command that runs a real e2e check.
+ * Off when the repo declares no design routes (nothing to detect from), so repos without a UI are unaffected.
+ */
+export function userVisibleE2eProblems(c, design = null) {
+  if (!design) return [];
+  const dels = Array.isArray(c?.deliverables) ? c.deliverables : [];
+  const plan = Array.isArray(c?.test_plan) ? c.test_plan : [];
+  const e2eValidate = (Array.isArray(c?.validate) ? c.validate : []).some((v) => isE2eCommand(v?.command));
+  const out = [];
+  for (const r of Array.isArray(c?.requirements) ? c.requirements : []) {
+    if (r?.disposition !== "deliver" || isOutOfBand(r)) continue;
+    const visible = designFiles(dels.filter((d) => (d?.requirements ?? []).includes(r.id)).map((d) => d.path), design);
+    if (!visible.length) continue;
+    if (e2eValidate || plan.some((t) => t?.requirement === r.id && ["e2e", "live"].includes(t?.level))) continue;
+    out.push(`${r.id}: its deliverable ${visible[0]} (route ${routeOf(visible[0])}) is user-visible, so the requirement must name its e2e proof at plan time: add a test_plan row {"requirement":"${r.id}","level":"e2e"|"live",...} or a validate command that runs a real e2e check (Playwright, the repo's e2e set); a unit test with stubbed I/O does not observe it`);
+  }
+  return out;
 }
 
 /** forge#4519: a shell pattern as in scripts/hotspots.sh `case` (`*` crosses `/`, `?` one character), anchored. */

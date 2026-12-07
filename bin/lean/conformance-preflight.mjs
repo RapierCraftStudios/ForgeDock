@@ -9,13 +9,35 @@
  * (REQUIREMENT_UNVERIFIED, in-lane deferral) to the builder's own view. Pure: no I/O.
  */
 
-import { applyAmendments, unverifiedRequirements, inLaneDeferral } from "./conformance.mjs";
+import { applyAmendments, unverifiedRequirements, inLaneDeferral, isTestPath } from "./conformance.mjs";
 import { OUTCOME_CODES } from "../engine/outcome-codes.mjs";
+import { CONFORMANCE_MATRIX_EMPTY } from "./selfreview.mjs";
 
 /** Preflight-only code: the engine records REQUIREMENT_UNVERIFIED as an event, not a failure code. */
 export const CONFORMANCE_UNVERIFIED = "conformance.unverified";
 const CONFORMANCE_UNJUSTIFIED_DEFERRAL = OUTCOME_CODES.CONFORMANCE_UNJUSTIFIED_DEFERRAL;
-const SECTION = { [CONFORMANCE_UNVERIFIED]: "validate", [CONFORMANCE_UNJUSTIFIED_DEFERRAL]: "requirements" };
+const SECTION = { [CONFORMANCE_UNVERIFIED]: "validate", [CONFORMANCE_UNJUSTIFIED_DEFERRAL]: "requirements", [CONFORMANCE_MATRIX_EMPTY]: "requirements" };
+const FILE_LINE_RE = /[\w@.-]+(?:\/[\w@.*-]+)*\.\w+:\d+/;
+
+/**
+ * The reviewer's checklist as the builder sees it: one row per deliver requirement, requirement -> file:line evidence -> test id,
+ * read from the builder's result.json status rows. `empty` names what is missing; an out-of-band row needs no test id.
+ * @returns {{id: string, evidence: string, test: string, empty: string[]}[]}
+ */
+export function requirementMatrix(contract, result) {
+  const reported = new Map((Array.isArray(result?.requirements) ? result.requirements : []).map((x) => [x?.id, x]));
+  return (contract?.requirements ?? []).filter((r) => r?.disposition === "deliver").map((r) => {
+    const row = reported.get(r.id) ?? {};
+    const evidence = String(row.evidence ?? "").trim();
+    // result.json rows carry no test id: the test is the builder's validated_by when given, else the requirement's linked test deliverable, its test_plan row or the contract's first validate row
+    const linked = (contract.deliverables ?? []).find((d) => (d?.requirements ?? []).includes(r.id) && isTestPath(String(d.path ?? "")))?.path;
+    const test = String(row.validated_by ?? row.test ?? linked ?? (contract.test_plan ?? []).find((t) => t?.requirement === r.id)?.command ?? (contract.validate ?? []).find((v) => v?.id)?.id ?? "").trim();
+    const empty = [];
+    if (!FILE_LINE_RE.test(evidence)) empty.push("file:line evidence");
+    if (!test && r.verify !== "out_of_band") empty.push("test id (validated_by)");
+    return { id: r.id, evidence, test, empty, missing: !reported.has(r.id), quote: r.quote };
+  });
+}
 
 /**
  * The findings the engine's report-only checks would name for the current tree.
@@ -37,6 +59,10 @@ export function preflightFindings({ contract: frozen, result = null, validate = 
   const out = unverifiedRequirements(contract, { reruns, ciCovered, readFile }).map((u) => ({ code: CONFORMANCE_UNVERIFIED, kind: "requirement_unverified", detail: `${u.id}: ${u.reason}; link a test deliverable to it and make a validate command run it green`, section: SECTION[CONFORMANCE_UNVERIFIED] }));
   for (const r of contract.requirements ?? []) {
     if (inLaneDeferral(r)) out.push({ code: CONFORMANCE_UNJUSTIFIED_DEFERRAL, kind: "unjustified_deferral", detail: `${r.id} is in-lane engineering work (bucket ${r.bucket ?? "none"}) contracted as ${r.disposition}: deliver it (amend-requirement to deliver); only post-deploy, owner and external items may be deferred`, section: SECTION[CONFORMANCE_UNJUSTIFIED_DEFERRAL] });
+  }
+  if (Array.isArray(result?.requirements)) { // the builder reported done: every deliver row must be closed in-session (#4149)
+    const matrix = requirementMatrix(contract, result);
+    for (const m of matrix.filter((x) => x.empty.length)) out.push({ code: CONFORMANCE_MATRIX_EMPTY, kind: m.missing ? "requirement_no_status" : "matrix_empty", ...(m.missing ? { reqId: m.id, quote: m.quote } : {}), detail: `${m.id}: requirement -> file:line -> test row is missing ${m.empty.join(" and ")} (matrix: ${matrix.map((x) => `${x.id}=${x.evidence || "-"}=>${x.test || "-"}`).join("; ")}); fill ${m.id}'s status row in result.json`, section: SECTION[CONFORMANCE_MATRIX_EMPTY] });
   }
   return out;
 }
