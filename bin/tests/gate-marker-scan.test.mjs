@@ -97,3 +97,16 @@ describe("deploy gate scope", () => {
     assert.equal(skip("release/20261110-2", "staging"), "true");
   });
 });
+
+// #6605 (R4): a label/edit event on a release PR must not cancel the running Check Command Conflicts run (it was cancelled, then re-run).
+describe("check-commands.yml concurrency (#6605)", () => {
+  const wf = readFileSync(new URL("../../.github/workflows/check-commands.yml", import.meta.url), "utf8");
+  it("cancels in-progress runs only for push events", () => {
+    const m = /^concurrency:\n(?:[ \t]+.*\n)+/m.exec(wf)?.[0] ?? "";
+    assert.match(m, /cancel-in-progress: \$\{\{ github\.event_name == 'push' \}\}/);
+    assert.doesNotMatch(m, /cancel-in-progress: true/);
+  });
+  it("keeps the label-sensitive PR triggers (the PR_LABELS exemption re-evaluates on label)", () => {
+    assert.match(wf, /types: \[opened, synchronize, reopened, labeled, unlabeled, edited\]/);
+  });
+});
