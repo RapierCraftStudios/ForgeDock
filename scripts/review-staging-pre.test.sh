@@ -172,6 +172,18 @@ grep -q '^SCOPE_MODE=scoped$' "$TMP/sd/9_scope.env" && grep -q '^5 a.js$' "$TMP/
 case "$OUT" in *"SCOPE_MODE=scoped reviewed_prs=1"*) ok ;; *) bad "scope must print the one-line summary" ;; esac
 case "$OUT" in *"CI_NET: workflows "*) ok ;; *) bad "scope must print the CI_NET line (forge#5760; got $OUT)" ;; esac
 jq -e '.ci_net | startswith("CI_NET: workflows ")' "$J" >/dev/null 2>&1 && ok || bad "scope.json must carry ci_net (got $(jq -c .ci_net "$J" 2>/dev/null))"
+# (5b) #6604: a trusted lean-lane FORGE:REVIEW pass credits the PR (its own commits), with no review-pr markers
+newfix scopelane
+jq -n --arg h "$FEAT" --arg m "$MERGE" '{headRefOid:$h,mergeCommit:{oid:$m},commits:[{oid:$h}],state:"MERGED",baseRefName:"staging",labels:[]}' > "$FIX/pr-5.json"
+printf 'a.js\n' > "$FIX/files-5"
+jq -n '[{body:"<!-- FORGE:REVIEW -->\n## Conformance Review\n**Verdict:** CONFORMS (computed by the engine)",author_association:"NONE",user:{type:"Bot",login:"b"}}]' > "$FIX/comments-5.json"
+OUT=$(run scope --repo o/r --default main --staging staging --pr 9 --prs-file "$TMP/prs" --sd "$TMP/sd" 2>&1)
+J="$TMP/sd/9_scope.json"
+jq -e '.reviewed_pr_count == 1 and .scope_mode == "scoped"' "$J" >/dev/null 2>&1 && ok || bad "a lean FORGE:REVIEW pass must mark the PR reviewed (got $(jq -c . "$J" 2>/dev/null))"
+jq -e --arg f "$FEAT" '(.unreviewed_commits | index($f)) == null and (.unreviewed_commits | length) >= 1' "$J" >/dev/null 2>&1 && ok || bad "lane-reviewed commit must not be unreviewed, direct commit must stay so"
+jq -n '[{body:"<!-- FORGE:REVIEW -->\n## Conformance Review\n**Verdict:** NONCONFORMING",author_association:"NONE",user:{type:"Bot",login:"b"}}]' > "$FIX/comments-5.json"
+OUT=$(run scope --repo o/r --default main --staging staging --pr 9 --prs-file "$TMP/prs" --sd "$TMP/sd" 2>&1)
+jq -e '.reviewed_pr_count == 0' "$J" >/dev/null 2>&1 && ok || bad "a failing lean review must not credit the PR"
 newfix scopefail
 run scope --repo o/r --default main --staging staging --pr 9 --prs-file "$TMP/prs" --sd "$TMP/sd" >/dev/null 2>&1
 J="$TMP/sd/9_scope.json"
