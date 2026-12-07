@@ -26,3 +26,4 @@ Marker rename: consumers matching `FORGE:GATE_PASS` substring no longer see the 
 
 ## Precheck failure
 spec-markers step 2 failed only in symbol-move-ts.test.sh (ts-morph absent locally, required by env flag); unrelated to this diff, recorded as an environment amendment in result.json.
+- ci-precheck "Spec marker / placeholder check": only `scripts/symbol-move-ts.test.sh` fails (1 case), because ts-morph is absent in this sandbox while CI installs it (check-commands.yml:488) and sets SYMBOL_MOVE_REQUIRE_TS_MORPH=1. No symbol-move file is touched by this change; all other steps (including check-spec-bash, review-pr, review-roster, symbol-index, symbol-move suites) pass. Left to CI.
