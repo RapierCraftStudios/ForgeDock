@@ -1,1 +1,0 @@
-{"type":"bug","severity":"high","exists_in":"staging","flag":"none","exists_in_evidence":{"cite":"bin/lean/schedd.mjs:420-423","repro":{"command":"cd bin/lean && node --test --test-concurrency=1 --test-name-pattern='live runner' schedd.test.mjs","red_on_live":true,"green_after":true}}}
