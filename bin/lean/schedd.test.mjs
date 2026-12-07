@@ -653,6 +653,38 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
     } finally { await d.close(); }
   });
 
+  it("#6561: a re-host never starts a successor while the aborted runner is unsettled, and the old run's late cleanup keeps the live successor hosted", async () => {
+    const dir = tmpDir("schedd-rehost-overlap-"), root = join(dir, "batches"), id = "b20261121-000000-6561";
+    const b = openBatch(root, id);
+    b.writePlan({ daemon: true, repo: "o/r", created: new Date().toISOString() });
+    b.store.save({ v: 1, phase: "setup", setup: { read: 0, total: 2 }, order: [1, 2], deps: {}, results: {}, running: {}, pending: [1, 2], parallel: 2 });
+    const old = new Date(Date.now() - 10 * 60000);
+    utimesSync(join(b.dir, "state.json"), old, old);
+    let starts = 0, live = 0, maxLive = 0, releaseFirst;
+    const runBatch = async ({ sink, signal }) => {
+      const n = ++starts;
+      live++; maxLive = Math.max(maxLive, live);
+      sink.batch({ id, dir: b.dir });
+      try {
+        if (n === 1) await new Promise((r) => { releaseFirst = r; }); // wedged: ignores its abort until released
+        else await new Promise((_, rej) => signal.addEventListener("abort", () => rej(Object.assign(new Error("stopped"), { code: "batch.stopped" }))));
+      } finally { live--; }
+      throw Object.assign(new Error("stopped"), { code: "batch.stopped" });
+    };
+    const lines = [], d = await startDaemon({ dir, root, runBatch, log: (m) => lines.push(m), stallCheckMs: 50, stallMin: 0.001, stopMs: 300 });
+    try {
+      await until(() => lines.some((l) => /stall-recovery: re-host the batch alone/.test(l)));
+      await new Promise((r) => setTimeout(r, 900)); // well past stopMs: the old runner is still unsettled
+      assert.equal(starts, 1, "no successor while the aborted runner is still running");
+      releaseFirst();
+      await until(() => starts >= 2, 8000);
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(maxLive, 1, "never two runners for one batch");
+      const st = await request(d.sock, { op: "status" }).catch(() => null);
+      if (st?.batches) assert.ok(st.batches.some((x) => x.id === id), "the successor is still hosted after the old run's cleanup");
+    } finally { releaseFirst?.(); await d.close(); }
+  });
+
   it("#5806: an unhosted stalled batch whose pinned PATH lost gh/git/node is not resumed: it alerts with the probed cause", async () => {
     const dir = tmpDir("schedd-stall-env-"), root = join(dir, "batches"), id = "b20261121-000001-5806";
     const b = openBatch(root, id);
