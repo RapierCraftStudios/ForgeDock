@@ -60,5 +60,12 @@
    "why": "gha:check-commands:spec-markers fails only in scripts/symbol-move-ts.test.sh: CI installs ts-morph into RUNNER_TEMP/tsm and sets SYMBOL_MOVE_TS_NODE_MODULES; this host has no ts-morph (and no browsers/installs allowed). The branch touches only bin/lean files, none of the shell scripts or specs; all other suites in that step passed (0 failed)."
   }
  ],
- "precheck_env_note": "spec-markers job failed only in scripts/symbol-move-ts.test.sh: ts-morph missing in this sandbox (SYMBOL_MOVE_REQUIRE_TS_MORPH=1); unrelated to the diff (no scripts/ changes); passes (12/0) without the require flag"
+ "precheck_env_note": "spec-markers job failed only in scripts/symbol-move-ts.test.sh: ts-morph missing in this sandbox (SYMBOL_MOVE_REQUIRE_TS_MORPH=1); unrelated to the diff (no scripts/ changes); passes (12/0) without the require flag",
+ "not_members": [
+  {
+   "symbol": "foreignRunner",
+   "test": "bin/lean/autochildren.test.mjs",
+   "why": "The batchMod fake at autochildren.test.mjs:94 lists only the batch exports liveElsewhere calls (listBatches, openBatch). foreignRunner is a runner-claim helper used by schedd and orchestrate, never by liveElsewhere."
+  }
+ ]
 }
