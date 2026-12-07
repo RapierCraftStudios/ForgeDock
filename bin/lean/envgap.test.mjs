@@ -71,3 +71,11 @@ describe("#6539 shell test failures outside the diff", () => {
     assert.equal(failureOutsideDiff("bats: tests/api.bats failed", ["bin/lean/x.mjs"]), true);
   });
 });
+
+describe("#6539 shell-test matcher negatives", () => {
+  it("non-test shell scripts and lookalike names do not count as test files", () => {
+    assert.equal(failureOutsideDiff("scripts/build.sh: line 3: boom", ["a.js"]), false);
+    assert.equal(failureOutsideDiff("scripts/install.sh exited 1; latest.sh missing", ["a.js"]), false);
+    assert.equal(failureOutsideDiff("see docs/bats-guide.md and testing.sh", ["a.js"]), false);
+  });
+});
