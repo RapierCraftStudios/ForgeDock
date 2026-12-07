@@ -57,6 +57,7 @@ import { laneConfigEnv } from "./hostconfig.mjs"; // #5917
 import { prepareToolchain } from "./toolchain.mjs";
 import { toolStats } from "./toolstats.mjs";
 import { readTestMap, readTestMapAtRef, selectCommands, mergeChecks, factsPath, TEST_MAP_FILE } from "./testmap.mjs";
+import { affectedCommands } from "./affected-tests.mjs";
 import { deriveCiPrecheck, ciPrecheckOutcome, parseCiPrecheckConfig } from "./ci-precheck.mjs";
 import { attestConfigSync, attestationDecision, attestStale, postAttestations } from "./ci-budget.mjs";
 import { runChecks, runWithTimeoutRetry, splitPrecheckResults, timedOutDetail, planPrecheck, worktreeFingerprint, selfCheckState, quietFailure, checkFailureTail, CHECK_PLAN_FILE, SELF_CHECK_FILE, CHECK_LOG_DIR } from "./precheck.mjs";
@@ -3378,7 +3379,17 @@ export async function runCore(o) {
       const sy = await syncBaseForChecks("before the recovery's first check run", { parkOnConflict: true }); if (sy.ended) return sy.ended;
     }
     let ciCommands = await ciPrecheckPlan(0);
-    const pickChecks = () => planPrecheck({ testMap, files, learned: [...learnedCommands, ...ciCommands], maxMinutes: o.precheck?.maxMinutes, verify: vcfg });
+    // #6558: the tests that import a changed file ride the same round (budget, timeout, builder fix round); cached per changed-file set
+    let affectedKey = null, affected = { commands: [] };
+    const affectedNow = () => {
+      const key = files.join("\0");
+      if (key !== affectedKey) {
+        affectedKey = key; affected = affectedCommands({ cwd: wt, changed: files.filter((f) => !f.startsWith(".forge-lean/")), covered: [...learnedCommands, ...ciCommands] });
+        if (affected.commands.length) T.decisions.push(`Pre-PR checks add ${affected.tests.length} test file(s) importing the change (${affected.commands.length} command(s)${affected.dropped ? `; ${affected.dropped} farther importers left to CI` : ""})`);
+      }
+      return affected.commands;
+    };
+    const pickChecks = () => planPrecheck({ testMap, files, learned: [...learnedCommands, ...ciCommands, ...affectedNow()], maxMinutes: o.precheck?.maxMinutes, verify: vcfg });
     let picked = pickChecks();
     // #4270: the last result of each deterministic gate, as computed below; only reportVerify (verify.check_run) reads it
     const verifyFacts = { commands: null, structure: null, undeclaredEdges: [], docs: null, precheck: null, amendments: [], hotspots: false };
