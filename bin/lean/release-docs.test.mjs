@@ -91,3 +91,16 @@ describe("release docs (#5572)", () => {
     assert.equal(stalePhrases("there is no `rollback` verb yet").length, 1);
   });
 });
+
+describe("ci.on_request docs (#6519)", () => {
+  const cmd = (f) => readFileSync(new URL(`../../commands/${f}`, import.meta.url), "utf8");
+  it("R8: CONFIG.md, /deploy-pr and /fix-ci all read the same ci.on_request config; --request-ci is documented and in the usage", () => {
+    for (const k of ["enabled", "label", "trigger", "resignal", "not_requested_marker"]) assert.ok(DOC.includes(`\`ci.on_request.${k}\``), k);
+    assert.match(DOC, /awaiting-ci-request/);
+    assert.match(DOC, /--request-ci/);
+    assert.match(RELEASE_USAGE, /--request-ci <id>/);
+    assert.match(cmd("deploy-pr.md"), /ci\.on_request/);
+    assert.match(cmd("fix-ci.md"), /ci\.on_request/);
+    assert.match(cmd("fix-ci.md"), /not_requested_marker/);
+  });
+});

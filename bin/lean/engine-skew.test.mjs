@@ -3,7 +3,7 @@
 // #6399: pure helpers for the engine_skew re-admit pin, the repeat stop and the stale-agent report.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { isSkewSig, skewPin, staleAgents, staleText, skewRepeats, failedUpgradeLines, allStaleLine, defaultMinLaneEngine } from "./engine-skew.mjs";
+import { isSkewSig, skewPin, staleAgents, staleText, skewRepeats, failedUpgradeLines, allStaleLine, defaultMinLaneEngine, staleStatusLines } from "./engine-skew.mjs";
 
 describe("#6399 engine-skew", () => {
   it("pins to the host major.minor, so a patch difference is not skew", () => {
@@ -59,5 +59,11 @@ describe("#6399 engine-skew", () => {
     assert.equal(defaultMinLaneEngine(undefined, undefined), null, "unknown dispatcher version: no gate");
     const { readFileSync } = await import("node:fs");
     assert.match(readFileSync(new URL("../engine-cli.mjs", import.meta.url), "utf8"), /defaultMinLaneEngine\(readMinLaneEngine\(cwd\), ENGINE_VERSION\)/, "engine-cli wires the default into the execution config");
+  });
+
+  it("staleStatusLines names each stale agent with its upgrade command (#6531)", () => {
+    const l = staleStatusLines([{ name: "m", engine_version: "1.78.0" }, { name: "n", engine_version: "1.78.0", upgrading: "failed", upgrade_error: "exit 6" }], "1.79.0");
+    assert.deepEqual(l, ["stale agent m: engine v1.78.0 (host v1.79.0); run: forgedock pool upgrade m", "stale agent n: engine v1.78.0 (host v1.79.0) upgrade failed: exit 6; run: forgedock pool upgrade n"]);
+    assert.deepEqual(staleStatusLines(undefined, "1.79.0"), []);
   });
 });

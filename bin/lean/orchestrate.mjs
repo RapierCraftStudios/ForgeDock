@@ -154,6 +154,7 @@ import { makeController, classifyRepo, formatConcurrency } from "./concurrency.m
 import { GH_TRANSIENT_RE } from "./retry.mjs";
 import { withParked } from "./parked.mjs";
 import { isSkewSig, skewPin, staleAgents, staleText, skewRepeats } from "./engine-skew.mjs";
+import { exempt as redExempt } from "./staging-red-hold.mjs";
 import { admitInput, breach, recordFailure, outputHash, blockerSignature, markEscalated, NO_NEW_INPUT } from "./attempts.mjs";
 const STAGING_RED_POLL_MS = 60_000; // #6482: the staging-red read runs at most once a minute
 
@@ -201,7 +202,7 @@ export const AUTH_PROBE_MS = 5 * 60000;
 export const AUTH_ESCALATE_MS = 30 * 60000;
 export const HOLD_RAMP_STEP_MS = 30000; // #5988: hold-expiry release ramp: one more lane per step
 /** #5988: a cause that belongs to one placement host: errors are counted per (signature, agent), not batch-wide. */
-const hostSignature = (r, detail) => (/\bsandbox\.exited\b/.test(`${r?.code ?? ""} ${detail ?? ""}`) ? "sandbox.exited" : null);
+const hostSignature = (r, detail) => { const text = `${r?.code ?? ""} ${detail ?? ""}`; return /\bsandbox\.exited\b/.test(text) ? "sandbox.exited" : /credential fetch failed/.test(text) ? "credential" : null; }; // #6517: a credential-fetch failure is the agent's, not the batch's
 export const HOST_BUSY_RETRY_S = 60;
 // #4528: a busy host or a full sandbox pool is a wait, not a failure: requeued after its retry-in, never capped.
 // A lane that could not be resolved because gh/git failed (network blip) is the same kind of wait (#4791).
@@ -365,7 +366,7 @@ const toMap = (o) => new Map(Object.entries(o ?? {}).map(([k, v]) => [Number(k),
  */
 export async function orchestrate({ issues, parallel = 3, runOne, readBody, prefilter = null, sandboxPrefilter = false, resolveLane = null, now = () => Date.now(), blockedRefreshMs = 60000, onUpdate = () => {}, onCrossLane = () => {},
   store = null, adopt = null, getParallel = null, usageRows = null, repoSlug = null, repoOf = null, getAdded = null, getRequeued = null, reconcile = null, select = null, breaker = null, maxDeferrals = DEFAULT_MAX_DEFERRALS, sleep = cancellableSleep, pollMs = 5000, getClearBreaker = null, consumeClearBreaker = null, ackClearBreaker = null,
-  classify = null, maintenance = null, limits = null, identity = () => "default", batchId = null, drift = null, integration = null, sched = null, priorityOf = null, remote = null, beforeAdmit = null, preflight = null, baseProbe = null, stagingRed = null,
+  classify = null, maintenance = null, limits = null, identity = () => "default", batchId = null, drift = null, integration = null, sched = null, priorityOf = null, remote = null, beforeAdmit = null, stagingRedHold = null, preflight = null, baseProbe = null, stagingRed = null,
   recovery = null, decide = () => {}, conflicting = null, relabelNeedsHuman = null, markRecovering = null, onExit = null, issueLabels = null, heldFacts = null, issueState = null, getCancelled = null, getHeld = null, expireHolds = null, getPause = null, expirePause = null, getHoldInfo = null, authProbe = null, onEscalate = null, quarantineAgent = null, reseedCache = null, suspendLane = null, getBlocked = null, trusted = null, getGates = null, stopLane = null, releaseLease = null, stopRetryMs = STOP_RETRY_MS, stopTimeoutMs = STOP_TIMEOUT_MS,
   estimate = null, starveMs = DEFAULT_STARVE_MS, setupConcurrency = DEFAULT_SETUP_CONCURRENCY, signal = null, dispatchCheck = null, syncParked = null, syncEveryMs = DEFAULT_SYNC_EVERY_MS, lifecycle = null,
   getChildren = null, autoChildren = null, baseWait = null, rotator = null, stacking = "off", readPrReady = null, transientRetries = DEFAULT_TRANSIENT_RETRIES, overload = null, ghRate = null, version = null, onInterrupted = null, envHold = null, envIssue = null, logicalDeps = null, engineFiledCap = DEFAULT_ENGINE_FILED_CAP, isEngineFiledIssue = null,
@@ -451,6 +452,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const quota = toMap(saved?.quota); // issue -> {cost_usd, minutes, resumeAt (epoch ms), rotations}
   let tripped = saved?.breaker ?? null;
   let pfAll = false, pfRemote = false, pfNoted = new Set(); // #4866: lane preflight holds
+  let redTracker = null, redHoldAt = -Infinity; // #6525: the open staging-red tracker {number,url} while red, polled at most once a minute
+  const redHeld = new Map(); // issue -> reason (held by the staging-red tracker this pass)
   let stagingRedAt = -Infinity; // #6482: last staging-red read (throttled to STAGING_RED_POLL_MS)
   let baseProbePending = false; // #6528: the pool probe job for the current base sha is still running: admissions wait for its exact-sha verdict (no stale verdict is used)
   let baseRedHold = null; // #5992: {sha, issue, detail}: the base is red; only the attributed fixer is admitted until the sha moves or the guard passes
@@ -531,7 +534,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const REPEAT_ENV_CODES = [OUTCOME_CODES.ENV_REPRO_UNRUNNABLE, OUTCOME_CODES.ENV_TOOL_MISSING, OUTCOME_CODES.ENV_CAPABILITY_DOCKER]; // #6196: a docker-less host repeats identically // #5232: deterministic for a frozen command (a timeout is load, not listed)
   const sigOf = (d) => String(d ?? "").replace(/\s+/g, " ").trim();
   // #5592: env.tool_missing repeats are the same defect when the same tools are missing, whatever else the detail says (probe lines, ids, paths vary per run)
-  const toolsOf = (d) => { const m = /(?:host|sandbox) is missing ([^\n]+?), so validate command/i.exec(String(d ?? "")); return m ? m[1].split(/\s*,\s*/).sort().join(",") : null; };
+  const toolsOf = (d) => { const m = /(?:host|sandbox) is missing ([^\n]+?), so validate command/i.exec(String(d ?? "")) ?? /host lacks ([^\n]+?), which the contract's test plan declares/i.exec(String(d ?? "")); return m ? m[1].split(/\s*,\s*/).sort().join(",") : null; };
   const envSig = (code, d) => (code === OUTCOME_CODES.ENV_TOOL_MISSING ? toolsOf(d) : null) ?? sigOf(d);
   const ENV_ALL_CODES = [...REPEAT_ENV_CODES, ENV_VALIDATE_TIMEOUT, OUTCOME_CODES.ENV_CAPABILITY_REMOTE, OUTCOME_CODES.ENV_ENGINE_SKEW]; // #5755, #5931
   // #6302: env.capability_remote is one defect per capability (the builder prose varies per run), so its key is the sorted capability names
@@ -701,13 +704,13 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const reread = async (n) => {
     let body;
     try { body = await readBody(n); } catch { return null; }
-    if (drift?.holds) bodies.set(n, body);
+    if (drift?.holds || stagingRedHold) bodies.set(n, body);
     return declared(n, body);
   };
   const readDeps = async (n) => {
     let body = "";
     try { body = await readBody(n); } catch { /* unreadable: no ordering info, work-on's own check still applies */ }
-    if (drift?.holds) bodies.set(n, body);
+    if (drift?.holds || stagingRedHold) bodies.set(n, body);
     const d = await declared(n, body);
     await readEstimate(n, body);
     await classifyOne(n);
@@ -769,7 +772,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     await readEstimate(n, b);
   }
   if (budget) for (const n of order) if (!classes.has(n)) await classifyOne(n); // a resume that enabled the budget
-  if (drift?.holds) for (const n of pending) if (!bodies.has(n)) { try { bodies.set(n, await readBody(n)); } catch { bodies.set(n, ""); } } // a resume
+  if (drift?.holds || stagingRedHold) for (const n of pending) if (!bodies.has(n)) { try { bodies.set(n, await readBody(n)); } catch { bodies.set(n, ""); } } // a resume
   if (reg) for (const n of order) if (!priorities.has(n)) await readPriority(n); // a resume of a pre-#4191 batch
   noteCrossLane();
   save();
@@ -1357,7 +1360,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         update({ ...row, outcome: "requeued", detail: `requeued: agent ${ag} is quarantined (${hs}); retried in ${Math.round(AGENT_LOST_REQUEUE_MS / 1000)}s` });
         return;
       }
-      const errAt = hs && !sc?.quarantined ? undefined : noteEngineError(r?.detail);
+      const errAt = hs && (!sc?.quarantined || typeof quarantineAgent === "function") ? undefined : noteEngineError(r?.detail); // #6517: with placement callbacks a quarantined agent is isolated there, never counted batch-wide
       if (lostNow) lostNow.err = errAt;
       // #5161: a transient failure (gateway 5xx, reset) waits out the outage with backoff instead of the single immediate relaunch.
       if (transientMax > 0 && isTransientEngineError(row.detail)) {
@@ -1622,6 +1625,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   // already ended is settled from its result (or requeued without one) before scheduling; a live one is awaited in the background.
   // #5204: a requeue is never silent: one `deferred`/`run.interrupted` row names the cause (an upgrade or a plain restart)
   // and `onInterrupted` reconciles the issue's labels. It consumes no deferral, engine-error or recovery attempt.
+  const otherRunner = store?.runnerForeign?.() ?? null; // #6526: a live runner of this batch owns its records; never requeue them as lost
+  if (!otherRunner) store?.claimRunner?.();
   const interruptCause = saved?.engineVersion && version && saved.engineVersion !== version ? `upgrade v${saved.engineVersion}→v${version}` : "dispatcher restart";
   const requeueLost = async (n, why) => {
     const rec = runRecs.get(n);
@@ -1646,6 +1651,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   });
   for (const a of adopting) a.live = a.first ? await a.first : false;
   for (const { n, rec, p, live } of adopting) {
+    if (otherRunner && !live) { runRecs.set(n, rec); continue; } // #6526: kept for its owner
     if (live) {
       if (rec.remote) { remoteRun.add(n); noteRemote(n, rec.handle); }
       else if (reg) { reg.adoptSlot(keyOf(n), { ...entryOf(n), lanePid: rec.pid }); slotted.add(n); }
@@ -1679,7 +1685,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
 
   // #5469: a final held row names the owner and since when the hold recorded them (`forgedock orchestrate --hold ... --for`)
   const heldByOperator = (n) => { let e = null; try { e = getHoldInfo?.()?.[n] ?? null; } catch { e = null; } return e ? `held by operator (${e.owner}, since ${e.since})` : "held by operator"; };
-  const heldDetail = (n) => cancelled ? "cancelled by operator" : opHeld.has(n) ? heldByOperator(n) : opPause ? pauseText() : baseHeld.has(n) ? baseHeld.get(n) : tripped?.detail ?? (integHeld.has(n) ? `integration: ${integHeld.get(n)}` : (driftHeld.has(n) ? `drift: ${driftHeld.get(n)} flagged` : budgetStop ? `execution budget: ${budgetStop}` : budgetHeld ? "maintenance share" : "not run"));
+  const heldDetail = (n) => cancelled ? "cancelled by operator" : opHeld.has(n) ? heldByOperator(n) : opPause ? pauseText() : baseHeld.has(n) ? baseHeld.get(n) : redHeld.has(n) ? redHeld.get(n) : tripped?.detail ?? (integHeld.has(n) ? `integration: ${integHeld.get(n)}` : (driftHeld.has(n) ? `drift: ${driftHeld.get(n)} flagged` : budgetStop ? `execution budget: ${budgetStop}` : budgetHeld ? "maintenance share" : "not run"));
   // #4315: a recovery queued but never launched (the batch stopped: breaker, budget, hold; or a resume that did not relaunch a
   // lost run) left the issue without needs-human, since a non-final attempt does not relabel. Relabel it once, with the full reason.
   // #4318: also on a throw out of the loop and on a signal (`onExit`); `cause` overrides the held reason. Runs once per process.
@@ -2259,7 +2265,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if (!pending.length && !running.size && !train?.size()) {
         if (closeRetries.size && !signal?.aborted) { await nap(Math.max(1000, Math.min(pollMs * 6, Math.min(...[...closeRetries.values()].map((e) => e.due)) - now()))); continue; } // a close is still being retried
         if (envWaiting() && !signal?.aborted) { await nap(ehWatchMs); continue; } // #5805: only engine/env holds remain: keep re-checking them
-        if (reconcile && !signal?.aborted && !cancelled && !tripped) { await nap(reconcile.everyMs ?? RECONCILE_MS); continue; } // #5978: a standing order stays open: the next reconcile may bring issues
+        if (reconcile && !signal?.aborted && !cancelled) { await nap(reconcile.everyMs ?? RECONCILE_MS); continue; } // #5978: a standing order stays open (#6517: even with a tripped breaker, which may clear): the next reconcile may bring issues
         break;
       }
       // #6426: an issue an operator labelled forge:hold is never launched; read once per issue (fail-open), skipped as `held`, not a stall.
@@ -2293,6 +2299,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       let started = 0;
       driftHeld.clear();
       integHeld.clear();
+      redHeld.clear();
       opHeldHit.clear();
       pauseHit = false;
       blockedHit.clear();
@@ -2336,6 +2343,16 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
           baseRedHold = { sha: v.sha, issue, detail };
         } else if (baseRedHold) { update({ issue: null, outcome: "preflight", detail: "base.red cleared; admissions resumed" }); baseRedHold = null; }
       }
+      // #6525: while the staging-red tracker issue is open, lanes based on staging are not admitted (exempt: the tracker's own fix lanes); a lookup error fails open
+      if (stagingRedHold?.check && !cancelled && now() - redHoldAt >= STAGING_RED_POLL_MS) {
+        redHoldAt = now();
+        let v = null;
+        try { v = await stagingRedHold.check(); } catch (e) { v = { held: false, warning: String(e?.message ?? e) }; }
+        if (v?.warning) update({ issue: null, outcome: "preflight", code: "staging.red", detail: `staging.red: ${v.warning}` });
+        const next = v?.held ? { number: v.number, url: v.url } : null;
+        if (next?.number !== redTracker?.number) update({ issue: null, outcome: "preflight", code: "staging.red", detail: next ? `staging.red: tracker #${next.number} is open (${next.url}); staging lanes held until it closes` : "staging.red: tracker closed; admissions resumed" });
+        redTracker = next;
+      }
       // #6482: a red staging push CI on a lane merge files one fix issue linked to the merging PR in the pass that sees it (stagingred.mjs: attribution, per-sha dedupe, per-batch cap).
       if (stagingRed && !tripped && !cancelled && !holdUntil && now() - stagingRedAt >= STAGING_RED_POLL_MS) {
         stagingRedAt = now();
@@ -2349,6 +2366,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         if (pfAll || (pfRemote && isRemote(n))) return false;
         if (baseProbePending) return false; // #6528
         if (baseRedHold && n !== baseRedHold.issue) return false; // #5992
+        if (redTracker && n !== redTracker.number && (!lanes.get(n)?.lane || lanes.get(n).lane === stagingRedHold.staging) && !redExempt({ number: redTracker.number, prBody: bodies.get(n) ?? "" })) { redHeld.set(n, `staging red: tracker #${redTracker.number} is open (${redTracker.url})`); return false; } // #6525
         if (opPause) { pauseHit = true; return false; } // #5975: every admission path (dependency merge, env/engine re-admit, requeue, add, recovery) ends here
         if (opHeld.has(n)) { opHeldHit.add(n); return false; }
         if (blocked.has(n)) { blockedHit.add(n); return false; } // #4773
@@ -2457,7 +2475,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       }
       if (reg) withdrawExcept(wanted);
       // #4685: a breaker tripped only by link failures (a router restart) closes itself after a cooldown
-      if (tripped?.transport && now() - tripped.at >= TRANSPORT_COOLDOWN_MS) { tripped = null; errorTimes = []; transportErrors = 0; save(); }
+      if (tripped?.transport && now() - tripped.at >= TRANSPORT_COOLDOWN_MS) { tripped = null; errorTimes = []; transportErrors = 0; save(); continue; } // #6517: admission already ran this pass: re-run it so the cleared batch resumes instead of skipping its pending as unrunnable
       // #5978: a standing order's breaker closes itself after a cooldown when the failures were environmental and the pool is healthy
       if (tripped && !tripped.transport) { // #6042: every batch, not only a standing order
         let healthy = true; try { healthy = reconcile?.poolHealthy ? reconcile.poolHealthy() !== false : true; } catch { healthy = true; }
@@ -2482,7 +2500,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         }
       }
       // #6042: a breaker pauses admission; it ends the run only when nothing can clear it (a non-environmental trip with no hosted clear channel)
-      const breakerClearable = Boolean(tripped && pending.length && !cancelled && !budgetStop && !signal?.aborted && (tripped.environmental || tripped.transport || getClearBreaker));
+      const breakerClearable = Boolean(tripped && (pending.length || reconcile) && !cancelled && !budgetStop && !signal?.aborted && (tripped.environmental || tripped.transport || getClearBreaker));
       if (tripped && !running.size && breakerClearable) { await nap(pollMs); continue; }
       if (tripped && !running.size) { await drainAdds(); break; } // breaker: let running lanes finish, keep the rest pending for a resume
       if (cancelled && !running.size) { await drainAdds(); break; } // #4376: cancel: the rest end held for a resume
@@ -2514,7 +2532,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if ((getAdded || getRequeued) && pending.length) wake = Math.min(wake ?? pollMs, pollMs); // #6197: an --add/--requeue is read within one poll even when every pending issue is held or waits on a long timer
       if ((getAdded || getRequeued || (getChildren && addsEpicChildren(autoChildren?.mode))) && running.size) wake = Math.min(wake ?? pollMs, pollMs); // #4408/#4550: an add or requeue while only lanes run
       if (getRequeued && pending.some((n) => quota.has(n) || notBefore.has(n))) wake = Math.min(wake ?? pollMs, pollMs); // #5203: a --requeue releasing a quota pause
-      if ((pfAll || pfRemote || baseRedHold || baseProbePending) && pending.length) wake = Math.min(wake ?? pollMs, pollMs); // #4866
+      if ((pfAll || pfRemote || baseRedHold || baseProbePending || redTracker) && pending.length) wake = Math.min(wake ?? pollMs, pollMs); // #4866
       if (baseWait && pending.length && baseHeld.size) wake = Math.min(wake ?? pollMs, pollMs); // #5031: a landed commit releases on the next tick
       if (getBlocked && pending.length && blockedHit.size) wake = Math.min(wake ?? pollMs, pollMs); // #4773: a removed label releases on the next tick
       if (getHeld && running.size) wake = Math.min(wake ?? pollMs, pollMs); // #4592: a release while only lanes run
@@ -2532,7 +2550,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       } else if (started) continue; // only lane-refused rows settled (synchronously): re-resolve skips first
       else if (train?.size()) await nap(wake ?? trainEveryMs); // #5836: only train-held PRs are left: poll the train
       else if (pending.length && offered.size) await nap(wake); // waiting for a host slot
-      else if (pending.length && (pfAll || pfRemote || baseRedHold || baseProbePending)) await nap(Math.min(wake ?? pollMs, pollMs)); // #4866: a failing lane preflight is re-checked on the next poll
+      else if (pending.length && (pfAll || pfRemote || baseRedHold || baseProbePending || redHeld.size)) await nap(Math.min(wake ?? pollMs, pollMs)); // #4866: a failing lane preflight is re-checked on the next poll
       else if (pending.length && blockedHit.size) await nap(wake ?? pollMs); // #4773: only blocked issues wait: poll for the label's removal
       else if (pending.length && baseHit.size) await nap(wake ?? pollMs); // #5031: only issues waiting for a base commit: poll for it
       else if (pending.length && waits.length) await nap(Math.min(wake, getCancelled ? pollMs : Infinity)); // wake is poll-capped by a hold or a live K; #4454: nap wakes on a stop
@@ -2576,6 +2594,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   }
   for (const [n, r] of results) if (r?.waiting) { const { waiting, ...rest } = r; results.set(n, rest); } // #4687: the batch ended: skipped for good
   save();
+  store?.releaseRunner?.(); // #6526
   const withRequeue = (r) => (r && requeuedInfo.has(r.issue) ? { ...r, requeued: { reason: requeuedInfo.get(r.issue).reason, by: requeuedInfo.get(r.issue).by, prior: requeuedInfo.get(r.issue).prior.map((p) => ({ outcome: p.outcome, detail: p.detail ?? null, pr: p.pr ?? null })) } } : r);
   const quotaRow = (n) => { // #5094: still pending after a quota pause: held (resumable), labelled paused (quota), with the paused attempts' cost
     const q = quota.get(n);

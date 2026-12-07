@@ -1898,6 +1898,43 @@ describe("review row skeleton and targeted retry (#4160)", () => {
   });
 });
 
+describe("#6516: large diffs are reviewed in shards and adopt enforces review coverage", () => {
+  const FILES = Array.from({ length: 100 }, (_, i) => `src/f${i}.js`);
+  const first = () => fence({ issue_coverage: [{ quote: "foo must handle a null argument without throwing.", contract_ids: [], status: "covered" }], requirements: [], scope: [], preserve: [], regressions: [], verdict: "CONFORMS", summary: "conforms" });
+  const shardReply = (fs) => fence({ files_reviewed: fs, regressions: [] });
+  const adopt = (reviews) => { const w = world({ changed: FILES, reviews }); w.prList = [{ number: 55, headRefName: "hand/fix-7", baseRefName: "staging", body: "Fixes #7", closingIssuesReferences: [{ number: 7 }] }]; return w; };
+  it("#6516 an adopted 100-file diff gets one reviewer call per shard, logs REVIEW_COVERAGE and merges at full coverage", async () => {
+    const dir = tmpDir("cov-");
+    const w = adopt([first(), shardReply(FILES.slice(0, 40)), shardReply(FILES.slice(40, 80)), shardReply(FILES.slice(80))]);
+    const r = await run(w, { adopt: true, dir });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(reviewers(w).length, 4);
+    assert.match(reviewers(w)[2][4], /shard 2 of 3/);
+    const e = readLog(dir, 7).find((x) => x.event === "REVIEW_COVERAGE");
+    assert.equal(e.files_changed, 100); assert.equal(e.files_reviewed, 100); assert.equal(e.shards, 3);
+  });
+  it("#6516 an adopted large diff whose shards read too few files ends needs-human review.coverage_low and nothing merges", async () => {
+    const w = adopt([first(), shardReply(FILES.slice(0, 10)), shardReply([]), shardReply([])]);
+    const r = await run(w, { adopt: true });
+    assert.equal(r.code, "review.coverage_low");
+    assert.equal(w.merges.length, 0);
+  });
+  it("#6516 an incomplete first reply on a large diff is repaired with the uncited files listed, and a repair that cites none stays review.incomplete", async () => {
+    const w = adopt([genericPass(), shardReply([]), shardReply([]), shardReply([]), first(), first()]);
+    const r = await run(w, { adopt: true });
+    assert.equal(r.code, "review.incomplete");
+    assert.equal(w.merges.length, 0);
+    assert.match(reviewers(w)[4][4], /<uncited_files>[\s\S]*src\/f99\.js/);
+  });
+  it("#6516 a small diff keeps the single-call review (no shards, no coverage event)", async () => {
+    const dir = tmpDir("cov-small-");
+    const w = world();
+    assert.equal((await run(w, { dir })).terminalReason, "merged");
+    assert.equal(reviewers(w).length, 1);
+    assert.ok(!readLog(dir, 7).some((x) => x.event === "REVIEW_COVERAGE"));
+  });
+});
+
 describe("worktree salvage and orphaned processes (#4162)", () => {
   const T1 = "1".repeat(40), T2 = "2".repeat(40);
   const salvageRefs = (w) => w.calls.filter((c) => c[0] === "git" && c[1] === "update-ref").map((c) => c[2]);
@@ -4733,6 +4770,42 @@ describe("base-sync (#4100)", () => {
     h.io.env = { ...process.env, FORGE_RELEASE_FIX_LANE: "" };
     assert.equal((await run(h, { ciMaxMinutes: 1 })).terminalReason, "ci-pending");
     assert.equal(h.merges.length, 0);
+  });
+  // #6525: merge.staging_red: an open staging-red tracker holds the lane merge into staging
+  const redWorld = ({ tracker, prBody = "", prLabels = [], fail = false }) => {
+    const w = world({ releasePrs: [] }), gh = w.io.gh, state = { calls: 0, tracker };
+    w.io.gh = async (a, opts) => {
+      if (a[0] === "issue" && a[1] === "list" && a.includes("staging-red")) { state.calls++; if (fail) throw new Error("gh down"); return JSON.stringify(typeof state.tracker === "function" ? state.tracker(state.calls) : state.tracker); }
+      if (a[0] === "pr" && a[1] === "view" && a.includes("body,labels")) return JSON.stringify({ body: prBody, labels: prLabels });
+      return gh(a, opts);
+    };
+    return { w, state };
+  };
+  const RED = { branches: { staging: "staging", stagingRedLabel: "staging-red" } };
+  const TRACKER = [{ number: 43145, url: "https://x/issues/43145" }];
+  it("#6525 merge.staging_red: an open tracker holds the merge (ci-pending), naming the tracker URL", async () => {
+    const { w } = redWorld({ tracker: TRACKER }), progress = [];
+    const r = await run(w, { ...RED, ciMaxMinutes: 1, onProgress: (p) => progress.push(p) });
+    assert.equal(r.terminalReason, "ci-pending");
+    assert.equal(w.merges.length, 0);
+    assert.ok(progress.some((p) => /merge\.staging_red: .*https:\/\/x\/issues\/43145/.test(p.detail ?? "")));
+  });
+  it("#6525 merge.staging_red: closing the tracker resumes the merge", async () => {
+    const { w } = redWorld({ tracker: (n) => (n <= 2 ? TRACKER : []) });
+    assert.equal((await run(w, { ...RED })).terminalReason, "merged");
+    assert.equal(w.merges.length, 1);
+  });
+  it("#6525 merge.staging_red: a fixes-staging-red label or a tracker reference in the body merges", async () => {
+    assert.equal((await run(redWorld({ tracker: TRACKER, prLabels: [{ name: "fixes-staging-red" }] }).w, { ...RED })).terminalReason, "merged");
+    assert.equal((await run(redWorld({ tracker: TRACKER, prBody: "Fixes the jobs of #43145" }).w, { ...RED })).terminalReason, "merged");
+  });
+  it("#6525 merge.staging_red: a gh error fails open with a warning; no label set makes no lookup", async () => {
+    const warns = [], f = redWorld({ tracker: TRACKER, fail: true });
+    assert.equal((await run(f.w, { ...RED, onProgress: (p) => p.event === "warning" && warns.push(p) })).terminalReason, "merged");
+    assert.ok(warns.length === 1 && /gh down/.test(warns[0].detail));
+    const off = redWorld({ tracker: TRACKER });
+    assert.equal((await run(off.w, {})).terminalReason, "merged");
+    assert.equal(off.state.calls, 0);
   });
   it("#5709 no release PR, or the hold disabled, leaves merge behaviour unchanged", async () => {
     assert.equal((await run(world({ releasePrs: [] }))).terminalReason, "merged");

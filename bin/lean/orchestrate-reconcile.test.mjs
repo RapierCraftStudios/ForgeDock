@@ -108,6 +108,14 @@ describe("re-admission policy (R5, R6, R8, R14)", () => {
     assert.ok(r.updates.some((u) => u.issue === 1 && u.outcome === "requeued"));
     assert.equal(r.rows[0].outcome, "merged");
   });
+  it("#6517 a standing order with a tripped breaker and an empty selector stays running and admits a later match", async () => {
+    const ac = new AbortController(); let polls = 0;
+    const store = seeded({}, { breaker: { at: 1_000_000, transport: true, detail: "circuit breaker: 3 engine-errors within 10 min; admissions stopped" } });
+    const r = await harness({ issues: [], reconcile: { everyMs: 5 * 60000, list: async () => { if (++polls > 5) ac.abort(); return polls >= 3 ? [{ number: 7 }] : []; } },
+      extra: { signal: ac.signal, store, breaker: { errors: 3, window_min: 10 } } });
+    assert.ok(polls >= 3, "the drained, tripped order kept reconciling instead of ending");
+    assert.deepEqual(r.calls, [7], "the breaker cleared and the later match was admitted");
+  });
   it("the env.* issue the engine filed never joins the order (#6483)", async () => {
     const ac = new AbortController(); let polls = 0;
     const r = await harness({ issues: [], reconcile: { everyMs: 1000, list: async () => { if (++polls > 3) ac.abort(); return []; } },

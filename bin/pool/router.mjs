@@ -211,6 +211,10 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   const pollSt = new Map(), pollReplies = new Map(); // agent -> {q, waiter, seen}; rid -> {agent, done}
   const POLL_MAX_WAIT_S = 55, pollOfflineMs = (cfg.poll_offline_s ?? 60) * 1000;
   const pollState = (name) => { let st = pollSt.get(name); if (!st) pollSt.set(name, st = { q: [], waiter: null, seen: 0 }); return st; };
+  const bootAt = now();
+  /** #6536: whole seconds since a poll-transport agent last polled (0 while a poll is open); null for any other agent. */
+  const silentFor = (name, a) => { if (a?.transport !== "poll") return null; const st = pollSt.get(name); return st?.waiter ? 0 : Math.round(Math.max(0, now() - (st?.seen || bootAt)) / 1000); };
+  const silent = (c) => c.silent_for_s > pollOfflineMs / 1000; // #6536: no new lane on an agent past the poll window
   const pollOnline = (name) => { const st = pollSt.get(name); return Boolean(st && (st.waiter || now() - st.seen <= pollOfflineMs)); };
   function pollCall(a, method, path, body, timeoutMs = 15000) {
     if (!pollOnline(a.name)) return Promise.reject(new Error("agent offline (no recent poll)"));
@@ -280,7 +284,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
         if (r.ok && r.data?.pending_upgrade) upgradeHold.add(name); // the agent says it drains: hold even after a router restart
         else if (r.ok) upgradeHold.delete(name); // restarted (or never pending): the configured ceiling applies again
         out.push(r.ok ? { name, ok: true, ...(a.transport ? { transport: a.transport } : {}), ...r.data } : { name, ok: false, error: `HTTP ${r.status}` });
-      } catch (e) { reportedTarget.delete(name); dropPending(name); out.push({ name, ok: false, ...(a.transport ? { transport: a.transport } : {}), error: String(e.message ?? e) }); }
+      } catch (e) { reportedTarget.delete(name); dropPending(name); out.push({ name, ok: false, ...(a.transport ? { transport: a.transport } : {}), ...(silentFor(name, a) !== null ? { silent_for_s: silentFor(name, a) } : {}), error: String(e.message ?? e) }); }
     }
     return out;
   }
@@ -364,7 +368,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   }
   const lanesOn = (name) => {
     const ids = new Set(pending.get(name) ?? []);
-    for (const [id, s] of Object.entries(sbx())) if (s?.agent === name && isLane(id)) ids.add(id);
+    for (const [id, s] of Object.entries(sbx())) if (s?.agent === name && !s.fenced && isLane(id)) ids.add(id);
     return ids.size;
   };
   const atCeiling = (name) => { const c = ceilingOf(name); return c !== null && lanesOn(name) >= c; };
@@ -416,7 +420,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
     const spec = slug ? { repo: { slug } } : null; // the repo is known from the seed request when it names one
     const tv = targetVersion();
     const min = minEngine(spec);
-    const fits = (await capacities()).filter((c) => c.ok && !c.paused && placeable(c, spec) && !(min && engineBelow(c, min)) && c.host_disk_low !== true && c.disk_capped !== true).sort((a, b) => byEngine(tv)(a, b) || b.cpus_free - a.cpus_free || b.mem_free_gb - a.mem_free_gb);
+    const fits = (await capacities()).filter((c) => c.ok && !c.paused && !silent(c) && placeable(c, spec) && !(min && engineBelow(c, min)) && c.host_disk_low !== true && c.disk_capped !== true).sort((a, b) => byEngine(tv)(a, b) || b.cpus_free - a.cpus_free || b.mem_free_gb - a.mem_free_gb);
     if (!fits.length) return null;
     seedPick.set(id, { agent: fits[0].name, at: now() });
     return fits[0].name;
@@ -448,7 +452,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
     }
     const size = sizeFor(spec);
     const tv = targetVersion(), min = minEngine(spec);
-    const placed = (await capacities()).filter((c) => c.ok && !c.paused && placeable(c, spec) && fitsPriority(c, spec, size));
+    const placed = (await capacities()).filter((c) => c.ok && !c.paused && !silent(c) && placeable(c, spec) && fitsPriority(c, spec, size));
     const tooOld = min ? placed.filter((c) => engineBelow(c, min)) : [];
     const sized = tooOld.length ? placed.filter((c) => !tooOld.includes(c)) : placed;
     const diskLow = sized.filter((c) => c.host_disk_low === true).map((c) => c.name); // #5733: never POST to a host whose drive is short
@@ -534,6 +538,20 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
     if (!a) return { status: 404, body: { state: "gone" } };
     try { const r = await agentCall(a, "GET", path); return { status: r.status, body: agentBody(r, g.agent) }; } catch (e) { return { status: 502, body: { error: `agent ${g.agent} unreachable: ${e.message}` } }; }
   }
+  /** #6536: declare a sandbox on a silent agent lost. The record is re-keyed (the id is free for the re-placed lane, nothing is deleted on the agent). */
+  async function fence(id) {
+    const s = own(sbx(), id), a = s && own(agents(), s.agent);
+    if (!a) return { status: 404, body: { state: "gone" } };
+    if (s.fenced) return { status: 409, body: { error: "already fenced" } };
+    let up = false;
+    try { up = (await agentCall(a, "GET", "/capacity", undefined, 5000)).ok; } catch { up = false; }
+    if (up) return { status: 409, body: { error: `agent ${s.agent} is answering: not fenced` } };
+    const key = `${id}~fenced-${now()}`;
+    sbx()[key] = { ...s, fenced: true, fencedAt: now(), origId: id };
+    delete sbx()[id]; relayQ.delete(id); store.save();
+    log.info?.(`fenced ${id} on silent agent ${s.agent} (kept as ${key})`);
+    return { status: 200, body: { ok: true, agent: s.agent, silent_for_s: silentFor(s.agent, a), fenced_as: key } };
+  }
   async function forward(id, method, path, timeoutMs) {
     const s = own(sbx(), id);
     const a = s && own(agents(), s.agent);
@@ -555,6 +573,10 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
       const a = own(agents(), s.agent);
       if (!a) { delete sbx()[id]; continue; }
       try {
+        if (s.fenced) { // #6536: never destroyed; a returning agent is told to save and stop the lane (preserved on disk)
+          if (!s.stopped) { const r = await agentCall(a, "POST", `/sandboxes/${encodeURIComponent(s.origId)}/fence`); if (r.ok || r.status === 404) { s.stopped = true; log.info?.(`fenced ${id} stopped on ${s.agent}`); } }
+          continue;
+        }
         if (now() - s.touched > abandonMs) {
           const r = await agentCall(a, "DELETE", `/sandboxes/${encodeURIComponent(id)}`, undefined, DESTROY_TIMEOUT_MS);
           if (r.ok || r.status === 404) { if (r.ok && GRACE_MS > 0) grace(id, s.agent); delete sbx()[id]; relayQ.delete(id); log.info?.(`abandoned ${id} destroyed on ${s.agent}`); }
@@ -742,6 +764,7 @@ bash "$TMP/pool/install/install-agent-$OS.sh" "$@" --token "$CODE" --bundle "$TM
     })],
     [route("GET", "/sandboxes/:id/relay"), fd(async ({ id }) => ({ status: 200, body: { requests: [...(relayQ.get(id) ?? new Map())].filter(([, r]) => !r.done).map(([rid, r]) => ({ rid, argv: r.argv })) } }))],
     [route("POST", "/sandboxes/:id/relay/:rid"), fd(async (p, body) => relayAnswer(p, body))],
+    [route("POST", "/sandboxes/:id/fence"), fd(async ({ id }) => fence(id))], // #6536
     [route("POST", "/sandboxes/:id/stop"), fd(async ({ id }) => forward(id, "POST", `/sandboxes/${encodeURIComponent(id)}/stop`))], // #5274
     [route("DELETE", "/sandboxes/:id"), fd(async ({ id }) => forward(id, "DELETE", `/sandboxes/${encodeURIComponent(id)}`, DESTROY_TIMEOUT_MS))],
     [route("GET", "/status"), fd(async (_p, _b, url) => ({ status: 200, body: await status(url.searchParams.get("repo") ?? undefined) }))],

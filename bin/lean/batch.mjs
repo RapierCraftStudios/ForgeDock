@@ -258,6 +258,12 @@ export function openBatch(root, id) {
       /** #5531: read-only cached state for scans (status, watchdog); never mutate or save the result. */
       peek: () => readJsonCached(f("state.json")),
       save: (state) => put(f("state.json"), JSON.stringify(state) + "\n"),
+      /** #6526: the dispatcher claims the batch (`runner` file: pid, host, script, startedAt) so the schedd and a resume can tell a live owner. */
+      claimRunner: () => put(f("runner"), JSON.stringify({ pid: process.pid, host: hostname(), script: process.argv[1] ?? null, startedAt: Date.now() }) + "\n"),
+      /** #6526: the claim of a live runner other than this process; null when none, dead, on another host or this process's own. */
+      runnerForeign: () => foreignRunner(readJson(f("runner"))),
+      /** #6526: drop this process's own claim (a foreign one is left alone). */
+      releaseRunner: () => { if (readJson(f("runner"))?.pid === process.pid) rmSync(f("runner"), { force: true }); },
       log: (row) => { try { appendFileSync(f("log.jsonl"), JSON.stringify({ at: new Date().toISOString(), ...row }) + "\n", { mode: 0o600 }); } catch { /* the log is advisory */ } },
     },
     /** Live K: the `parallel` file, read on every scheduler pass; null when missing or invalid. */
@@ -449,6 +455,12 @@ export function openBatch(root, id) {
     logFile: (n) => f(join("lanes", `${n}.log`)),
   };
   return self;
+}
+
+/** #6526: `claim` ({pid, host, script}) when it names a live process of this host other than this one (script guards a reused pid); else null. */
+export function foreignRunner(claim, { alive = isLaneAlive, self = process.pid } = {}) {
+  if (!claim || !Number.isSafeInteger(claim.pid) || claim.pid === self || (claim.host && claim.host !== hostname())) return null;
+  return alive(claim.pid, claim.script ?? null) ? claim : null;
 }
 
 /** True when `pid` is alive and (where /proc exists) its command line names `marker`, so a reused pid is not adopted. */

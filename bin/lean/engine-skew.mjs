@@ -37,3 +37,7 @@ export const allStaleLine = (stale, total) => (Array.isArray(stale) && stale.len
 
 /** #6537: the minimum lane engine a launch carries: forge.yaml's `execution.min_lane_engine` when set, else the dispatcher's own major.minor.0 (null when its version is unknown). */
 export const defaultMinLaneEngine = (configured, dispatcherVersion) => configured || skewPin(dispatcherVersion);
+
+/** The `pool status` lines for stale agents (failed upgrade or skewed engine), each with the command that upgrades it (#6531). */
+export const staleStatusLines = (list, hostVersion) => (Array.isArray(list) ? list : [])
+  .map((a) => `stale agent ${a.name}: engine v${a.engine_version ?? "?"}${hostVersion ? ` (host v${hostVersion})` : ""}${a.upgrading === "failed" ? " upgrade failed" : ""}${a.upgrade_error ? `: ${a.upgrade_error}` : ""}; run: forgedock pool upgrade ${a.name}`);

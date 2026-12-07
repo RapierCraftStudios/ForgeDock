@@ -66,6 +66,8 @@ export function withImage(data, placed = null) {
  * requests (404/405 or malformed = none, an older router) and `POST /sandboxes/:id/relay/:rid` `{rc, stdout, stderr}` answers one.
  * Optional `GET /status[?repo=<slug>] -> {free: N, online?, total?}` is the pool's free slots (#4540); `?repo=` (#6041) limits `/status` and `/agents` to the agents the repo may use (router.json `repos.<slug>.agents` / `exclude_agents`); without `online` the agents of `GET /agents` give it (#4788). Anything else (404, error, malformed) is unknown (null).
  */
+const INFRA_END_CODES = new Set([OUTCOME_CODES.SANDBOX_OOM, OUTCOME_CODES.SANDBOX_KILLED, OUTCOME_CODES.SANDBOX_DISK_FULL, OUTCOME_CODES.SANDBOX_AGENT_RESTART]); // #6538
+
 export function httpTransport({ endpoint, token = null, fetchFn = globalThis.fetch }) {
   const root = String(endpoint ?? "").replace(/\/+$/, "");
   const call = async (method, path, body) => {
@@ -100,6 +102,7 @@ export function httpTransport({ endpoint, token = null, fetchFn = globalThis.fet
   };
   const p = (id) => `/sandboxes/${encodeURIComponent(id)}`;
   const placedImage = new Map(); // #6476: sandbox id -> {image_version, image_source} the router reported at launch
+  const endReasons = new Map(); // #6538: sandbox id -> why the agent says it ended (status or result), for the engine-error detail of an untyped ending
   const placedEngine = new Map(); // sandbox id -> lane-engine version of the agent the router placed it on (R3: the ran version is recorded even when the lane reports none)
   return {
     async launch(spec) { const r = await call("POST", "/sandboxes", spec); if (!r.ok) throw fail("launch", r); if (typeof r.data?.engine_version === "string" && typeof spec?.id === "string") placedEngine.set(spec.id, r.data.engine_version); if (typeof spec?.id === "string" && (typeof r.data?.image_version === "string" || typeof r.data?.image_source === "string")) placedImage.set(spec.id, { version: typeof r.data.image_version === "string" ? r.data.image_version : null, source: typeof r.data.image_source === "string" ? r.data.image_source : null }); return r.data ?? {}; },
@@ -110,15 +113,25 @@ export function httpTransport({ endpoint, token = null, fetchFn = globalThis.fet
       if (r.status === 404) return "gone";
       if (!r.ok) throw Object.assign(fail("status", r), r.status === 401 ? { transient: true } : {}); // #5053: the sandbox launched, so a 401 is retried like an unreachable pool
       const s = String(r.data?.state ?? "");
+      if (typeof r.data?.end_reason === "string") endReasons.set(id, r.data.end_reason); // #6538
       return s === "running" || s === "pending" || s === "starting" || s === "paused" ? "running" : s === "gone" ? "gone" : "exited";
     },
     async logs(id, cursor = 0) { const r = await call("GET", `${p(id)}/logs?cursor=${encodeURIComponent(cursor)}`); return r.ok ? { text: String(r.data?.text ?? ""), cursor: r.data?.cursor ?? cursor } : { text: "", cursor }; },
-    async result(id) { const r = await call("GET", `${p(id)}/result`); if (r.status === 401) throw Object.assign(fail("result", r), { transient: true }); if (r.ok && r.data?.disk_pressure === true) return { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_DISK_PRESSURE, retryInSeconds: 120, cost_usd: 0, detail: `sandbox ${id} was stopped to save the host drive (disk pressure); worktree and volume kept, requeued to resume` }; /* #5891 */ if (r.ok && r.data?.mem_pressure === true) return { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_MEM_PRESSURE, retryInSeconds: 120, cost_usd: 0, detail: `sandbox ${id} was stopped after a long host-memory pause (mem pressure); worktree kept, requeued to resume` }; /* #6270 */ if (r.ok && r.data?.drained === true) return { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_CAPACITY, retryInSeconds: 60, cost_usd: 0, detail: `sandbox ${id} was drained to free capacity for reserved work (${String(r.data.reason ?? "").slice(0, 120)}); rescheduled` }; /* #5856 */ if (r.ok && r.data && typeof r.data === "object") { const v = r.data.engineVersion ?? r.data.engine_version ?? r.data.forge_version ?? /ForgeDock\s*[·-]\s*v?(\d+\.\d+(?:\.\d+)?)/.exec(String(r.data.banner ?? r.data.log ?? ""))?.[1]; const pv = v ?? placedEngine.get(id); return withImage(pv && !r.data.engineVersion ? { ...r.data, engineVersion: String(pv) } : r.data, placedImage.get(id)); } return null; }, /* #5931 */
+    endReason(id) { return endReasons.get(id) ?? null; }, /* #6538 */
+    async result(id) { const r = await call("GET", `${p(id)}/result`); if (r.status === 401) throw Object.assign(fail("result", r), { transient: true }); if (r.ok && r.data?.disk_pressure === true) return { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_DISK_PRESSURE, retryInSeconds: 120, cost_usd: 0, detail: `sandbox ${id} was stopped to save the host drive (disk pressure); worktree and volume kept, requeued to resume` }; /* #5891 */ if (r.ok && r.data?.mem_pressure === true) return { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_MEM_PRESSURE, retryInSeconds: 120, cost_usd: 0, detail: `sandbox ${id} was stopped after a long host-memory pause (mem pressure); worktree kept, requeued to resume` }; /* #6270 */ if (r.ok && r.data && !r.data.terminalReason && typeof r.data.end_reason === "string") { endReasons.set(id, r.data.end_reason); if (INFRA_END_CODES.has(r.data.code)) return { terminalReason: "deferred", code: r.data.code, retryInSeconds: 60, cost_usd: 0, detail: `sandbox ${id} ended without a result: ${r.data.end_reason}; rescheduled` }; return null; } /* #6538: infrastructure endings are re-placed; an untyped one stays "no result" */ if (r.ok && r.data?.drained === true) return { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_CAPACITY, retryInSeconds: 60, cost_usd: 0, detail: `sandbox ${id} was drained to free capacity for reserved work (${String(r.data.reason ?? "").slice(0, 120)}); rescheduled` }; /* #5856 */ if (r.ok && r.data && typeof r.data === "object") { const v = r.data.engineVersion ?? r.data.engine_version ?? r.data.forge_version ?? /ForgeDock\s*[·-]\s*v?(\d+\.\d+(?:\.\d+)?)/.exec(String(r.data.banner ?? r.data.log ?? ""))?.[1]; const pv = v ?? placedEngine.get(id); return withImage(pv && !r.data.engineVersion ? { ...r.data, engineVersion: String(pv) } : r.data, placedImage.get(id)); } return null; }, /* #5931 */
     /** #6117: the lane's run log (jsonl text, capped) and the last ~200 lines of its stderr/stdout; null from a pool without the endpoint (404/405) or any error. Kept by the agent for a grace period after destroy. */
     async runlog(id) { const r = await call("GET", `${p(id)}/runlog`); return r.ok && r.data && typeof r.data === "object" ? { runLog: String(r.data.run_log ?? ""), tail: String(r.data.tail ?? "") } : null; },
     async usage(id) { const r = await call("GET", `${p(id)}/usage`); return r.ok && Number.isFinite(Number(r.data?.minutes)) ? { minutes: Number(r.data.minutes), ...(typeof r.data.agent === "string" && r.data.agent ? { agent: r.data.agent } : {}) } : null; }, // agent: #4549, optional
     async stop(id) { const r = await call("POST", `${p(id)}/stop`); if (r.ok) return true; if (r.status === 404 || r.status === 405) return false; throw fail("stop", r); },
-    async destroy(id) { const r = await call("DELETE", p(id)); if (r.ok || r.status === 404) return true; throw fail("destroy", r); },
+    /** #6536: declare the sandbox lost (the agent is silent); the router keeps it on disk under a fenced key. False when refused (agent answering). */
+    async fence(id) { const r = await call("POST", `${p(id)}/fence`); if (r.ok) return true; if (r.status === 404 || r.status === 409) return false; throw fail("fence", r); },
+    /** #6536: the agent holding sandbox `id` (`GET /agents` -> `sandboxes`) and its seconds of poll silence ({agent, silent_for_s}; null silence when it is answering or unknown). */
+    async agentSilence(id) {
+      const r = await call("GET", "/agents");
+      const host = r.ok ? r.data?.sandboxes?.[id]?.agent : null;
+      const a = typeof host === "string" && Array.isArray(r.data?.agents) ? r.data.agents.find((x) => x?.name === host) : null;
+      return typeof host === "string" ? { agent: host, silent_for_s: a && a.ok !== true && Number.isFinite(a.silent_for_s) ? a.silent_for_s : null } : null;
+    },
     /** #5422: the sandboxes the router knows (`GET /agents` -> `sandboxes`, id -> {agent, issue, batch}) as [{id, issue}]. Anything but a well-formed answer throws: an unknown list is never an empty one. */
     async inventory() {
       const r = await call("GET", "/agents");
@@ -331,7 +344,7 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
     relays,
     serviceRelay,
     async start({ issue, args = [], env: laneEnv = env, secrets = settings.secrets ?? [], minLaneEngine = null }) {
-      if (settings.laneToolsErrors?.length) throw Object.assign(new Error(settings.laneToolsErrors.join("; ")), { code: "lane_tools.invalid" }); // #5650
+      if (settings.laneToolsErrors?.length || settings.laneToolRecipeErrors?.length) throw Object.assign(new Error([...(settings.laneToolsErrors ?? []), ...(settings.laneToolRecipeErrors ?? [])].join("; ")), { code: "lane_tools.invalid" }); // #5650, #6523
       const id = idFor(issue);
       // Each allowlisted secret from the env, else the keychain (#4254); nothing else from the host.
       const resolved = {};
@@ -348,6 +361,7 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
         priority: "borrow", // #5856: lanes run on leftover capacity; a pool with reservations throttles/drains them for reserved work
         repo: { slug: repo, url: repo ? `https://github.com/${repo}.git` : null, ref: li >= 0 ? args[li + 1] ?? null : null },
         ...(settings.laneTools?.length ? { lane_tools: settings.laneTools } : {}), // #5650: per-repo lane image
+        ...(settings.laneToolRecipes && Object.keys(settings.laneToolRecipes).length ? { lane_tool_recipes: settings.laneToolRecipes } : {}), // #6523: repo-defined recipes for that image
         ...(envSnap?.enabled ? { env_snapshots: { enabled: true, ready: envSnap.ready, keep: envSnap.keep, max_age_days: envSnap.maxAgeDays } } : {}), // the agent builds and stages snapshots outside the lane
         ...(warm ? { warm } : {}), // #4912: the pool agent keeps this many warm sandboxes for the repo
         cache: settings.cacheStore ? { store: settings.cacheStore, key: safeSegment(String(repo ?? "repo")) } : null,
@@ -379,6 +393,7 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
       let s;
       // #4672: a transport error is not an exit; it propagates and providerLanes retries it for execution.unreachable_window_min.
       s = await transport.status(h.id);
+      if (s !== "running") { const why = transport.endReason?.(h.id); if (why) h.endReason = why; } // #6538: named in the engine-error detail
       await pullLogs(h);
       if (s === "running") await pullStage(h);
       if (s === "running") serviceRelay(h).catch(() => {}); // #4778: in the background; never changes the status
@@ -397,6 +412,13 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
       if (typeof transport.agentOnline !== "function") return null;
       return transport.agentOnline(typeof h?.agent === "string" && h.agent ? h.agent : null);
     },
+    /** #6536: {agent, ms}: how long the pool agent holding this sandbox has been silent (ms null when answering or unknown). Never throws. */
+    async agentSilentMs(h) {
+      if (typeof transport.agentSilence !== "function" || !h?.id) return null;
+      try { const x = await transport.agentSilence(h.id); return x ? { agent: x.agent, ms: Number.isFinite(x.silent_for_s) ? x.silent_for_s * 1000 : null } : null; } catch { return null; }
+    },
+    /** #6536: fence the handle's sandbox on the router (re-keyed, kept on the agent). */
+    async fence(h) { return typeof transport.fence === "function" ? (await transport.fence(h.id)) === true : false; },
     async capacity() {
       // #5048: no capacity() is unknown (null); a transport error propagates, so the caller can report the pool down
       if (typeof transport.capacity !== "function") return null;

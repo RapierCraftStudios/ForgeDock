@@ -28,3 +28,12 @@ describe("#5447 test_plan.env", () => {
     assert.deepEqual(lackedTools({ test_plan: { env: ["pytest"] }, validate: [] }, ["pytest"]), { tools: ["pytest"], ids: ["test_plan.env"] });
   });
 });
+
+describe("#6523 lackedTools ignores capability names", () => {
+  it("#6523 an SSH alias declared in env is no lacked tool when it is a host capability", async () => {
+    const { lackedTools } = await import("./toolplace.mjs");
+    const c = { test_plan: [{ env: "netcup-monitor", level: "unit" }] };
+    assert.deepEqual(lackedTools(c, ["netcup-monitor"], { capabilities: ["netcup-monitor"] }).tools, []);
+    assert.deepEqual(lackedTools(c, ["netcup-monitor"]).tools, ["netcup-monitor"]);
+  });
+});

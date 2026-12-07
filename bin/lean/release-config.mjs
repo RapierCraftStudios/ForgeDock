@@ -52,7 +52,7 @@ export const POLICY_SCHEMA = obj({
   lanes: { t: "map", v: obj({ pipeline: S, ci_tier: S, approval: S, budget: S, base: en("live", "integration", "default"), units_max: N, max_risk: en("low", "medium", "high"), train_max_issues: N, train_max_units: N, soak_min: { t: "any" }, flag_policy: en("require", "warn", "off"), requires: list() }) },
   credentials: obj({ gate_app: SN, lane_env_strip: list() }),
   merge: obj({ approval: en("confirm", "with-plan", "auto"), method: en("merge-commit", "squash", "rebase"), trailers: list() }),
-  ci: obj({ provider: en("github-actions", "command"), required_checks: ANY, selection: ANY, rerun_budget_min: N, fix: obj({ max_rounds: I, co_start: B, full_run_workflow: S }), flake: obj({ quarantine_after: N, window_days: N }), unskippable: list(), tiers: { t: "map", v: obj({ jobs: list() }) }, nightly: ANY, budget: ANY }),
+  ci: obj({ provider: en("github-actions", "command"), required_checks: ANY, selection: ANY, rerun_budget_min: N, fix: obj({ max_rounds: I, co_start: B, full_run_workflow: S }), flake: obj({ quarantine_after: N, window_days: N }), on_request: obj({ enabled: B, label: S, trigger: en("at_mark_ready", "manual"), resignal: en("draft_flip", "rerun"), not_requested_marker: S }), unskippable: list(), tiers: { t: "map", v: obj({ jobs: list() }) }, nightly: ANY, budget: ANY }),
   preflight: obj({ commands: list(), timeout_s: N, blocking: B }),
   deploy: obj({ live_release_command: S, freeze_variable: S, concurrency_group: S, start_timeout_s: N, stage_timeout_s: N, expected_digests_command: S, recovery: obj({ rerun_max: I, max_attempts: I, signatures: list() }), pipelines: { t: "map", v: PIPELINE } }),
   verify: obj({ workflow: S, results: list(obj({ workflow: S, kind: en("smoke", "edge", "convergence") })), flags: list(obj({ flag: S, off_command: S })), slis: list(ANY), post_deploy_checks_file: S, close_requires: en("verified", "deployed") }),
@@ -121,6 +121,8 @@ export function validatePolicy(policy) {
   const rest = [];
   walk(POLICY_SCHEMA, policy, "", rest);
   out.push(...rest.filter((l) => !DEFERRED_UNKNOWN.has(l)));
+  const onReq = policy.ci?.on_request; // #6519: a request-gated CI needs a label and a marker to act on
+  if (kind(onReq) === "object" && onReq.enabled === true) for (const k of ["label", "not_requested_marker"]) if (k in onReq && !String(onReq[k] ?? "").trim()) out.push(`ci.on_request.${k}: must not be empty when enabled`);
   if (policy.schema !== 1) out.push("schema: required and must be 1");
   if (!out.length) unreachable(policy, out);
   return out;

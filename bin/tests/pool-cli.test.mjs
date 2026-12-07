@@ -1,7 +1,7 @@
 import { tmpDir } from "./_tmp.mjs";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync, mkdirSync } from "node:fs";
+import { writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { poolFromCli } from "../engine-cli.mjs";
 
@@ -39,6 +39,12 @@ describe("forgedock pool (#4544)", () => {
     assert.equal(JSON.parse(out).agents.length, 2);
     assert.match(err, /a1: host_disk_free_gb 42\.5, growth 30 GB\/h WARNING: host drive full in ~1\.4 h/);
     assert.doesNotMatch(err, /a2/);
+  });
+  it("pool status prints stale agent line with the upgrade command (#6531)", async () => {
+    const s = setup();
+    const { out } = await run(["status"], s, { ok: true, status: 200, data: { agents: [{ name: "marcode1", engine_version: "0.0.1" }, { name: "fresh", engine_version: JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version }] } });
+    assert.match(out, /stale agent marcode1: engine v0\.0\.1 \(host v[\d.]+\).*forgedock pool upgrade marcode1/);
+    assert.doesNotMatch(out, /stale agent fresh/);
   });
   it("status lists agents; upgrade targets one agent", async () => {
     const s = setup();

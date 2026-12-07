@@ -6,6 +6,10 @@ import assert from "node:assert/strict";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { sharedPendingLines } from "./schedd.mjs";
 import { openBatch, ownerOf, dispatchOwner } from "./batch.mjs";
+import { hostname } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { orchestrate } from "./orchestrate.mjs";
 import { orchestrateFromCli, makeDispatchCheck } from "../engine-cli.mjs";
 
 process.env.FORGEDOCK_SCHED_DIR = tmpDir("owned-sched-");
@@ -78,5 +82,27 @@ describe("cross-batch ownership (#5471)", () => {
     const lines = sharedPendingLines(statuses.batches);
     assert.ok(lines.some((t) => /#5 is pending in 2 batches \(bA, bB\)/.test(t)), lines.join("\n"));
     assert.ok(!lines.some((t) => /#6 is pending/.test(t)));
+  });
+});
+
+describe("live runner claim (#6526)", () => {
+  const run = (b, extra = {}) => { const done = []; const updates = []; return orchestrate({ issues: [5], parallel: 1, pollMs: 5, store: b.store, readBody: async () => "", onUpdate: (u) => updates.push(u), runOne: async (n) => { done.push(n); return { terminalReason: "merged", pr: 1, cost_usd: 0 }; }, ...extra }).then((rows) => ({ rows, done, updates })); };
+  const fresh = (root, id) => seed(root, id, { running: { 5: { startedAt: Date.now() } } });
+  it("live runner claim: resume keeps a fresh no-pid record: no run.interrupted, no requeue", async () => {
+    const b = fresh(tmpDir("claim-live-"), "bL");
+    writeFileSync(join(b.dir, "runner"), JSON.stringify({ pid: process.ppid, host: hostname(), script: null, startedAt: Date.now() }));
+    const { done, updates } = await run(b);
+    assert.deepEqual(done, [], "the lane is not dispatched a second time");
+    assert.ok(!updates.some((u) => u.code === "run.interrupted"), JSON.stringify(updates));
+    assert.ok(b.store.load().running[5], "the record is kept for its owner");
+    assert.equal(JSON.parse(readFileSync(join(b.dir, "runner"), "utf8")).pid, process.ppid, "the owner's claim is untouched");
+  });
+  it("live runner claim: a dead claim still requeues the record after a restart (P2)", async () => {
+    const b = fresh(tmpDir("claim-dead-"), "bD");
+    writeFileSync(join(b.dir, "runner"), JSON.stringify({ pid: 2 ** 22 + 12345, host: hostname(), script: null, startedAt: Date.now() }));
+    const { done, updates } = await run(b);
+    assert.deepEqual(done, [5]);
+    assert.ok(updates.some((u) => u.code === "run.interrupted"));
+    assert.equal(existsSync(join(b.dir, "runner")), false, "released at the end");
   });
 });

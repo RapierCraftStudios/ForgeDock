@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
-import { releaseFromCli, readReleaseConfig, openRelease, newReleaseId } from "./release.mjs";
+import { releaseFromCli, readReleaseConfig, openRelease, newReleaseId, withStubs, RELEASE_STEPS } from "./release.mjs";
 import { reviewStep, fixStep, realSeam } from "./release-review.mjs";
 import { postMergeStep } from "./release-postmerge.mjs";
 
@@ -687,5 +687,29 @@ describe("realReleaseIo.batches live/engineVersion and admitted (#6487)", () => 
     assert.deepEqual([by[2].live, by[2].engineVersion], [true, "9.9.9"]);
     assert.deepEqual(io.admitted("b20261203-000000-2", [7, 8, 9]), [7, 8]);
     assert.deepEqual(io.admitted("b20261019-000000-1", [7]), []);
+  });
+});
+
+describe("awaiting-ci-request (#6519)", () => {
+  it("R3: a step result with awaiting ends the run as awaiting-ci-request (exit 3), is not marked done and names `--request-ci`", async () => {
+    const root = tmp(), io = fakeIo();
+    const steps = Object.fromEntries(RELEASE_STEPS.map((n) => [n, async () => ({})]));
+    steps["release-pr"] = async () => ({ pr: 9 }); steps["mark-ready"] = async () => ({ awaiting: "CI of #9 is request-gated" });
+    const code = await releaseFromCli(["--repo", REPO], { io, env: { FORGEDOCK_RELEASE_DIR: root }, cwd: root, mounts: DISK, steps: withStubs(steps) });
+    assert.equal(code, 3);
+    const line = io.printed.find((l) => /awaiting-ci-request at mark-ready/.test(l));
+    assert.match(line, /forgedock release --request-ci r\d/);
+    const id = /release (r[\d-]+):/.exec(line)[1];
+    assert.notEqual(openRelease(root, id).load().steps["mark-ready"]?.done, true);
+  });
+  it("R10: --request-ci is an accepted option; without ci.on_request enabled it refuses and requests nothing", async () => {
+    const root = tmp(), io = fakeIo(), id = newReleaseId(1_700_000_000_000);
+    const rel = openRelease(root, id);
+    rel.save({ v: 1, id, repo: REPO, steps: { "release-pr": { done: true, result: { pr: 9 } } }, held: [] });
+    const gh = [];
+    const code = await releaseFromCli(["--request-ci", id, "--repo", REPO], { io: { ...io, gh: async (a) => { gh.push(a); return io.gh(a); } }, env: { FORGEDOCK_RELEASE_DIR: root }, cwd: root, mounts: DISK });
+    assert.equal(code, 1);
+    assert.ok(io.printed.some((l) => /ci\.on_request is not enabled/.test(l)));
+    assert.ok(!gh.some((a) => a[0] === "pr"));
   });
 });
