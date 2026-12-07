@@ -344,7 +344,7 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
     relays,
     serviceRelay,
     async start({ issue, args = [], env: laneEnv = env, secrets = settings.secrets ?? [], minLaneEngine = null }) {
-      if (settings.laneToolsErrors?.length) throw Object.assign(new Error(settings.laneToolsErrors.join("; ")), { code: "lane_tools.invalid" }); // #5650
+      if (settings.laneToolsErrors?.length || settings.laneToolRecipeErrors?.length) throw Object.assign(new Error([...(settings.laneToolsErrors ?? []), ...(settings.laneToolRecipeErrors ?? [])].join("; ")), { code: "lane_tools.invalid" }); // #5650, #6523
       const id = idFor(issue);
       // Each allowlisted secret from the env, else the keychain (#4254); nothing else from the host.
       const resolved = {};
@@ -361,6 +361,7 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
         priority: "borrow", // #5856: lanes run on leftover capacity; a pool with reservations throttles/drains them for reserved work
         repo: { slug: repo, url: repo ? `https://github.com/${repo}.git` : null, ref: li >= 0 ? args[li + 1] ?? null : null },
         ...(settings.laneTools?.length ? { lane_tools: settings.laneTools } : {}), // #5650: per-repo lane image
+        ...(settings.laneToolRecipes && Object.keys(settings.laneToolRecipes).length ? { lane_tool_recipes: settings.laneToolRecipes } : {}), // #6523: repo-defined recipes for that image
         ...(envSnap?.enabled ? { env_snapshots: { enabled: true, ready: envSnap.ready, keep: envSnap.keep, max_age_days: envSnap.maxAgeDays } } : {}), // the agent builds and stages snapshots outside the lane
         ...(warm ? { warm } : {}), // #4912: the pool agent keeps this many warm sandboxes for the repo
         cache: settings.cacheStore ? { store: settings.cacheStore, key: safeSegment(String(repo ?? "repo")) } : null,

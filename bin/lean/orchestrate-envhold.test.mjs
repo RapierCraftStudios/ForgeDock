@@ -185,6 +185,15 @@ describe("#5755 one env issue per signature", () => {
     assert.equal(calls.length, 2, "no recovery lane is launched");
   });
 
+  it("#6523 declared-env signature: the test-plan env park text shares one env signature across lanes", async () => {
+    const e = seam();
+    const declared = (n) => ({ terminalReason: "needs-human", code: "env.tool_missing", detail: `This host lacks html2text, which the contract's test plan declares in env; lane ${n} ${Math.random()}` });
+    const { byIssue } = await harness({ script: { 1: [declared(1)], 2: [declared(2)] }, envHold: null, extra: { envIssue: e } });
+    assert.equal(byIssue[1].outcome, "held");
+    assert.deepEqual(e.calls.map((c) => c.sig), ["env.tool_missing|html2text", "env.tool_missing|html2text"]);
+    assert.deepEqual(e.calls[1].issues, [1, 2]);
+  });
+
   it("after 2 issues hit a signature a pending issue whose body names the tool is not admitted", async () => {
     const e = seam();
     const bodies = { 3: "needs html2text to validate", 4: "unrelated" };
