@@ -274,17 +274,17 @@ To override (ship known issues with documented reason), post a comment starting 
   fi
 else
   echo "✅ Open review-finding gate: PASSED — no open findings for PRs in this bundle."
-  # Post FORGE:GATE_PASS for symmetric observability — bypass is indistinguishable from clean pass without this
+  # Observability only: this is NOT the gate verdict, so it never carries FORGE:GATE_PASS (#6605); the one verdict is the staging-review summary.
   if [ -n "$PR_NUMBER" ]; then
-    gh_retry gh pr comment "$PR_NUMBER" -R $GH_REPO --body "<!-- FORGE:GATE_PASS -->
-## Deploy Gate: PASSED
+    gh_retry gh pr comment "$PR_NUMBER" -R $GH_REPO --body "<!-- FORGE:OPEN_FINDING_PASS -->
+## Open-finding pre-check: passed
 
-**Gate**: open-review-finding check
+**Gate**: open-review-finding check (pre-check, not the deploy gate verdict)
 **Result**: PASS — no open \`review-finding\` issues exist for PRs in this bundle.
 **Bundle PRs**: ${ALL_PR_NUMBERS}
 **Timestamp**: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 
-<!-- FORGE:GATE_PASS:TYPE=open-review-finding -->" 2>/dev/null || true
+<!-- FORGE:OPEN_FINDING_PASS:TYPE=open-review-finding -->" 2>/dev/null || true
   fi
 fi
 echo "RESULT: PASS"

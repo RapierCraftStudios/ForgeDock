@@ -254,7 +254,8 @@ export async function gateState({ io, repo, pr, head }) {
   const comments = json(await io.gh(["pr", "view", String(pr), "--repo", repo, "--json", "comments"]))?.comments ?? [];
   const bodies = comments.map((c) => String(c.body ?? ""));
   let marker = null;
-  for (const b of bodies) { if (b.includes("FORGE:GATE_PASS")) marker = "pass"; else if (b.includes("FORGE:GATE_FAILURE")) marker = "failure"; }
+  // #6605: only the final staging-review verdict is the pass, never a pre-check or test-gate comment.
+  for (const b of bodies) { if (b.includes("FORGE:GATE_PASS:TYPE=staging-review")) marker = "pass"; else if (b.includes("FORGE:GATE_FAILURE")) marker = "failure"; }
   const checks = json(await io.gh(["api", `repos/${repo}/commits/${head}/check-runs`, "--jq", "[.check_runs[] | {name, conclusion}]"])) ?? [];
   let gate = checks.find((c) => c.name === "forge/deploy-gate");
   // gate-marker-check.yml posts forge/deploy-gate as a commit STATUS (POST /statuses), not a check run: read the

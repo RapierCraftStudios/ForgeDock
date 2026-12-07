@@ -16,7 +16,7 @@ const REPO = "o/r", HEAD = "a".repeat(40);
 /** io fake; `world` tunes the gh answers. */
 function fakeIo(world = {}) {
   const calls = [], par = [], printed = [];
-  const w = { lanes: [], openStaging: [], batches: [], releasePr: [{ number: 7, headRefOid: HEAD, url: "u" }], comments: [{ body: "FORGE:GATE_PASS" }], gate: "success", ...world };
+  const w = { lanes: [], openStaging: [], batches: [], releasePr: [{ number: 7, headRefOid: HEAD, url: "u" }], comments: [{ body: "<!-- FORGE:GATE_PASS:TYPE=staging-review -->" }], gate: "success", ...world };
   const io = {
     calls, par, printed, now: () => 1_700_000_000_000, print: (l) => printed.push(l),
     sleeps: [], ran: [], sleep: async (ms) => { io.sleeps.push(ms); },

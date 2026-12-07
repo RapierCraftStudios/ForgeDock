@@ -211,7 +211,8 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # #6605: a label/edit event on a release PR must queue behind the running check, not cancel it and force a re-run; only a push supersedes.
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 permissions:
   contents: read

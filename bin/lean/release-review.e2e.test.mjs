@@ -45,7 +45,7 @@ function world() {
     addNotes: async () => {},
     summary: async ({ filed }) => {
       const pass = w.fixed;
-      w.comments.push(pass ? "<!-- FORGE:GATE_PASS -->" : "<!-- FORGE:GATE_FAILURE -->");
+      w.comments.push(pass ? "<!-- FORGE:GATE_PASS:TYPE=staging-review -->" : "<!-- FORGE:GATE_FAILURE -->");
       return { code: pass ? 0 : 1, lines: [], data: { verdict: pass ? "APPROVE FOR DEPLOY" : "BLOCK DEPLOY", marker: pass ? "FORGE:GATE_PASS" : "FORGE:GATE_FAILURE", ciFailing: 0, filed } };
     },
     runLane: async ({ issue, lane }) => { w.lanes.push([issue, lane]); w.fixed = true; w.head++; return { terminalReason: "merged" }; },
@@ -62,7 +62,7 @@ describe("forgedock release, review to gate (e2e on in-memory GitHub)", () => {
     assert.match(out.reason, /GATE_PASS/);
     assert.deepEqual(w.issues, ["leak"], "the finding was filed");
     assert.deepEqual(w.lanes, [[999, "staging"]], "one fix lane, on the consolidated fix issue, on the staging branch");
-    assert.deepEqual(w.comments, ["<!-- FORGE:GATE_FAILURE -->", "<!-- FORGE:GATE_PASS -->"], "failure at the first head, pass after the delta review");
+    assert.deepEqual(w.comments, ["<!-- FORGE:GATE_FAILURE -->", "<!-- FORGE:GATE_PASS:TYPE=staging-review -->"], "failure at the first head, pass after the delta review");
     assert.ok(w.agents.includes("release-review-security") && w.agents.includes("release-review-regression-risk") && w.agents.includes("release-test-gate"), "the full panel ran");
     assert.ok(w.printed.some((l) => l.includes(`--match-head-commit ${sha(2)}`)), "merge command at the fixed head");
   });
