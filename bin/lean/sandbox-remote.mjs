@@ -363,7 +363,7 @@ export function remoteProvider({ batch, repo, settings = {}, name = "remote", tr
       let seed = null;
       const source = ["dispatcher", "github"].includes(settings.repoSource) ? settings.repoSource : "auto";
       if (!claimed && repo && settings.repoDir && source !== "github" && typeof transport.seed === "function") {
-        try { seed = await seedMirror({ transport, id, slug: repo, cacheKey: spec.cache?.key ?? repo, repoDir: settings.repoDir, now }); }
+        try { seed = await seedMirror({ transport, id, slug: repo, cacheKey: spec.cache?.key ?? repo, repoDir: settings.repoDir, branches: [...new Set(["main", "staging", spec.repo.ref].filter(Boolean))], now }); }
         catch (e) {
           if (source === "dispatcher") throw Object.assign(new Error(`repo seeding failed (repo_source=dispatcher): ${redact(e?.message ?? e, [...known]).slice(0, 200)}`), { code: "pool.seed_failed", transient: e?.transient === true });
           seed = { sent: false, fallback: true, reason: redact(e?.message ?? e, [...known]).slice(0, 160) };
