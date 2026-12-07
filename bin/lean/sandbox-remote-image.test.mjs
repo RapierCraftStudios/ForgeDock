@@ -41,3 +41,16 @@ describe("#6476 lane image in the remote result", () => {
     assert.deepEqual(withImage({ a: 1 }, { version: "2.0.0", source: "built" }), { a: 1, imageVersion: "2.0.0", imageSource: "built" });
   });
 });
+
+describe("#6523 repo-defined lane tool recipes in the launch spec", () => {
+  it("#6523 settings.laneToolRecipes ride the launch spec next to lane_tools; absent when none", async () => {
+    const { remoteProvider } = await import("./sandbox-remote.mjs");
+    const specs = [];
+    const transport = { async launch(spec) { specs.push(spec); return { id: spec.id }; }, async status() { return "running"; } };
+    const mk = (settings) => remoteProvider({ batch: { id: "b" }, repo: "o/r", transport, env: {}, gitIdentity: () => null, settings });
+    await mk({ laneTools: ["hadolint"], laneToolRecipes: { hadolint: { versioned: false, steps: ["RUN true"] } } }).start({ issue: 7, args: [] });
+    await mk({ laneTools: ["shellcheck"] }).start({ issue: 8, args: [] });
+    assert.deepEqual(specs[0].lane_tool_recipes, { hadolint: { versioned: false, steps: ["RUN true"] } });
+    assert.equal("lane_tool_recipes" in specs[1], false);
+  });
+});

@@ -17,9 +17,12 @@ const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
 const git = async (cwd, args, opts = {}) => (await run("git", args, { cwd, encoding: opts.binary ? "buffer" : "utf8", maxBuffer: 1 << 30 })).stdout;
 
 /** The refs to ship: origin's branches (the agent maps them to refs/heads/*; local branches only when there are none) and tags; never the origin/HEAD symref. */
-async function wantRefs(repoDir) {
+async function wantRefs(repoDir, branches = null) {
   const list = async (...pats) => (await git(repoDir, ["for-each-ref", "--format=%(refname)", ...pats])).split("\n").filter(Boolean);
   const origin = (await list("refs/remotes/origin")).filter((r) => r !== "refs/remotes/origin/HEAD");
+  // #6527: a wave of lanes needs only the base branches, not ~2k refs; no match (or no filter) ships everything.
+  const wanted = Array.isArray(branches) && branches.length ? origin.filter((r) => branches.includes(r.slice("refs/remotes/origin/".length))) : [];
+  if (wanted.length) return wanted;
   return [...(origin.length ? origin : await list("refs/heads")), ...(await list("refs/tags"))];
 }
 
@@ -27,8 +30,8 @@ async function wantRefs(repoDir) {
  * The bundle bytes for `repoDir` given the agent's `tips` ({ref: sha} or "absent"), or null when the agent already has everything.
  * Tips the dispatcher's repo does not contain are skipped as exclusions (the bundle is then larger, never invalid).
  */
-export async function buildBundle(repoDir, tips) {
-  const refs = await wantRefs(repoDir);
+export async function buildBundle(repoDir, tips, branches = null) {
+  const refs = await wantRefs(repoDir, branches);
   if (!refs.length) throw new Error("local repo has no refs to bundle");
   const excl = [];
   if (tips && typeof tips === "object") {
@@ -40,6 +43,31 @@ export async function buildBundle(repoDir, tips) {
   catch (e) { if (/empty bundle/i.test(String(e.stderr))) return null; throw e; }
 }
 
+/** #6527: concurrent builds for one (repo, tip-set, branches, ref tips) share one `git bundle`; the result is kept briefly for lanes of the same wave. */
+const SHARE_MS = 15_000, inflight = new Map();
+async function sharedBundle(repoDir, tips, branches) {
+  const refs = await git(repoDir, ["for-each-ref", "--format=%(objectname) %(refname)"]);
+  const key = createHash("sha1").update(JSON.stringify([repoDir, tips && typeof tips === "object" ? Object.values(tips).sort() : tips ?? null, branches ?? null, refs])).digest("hex");
+  const hit = inflight.get(key);
+  if (hit) return hit;
+  const p = buildBundle(repoDir, tips, branches);
+  inflight.set(key, p);
+  const drop = () => inflight.delete(key);
+  p.then(() => setTimeout(drop, SHARE_MS).unref(), drop);
+  return p;
+}
+
+/** #6527: at most MAX_SEEDS seeds run at once so a wave does not flood the router and agent. */
+const MAX_SEEDS = 4;
+let activeSeeds = 0;
+const seedQueue = [];
+async function withSeedSlot(fn) {
+  if (activeSeeds >= MAX_SEEDS) await new Promise((res) => seedQueue.push(res));
+  else activeSeeds++;
+  try { return await fn(); }
+  finally { const next = seedQueue.shift(); if (next) next(); else activeSeeds--; }
+}
+
 /** Size of the whole repo's packed objects in bytes (what a full transfer would move). */
 async function repoBytes(repoDir) {
   try { const o = await git(repoDir, ["count-objects", "-v"]); const n = (k) => Number(new RegExp(`^${k}: (\\d+)`, "m").exec(o)?.[1] ?? 0); return (n("size") + n("size-pack")) * 1024; } catch { return 0; }
@@ -49,15 +77,17 @@ async function repoBytes(repoDir) {
  * Seed the agent mirror of `slug` for sandbox `id`. Returns {sent, bytes, chunks, full, ms, upToDate}. Throws on any failure;
  * an older router/agent without the endpoints (404/405 from `transport.mirrors`) throws `{unsupported: true}`.
  */
-export async function seedMirror({ transport, id, slug, cacheKey = null, repoDir, now = () => Date.now() }) {
+export function seedMirror(opts) { return withSeedSlot(() => seedMirrorNow(opts)); }
+
+async function seedMirrorNow({ transport, id, slug, cacheKey = null, repoDir, branches = null, now = () => Date.now() }) {
   if (typeof transport.mirrors !== "function" || typeof transport.seed !== "function") throw Object.assign(new Error("transport has no mirror seeding"), { unsupported: true });
   const t0 = now();
-  if (!(await wantRefs(repoDir).catch(() => [])).length) throw new Error("local repo has no refs to bundle"); // nothing to seed from: no round trip
+  if (!(await wantRefs(repoDir, branches).catch(() => [])).length) throw new Error("local repo has no refs to bundle"); // nothing to seed from: no round trip
   const q = await transport.mirrors(id, { slug, cache_key: cacheKey });
   const tips = q?.mirrors?.[slug];
   if (tips === undefined) throw Object.assign(new Error("agent answered /mirrors without this repo"), { unsupported: true });
   const full = tips === "absent";
-  const bundle = await buildBundle(repoDir, full ? null : tips);
+  const bundle = await sharedBundle(repoDir, full ? null : tips, branches);
   if (!bundle) return { sent: false, bytes: 0, chunks: 0, full, ms: now() - t0, upToDate: true };
   const upload = sha256(bundle), base = { slug, cache_key: cacheKey, upload };
   let offset = (await transport.mirrors(id, { slug, cache_key: cacheKey, upload }))?.upload_offset ?? 0, chunks = 0, sent = 0;

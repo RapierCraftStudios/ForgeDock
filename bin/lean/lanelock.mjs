@@ -32,15 +32,17 @@ export async function otherLaneOwner({ gh, repo, issue, branch = `feat/issue-${i
 }
 
 /**
- * #5241: clear the lease on `issue`'s FORGE:STATE when `shouldClear(lease)` agrees (a cancelled lane's, once it ended).
+ * #5241: clear the lease on `issue`'s FORGE:STATE when `shouldClear(lease)` agrees (a cancelled lane's, once it ended). #6575: `holder` fences the clear on `lease.by`; `onReleased({issue, holder})` reports it.
  * @param {{projector: {readState: Function, writeState: Function}, issue: number, shouldClear?: (lease: object) => boolean}} a
  * @returns {Promise<boolean>} true when a lease was cleared; false when none, kept by the guard, or GitHub is unreadable (fail-safe)
  */
-export async function clearLease({ projector, issue, shouldClear = () => true }) {
+export async function clearLease({ projector, issue, shouldClear = () => true, holder = null, onReleased = null }) {
   try {
     const st = await projector.readState(issue);
     if (!st?.lease || !shouldClear(st.lease)) return false;
+    if (holder && st.lease.by !== holder) return false; // #6575: fenced by the lane's lease holder: a lease another run took over is never stolen
     await projector.writeState(issue, { ...st, lease: null });
+    try { onReleased?.({ issue, holder: st.lease.by ?? null }); } catch { /* the log is advisory */ }
     return true;
   } catch { return false; }
 }

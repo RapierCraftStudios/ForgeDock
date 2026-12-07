@@ -38,6 +38,22 @@ describe("#5348 enumerating list insertion", () => {
     assert.deepEqual(r.remaining.map((m) => m.symbol), ["gone"]);
     assert.equal(fs.readFileSync(join(cwd, "a.test.mjs"), "utf8"), `const L = ["one", "two", "three", "four"];\nconst M = ["x1", "x2", "x3", "x4"];\n`);
   });
+  it("#6566 fixtures: a JS registry list, a Python __all__ and a directory-listing test each get the new member", () => {
+    const cwd = tmp();
+    fs.writeFileSync(join(cwd, "reg.test.mjs"), `export const REGISTRY = {\n  "alpha": 1,\n};\nconst KEYS = ["alpha", "beta", "gamma"];\n`);
+    fs.writeFileSync(join(cwd, "test_all.py"), `EXPECTED = ["alpha", "beta", "gamma"]\nassert sorted(mod.__all__) == sorted(EXPECTED)\n`);
+    fs.writeFileSync(join(cwd, "dir.test.mjs"), `const files = readdirSync(dir);\nassert.deepEqual(files, ["run", "watch", "release"]);\n`);
+    const missing = [
+      { symbol: "delta", module: "m", test: "reg.test.mjs", line: 4 },
+      { symbol: "delta", module: "m.py", test: "test_all.py", line: 1 },
+      { symbol: "fresh", module: "bin/lean", test: "dir.test.mjs", line: 2 },
+    ];
+    const r = applyEnumerating({ missing, cwd });
+    assert.equal(r.applied.length, 3);
+    assert.match(fs.readFileSync(join(cwd, "reg.test.mjs"), "utf8"), /"gamma", "delta"\]/);
+    assert.match(fs.readFileSync(join(cwd, "test_all.py"), "utf8"), /"gamma", "delta"\]/);
+    assert.match(fs.readFileSync(join(cwd, "dir.test.mjs"), "utf8"), /"release", "fresh"\]/);
+  });
   it("a failed write moves only that test's rows to remaining, not another test's applied rows", () => {
     const cwd = tmp();
     fs.writeFileSync(join(cwd, "a.test.mjs"), `const L = ["one", "two", "three"];\n`);

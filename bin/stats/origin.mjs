@@ -13,6 +13,7 @@ export const ORIGINS = Object.freeze(["requested", "session", "production", "rev
 export const PIPELINE_ORIGINS = Object.freeze(["production", "review-finding", "follow-up"]);
 export const OUTCOMES = Object.freeze(["merged", "closed-invalid", "other-closed", "open"]);
 const PRODWATCH_RE = /<!--\s*FORGE:PRODWATCH\b/;
+const PRODUCTION_PHASES = new Set(["prodwatch", "postdeploy-check", "postdeploy-monitor"]);
 const PRODUCTION_LABELS = new Set(["prod-watch", "post-deploy", "monitoring"]);
 const INVALID_LABELS = new Set(["invalid", "duplicate", "wontfix"]);
 const labelNames = (issue) => (issue?.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean);
@@ -26,7 +27,7 @@ export function originClass(issue) {
   if (o) {
     if (o.by === "human") return { kind: "requested", stamped: true };
     if (o.by === "session") return { kind: "session", stamped: true };
-    const k = o.phase === "prodwatch" ? "production" : labelKind(issue);
+    const k = PRODUCTION_PHASES.has(o.phase) ? "production" : labelKind(issue);
     return { kind: k === "requested" || k === "unknown" ? "follow-up" : k, stamped: true };
   }
   return { kind: labelKind(issue), stamped: false };

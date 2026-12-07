@@ -515,13 +515,32 @@ export function realSeam({ repo, def, env = process.env, laneStrip = [], cwd = p
     queueBlockers: async ({ blockers }) => {
       try {
         const batches = (await io?.batches?.(repo)) ?? [];
-        const open = batches.find((b) => !b.paused && !b.cancelled); // #6178: a paused or cancelled batch admits nothing
-        if (!open) return { batch: null, ...(batches.length ? { error: "every batch is paused or cancelled" } : {}) };
-        const add = io?.addToBatch ?? (async (id, nums) => { const { orchestrateFromCli } = await import("../engine-cli.mjs"); return orchestrateFromCli(["--add", id, ...nums.map(String)]); });
-        const res = await add(open.id, blockers);
-        // #6178: queued only when the add scheduled something; skipped ones (owned elsewhere, closed, unreadable) are not queued
-        if (res && !(res.added?.length || res.requeued?.length)) return { batch: null, error: `batch ${open.id} took none of ${blockers.map((n) => `#${n}`).join(" ")}: ${(res.skipped ?? []).map((x) => `#${x.issue} ${x.reason}`).join(", ") || "nothing added"}` };
-        return { batch: open.id };
+        // #6487: only a live batch of the current engine version can run the blockers (a finished or stale one admits nothing)
+        const cur = (await io?.version?.()) ?? null;
+        const usable = batches.filter((b) => !b.paused && !b.cancelled && b.live !== false && (cur == null || b.engineVersion === cur));
+        const open = usable[0];
+        const names = blockers.map((n) => `#${n}`).join(" ");
+        let id;
+        if (open) {
+          const add = io?.addToBatch ?? (async (bid, nums) => { const { orchestrateFromCli } = await import("../engine-cli.mjs"); return orchestrateFromCli(["--add", bid, ...nums.map(String)]); });
+          const res = await add(open.id, blockers);
+          // #6178: queued only when the add scheduled something; skipped ones (owned elsewhere, closed, unreadable) are not queued
+          if (res && !(res.added?.length || res.requeued?.length)) return { batch: null, error: `batch ${open.id} took none of ${names}: ${(res.skipped ?? []).map((x) => `#${x.issue} ${x.reason}`).join(", ") || "nothing added"}` };
+          id = open.id;
+        } else if (io?.startBatch) id = await io.startBatch(blockers, repo);
+        else return { batch: null, ...(batches.length ? { error: "no live batch of this engine version" } : {}) };
+        if (!id) return { batch: null, error: `no batch could be started for ${names}` };
+        // #6487: "queued" is true only when every blocker is pending or running in that batch (polled: a daemon applies the add asynchronously)
+        if (io?.admitted) {
+          let have = [];
+          for (const until = now() + 15_000; ; await sleep(500)) {
+            have = (await io.admitted(id, blockers)) ?? [];
+            if (blockers.every((n) => have.includes(n)) || now() >= until) break;
+          }
+          const missing = blockers.filter((n) => !have.includes(n));
+          if (missing.length) return { batch: null, error: `batch ${id} did not admit ${missing.map((n) => `#${n}`).join(" ")} (not pending or running)` };
+        }
+        return { batch: id };
       } catch (e) { return { batch: null, error: String(e?.message ?? e).split("\n")[0] }; }
     },
     holdReleasePr: async ({ pr, blockers, guards, queued, verdict }) => {

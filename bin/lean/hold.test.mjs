@@ -7,7 +7,7 @@ import { readFileSync, writeFileSync, chmodSync, existsSync } from "node:fs";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { HOLD_LABEL, HOLD_DESCRIPTION, isHeld, heldReason, closingRefs, staleHolds, prCreateRefs, releaseHeld, releaseOnPrCreate } from "./hold.mjs";
+import { HOLD_LABEL, HOLD_DESCRIPTION, HOLD_COLOR, ensureHoldLabel, isHeld, heldReason, closingRefs, staleHolds, prCreateRefs, releaseHeld, releaseOnPrCreate } from "./hold.mjs";
 import { parityMiss } from "./issuewatch.mjs";
 import { parseSelected } from "./reconcile.mjs";
 import { DEFAULT_SKIP_LABELS } from "./issuewatch-parity.mjs";
@@ -45,6 +45,17 @@ describe("#6426 forge:hold", () => {
     const l = JSON.parse(read("../labels.json")).find((x) => x.name === HOLD_LABEL);
     assert.equal(l.description, "Held by an operator; ForgeDock will not claim it");
     assert.equal(HOLD_DESCRIPTION, l.description);
+    assert.equal(HOLD_COLOR, l.color);
+  });
+  it("#6524: ensureHoldLabel force-creates the label and never throws", () => {
+    const calls = [];
+    ensureHoldLabel((a) => calls.push(a));
+    assert.deepEqual(calls, [["label", "create", HOLD_LABEL, "--color", HOLD_COLOR, "--description", HOLD_DESCRIPTION, "--force"]]);
+    assert.doesNotThrow(() => ensureHoldLabel(() => { throw new Error("gh"); }));
+  });
+  it("#6524: init and adopt provision labels through `forgedock labels setup`", () => {
+    assert.match(read("../../commands/forgedock-init.md"), /forgedock labels setup/);
+    assert.match(read("../../commands/adopt.md"), /forgedock labels setup/);
   });
   it("banner and /issue document --hold", () => {
     assert.match(read("../hooks/session-start.mjs"), /\/issue --hold/);

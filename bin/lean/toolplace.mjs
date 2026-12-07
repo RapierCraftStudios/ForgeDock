@@ -33,11 +33,11 @@ export function toolMisses(misses) {
 }
 
 /** `{tools, ids}`: tools the contract's validate/repro commands name that are in `lacks` (names a target is known to miss). */
-export function lackedTools(contract, lacks) {
+export function lackedTools(contract, lacks, { capabilities = [], files = [] } = {}) {
   const lack = new Set((Array.isArray(lacks) ? lacks : lacks ? [...lacks] : []).map(String));
   if (!lack.size || !contract || typeof contract !== "object") return { tools: [], ids: [] };
   try {
-    const declared = declaredEnv(contract).filter((t) => lack.has(t)).map((tool) => ({ kind: "command", tool, ids: ["test_plan.env"] })); // #5447
+    const declared = declaredEnv(contract, files, { capabilities }).filter((t) => lack.has(t)).map((tool) => ({ kind: "command", tool, ids: ["test_plan.env"] })); // #5447
     return toolMisses([...preflightProbes(contract, { cap: 1000 }).probes.filter((p) => lack.has(p.tool)), ...declared]);
   } catch { return { tools: [], ids: [] }; }
 }

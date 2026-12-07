@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// forge:suite-invariant: reads README/commands/ repo-wide, so the lane precheck always runs it (scripts/ci-local/scoping.mjs)
 //
 // Keeps the `/` autocomplete menu to the commands an operator actually runs. Phase sub-skills
 // (commands/<cmd>/**) are invoked by their parent via Skill(...) and declare `user-invocable: false`,

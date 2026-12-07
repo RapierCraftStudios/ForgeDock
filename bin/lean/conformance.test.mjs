@@ -4,7 +4,8 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { toolMisses } from "./toolplace.mjs";
-import { BINDING, builderOutcomeDeferral, GUIDANCE, guidanceStance, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, portableForgedockPaths, resolvingIo, testPlanProblems, proofEchoesDeliverable, outputTail, isEnvValidateFailure, removedPathsOf, shellSyntaxError, unrunnableValidate, describesUnrunnableCommand, baseFailingIds, unrelatedClaimProblem, vitestQuietFlag, vitestRootFlag, normalizeRunnerCommand, cliUsageError, validateContract, applyAmendments, precheck, reproFailures, reproQualityFailures, isBugIssue, parseReview, checkCompleteness, decide, closePlan, isInvestigation, formatShadowSummary, followupItems, inIssue, snapQuote, snapQuotes, isTestPath, normalizeEvidencePath, mergeReviewRows, reviewSkeleton, missingIds, resolveEvidencePath, movingBaseDiff, scopeText, evidencePathLine, evidencePathOnly, reaskable, matchCriterion, criterionLines, fillEngineRows, explainFailures, resolveForgedockPaths, missingTool, repoTracks, tmpdirInputs, isScopeCheck, isPureScopeCheck, dropScopeValidates, tagOutOfBand, outOfBandRequirements, isOutOfBand, followupMap, renderPendingFollowups, VERIFY_MODES, OUT_OF_BAND_RE, FOLLOWUP_CLASSES, followupClass, inLaneDeferral, pendingTracking, BUCKETS, bucketKind, bucketProblems, bucketTally, isE2eCommand, e2eVerified, applyValidateRecipes, deferChecklessPostDeploy, reproEnvMiss, ORCHESTRATOR_BUCKET, ownerRoute, weakenedE2eDecisions, guessedUvEnv, envProvisioningCommand, assertionFailure, projectDirPathMiss, rewriteProjectDirCommand, convertDelivered, mockedDeliverable, proofEchoDetail, contractRuleCounts, onlyTestPlanProblems } from "./conformance.mjs";
+import { parseDesignConfig } from "./design-gate.mjs";
+import { outcomePurpose, outcomeRows, BINDING, builderOutcomeDeferral, GUIDANCE, guidanceStance, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, portableForgedockPaths, resolvingIo, testPlanProblems, proofEchoesDeliverable, outputTail, isEnvValidateFailure, removedPathsOf, shellSyntaxError, unrunnableValidate, describesUnrunnableCommand, baseFailingIds, unrelatedClaimProblem, vitestQuietFlag, vitestRootFlag, normalizeRunnerCommand, cliUsageError, validateContract, applyAmendments, precheck, reproFailures, reproQualityFailures, isBugIssue, parseReview, checkCompleteness, decide, closePlan, isInvestigation, formatShadowSummary, followupItems, inIssue, snapQuote, snapQuotes, isTestPath, normalizeEvidencePath, mergeReviewRows, reviewSkeleton, missingIds, resolveEvidencePath, movingBaseDiff, scopeText, evidencePathLine, evidencePathOnly, reaskable, matchCriterion, criterionLines, fillEngineRows, explainFailures, resolveForgedockPaths, missingTool, repoTracks, tmpdirInputs, isScopeCheck, isPureScopeCheck, dropScopeValidates, tagOutOfBand, outOfBandRequirements, isOutOfBand, followupMap, renderPendingFollowups, VERIFY_MODES, OUT_OF_BAND_RE, FOLLOWUP_CLASSES, followupClass, inLaneDeferral, pendingTracking, BUCKETS, bucketKind, bucketProblems, bucketTally, isE2eCommand, e2eVerified, applyValidateRecipes, deferChecklessPostDeploy, reproEnvMiss, ORCHESTRATOR_BUCKET, ownerRoute, weakenedE2eDecisions, guessedUvEnv, envProvisioningCommand, assertionFailure, projectDirPathMiss, rewriteProjectDirCommand, convertDelivered, mockedDeliverable, proofEchoDetail, contractRuleCounts, onlyTestPlanProblems, userVisibleE2eProblems } from "./conformance.mjs";
 
 const ISSUE = "## Requirements\n1. The scrape route must release the spend reservation on 429.\n2. The search route must release the spend reservation on 429.\n\n- [ ] Billing pricing is unchanged.";
 const Q1 = "The scrape route must release the spend reservation on 429.";
@@ -244,6 +245,9 @@ describe("precheck (deterministic, no reviewer)", () => {
     assert.equal(builderOutcomeDeferral({ amended: true, disposition: "defer", class: "ops" }), false);
     assert.equal(builderOutcomeDeferral({ amended: true, disposition: "post-deploy", bucket: "owner:x" }), false);
     assert.equal(builderOutcomeDeferral({ disposition: "defer" }), false);
+    const oc = { requirements: [{ id: "R1", disposition: "defer", class: "ops" }, { id: "R2", disposition: "deliver" }] }; // #6495
+    assert.deepEqual(outcomeRows(oc, { title: "benchmark run", labels: [] }).map((r) => r.id), ["R1"]);
+    assert.deepEqual(outcomeRows(oc, { title: "fix: parse header", labels: [] }), []);
   });
   it("#6334 unrelatedClaimProblem refuses claimed test ids that pass on the base; unchecked claims pass", () => {
     assert.match(unrelatedClaimProblem({ tests: ["a", "b"] }, new Set(["a"])), /\bb\b/);
@@ -612,6 +616,31 @@ describe("conformance review: the engine computes the verdict from complete rows
   it("checkCompleteness lists every problem", () => assert.ok(checkCompleteness({}, ctx).problems.length >= 5));
 });
 
+describe("#6495 outcome-purpose close and out-of-band artifacts", () => {
+  it("#6495 out_of_band artifact: instrumented without a run artifact is unimplemented; with one it passes", () => {
+    const k = { requirements: [{ id: "R1", disposition: "deliver", verify: "out_of_band", evidence: "make bench", quote: "q" }], deliverables: [], validate: [], preserve: [] };
+    const run = (row) => precheck({ contract: k, result: { requirements: [{ id: "R1", status: "implemented", instrumented: true, ...row }], validation: [] }, changedFiles: [] }).failures.filter((f) => f.kind === "requirement_unimplemented");
+    assert.equal(run({}).length, 1);
+    assert.match(run({ artifact: "  " })[0].detail, /without a run artifact/);
+    assert.equal(run({ artifact: "make bench: 25/25 fixtures ok" }).length, 0);
+  });
+  it("#6495 closePlan outcome-purpose: one owner-deferred AC on an acceptance issue is partial and transferred", () => {
+    const k = { requirements: [{ id: "R1", disposition: "deliver" }, { id: "R2", disposition: "deliver" }, { id: "R3", disposition: "deliver" }, { id: "R4", disposition: "defer", bucket: "owner:run on real web", why: "needs spend" }] };
+    const p = closePlan(k, { title: "Growth Run: real-world acceptance" });
+    assert.equal(p.reason, "partial"); assert.equal(p.held, "outcome-purpose"); assert.equal(p.transferred, true);
+    assert.deepEqual(p.transfer.map((r) => r.id), ["R4"]);
+    assert.equal(closePlan(k, { title: "x", labels: [{ name: "benchmark" }] }).held, "outcome-purpose");
+    assert.equal(closePlan(k, { title: "refactor: rename helper" }).reason, "completed"); // #6332: one deferral alone never holds
+    assert.equal(outcomePurpose({ title: "fix: parse the acceptance header", labels: ["bug"] }), false);
+  });
+  it("#6495 followupItems outcome: pendingTracking leaves outcome rows out of the rollup filing", () => {
+    const k = { requirements: [{ id: "R4", disposition: "defer", bucket: "owner:run" }] };
+    assert.equal(pendingTracking(k).length, 1);
+    assert.equal(pendingTracking(k, { title: "Benchmark: all fixtures" }).length, 0);
+    assert.equal(pendingTracking(k, { title: "feat: add cache" }).length, 1);
+  });
+});
+
 describe("close plan and follow-up items", () => {
   it("#5285: a live default-on change with live acceptance deferred closes partial and names the blocker", () => {
     const k = { requirements: [{ id: "R3", disposition: "defer", bucket: "post-deploy" }] };
@@ -899,7 +928,7 @@ describe("#4404 verified out of band: a requirement measured outside the lane is
   const OOB_ISSUE = `${ISSUE}\n- [ ] ${LH}\n- [ ] ${TTI}\n- [ ] ${NIGHTLY}\n- [ ] Field perf stays within budget.`;
   const k = { ...C, requirements: [...C.requirements, { id: "R3", quote: LH, disposition: "deliver", evidence: "lighthouse-nightly" }] };
   const tagged = tagOutOfBand(k).contract;
-  const oobRow = { id: "R3", status: "partial", evidence: "web/perf/budget.test.js:4", validated_by: "V1", verify: "out_of_band", job: "lighthouse-nightly", instrumented: true };
+  const oobRow = { id: "R3", status: "partial", evidence: "web/perf/budget.test.js:4", validated_by: "V1", verify: "out_of_band", job: "lighthouse-nightly", instrumented: true, artifact: "lhci run: 3/3 pass" };
   const oobCtx = { ...ctx, contract: tagged, changedFiles: [...files, "web/perf/budget.test.js"], issueText: OOB_ISSUE };
   const withRow = (r) => ({ ...good, requirements: [...good.requirements, r], issue_coverage: [...good.issue_coverage, { quote: LH, status: "covered" }] });
 
@@ -950,7 +979,7 @@ describe("#4404 verified out of band: a requirement measured outside the lane is
 
   it("precheck: the builder's instrumented out-of-band row is not unimplemented; a bare partial one is", () => {
     const res = { requirements: [{ id: "R1", status: "implemented" }, { id: "R2", status: "implemented" }], validation: [{ id: "V1", exit: 0 }] };
-    const ok = { requirements: [...res.requirements, { id: "R3", status: "partial", instrumented: true }], validation: res.validation };
+    const ok = { requirements: [...res.requirements, { id: "R3", status: "partial", instrumented: true, artifact: "bench tail: 25/25 ok" }], validation: res.validation };
     assert.equal(precheck({ contract: tagged, result: ok, changedFiles: files }).ok, true);
     const no = { requirements: [...res.requirements, { id: "R3", status: "partial" }], validation: res.validation };
     const f = precheck({ contract: tagged, result: no, changedFiles: files }).failures;
@@ -959,7 +988,7 @@ describe("#4404 verified out of band: a requirement measured outside the lane is
 
   it("the skeleton row carries the job and an empty instrumented; outOfBandRequirements lists the job", () => {
     const sk = reviewSkeleton(tagged, files);
-    assert.deepEqual(sk.requirements.find((r) => r.id === "R3"), { id: "R3", status: "", evidence: "", validated_by: "", verify: "out_of_band", job: "lighthouse-nightly", instrumented: null, note: "" });
+    assert.deepEqual(sk.requirements.find((r) => r.id === "R3"), { id: "R3", status: "", evidence: "", validated_by: "", verify: "out_of_band", job: "lighthouse-nightly", instrumented: null, artifact: "", note: "" });
     assert.equal("instrumented" in sk.requirements[0], false);
     assert.deepEqual(outOfBandRequirements(tagged), [{ id: "R3", quote: LH, job: "lighthouse-nightly" }]);
   });
@@ -1280,6 +1309,7 @@ describe("per-kind modes and requirement evidence", () => {
 
 import { mutationTargets, mutationFailures, runMutationCheck, MUTATION_SURVIVED } from "./conformance.mjs";
 import { alreadyFixedOnBase, sourceDeliverableFailures } from "./conformance.mjs";
+import { reviewCoverage } from "./conformance.mjs";
 
 describe("mutation check (#4913)", () => {
   const c = {
@@ -2283,5 +2313,64 @@ describe("#6331 vitest no test files found is a contract defect", () => {
     const pc = precheck({ contract: c, result: { ...good, validation: [{ id: "V1", exit: 1 }] }, changedFiles: files, validateRuns: { V1: { rc: 1, output: out } } });
     assert.ok(codes(pc).includes("contract.invalid_command"));
     assert.ok(!pc.failures.some((x) => x.kind === "validate_failed"));
+  });
+});
+
+describe("#6516 review coverage of a large diff", () => {
+  const FILES = Array.from({ length: 134 }, (_, i) => `src/f${i}.js`);
+  const contract = { requirements: [], deliverables: FILES.map((path, i) => ({ id: `D${i + 1}`, path, change: "adopted", requirements: [] })), preserve: [], validate: [] };
+  const issueText = "foo must handle a null argument without throwing.";
+  const rows = (patch = {}) => ({ issue_coverage: [{ quote: issueText, contract_ids: [], status: "covered" }], requirements: [], scope: [], preserve: [], regressions: [], verdict: "CONFORMS", summary: "ok", ...patch });
+  const ctx = { contract, changedFiles: FILES, issueText, ignore: [] };
+  it("#6516 reviewCoverage counts reviewer rows and files_reviewed, never engine-filled rows", () => {
+    const rv = rows({ scope: [{ file: "src/f0.js", authorized_by: "D1" }, { file: "src/f1.js", authorized_by: "D2", filled: true }], files_reviewed: ["src/f2.js"], regressions: [{ at: "src/f3.js:4", failure: "x", evidence: "src/f3.js:4" }] });
+    const c = reviewCoverage(rv, FILES, []);
+    assert.equal(c.changed, 134); assert.equal(c.reviewed, 3); assert.ok(c.uncited.includes("src/f1.js"));
+    assert.equal(reviewCoverage(rv, FILES, [], FILES).ratio, 1);
+    assert.equal(reviewCoverage(null, [], []).ratio, 1);
+  });
+  it("#6516 a repaired review of 134 files that cites none of them stays review.incomplete", () => {
+    const d = decide(rows(), { ...ctx, coverageGate: { min: 0.8 } });
+    assert.equal(d.state, "review.incomplete");
+    assert.match(d.failures[0].detail, /cites 0 of 134 changed files/);
+    assert.equal(d.coverage.uncited.length, 134);
+  });
+  it("#6516 without the gate (a small diff or a first reply) the same review is not held back", () => {
+    assert.notEqual(decide(rows(), ctx).state, "review.incomplete");
+  });
+  it("#6516 a repaired review that cites the skipped files passes the gate", () => {
+    assert.notEqual(decide(rows({ files_reviewed: FILES }), { ...ctx, coverageGate: { min: 0.8 } }).state, "review.incomplete");
+  });
+});
+
+describe("freeze: user-visible requirements name their e2e proof (R3, R7)", () => {
+  const TS = parseDesignConfig({ routes: ["app/**"] }), PY = parseDesignConfig({ routes: ["web/templates/**/*.vue", "web/pages/**"] });
+  const withUi = (path, extra = {}) => ({ ...C, deliverables: [{ id: "D1", path, requirements: ["R1"] }, { id: "D2", path: "src/search.js", requirements: ["R2"] }], ...extra });
+  it("freeze rejects user-visible requirement without e2e proof (TS repo)", () => {
+    const v = validateContract(withUi("app/scrape/page.tsx"), ISSUE, { design: TS });
+    assert.equal(v.ok, false);
+    assert.match(v.problems.join("\n"), /R1: its deliverable app\/scrape\/page\.tsx \(route \/scrape\) is user-visible/);
+    assert.doesNotMatch(v.problems.join("\n"), /R2:/);
+  });
+  it("a Python repo's template deliverable needs the same proof", () => {
+    const v = validateContract(withUi("web/pages/scrape.vue"), ISSUE, { design: PY });
+    assert.match(v.problems.join("\n"), /R1: .*user-visible/);
+  });
+  it("an e2e test_plan row or an e2e validate closes it", () => {
+    assert.deepEqual(validateContract(withUi("app/scrape/page.tsx", { test_plan: [{ requirement: "R1", level: "e2e" }] }), ISSUE, { design: TS }).problems.filter((p) => /user-visible/.test(p)), []);
+    assert.deepEqual(validateContract(withUi("app/scrape/page.tsx", { validate: [{ id: "V1", command: "npx playwright test e2e/scrape.spec.ts" }] }), ISSUE, { design: TS }).problems.filter((p) => /user-visible/.test(p)), []);
+  });
+  it("negative: backend files, tests and a repo without design routes are never flagged", () => {
+    for (const [path, design] of [["src/scrape.js", TS], ["app/scrape/page.test.tsx", TS], ["app/scrape/page.tsx", null], ["app/scrape/page.tsx", parseDesignConfig({ routes: [] })]]) assert.deepEqual(userVisibleE2eProblems(withUi(path), design), []);
+  });
+});
+
+describe("#6562 judgement rules stay after the skeleton fills", () => {
+  it("a skeleton-filled row that restates the deliverable still fails proof-echo, and a missing row is still caught without the fill", () => {
+    const issue = "foo must handle a null argument without throwing.\n";
+    const c = { requirements: [{ id: "R1", quote: "foo must handle a null argument without throwing.", disposition: "deliver" }], deliverables: [{ id: "D1", path: "src/foo.js", change: "guard null in foo", requirements: ["R1"] }], preserve: [], validate: [{ id: "V1", command: "node --test test/foo.test.js" }] };
+    assert.match(validateContract(c, issue, { testPlan: true }).problems.join("\n"), /R1: test_plan needs a row/);
+    c.test_plan = [{ requirement: "R1", proof: "guard null in foo", level: "unit", level_reason: "a direct call", repro: "no-repro", reason: "none", command: "node --test test/foo.test.js" }];
+    assert.match(validateContract(c, issue, { testPlan: true }).problems.join("\n"), /proof restates a deliverable/);
   });
 });

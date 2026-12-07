@@ -354,12 +354,41 @@ export function testRunSummary({ contract, failures = [], repro = null } = {}) {
  */
 /** #6447: `env: none` and friends say "no requirement"; they are not host tools. */
 const NO_ENV = new Set(["none", "n/a", "na", "-"]);
-export function declaredEnv(contract, files = []) {
+export function declaredEnv(contract, files = [], { checkIds = [], capabilities = [] } = {}) {
   const plan = contract?.test_plan;
-  const raw = Array.isArray(plan) ? plan.map((r) => r?.env) : [plan?.env];
-  const names = raw.flatMap((e) => (Array.isArray(e) ? e : typeof e === "string" ? e.split(",") : [])).map((e) => String(typeof e === "string" ? e : e?.tool ?? "").trim());
+  const rows = Array.isArray(plan) ? plan : [plan];
+  // #6523: a live/post-deploy row whose command never names its env value does not need it on this host
+  const names = rows.flatMap((r) => {
+    const e = r?.env, list = (Array.isArray(e) ? e : typeof e === "string" ? e.split(",") : []).map((x) => String(typeof x === "string" ? x : x?.tool ?? "").trim());
+    return /^(?:live|post-deploy)$/i.test(String(r?.level ?? r?.kind ?? "")) && typeof r?.command === "string" ? list.filter((t) => commandNames(r.command, t)) : list;
+  });
   const dirs = trackedDirs(files);
-  return [...new Set(names.filter((t) => !NO_ENV.has(t.toLowerCase()) && /^[\w.+-]+$/.test(t) && isExecutableName(t) && !dirs.has(t)))];
+  // #6480: a post-deploy / contract check id names a check, not an executable
+  const checks = new Set([...(Array.isArray(checkIds) ? checkIds : []), ...(Array.isArray(contract?.requirements) ? contract.requirements.map((r) => r?.check) : [])].filter((x) => typeof x === "string" && x));
+  // #6523: an SSH alias / relayed host capability is no host tool; a dotted name that is a tracked repo path is a repo module
+  const caps = new Set((Array.isArray(capabilities) ? capabilities : []).map((c) => String(c).toLowerCase()));
+  const delivered = (Array.isArray(contract?.deliverables) ? contract.deliverables : []).map((d) => d?.path).filter((x) => typeof x === "string"); // #6571: a module the change adds is untracked yet
+  const tracked = [...(Array.isArray(files) ? files.map(String) : []), ...delivered];
+  const repoModule = (t) => t.includes(".") && ((p) => tracked.some((f) => f === `${p}.py` || f.endsWith(`/${p}.py`) || f.startsWith(`${p}/`) || f.includes(`/${p}/`)))(t.split(".").join("/"));
+  return [...new Set(names.filter((t) => !NO_ENV.has(t.toLowerCase()) && !checks.has(t) && !caps.has(t.toLowerCase()) && /^[\w.+-]+$/.test(t) && isExecutableName(t) && !dirs.has(t) && !repoModule(t)))];
+}
+/** #6571: a dotted env name whose first segment is a tracked dir or module file (resolves inside the repo, never a host tool). */
+export function resolvesInRepo(t, files = []) {
+  if (!String(t).includes(".")) return false;
+  const first = String(t).split(".")[0];
+  return files.some((f) => { const segs = String(f).split("/"); return segs.slice(0, -1).includes(first) || segs.at(-1) === `${first}.py`; });
+}
+/** #6523: true when `command` has `name` as a whole token (not a substring of a longer word or path segment). */
+function commandNames(command, name) {
+  return String(command).split(/[^\w.+-]+/).some((tok) => tok === name);
+}
+/** #6499: distro package names whose binaries differ; a declared package is present when any of its binaries is. */
+const ENV_ALIASES = { xvfb: ["xvfb-run", "Xvfb"], chromium: ["chromium-browser"], "chromium-browser": ["chromium"], "postgresql-client": ["psql"], "build-essential": ["gcc", "make"] };
+/** #6480: the shell probe for one declared env tool: an executable, a node or venv package, or an importable Python module (stdlib included). */
+export function envProbeCommand(t) {
+  if (t === "pytest") return "python3 -m pytest --version";
+  const names = [t, ...(ENV_ALIASES[t] ?? [])].map(sq).join(" ");
+  return `for n in ${names}; do command -v "$n" >/dev/null && exit 0; done; { test -d node_modules/${t} && ! test -e node_modules/.bin/${t}; } || ls -d .venv/lib/python*/site-packages/${t} >/dev/null 2>&1 || python3 -c ${sq(PY_PROBE)} ${sq(t)} >/dev/null 2>&1`;
 }
 /** #5753: every directory name a tracked path runs through (`shared/detection/x.py` -> shared, detection). */
 function trackedDirs(files) {

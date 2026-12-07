@@ -85,8 +85,16 @@ describe("lane resolution (#4125)", () => {
   it("readBranches reads forge.yaml branches; missing keys are null", () => {
     const d = tmpDir("lane-");
     writeFileSync(`${d}/forge.yaml`, 'branches:\n  default: "main"\n  staging: "develop"\n  feature_pattern: "milestone/{slug}"\n');
-    assert.deepEqual(readBranches(d), { default: "main", staging: "develop", featurePattern: "milestone/{slug}" });
-    assert.deepEqual(readBranches(tmpDir("lane-")), { default: null, staging: null, featurePattern: null });
+    assert.deepEqual(readBranches(d), { default: "main", staging: "develop", featurePattern: "milestone/{slug}", stagingRedLabel: null });
+    assert.deepEqual(readBranches(tmpDir("lane-")), { default: null, staging: null, featurePattern: null, stagingRedLabel: null });
+  });
+
+  it("#6525 staging_red_label: absent = off, true = staging-red, string = itself, false = off", () => {
+    const label = (line) => { const d = tmpDir("lane-"); writeFileSync(`${d}/forge.yaml`, `branches:\n  staging: "staging"\n${line}`); return readBranches(d).stagingRedLabel; };
+    assert.equal(label(""), null);
+    assert.equal(label("  staging_red_label: true\n"), "staging-red");
+    assert.equal(label('  staging_red_label: "ci-red"\n'), "ci-red");
+    assert.equal(label("  staging_red_label: false\n"), null);
   });
 
   it("#4791 a failed gh/git command is transient; a genuine refusal is not", async () => {
@@ -158,5 +166,16 @@ describe("(#5084) listMilestones", () => {
   });
   it("(#5084) listMilestones propagates a gh error", async () => {
     await assert.rejects(listMilestones({ gh: async () => { throw new Error("HTTP 502"); }, repo: "o/r" }), /HTTP 502/);
+  });
+
+  it("#5990: a network error on the milestone read is gh.unavailable (transient), another read error stays lane.unresolved", async () => {
+    const net = await resolveLane({ issue: 5, repo: "o/r", io: { ...io(), gh: async () => { throw new Error("dial tcp: lookup api.github.com: no such host"); } }, cwd: "/repo" });
+    assert.equal(net.ok, false); assert.equal(net.code, "gh.unavailable"); assert.equal(net.transient, true);
+    const other = await resolveLane({ issue: 5, repo: "o/r", io: { ...io(), gh: async () => { throw new Error("HTTP 404: Not Found"); } }, cwd: "/repo" });
+    assert.equal(other.code, "lane.unresolved"); assert.equal(other.transient, true);
+    const viaReader = await resolveLane({ issue: 5, repo: "o/r", io: io(), cwd: "/repo", reader: { milestone: async () => { throw new Error("ETIMEDOUT"); } } });
+    assert.equal(viaReader.code, "gh.unavailable");
+    const ok = await resolveLane({ issue: 5, repo: "o/r", io: io({ milestone: "X" , onOrigin: ["staging","main"] }), cwd: "/repo", reader: { milestone: async () => null } });
+    assert.equal(ok.ok, true);
   });
 });

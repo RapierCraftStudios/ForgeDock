@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { RECIPES, hasRecipe, recipeFor, installCommands, installLaneTools, laneToolsDockerfile, laneToolsTag, laneBuildBackoffMs, resolveLaneImage, laneImageNow } from "./lane-tools.mjs";
+import { RECIPES, hasRecipe, recipeFor, installCommands, installLaneTools, laneToolsDockerfile, laneToolsTag, laneBuildBackoffMs, resolveLaneImage, laneImageNow, checkRecipes, validateRepoRecipes } from "./lane-tools.mjs";
 
 describe("#5652 in-sandbox lane tool install", () => {
   it("installCommands strips RUN, prefixes sudo when not root, and is empty without a recipe", () => {
@@ -160,5 +160,21 @@ describe("#6265 network discipline and build timeout", async () => {
     const docker = { hasImage: async () => false, pullVariant: async (t) => { order.push("pull"); return true; }, build: async () => { order.push("build"); } };
     await resolveLaneImage({ tools: ["python"], baseImage: "pv:6265", docker });
     assert.deepEqual(order, ["pull"]);
+  });
+});
+
+describe("#6523 actionlint and repo recipes", () => {
+  it("#6523 actionlint and repo recipes: built-in actionlint is pinned and sha-checked; repo recipes merge, unknown still throws", () => {
+    checkRecipes(["actionlint"]);
+    const df = laneToolsDockerfile("b:1", ["actionlint"]);
+    assert.match(df, /v1\.7\.7\/actionlint_1\.7\.7_linux_amd64\.tar\.gz/);
+    assert.match(df, /sha256sum -c/);
+    const { recipes, errors } = validateRepoRecipes({ hadolint: { versioned: true, steps: ["RUN curl -fsSL x/{version} -o /usr/local/bin/hadolint"] }, "Bad Name": { steps: ["RUN x"] }, empty: { steps: [] }, multi: { steps: ["echo hi"] } });
+    assert.deepEqual(Object.keys(recipes), ["hadolint"]);
+    assert.equal(errors.length, 3);
+    checkRecipes(["hadolint@2.12"], recipes);
+    assert.match(laneToolsDockerfile("b:1", ["hadolint@2.12"], recipes), /x\/2\.12/);
+    assert.throws(() => checkRecipes(["hadolint"]), { code: "lane_tools.unknown_recipe" });
+    assert.notEqual(laneToolsTag("b:1", ["hadolint"], recipes), laneToolsTag("b:1", ["hadolint"], {}));
   });
 });

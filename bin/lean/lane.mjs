@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseForgeYaml } from "../forge-utils.mjs";
 import { OUTCOME_CODES } from "../engine/outcome-codes.mjs";
+import { isNetworkError } from "./gh-reader.mjs";
 
 /** The documented forge.yaml conventions (forge.yaml.example, scripts/classify-lane.sh); always verified on origin. */
 export const DEFAULT_STAGING_BRANCH = "staging";
@@ -34,12 +35,14 @@ export async function listMilestones({ gh, repo, state = "all" }) {
   return text.split("\n").map((l) => l.trim()).filter(Boolean).flatMap((l) => JSON.parse(l));
 }
 
-/** forge.yaml `branches` from the checkout: {default, staging, featurePattern}; missing keys are null. */
+/** forge.yaml `branches` from the checkout: {default, staging, featurePattern, stagingRedLabel}; missing keys are null (stagingRedLabel: #6525). */
 export function readBranches(cwd = process.cwd()) {
   let b = {};
   try { b = parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.branches ?? {}; } catch { b = {}; }
   const s = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
-  return { default: s(b.default), staging: s(b.staging), featurePattern: s(b.feature_pattern) };
+  const r = b.staging_red_label; // #6525: absent key = hold off; `true` = the default label; (parseForgeYaml drops a bare empty value and reads booleans as strings)
+  const stagingRedLabel = !("staging_red_label" in b) || r === false || String(r).trim() === "false" ? null : (r === true || String(r).trim() === "true" ? "staging-red" : s(r) ?? "staging-red");
+  return { default: s(b.default), staging: s(b.staging), featurePattern: s(b.feature_pattern), stagingRedLabel };
 }
 
 /** True when `lane` is one of the default (production) branches. */
@@ -72,7 +75,7 @@ const once = (cache, key, load, keep = () => true) => {
  * @returns {Promise<{ok:true, lane:string, expected:string, milestone:?string, overridden:boolean, defaults:string[]}
  *   | {ok:false, code:string, detail:string}>}
  */
-export async function resolveLane({ issue, repo, io, cwd, branches = {}, requested = null, override = false, cache = null, milestone: known }) {
+export async function resolveLane({ issue, repo, io, cwd, branches = {}, requested = null, override = false, cache = null, milestone: known, reader = null }) {
   const refuse = (code, detail) => ({ ok: false, code, detail });
   const transient = (detail) => ({ ...refuse(OUTCOME_CODES.LANE_UNRESOLVED, detail), transient: true }); // #4791: a gh/git command failed; retry
   const staging = branches.staging || DEFAULT_STAGING_BRANCH;
@@ -81,8 +84,13 @@ export async function resolveLane({ issue, repo, io, cwd, branches = {}, request
   let milestone = null, defaults;
   try {
     if (known !== undefined) milestone = known || null;
+    else if (reader) milestone = (await reader.milestone(issue)) || null; // #5990: cached, batched; serves the last good value offline
     else milestone = JSON.parse(String(await io.gh(["issue", "view", String(issue), "-R", repo, "--json", "milestone"])))?.milestone?.title || null;
-  } catch (e) { return transient(`cannot read the milestone of #${issue}: ${String(e?.message ?? e).slice(0, 200)}`); }
+  } catch (e) {
+    // #5990: GitHub unreachable is the network's wait, not a lane problem: gh.unavailable (uncapped, 60 s), never lane.unresolved
+    if (isNetworkError(e)) return { ...refuse(OUTCOME_CODES.GH_UNAVAILABLE, `cannot reach GitHub for the milestone of #${issue}: ${String(e?.message ?? e).slice(0, 200)}`), transient: true };
+    return transient(`cannot read the milestone of #${issue}: ${String(e?.message ?? e).slice(0, 200)}`);
+  }
   try {
     defaults = cache ? await once(cache, "default-branches", () => defaultBranches({ repo, io, branches })) : await defaultBranches({ repo, io, branches });
   } catch (e) {

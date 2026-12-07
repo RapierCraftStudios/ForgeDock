@@ -27,7 +27,7 @@ export const dockerCli = {
     try {
       const out = await docker(["inspect", "--format", "{{json .State}}", name], { timeoutMs: 20000 });
       const s = JSON.parse(out);
-      return { running: Boolean(s.Running), exitCode: s.ExitCode, startedAt: s.StartedAt, finishedAt: s.FinishedAt };
+      return { running: Boolean(s.Running), exitCode: s.ExitCode, oomKilled: Boolean(s.OOMKilled), error: String(s.Error ?? ""), startedAt: s.StartedAt, finishedAt: s.FinishedAt };
     } catch (e) {
       if (/No such (object|container)/i.test(e.stderr ?? "")) return null;
       throw e;

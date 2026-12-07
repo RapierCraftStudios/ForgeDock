@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { aggregateJobs, proposeCuts, ciAuditFromCli, collectJobs, formatAudit, AUDIT_USAGE } from "./ci-audit.mjs";
+import { aggregateJobs, proposeCuts, ciAuditFromCli, collectJobs, formatAudit, cancelledNoSteps, AUDIT_USAGE } from "./ci-audit.mjs";
 import { ciFromCli } from "./ci-budget.mjs";
 
 const T = (m) => new Date(Date.UTC(2026, 10, 1, 0, m)).toISOString();
@@ -96,4 +96,35 @@ test("ci audit over more than 1000 runs reports truncated in JSON and text", asy
   const t = [];
   await ciAuditFromCli([], { gh, now: NOW, out: (l) => t.push(l) });
   assert.match(t.join("\n"), /first 1000 runs of the last 30 days, truncated/);
+});
+
+const macJob = (id, extra = {}) => ({ id, name: "Shell Compatibility (macos-14)", conclusion: "cancelled", run_attempt: 1, created_at: T(0), started_at: T(0), completed_at: T(0), steps: [], ...extra });
+const macGh = (nRuns, annotated = true) => async (args) => {
+  const p = args[1] ?? "";
+  if (p.includes("/annotations")) return annotated ? JSON.stringify([{ title: "", message: "The configuration 'macos-14-arm64-us-default' is not supported" }]) : "[]";
+  if (p.includes("/jobs")) return JSON.stringify({ jobs: [macJob(Number(/runs\/(\d+)\/jobs/.exec(p)[1])), job("ubuntu", "success")] });
+  return JSON.stringify({ workflow_runs: Array.from({ length: nRuns }, (_, i) => ({ id: i + 1 })) });
+};
+
+test("cancelled job with 0 steps is reported with its annotation text", async () => {
+  const lines = [];
+  await ciAuditFromCli([], { gh: macGh(2), now: NOW, out: (l) => lines.push(l) });
+  assert.match(lines.join("\n"), /CANCELLED 0 steps: Shell Compatibility \(macos-14\) x2 \(.*macos-14-arm64-us-default.*not supported\)/);
+  const j = [];
+  await ciAuditFromCli(["--json"], { gh: macGh(2), now: NOW, out: (l) => j.push(l) });
+  assert.deepEqual(JSON.parse(j.join("")).cancelledNoSteps.map((c) => [c.name, c.count]), [["Shell Compatibility (macos-14)", 2]]);
+  assert.equal(aggregateJobs([[macJob(1)]]).length, 0, "never counted as a run or a catch");
+});
+
+test("a cancelled job that ran steps is not a 0-step cancellation (negative)", () => {
+  assert.deepEqual(cancelledNoSteps([[macJob(1, { steps: [{ name: "build" }] }), job("x", "failure")]]), []);
+});
+
+test("alert: required platform job not run in the last N runs", async () => {
+  const j = [];
+  await ciAuditFromCli(["--json"], { gh: macGh(3), now: NOW, out: (l) => j.push(l) });
+  assert.deepEqual(JSON.parse(j.join("")).notRun.map((a) => a.name), ["Shell Compatibility (macos-14)"]);
+  const ok = [];
+  await ciAuditFromCli(["--json"], { gh: macGh(2), now: NOW, out: (l) => ok.push(l) });
+  assert.deepEqual(JSON.parse(ok.join("")).notRun, [], "two runs are below N=3");
 });

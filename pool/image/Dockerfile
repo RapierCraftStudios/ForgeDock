@@ -14,6 +14,8 @@ ARG CLAUDE_CODE_VERSION=2.1.309
 ARG UV_VERSION=0.12.5
 ARG POETRY_VERSION=2.4.3
 ARG YQ_VERSION=4.44.3
+ARG ACTIONLINT_VERSION=1.7.7
+ARG ACTIONLINT_SHA256=023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757
 ARG PLAYWRIGHT_VERSION=1.49.1
 
 # Image recipe hash (versionOf().image); pool agents check it after pulling the published image (#6166).
@@ -54,6 +56,11 @@ RUN curl -fsSL "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}
     && chmod 0755 /usr/local/bin/yq \
     && npx --yes "playwright@${PLAYWRIGHT_VERSION}" install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/* /root/.npm
+
+# actionlint (#6523): pinned release tarball, sha256-checked.
+RUN curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" -o /tmp/al.tgz \
+    && echo "${ACTIONLINT_SHA256}  /tmp/al.tgz" | sha256sum -c - \
+    && tar -xzf /tmp/al.tgz -C /usr/local/bin actionlint && rm /tmp/al.tgz
 
 COPY entrypoint.sh /usr/local/bin/cs-entrypoint
 COPY warm-refresh.sh /usr/local/bin/cs-warm-refresh

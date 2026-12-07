@@ -1,5 +1,5 @@
 name: Design-Partner Application
-description: Apply for the ForgeDock fleet-layer design-partner program (org-level observability and policy controls, currently in development).
+description: Apply for the ForgeDock design-partner program (run forgedock audit on your agent pipeline and shape what it measures next).
 labels: ["marketing", "needs-human"]
 body:
   - type: markdown
@@ -7,7 +7,7 @@ body:
       value: |
         Thanks for your interest in the ForgeDock design-partner program. This form routes to the RapierCraft Studios team — **it is not processed by the automated pipeline**. We will respond within a few business days.
 
-        For context on what the fleet layer is and what design partnership includes, see [ForgeDock for Companies](https://github.com/RapierCraftStudios/ForgeDock/blob/main/docs/site/for-companies.md).
+        For context on `forgedock audit` and what design partnership includes, see [ForgeDock for Companies](https://github.com/RapierCraftStudios/ForgeDock/blob/main/docs/site/for-companies.md).
 
   - type: input
     id: org_name
@@ -45,10 +45,10 @@ body:
   - type: textarea
     id: fleet_needs
     attributes:
-      label: What do you want from the fleet layer?
+      label: What do you want to measure?
       description: |
-        What's the concrete problem you're trying to solve? Common answers: "We want to see which autonomous merges need human review before they land", "We need an audit trail for compliance", "We want policy controls so the pipeline can't merge to production branches without approval."
-      placeholder: "We need an audit trail of every autonomous change for our security review process..."
+        What's the concrete question you're trying to answer? Common answers: "What did our agent spend actually buy?", "How much of our agents' work goes to fixing their own output?", "Which agent changes were reverted or caused bugs later?"
+      placeholder: "We want to know how many agent PRs were still standing a month later, and what each one cost..."
     validations:
       required: true
 
@@ -56,7 +56,7 @@ body:
     id: timeline
     attributes:
       label: Timeline
-      description: When are you looking to deploy fleet-layer capabilities?
+      description: When would you like to run the audit with us?
       options:
         - "Actively evaluating now"
         - "Within 3 months"

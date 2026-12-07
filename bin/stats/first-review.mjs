@@ -7,7 +7,7 @@
  * finding kinds with the contract section each traces to, and the cells with a long clean record as light-lane
  * candidates. Candidacy is report-only; a lane touching a risk surface (domain:*, risk:*) is never a candidate (#5283).
  */
-import { sectionOfKind } from "../lean/selfreview.mjs";
+import { sectionOfKind, isBuilderCatchable } from "../lean/selfreview.mjs";
 
 export const DEFAULT_FIRST_REVIEW_MIN_N = 20;
 export const DEFAULT_CLEAN_STREAK = 20;
@@ -56,13 +56,16 @@ export function firstReviewReport({ records = [], repo = null, minN = DEFAULT_FI
   };
   const kinds = {}, sections = {};
   for (const l of lanes) for (const k of l.kinds) { kinds[k] = (kinds[k] ?? 0) + 1; const s = sectionOfKind(k); sections[s] = (sections[s] ?? 0) + 1; }
+  const catchableKinds = {}; // R5: per first-round kind, how many lanes carried it and whether the builder's own check raises it
+  for (const [k, n] of Object.entries(kinds)) catchableKinds[k] = { n, builder_catchable: isBuilderCatchable(k) };
+  const totalFindings = Object.values(kinds).reduce((a, b) => a + b, 0), catchable = Object.values(catchableKinds).filter((c) => c.builder_catchable).reduce((a, c) => a + c.n, 0);
   const overall = cellOf(lanes, opt);
   const norm = (c) => ({ ...c, light_candidate: false }); // risk surfaces always keep the full independent review
   const bySurface = Object.fromEntries(Object.entries(group((l) => (l.surfaces.length ? l.surfaces : ["none"]))).map(([k, c]) => [k, k === "none" ? c : norm(c)]));
   return { repo, lanes: lanes.length, overall: { ...overall, light_candidate: false }, targets: { clean_rate: TARGET_CLEAN_RATE, incomplete_rate: TARGET_INCOMPLETE_RATE },
     met: overall.n ? overall.clean_rate >= TARGET_CLEAN_RATE && overall.incomplete_rate <= TARGET_INCOMPLETE_RATE : null,
     by_repo: group((l) => [l.repo ?? "unknown"]), by_type: group((l) => [l.type]), by_surface: bySurface,
-    first_round_kinds: kinds, finding_sections: sections, rounds: { one: lanes.filter((l) => l.rounds <= 1).length, two: lanes.filter((l) => l.rounds === 2).length, more: lanes.filter((l) => l.rounds > 2).length } };
+    first_round_kinds: kinds, builder_catchable: { share: rate(catchable, totalFindings), findings: totalFindings, catchable, by_kind: catchableKinds }, finding_sections: sections, rounds: { one: lanes.filter((l) => l.rounds <= 1).length, two: lanes.filter((l) => l.rounds === 2).length, more: lanes.filter((l) => l.rounds > 2).length } };
 }
 
 const pct = (x) => (x == null ? "n/a" : `${(x * 100).toFixed(1)}%`);
@@ -72,6 +75,7 @@ export function renderFirstReview(r) {
   const out = [`clean-first-review, ${r.repo ?? "?"}: ${pct(o.clean_rate)} of ${o.n} lanes (target >= ${pct(r.targets.clean_rate)}), review.incomplete ${pct(o.incomplete_rate)} (target <= ${pct(r.targets.incomplete_rate)}): ${r.met ? "met" : "not met"}`,
     `rounds: one ${r.rounds.one}, two ${r.rounds.two}, three or more ${r.rounds.more}`];
   for (const [title, cells] of [["by repo", r.by_repo], ["by change type", r.by_type], ["by risk surface (always full review)", r.by_surface]]) out.push(title, ...Object.entries(cells).map(([k, c]) => line(k, c)));
-  out.push("first-round finding kinds", ...Object.entries(r.first_round_kinds).sort((a, b) => b[1] - a[1]).map(([k, n]) => `  ${k.padEnd(34)} ${n}  (contract section: ${sectionOfKind(k)})`));
+  out.push("first-round finding kinds", ...Object.entries(r.first_round_kinds).sort((a, b) => b[1] - a[1]).map(([k, n]) => `  ${k.padEnd(34)} ${n}  (contract section: ${sectionOfKind(k)}${isBuilderCatchable(k) ? ", builder-catchable" : ""})`));
+  if (r.builder_catchable?.findings) out.push(`builder-catchable share of first-round findings: ${pct(r.builder_catchable.share)} (${r.builder_catchable.catchable} of ${r.builder_catchable.findings})`);
   return out.join("\n");
 }

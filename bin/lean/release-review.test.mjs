@@ -706,6 +706,25 @@ describe("default flow (v1.0 contract, dcfb86bf): one review pass, nothing found
       const r = await mk([{ id: "b" }], async () => ({ added: [], requeued: [], skipped: [{ issue: 100, reason: "owned by x" }] })).queueBlockers({ blockers: [100] });
       assert.equal(r.batch, null); assert.match(r.error, /#100 owned by x/);
     });
+    describe("#6487 blockers go to a batch that can run them", () => {
+      const seam = (batches, o = {}) => realSeam({ repo: "o/r", def: "main", env: {}, cwd: "/tmp", gh: () => "", io: { batches: async () => batches, version: () => "2.0.0", ...o } });
+      it("6487 stale batch starts new", async () => {
+        const added = [], started = [];
+        const stale = { id: "b-oct", live: false, engineVersion: null }; // no state.json, an older engine
+        const old = { id: "b-old", live: true, engineVersion: "1.0.0" };
+        const r = await seam([stale, old], { addToBatch: async (id) => { added.push(id); return { added: [100] }; }, startBatch: async (nums) => { started.push(nums); return "b-new"; }, admitted: async (id) => (id === "b-new" ? [100] : []) }).queueBlockers({ blockers: [100] });
+        assert.deepEqual(added, []); assert.deepEqual(started, [[100]]); assert.equal(r.batch, "b-new");
+      });
+      it("6487 live batch gets add", async () => {
+        const added = [], started = [];
+        const r = await seam([{ id: "b-old", live: false }, { id: "b-live", live: true, engineVersion: "2.0.0" }], { addToBatch: async (id) => { added.push(id); return { added: [100] }; }, startBatch: async (n) => { started.push(n); return "x"; }, admitted: async () => [100] }).queueBlockers({ blockers: [100] });
+        assert.deepEqual(added, ["b-live"]); assert.deepEqual(started, []); assert.equal(r.batch, "b-live");
+      });
+      it("6487 admission checked", async () => {
+        const r = await seam([{ id: "b-live", live: true, engineVersion: "2.0.0" }], { addToBatch: async () => ({ added: [100] }), admitted: async () => [] }).queueBlockers({ blockers: [100] });
+        assert.equal(r.batch, null); assert.match(r.error, /#100/);
+      });
+    });
     it("holdReleasePr leaves the PR open with a status when nothing was queued", async () => {
       const calls = [];
       const r = await mk([], async () => ({}), calls).holdReleasePr({ pr: 7, blockers: [100], guards: [], queued: { batch: null } });

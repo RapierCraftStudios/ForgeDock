@@ -88,3 +88,47 @@ export function formatDecompositionSummary(rows) {
   return `decomposition: ${parents.length} decomposed parent${parents.length === 1 ? "" : "s"} ${per(dCost, parents.length)} (${lanes} sub-lane${lanes === 1 ? "" : "s"}${outside ? `, ${outside} outside this batch` : ""}); `
     + (single.length ? `${single.length} single-lane ${per(sCost, single.length)}` : "single-lane none");
 }
+
+export const DEFAULT_MAX_REQUIREMENTS = 9;
+
+/**
+ * Up-front decomposition decision (#6563), run on the frozen contract before implement. Requirement count is a size
+ * signal: at or above `maxRequirements` the deliver requirements are clustered by the deliverable paths that name them
+ * (union-find; two requirements share a cluster when their paths are equal or nested). Two or more clusters, each with
+ * a path, are disjoint by construction and pass splitGate: verdict "split", one sub-issue per cluster. One cluster
+ * (a shared hub file) or a requirement without a path stays one lane: verdict "single", `coupled` true when the count
+ * alone would have split it. Pure and language-agnostic: only contract paths are read.
+ * @returns {{count:number, clusters:Array<{requirements:string[], paths:string[]}>, verdict:"split"|"single", coupled:boolean, reason:string, subissues:Array<{title:string, body:string, files:string[], dependsOn:number[]}>, rationale:?object}}
+ */
+export function decomposeDecision(contract, { maxRequirements = DEFAULT_MAX_REQUIREMENTS, maxSubissues = 8 } = {}) {
+  const reqs = (Array.isArray(contract?.requirements) ? contract.requirements : []).filter((r) => r?.disposition === "deliver" && typeof r.id === "string");
+  const delivs = Array.isArray(contract?.deliverables) ? contract.deliverables : [];
+  const pathsOf = (r) => [...new Set(delivs.filter((d) => Array.isArray(d?.requirements) && d.requirements.includes(r.id) && typeof d.path === "string" && norm(d.path)).map((d) => norm(d.path)))];
+  const per = reqs.map((r) => ({ r, paths: pathsOf(r) }));
+  const out = (verdict, reason, clusters = [], extra = {}) => ({ count: reqs.length, clusters, verdict, coupled: false, reason, subissues: [], rationale: null, ...extra });
+  const max = Number.isInteger(maxRequirements) && maxRequirements >= 1 ? maxRequirements : DEFAULT_MAX_REQUIREMENTS;
+  if (reqs.length < max) return out("single", "below-threshold");
+  const unpathed = per.filter((x) => !x.paths.length);
+  if (unpathed.length) return out("single", "requirements-without-paths");
+  const parent = per.map((_, i) => i);
+  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  for (let i = 0; i < per.length; i++) {
+    for (let j = i + 1; j < per.length; j++) {
+      if (per[i].paths.some((a) => per[j].paths.some((b) => overlaps(a, b)))) parent[find(j)] = find(i);
+    }
+  }
+  const groups = new Map();
+  per.forEach((x, i) => { const k = find(i); groups.set(k, [...(groups.get(k) ?? []), x]); });
+  const clusters = [...groups.values()].map((g) => ({ requirements: g.map((x) => x.r.id), paths: [...new Set(g.flatMap((x) => x.paths))] }));
+  if (clusters.length < 2) return out("single", "coupled", clusters, { coupled: true });
+  if (clusters.length > maxSubissues) return out("single", "too-many-clusters", clusters, { coupled: true });
+  const byId = new Map(per.map((x) => [x.r.id, x.r]));
+  const subissues = clusters.map((c, i) => ({
+    title: `Part ${i + 1}/${clusters.length}: ${c.requirements.map((id) => byId.get(id).quote).join(" ").replace(/\s+/g, " ").slice(0, 70).trim()}`,
+    body: `Part ${i + 1} of ${clusters.length} of a split issue (requirements ${c.requirements.join(", ")}).\n\n${c.requirements.map((id) => `- [ ] ${id}: ${byId.get(id).quote}`).join("\n")}\n\nFiles: ${c.paths.map((p) => `\`${p}\``).join(", ")}`,
+    files: c.paths, dependsOn: [],
+  }));
+  const gate = splitGate({ subissues, size: { files: new Set(clusters.flatMap((c) => c.paths)).size, lines: null } });
+  if (!gate.ok) return out("single", "not-independent", clusters, { coupled: true });
+  return out("split", "independent-clusters", clusters, { subissues, rationale: gate.rationale });
+}

@@ -7,7 +7,7 @@
  * literals or object keys, or calls Object.keys/Object.entries on an import of the module. Never throws: failures are [].
  */
 import fs from "node:fs";
-import { basename, dirname, join, posix } from "node:path";
+import { basename, dirname, extname, join, posix } from "node:path";
 
 const SOURCE_RE = /\.(?:[cm]?[jt]sx?|py)$/;
 const TEST_RE = /(?:^|\/)(?:__tests__|tests?)\/|\.(?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|_test\.[^/]+$/;
@@ -41,6 +41,26 @@ export function exportNames(text, path = "") {
     }
   }
   return [...out];
+}
+
+/** #6566: naming styles a name is compatible with; a lone lowercase word fits any lowercase style. */
+function styles(n) {
+  if (/^[A-Z][A-Z0-9_]*$/.test(n) && /[A-Z]{2}|_/.test(n)) return ["upper"];
+  if (/^[A-Z]/.test(n)) return ["pascal"];
+  if (n.includes("-")) return ["kebab"];
+  if (n.includes(".")) return ["dotted"];
+  if (n.includes("_")) return ["snake"];
+  return /^[a-z0-9]+$/.test(n) ? ["camel", "kebab", "snake", "dotted", "plain"] : ["camel"];
+}
+const fitsStyle = (n, members) => !members.length || members.some((m) => styles(m).some((x) => styles(n).includes(x)));
+/** Names this source text only re-exports (`export {..} from`): not defined here, so never a new member. */
+function reexportedNames(text) {
+  const out = new Set();
+  for (const m of String(text ?? "").matchAll(/^\s*export\s+(?:type\s+)?(?:\{([^}]*)\}|\*\s+as\s+([A-Za-z_$][\w$]*))\s*from\b/gm)) {
+    if (m[2]) out.add(m[2]);
+    for (const part of (m[1] ?? "").split(",")) { const n = (/\bas\s+([A-Za-z_$][\w$]*)$/.exec(part.trim())?.[1]) ?? /^[A-Za-z_$][\w$]*/.exec(part.trim())?.[0]; if (n) out.add(n); }
+  }
+  return out;
 }
 
 const PATH_CONTEXT = /\.[cm]?[jt]sx?\b|readdir|import\(/;
@@ -185,8 +205,10 @@ export async function missingEntries({ git, cwd, base }) {
         try { head = fs.readFileSync(join(cwd, f), "utf8"); } catch { continue; }
         if (!added.has(f)) { try { old = String(await git(["show", `${base}:${f}`])); } catch { old = ""; } }
         const now = exportNames(head, f), was = new Set(exportNames(old, f));
-        const fresh = now.filter((n) => !was.has(n) && n.length >= MIN_NAME);
-        if (fresh.length) groups.push({ module: f, names: now.filter((n) => was.has(n)), fresh, kind: "exports" });
+        const reex = reexportedNames(head), names = now.filter((n) => was.has(n));
+        // #6566: a private (`_`-prefixed) or re-exported symbol, or one in a style no existing member has, is no list member
+        const fresh = now.filter((n) => !was.has(n) && n.length >= MIN_NAME && !n.startsWith("_") && !reex.has(n) && fitsStyle(n, names));
+        if (fresh.length) groups.push({ module: f, names, fresh, kind: "exports" });
       }
     }
     if (!groups.length && !added.size) return [];
@@ -194,7 +216,9 @@ export async function missingEntries({ git, cwd, base }) {
     if (!tests.length) return [];
     const newFiles = [...added].filter((f) => !isTestPath(f) && !SKIP_RE.test(f));
     for (const dir of [...new Set(newFiles.map(dirname))]) {
-      const fresh = newFiles.filter((f) => dirname(f) === dir).map(stem).filter((s) => s.length >= MIN_NAME && s !== "index");
+      const sibs = files.filter((f) => dirname(f) === dir && !isTestPath(f) && !added.has(f) && stem(f) !== "index");
+      // #6566: a new file joins the group only with the siblings' extension and file-naming style
+      const fresh = newFiles.filter((f) => dirname(f) === dir && (!sibs.length || sibs.some((x) => extname(x) === extname(f))) && fitsStyle(stem(f), sibs.map(stem))).map(stem).filter((s) => s.length >= MIN_NAME && s !== "index" && !s.startsWith("_"));
       if (fresh.length) groups.push({ module: dir, names: fileGroup(files, dir, added), fresh, kind: "files", strict: strictDir(files, dir) });
     }
     const out = [];

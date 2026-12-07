@@ -28,3 +28,19 @@ describe("#5447 test_plan.env", () => {
     assert.deepEqual(lackedTools({ test_plan: { env: ["pytest"] }, validate: [] }, ["pytest"]), { tools: ["pytest"], ids: ["test_plan.env"] });
   });
 });
+
+describe("#6523 lackedTools ignores capability names", () => {
+  it("#6523 an SSH alias declared in env is no lacked tool when it is a host capability", async () => {
+    const { lackedTools } = await import("./toolplace.mjs");
+    const c = { test_plan: [{ env: "netcup-monitor", level: "unit" }] };
+    assert.deepEqual(lackedTools(c, ["netcup-monitor"], { capabilities: ["netcup-monitor"] }).tools, []);
+    assert.deepEqual(lackedTools(c, ["netcup-monitor"]).tools, ["netcup-monitor"]);
+  });
+});
+
+describe("#6571 repo modules are not lacked host tools", () => {
+  it("app.routers added by a deliverable is not lacked; a real tool still is", () => {
+    const c = { test_plan: [{ env: "app.routers, ruff" }], deliverables: [{ id: "D1", path: "services/api/app/routers/x.py" }] };
+    assert.deepEqual(lackedTools(c, ["app.routers", "ruff"]).tools, ["ruff"]);
+  });
+});

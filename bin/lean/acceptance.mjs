@@ -205,6 +205,34 @@ export async function gateByRef({ io, repo, title = null, branch = null, head = 
 }
 
 /**
+ * #6493: the engine-side ship guard. A PR whose head matches the feature pattern (`milestone/<slug>`) is gated by
+ * `gateByRef(ship)` before any engine merge; any other PR is not gated. Fails closed when the head or the gate cannot be read.
+ * Resolves {ok, reasons}. `headRef` skips the PR lookup when the caller already has it.
+ */
+export async function shipGuard({ io, repo, pr = null, headRef = null, pattern = DEFAULT_FEATURE_PATTERN }) {
+  let branch = headRef;
+  if (!branch) {
+    try { branch = String(await io.gh(["pr", "view", String(pr), "-R", repo, "--json", "headRefName", "--jq", ".headRefName"])).trim(); } catch (e) { return { ok: false, reasons: [`PR #${pr} head branch unreadable (${String(e?.message ?? e).slice(0, 120)}; fail closed)`] }; }
+    if (!branch) return { ok: false, reasons: [`PR #${pr} head branch unreadable (empty; fail closed)`] };
+  }
+  const [pre, post = ""] = String(pattern || DEFAULT_FEATURE_PATTERN).split("{slug}");
+  if (!pre || !branch.startsWith(pre) || !branch.endsWith(post) || branch.length <= pre.length + post.length) return { ok: true, reasons: [] };
+  try { const g = await gateByRef({ io, repo, branch, stage: "ship", pattern }); return { ok: g.ok, reasons: g.reasons }; } catch (e) { return { ok: false, reasons: [`journey gate unreadable (${String(e?.message ?? e).slice(0, 120)}; fail closed)`] }; }
+}
+
+/**
+ * #6493: the engine-side close guard. An issue labelled `epic` that belongs to a milestone is gated by `gateByRef(close)`;
+ * any other issue is not gated. Fails closed when the issue or the gate cannot be read. Resolves {ok, reasons}.
+ */
+export async function closeGuard({ io, repo, issue, pattern = DEFAULT_FEATURE_PATTERN }) {
+  let iss;
+  try { iss = JSON.parse(String(await io.gh(["issue", "view", String(issue), "-R", repo, "--json", "labels,milestone"])) || "{}"); } catch (e) { return { ok: false, reasons: [`issue #${issue} unreadable (${String(e?.message ?? e).slice(0, 120)}; fail closed)`] }; }
+  const isEpic = (iss.labels ?? []).some((l) => (typeof l === "string" ? l : l?.name) === "epic");
+  if (!isEpic || !iss.milestone?.title) return { ok: true, reasons: [] };
+  try { const g = await gateByRef({ io, repo, title: iss.milestone.title, stage: "close", pattern }); return { ok: g.ok, reasons: g.reasons }; } catch (e) { return { ok: false, reasons: [`journey gate unreadable (${String(e?.message ?? e).slice(0, 120)}; fail closed)`] }; }
+}
+
+/**
  * #5339: record each requirement of `issue` that cannot run in the lane on the milestone's epic (a FORGE:TRANSFERRED comment,
  * idempotent per issue+req), so `gate --stage close` holds the epic open until it runs. Returns the epic number, or null
  * (no milestone or no epic: the requirement stays open on the issue, which closes partial).

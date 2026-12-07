@@ -195,3 +195,23 @@ test("concurrent uploaders of the same bundle each get their own part file and b
   assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith(".part")), []);
   assert.equal((await seed.tips({ slug: SLUG, upload, uploader: "fdrsbx-c" })).upload_offset, 0);
 });
+
+test("singleflight: concurrent seeds share one bundle build and at most four run at once (#6527)", async () => {
+  const d = dispatcherRepo();
+  git(d.dir, "update-ref", "refs/remotes/origin/feature-x", "HEAD");
+  let active = 0, peak = 0, uploads = 0;
+  const bundles = [];
+  const transport = {
+    async mirrors(id, q) { if (!q.upload) { active++; peak = Math.max(peak, active); } await new Promise((r) => setTimeout(r, 20)); return q.upload ? { upload_offset: 0 } : { mirrors: { [SLUG]: "absent" } }; },
+    async seed(id, body) { if (body.finish) { active--; return { ok: true }; } uploads++; bundles.push(body.upload); return { offset: body.offset + Buffer.from(body.data_b64, "base64").length }; },
+  };
+  const results = await Promise.all(Array.from({ length: 12 }, (_, i) => seedMirror({ transport, id: `l${i}`, slug: SLUG, repoDir: d.dir, branches: ["main"] })));
+  assert.ok(results.every((r) => r.sent));
+  assert.equal(new Set(bundles).size, 1, "every lane uploads the one shared bundle");
+  assert.ok(peak <= 4, `peak concurrent seeds ${peak}`);
+  const heads = async (b) => { const f = join(tmpDir("seed-heads-"), "x.bundle"); writeFileSync(f, b); return git(d.dir, "bundle", "list-heads", f); };
+  const narrow = await heads(await buildBundle(d.dir, null, ["main"])), all = await heads(await buildBundle(d.dir, null));
+  assert.match(narrow, /refs\/remotes\/origin\/main/);
+  assert.doesNotMatch(narrow, /feature-x/);
+  assert.match(all, /feature-x/);
+});

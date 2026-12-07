@@ -68,6 +68,15 @@ test("admission estimate uses p90 mem_peak and p75 cpu_avg with slice floor", as
   assert.equal(t.ok, 26); // floor(10.5 / 0.4)
 });
 
+test("projected peak follows measured cpu below the slice (#6531)", async () => {
+  const hist = (repo, cpu) => rows.map((x, i) => ({ ...x, id: `${repo}${i}`, repo, mem_peak_gb: 0.05, cpu_avg: cpu }));
+  const { agent } = fixture({ vm: { cpus: 4, mem_gb: 64, swap_gb: 0 }, cfg: { allow_cpus: 3.5, allow_mem_gb: 56 }, history: [...hist("o/hog", 3), ...hist("o/r", 0.16)] });
+  const hog = { ...spec("hog"), repo: { ...spec("x").repo, slug: "o/hog" } };
+  assert.equal((await agent.launch({ spec: hog, cpus: 1, mem_gb: 0.4 })).status, 201); // projected 3.05 cpus
+  // o/r measured p75 0.16 + 0.05 margin: 3.05 + 0.21 fits 3.5 cpus; the 1-cpu slice (3 + 1) is refused.
+  assert.equal((await agent.launch({ spec: spec("r1"), cpus: 1, mem_gb: 0.4 })).status, 201);
+});
+
 test("admission is bounded by projected peak at low instantaneous load", async () => {
   const { agent } = fixture({ history: rows });
   const r = await admitted(agent, 20);

@@ -9,6 +9,7 @@
 // FIFO halves, at most ceil(log2 N)+1 CI runs, then serial). All I/O goes through the injected `gh`; state is plain JSON (batch state.json `train`).
 
 import { closeMergedIssue } from "./lean.mjs";
+import { shipGuard } from "./acceptance.mjs";
 
 const CONFLICT_RE = /not mergeable|merge conflict|conflict/i;
 const HEAD_RE = /head branch was modified|match-head-commit|expected head|does not match/i;
@@ -105,6 +106,8 @@ export function createMergeTrain({ gh, repo, now = () => Date.now(), saved = nul
 
   /** Merge one PR at its reviewed head: "merged" | "handed" | "kept" (transient or protection refusal: retried next poll). */
   async function mergeOne(e, events) {
+    const acc = await shipGuard({ io: { gh }, repo, pr: e.pr, headRef: e.branch }); // #6493: a milestone PR never merges past the feature-acceptance gate
+    if (!acc.ok) { events.push(handBack(e, "merge.acceptance", `feature acceptance blocked PR #${e.pr}: ${acc.reasons.join("; ")}`)); return "handed"; }
     try {
       await gh(["pr", "merge", String(e.pr), "-R", repo, "--merge", "--match-head-commit", e.head]);
     } catch (err) {

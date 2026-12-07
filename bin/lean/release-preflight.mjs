@@ -9,6 +9,7 @@
 import { fileBlocker, tail } from "./release-rehearsal.mjs";
 import { classifyFailure } from "./release-flakes.mjs";
 import { fenced } from "./release-fence.mjs";
+import { headRec, requestCi } from "./release-cigreen.mjs";
 
 export const PREFLIGHT_TIMEOUT_MS = 20 * 60_000;
 const json = (s) => JSON.parse(String(s || "null"));
@@ -92,16 +93,21 @@ export async function stagingHealthStep(ctx) {
   const behind = await stagingVersionBehind(ctx);
   if (behind) return { refused: `staging ${staging} is at ${behind.staging} but ${ctx.def} published ${behind.published}: merge the version-sync PR (chore/sync-version-${behind.published} into ${staging}) or open it with gh pr create --base ${staging} --head chore/sync-version-${behind.published}, then resume.`, head: null, failed: [], pending: [], versionBehind: behind };
   const head = String(await io.gh(["api", `repos/${repo}/commits/${staging}`, "--jq", ".sha"])).trim();
-  const runs = await ghAsync(io, ["api", `repos/${repo}/commits/${head}/check-runs?per_page=100`, "--jq", "[.check_runs[]|{name,status,conclusion,text:((.output.title//\"\")+\" \"+(.output.summary//\"\"))}]"]).then((t) => { try { const v = json(t); return Array.isArray(v) ? v.filter((c) => c && typeof c.status === "string") : []; } catch { return []; } }, () => []);
-  const failed = (runs ?? []).filter((c) => c.status === "completed" && BAD.has(c.conclusion))
-    .map((c) => ({ name: c.name, conclusion: c.conclusion, cause: classifyFailure(c.text).class === "infra" ? "runner" : "regression" }))
+  const runs = await ghAsync(io, ["api", `repos/${repo}/commits/${head}/check-runs?per_page=100`, "--jq", "[.check_runs[]|{id,name,status,conclusion,text:((.output.title//\"\")+\" \"+(.output.summary//\"\"))}]"]).then((t) => { try { const v = json(t); return Array.isArray(v) ? v.filter((c) => c && typeof c.status === "string") : []; } catch { return []; } }, () => []);
+  // #6482: a cancelled job never ran; its annotation says why (e.g. a retired runner image), so it is read and shown, never an unexplained "regression".
+  const annotate = async (c) => {
+    if (c.conclusion !== "cancelled" || c.id == null) return "";
+    return ghAsync(io, ["api", `repos/${repo}/check-runs/${c.id}/annotations`, "--jq", "[.[]|((.title//\"\")+\" \"+(.message//\"\"))|gsub(\"^ +| +$\";\"\")]|join(\"; \")"]).then((t) => String(t ?? "").trim().slice(0, 300), () => "");
+  };
+  const failed = (await Promise.all((runs ?? []).filter((c) => c.status === "completed" && BAD.has(c.conclusion))
+    .map(async (c) => { const annotation = await annotate(c); return { name: c.name, conclusion: c.conclusion, cause: classifyFailure(`${c.text} ${annotation}`).class === "infra" || /not supported|retired|deprecated|no runner/i.test(annotation) ? "runner" : "regression", ...(annotation ? { annotation } : {}) }; })))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const pending = (runs ?? []).filter((c) => c.status !== "completed").map((c) => c.name).sort();
   if (!failed.length && !pending.length) return { ok: true, head };
   // Lane-check parity (R3): a check red on staging that lane merges do not require is a gap the lane gate let through.
   const req = await ghAsync(io, ["api", `repos/${repo}/branches/${staging}/protection/required_status_checks`, "--jq", "[.contexts[]?, .checks[]?.context]"]).then((t) => { try { const v = json(t); return Array.isArray(v) ? v : null; } catch { return null; } }, () => null);
   const parityGap = req ? failed.map((f) => f.name).filter((n) => !req.includes(n)) : [];
-  const what = [failed.length ? `failed: ${failed.map((f) => `${f.name} (${f.cause})`).join(", ")}` : "", pending.length ? `pending: ${pending.join(", ")}` : ""].filter(Boolean).join("; ");
+  const what = [failed.length ? `failed: ${failed.map((f) => `${f.name} (${f.cause}${f.annotation ? `: ${f.annotation}` : ""})`).join(", ")}` : "", pending.length ? `pending: ${pending.join(", ")}` : ""].filter(Boolean).join("; ");
   const gap = parityGap.length ? ` lane-check parity gap (not required for lane merges): ${parityGap.join(", ")}` : "";
   if (config?.allowRedStaging) return { ok: true, head, failed, parityGap, warning: `staging ${staging}@${head} is not green (${what}); release.allow_red_staging is set` };
   return { refused: `staging ${staging}@${head} is not green (${what}); fix every failure against ${staging} in one batch, then resume.${gap}`, head, failed, pending, parityGap };
@@ -115,6 +121,11 @@ export async function markReadyStep(ctx) {
   const view = json(await io.gh(["pr", "view", String(pr), "--repo", repo, "--json", "headRefOid,isDraft"]));
   const r = await runHostPreflight(ctx, { head: view?.headRefOid, pr });
   if (!r.ok && r.blocking) return stopOf(r);
+  const oc = ctx.config.onRequest; // #6519: request-gated CI: the label goes on before the ready event
+  if (oc) {
+    if (oc.trigger === "manual" && !ctx.state.ciRequested) return { awaiting: `CI of #${pr} is request-gated (ci.on_request.trigger: manual); run \`forgedock release --request-ci ${ctx.state.id}\``, ...r };
+    if (!headRec(ctx.state, view?.headRefOid).requested) { await requestCi(ctx, pr); return { ...r, ready: true, wasDraft: !!view?.isDraft, requested: true }; }
+  }
   if (view?.isDraft) await io.gh(["pr", "ready", String(pr), "--repo", repo]);
   return { ...r, ready: true, wasDraft: !!view?.isDraft };
 }
@@ -130,7 +141,10 @@ export async function coStartCi(ctx, { pr }) {
   if (!fix?.coStart) return { skipped: true };
   const { io, repo } = ctx;
   const view = json(await io.gh(["pr", "view", String(pr), "--repo", repo, "--json", "headRefOid,headRefName,isDraft"]));
-  if (view?.isDraft) await io.gh(["pr", "ready", String(pr), "--repo", repo]);
+  const oc = ctx.config?.onRequest;
+  if (oc?.trigger === "at_mark_ready" || (oc && ctx.state?.ciRequested)) { if (!headRec(ctx.state, view?.headRefOid).requested) await requestCi(ctx, pr); } // #6519: label before ready
+  else if (oc && view?.isDraft) return { awaiting: `CI of #${pr} is request-gated (ci.on_request.trigger: manual); run \`forgedock release --request-ci ${ctx.state.id}\`` };
+  else if (view?.isDraft) await io.gh(["pr", "ready", String(pr), "--repo", repo]);
   let fullRun = false;
   if (fix.fullRunWorkflow) {
     const f = await fenced(ctx.fence, { action: "dispatch", key: `fullrun:${pr}:${view?.headRefOid}` }, (epoch) => io.gh(["workflow", "run", fix.fullRunWorkflow, "--repo", repo, "--ref", view?.headRefName, ...(epoch != null ? ["-f", `forge_epoch=${epoch}`] : [])]));

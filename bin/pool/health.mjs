@@ -97,6 +97,41 @@ export function hostMemFree({ osrelease = readRelease, run = winRun, env = proce
   } catch { return null; }
 }
 
+/**
+ * #6518: host power state. `{ on_battery, percent, source }`, or null when unknown or no battery (absent means unknown: no gate).
+ * WSL: Win32_Battery over powershell.exe (BatteryStatus 1/4/5 = discharging), falling back to the /sys passthrough; Linux: /sys/class/power_supply
+ * (a Mains `online` of 1 means AC; a Battery `status` of Discharging means on battery). `readSys(path)` returns file text, or newline-joined names for a directory.
+ */
+const PS_POWER = "$b=Get-CimInstance Win32_Battery | Select-Object -First 1; if ($b) { @{ status=$b.BatteryStatus; pct=$b.EstimatedChargeRemaining } | ConvertTo-Json -Compress }";
+const PS_DISCHARGING = new Set([1, 4, 5]);
+const SYS_POWER = "/sys/class/power_supply";
+const readSysDefault = (p) => { try { return readdirSync(p).join("\n"); } catch { return readFileSync(p, "utf8"); } };
+function sysPower(readSys) {
+  let names; try { names = String(readSys(SYS_POWER) ?? "").split("\n").filter(Boolean); } catch { return null; }
+  let bat = null, ac = false;
+  for (const n of names) {
+    const get = (f) => { try { return String(readSys(`${SYS_POWER}/${n}/${f}`) ?? "").trim(); } catch { return ""; } };
+    const type = get("type");
+    if (type === "Battery") { if (!bat) bat = { status: get("status"), pct: Number(get("capacity")) }; }
+    else if (type === "Mains" && get("online") === "1") ac = true;
+  }
+  if (!bat) return null;
+  return { on_battery: !ac && /^discharging$/i.test(bat.status), percent: Number.isFinite(bat.pct) ? bat.pct : null, source: "sys" };
+}
+export function hostPower({ osrelease = readRelease, run = winRun, env = process.env, readSys = readSysDefault } = {}) {
+  try {
+    if (/microsoft/i.test(String(osrelease() ?? ""))) {
+      try {
+        const out = run("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", PS_POWER], env);
+        const j = out ? JSON.parse(String(out).trim()) : null;
+        const st = Number(j?.status);
+        if (j && Number.isFinite(st)) { const pct = Number(j.pct); return { on_battery: PS_DISCHARGING.has(st), percent: Number.isFinite(pct) ? pct : null, source: "win32_battery" }; }
+      } catch { /* fall through to the /sys passthrough */ }
+    }
+    return sysPower(readSys);
+  } catch { return null; }
+}
+
 /** #5923: WSL mirrored networking gives the guest a narrow source-port slice; docker MASQUERADE must stay inside it or replies drop. */
 const DEFAULT_RANGE = [32768, 60999];
 const NAT_BRIDGE_FMT = '{{.Name}}|{{index .Options "com.docker.network.bridge.name"}}|{{range .IPAM.Config}}{{.Subnet}} {{end}}';
@@ -190,4 +225,25 @@ export function netState({ osrelease = readRelease, read = (p) => readFileSync(p
     const pinned = Boolean(range) && natPinRules(range, bridgeSubnets({ run })).every((r) => run("iptables", checkArgs(r)) !== null);
     return { mirrored: true, port_range: range ? `${range[0]}-${range[1]}` : null, nat_pin: pinned, degraded: !pinned };
   } catch { return off; }
+}
+
+/** #6530: lanes reach the agent at host.docker.internal = host-gateway = the default bridge's gateway (IPv4). Falls back to docker0's usual address. */
+export function bridgeGateways({ run = sh } = {}) {
+  const out = (run("docker", ["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", "bridge"]) ?? "").split(/\s+/).filter((g) => /^\d+\.\d+\.\d+\.\d+$/.test(g));
+  return out.length ? out : ["172.17.0.1"];
+}
+
+export const isLoopbackHost = (h) => !h || h === "localhost" || h === "::1" || /^127\./.test(h);
+
+/** Can a sandbox reach the agent? GET /health on each bridge gateway from the host; `{ ok, host, error? }`. `get` is injectable for tests. */
+export async function probeSandboxReach({ gateways, port, get }) {
+  let last = { ok: false, host: null, error: "no bridge gateway" };
+  for (const host of gateways) {
+    try {
+      const r = await get(`http://${host}:${port}`, "GET", "/health", { timeoutMs: 3000 });
+      if (r?.status === 200) return { ok: true, host };
+      last = { ok: false, host, error: `HTTP ${r?.status}` };
+    } catch (e) { last = { ok: false, host, error: String(e?.code ?? e?.message ?? e).slice(0, 120) }; }
+  }
+  return last;
 }

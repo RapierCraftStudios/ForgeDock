@@ -1,7 +1,7 @@
 import { tmpDir } from "./_tmp.mjs";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync, mkdirSync } from "node:fs";
+import { writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { poolFromCli } from "../engine-cli.mjs";
 
@@ -40,6 +40,12 @@ describe("forgedock pool (#4544)", () => {
     assert.match(err, /a1: host_disk_free_gb 42\.5, growth 30 GB\/h WARNING: host drive full in ~1\.4 h/);
     assert.doesNotMatch(err, /a2/);
   });
+  it("pool status prints stale agent line with the upgrade command (#6531)", async () => {
+    const s = setup();
+    const { out } = await run(["status"], s, { ok: true, status: 200, data: { agents: [{ name: "marcode1", engine_version: "0.0.1" }, { name: "fresh", engine_version: JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version }] } });
+    assert.match(out, /stale agent marcode1: engine v0\.0\.1 \(host v[\d.]+\).*forgedock pool upgrade marcode1/);
+    assert.doesNotMatch(out, /stale agent fresh/);
+  });
   it("status lists agents; upgrade targets one agent", async () => {
     const s = setup();
     const { out } = await run(["status"], s, { ok: true, status: 200, data: { agents: [{ name: "a1" }] } });
@@ -54,10 +60,17 @@ describe("forgedock pool (#4544)", () => {
       const log = console.log; console.log = () => {};
       try { await poolFromCli([...argv, "--config", s.config], { poolDeps: { call: s.reply(r), ...deps } }); } finally { console.log = log; }
     };
-    it("pool upgrade refuses while sandboxes are active", async () => {
+    it("pool upgrade of a busy agent drains it (wait:true) instead of leaving it stale (#6537)", async () => {
       const s = setup();
-      await assert.rejects(run(["upgrade", "a1"], s, agents(2)), /2 active sandbox/);
-      assert.deepEqual(s.calls.filter((c) => c.method === "POST"), []);
+      await run(["upgrade", "a1"], s, (m) => (m === "GET" ? agents(2) : { ok: true, status: 202, data: { pending: true, draining: 2 } }));
+      assert.deepEqual(s.calls.filter((c) => c.method === "POST").map((c) => c.body), [{ wait: true }]);
+    });
+    it("a 409 on one agent is retried and the next agent is still upgraded (#6537)", async () => {
+      const s = setup(); let n = 0;
+      const two = { ok: true, status: 200, data: { agents: [{ name: "a1", active: 0 }, { name: "a2", active: 0 }] } };
+      const reply = (m, path) => (m === "GET" ? two : path.includes("a1") && n++ < 1 ? { ok: false, status: 409, data: { active: 1 } } : { ok: true, status: 200, data: {} });
+      await runDeps(["upgrade"], s, reply, { sleep: async () => {}, retryMs: 0 });
+      assert.deepEqual(s.calls.filter((c) => c.method === "POST").map((c) => c.path), ["/agents/a1/upgrade", "/agents/a1/upgrade", "/agents/a2/upgrade"]);
     });
     it("pool upgrade --wait: drain starts before idle (#6395), then polls until idle, and times out", async () => {
       const s = setup(); let polls = 0, t = 0;
@@ -79,9 +92,9 @@ describe("forgedock pool (#4544)", () => {
       assert.deepEqual(bodies, [{ force: true }]);
       for (const a of [0, undefined]) { const s3 = setup(); await runDeps(["upgrade", "a1"], s3, agents(a)); assert.equal(s3.calls.filter((c) => c.method === "POST").length, 1); }
     });
-    it("a router 409 fails naming the active count", async () => {
+    it("a router 409 that persists fails naming the active count after retries", async () => {
       const s = setup();
-      await assert.rejects(run(["upgrade", "a1"], s, (m) => (m === "GET" ? agents(undefined) : { ok: false, status: 409, data: { active: 4 } })), /4 active sandbox/);
+      await assert.rejects(runDeps(["upgrade", "a1"], s, (m) => (m === "GET" ? agents(undefined) : { ok: false, status: 409, data: { active: 4 } }), { sleep: async () => {}, retryMs: 0 }), /4 active sandbox/);
     });
   });
   it("remove deletes the named agent; needs a name; surfaces router errors", async () => {

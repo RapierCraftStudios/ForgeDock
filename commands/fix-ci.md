@@ -125,6 +125,10 @@ if [ "$FIX_TARGET" = "main" ] || [ "$FIX_TARGET" = "master" ]; then
 fi
 ```
 
+### 0B-2: Request-gated CI (`ci.on_request`)
+
+With `ci.on_request.enabled` (`.forge/release.yaml`) keep its label on while fixing. A check failing with `not_requested_marker`, or red without the label, is not requested: don't fix or rerun it; stop.
+
 ### 0C: Check initial CI status
 
 ```bash

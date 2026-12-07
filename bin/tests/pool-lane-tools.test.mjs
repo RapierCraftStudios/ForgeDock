@@ -98,6 +98,18 @@ describe("agent launch and warm pool", () => {
     assert.match(run[run.length - 2], /-t[0-9a-f]{12}$/);
     assert.equal(docker.builds.length, 1);
   });
+
+  it("#6523 a repo-defined lane_tool_recipes recipe launches (503 building, then running), never 422 unknown_recipe", async () => {
+    const docker = fakeDocker(), agent = agentWith(docker);
+    const recipes = { hadolint: { versioned: false, steps: ["RUN true"] } };
+    const busy = await agent.launch({ spec: spec("lane-1", { lane_tools: ["hadolint"], lane_tool_recipes: recipes }), ...SIZE });
+    assert.equal(busy.body.code, "lane_tools.building");
+    await settle();
+    const r = await agent.launch({ spec: spec("lane-1", { lane_tools: ["hadolint"], lane_tool_recipes: recipes }), ...SIZE });
+    assert.equal(r.body.state, "running");
+    const unknown = await agent.launch({ spec: spec("lane-2", { lane_tools: ["hadolint"] }), ...SIZE });
+    assert.equal(unknown.status, 422);
+  });
   it("a reserved launch whose lane image is still building neither throttles nor drains borrowed lanes (#5897)", async () => {
     const docker = fakeDocker(), touched = [];
     docker.update = async (name) => { touched.push(["update", name]); };

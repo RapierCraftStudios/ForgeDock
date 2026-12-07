@@ -9,6 +9,7 @@ import { parseExperiment, assignArm } from "../experiment.mjs";
 import assert from "node:assert/strict";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { CHECKS_CLI } from "./prompts.mjs"; // #5727
+import { selfCheckFailures, CONFORMANCE_MATRIX_EMPTY } from "./selfreview.mjs";
 import { normaliseDecision, writeDecisionIndex } from "./decisions.mjs"; // #5338
 import { execFileSync } from "node:child_process";
 import { writeFileSync, existsSync, readFileSync, mkdirSync, symlinkSync, readdirSync, chmodSync } from "node:fs";
@@ -25,7 +26,7 @@ import { parseVerify } from "./verify.mjs";
 import { worktreeFingerprint } from "./precheck.mjs";
 import { renderInvestigation, renderPlan, renderImplementation, renderReview, renderPrBody, renderTrajectory, renderStructure, renderContract, renderAmendments, parseAmendmentsComment, contractJson, parseContractComment, sanitizeMd, capComment, section, cell, NR, MAX_COMMENT_CHARS } from "./render.mjs";
 import { orchestrate, parseDeps, formatTable, pickNext } from "./orchestrate.mjs";
-import { REVIEWER_SYSTEM, REVIEW_DIFF_MAX_BYTES, REVIEW_RUBRIC, approxTokens as rawTokens, FORGEDOCK_CLI, builderPlanPrompt, builderImplementPrompt, reviewerPrompt, investigationVerdict, decisionNote, hotspotPlanNote, hotspotBuildRule, reproPlanNote } from "./prompts.mjs";
+import { REVIEWER_SYSTEM, REVIEW_DIFF_MAX_BYTES, REVIEW_RUBRIC, approxTokens as rawTokens, FORGEDOCK_CLI, builderPlanPrompt, builderImplementPrompt, reviewerPrompt, investigationVerdict, decisionNote, hotspotPlanNote, hotspotBuildRule, reproPlanNote, precheckFailurePrompt } from "./prompts.mjs";
 import { parseReview, unnamedEdges, structureNote, applyAmendments, validateContract, scopeText, DECISION_SOURCES } from "./conformance.mjs";
 import { mapRecord } from "../engine/telemetry-seam.mjs";
 import { readLog as readRepoLog } from "../engine/runlog.mjs";
@@ -225,7 +226,7 @@ function world(o = {}) {
           if (fix && n > 2 && /does not conform/.test(c.prompt) && o.resumeChanged) w.changed = o.resumeChanged;
           if (/Merging origin\//.test(c.prompt) && o.syncChanged) w.changed = o.syncChanged;
           if (r?.status === "blocked" || ["invalid", "already-fixed"].includes(r?.status)) put("result.json", JSON.stringify(r));
-          else if (r) put("result.json", JSON.stringify({ ...r, requirements: (fix && n > 2 ? o.resumeClaims : null) ?? o.claims ?? w.contract.requirements.filter((x) => x.disposition === "deliver").map((x) => ({ id: x.id, status: "implemented", evidence: "src/foo.js:3" })),
+          else if (r) put("result.json", JSON.stringify({ ...r, requirements: ((fix && n > 2 ? o.resumeClaims : null) ?? o.claims)?.map((c) => ({ evidence: "src/foo.js:3", ...c })) ?? w.contract.requirements.filter((x) => x.disposition === "deliver").map((x) => ({ id: x.id, status: "implemented", evidence: "src/foo.js:3" })),
             validation: (fix && n > 2 ? o.resumeValidation : null) ?? o.validation ?? (w.contract.validate ?? []).map((v) => ({ id: v.id, command: v.command, exit: 0 })), amendments: (fix && n > 2 ? o.resumeAmendments : null) ?? o.amendments ?? [] }));
         }
         if ((fix && !o.freshNoCommit) || /Merging origin\//.test(c.prompt)) { w.head = `bbbb${w.calls.length}`.padEnd(16, "0"); if (!o.leaveConflicts) { w.conflictFiles = []; w.mergeInProgress = false; } }
@@ -618,6 +619,28 @@ describe("core work-on", () => {
     assert.ok(w.telemetry.some((e) => e.event === "ADMIT_PROBE" && e.outcome === "base_red" && e.builder_spend_usd === 0));
     const named = mk("fix the red e2e check");
     assert.notEqual((await run(named)).code, "base.red");
+  });
+
+  it("#6462 a PR-only required check red on two recent PRs outside their diffs defers base.red before any builder session; red on one PR admits", async () => {
+    const row = JSON.stringify({ name: "shard", conclusion: "failure", url: "https://github.com/o/r/runs/s", completed_at: "2026-11-28T10:00:00Z", summary: "FAIL test/billing/a.spec.mjs" });
+    const mk = (nPrs) => {
+      const w = world({ title: "foo breaks" });
+      const gh = w.io.gh;
+      w.io.baseRequiredChecks = async () => ["shard"];
+      w.io.gh = async (a, opts) => {
+        const u = a.find((x) => typeof x === "string" && x.startsWith("repos/")) ?? "";
+        if (a[0] !== "api") return gh(a, opts);
+        if (u.includes("/pulls?")) return Array.from({ length: nPrs }, (_, i) => JSON.stringify({ number: i + 1, branch: `b${i}`, sha: `sha${i}` })).join("\n");
+        if (/\/pulls\/\d+\/files$/.test(u)) return "README.md\n";
+        if (/\/commits\/sha\d+\/check-runs$/.test(u)) return `${row}\n`;
+        return gh(a, opts);
+      };
+      return w;
+    };
+    const two = mk(2);
+    assert.equal((await run(two)).code, "base.red");
+    assert.equal(two.calls.filter((c) => c[0] === "runner").length, 0);
+    assert.notEqual((await run(mk(1))).code, "base.red");
   });
 
   it("#6076 an unhappy terminal posts one FORGE:LANE_AUDIT; a failing audit post leaves the terminal reason unchanged", async () => {
@@ -1876,6 +1899,43 @@ describe("review row skeleton and targeted retry (#4160)", () => {
   });
 });
 
+describe("#6516: large diffs are reviewed in shards and adopt enforces review coverage", () => {
+  const FILES = Array.from({ length: 100 }, (_, i) => `src/f${i}.js`);
+  const first = () => fence({ issue_coverage: [{ quote: "foo must handle a null argument without throwing.", contract_ids: [], status: "covered" }], requirements: [], scope: [], preserve: [], regressions: [], verdict: "CONFORMS", summary: "conforms" });
+  const shardReply = (fs) => fence({ files_reviewed: fs, regressions: [] });
+  const adopt = (reviews) => { const w = world({ changed: FILES, reviews }); w.prList = [{ number: 55, headRefName: "hand/fix-7", baseRefName: "staging", body: "Fixes #7", closingIssuesReferences: [{ number: 7 }] }]; return w; };
+  it("#6516 an adopted 100-file diff gets one reviewer call per shard, logs REVIEW_COVERAGE and merges at full coverage", async () => {
+    const dir = tmpDir("cov-");
+    const w = adopt([first(), shardReply(FILES.slice(0, 40)), shardReply(FILES.slice(40, 80)), shardReply(FILES.slice(80))]);
+    const r = await run(w, { adopt: true, dir });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(reviewers(w).length, 4);
+    assert.match(reviewers(w)[2][4], /shard 2 of 3/);
+    const e = readLog(dir, 7).find((x) => x.event === "REVIEW_COVERAGE");
+    assert.equal(e.files_changed, 100); assert.equal(e.files_reviewed, 100); assert.equal(e.shards, 3);
+  });
+  it("#6516 an adopted large diff whose shards read too few files ends needs-human review.coverage_low and nothing merges", async () => {
+    const w = adopt([first(), shardReply(FILES.slice(0, 10)), shardReply([]), shardReply([])]);
+    const r = await run(w, { adopt: true });
+    assert.equal(r.code, "review.coverage_low");
+    assert.equal(w.merges.length, 0);
+  });
+  it("#6516 an incomplete first reply on a large diff is repaired with the uncited files listed, and a repair that cites none stays review.incomplete", async () => {
+    const w = adopt([genericPass(), shardReply([]), shardReply([]), shardReply([]), first(), first()]);
+    const r = await run(w, { adopt: true });
+    assert.equal(r.code, "review.incomplete");
+    assert.equal(w.merges.length, 0);
+    assert.match(reviewers(w)[4][4], /<uncited_files>[\s\S]*src\/f99\.js/);
+  });
+  it("#6516 a small diff keeps the single-call review (no shards, no coverage event)", async () => {
+    const dir = tmpDir("cov-small-");
+    const w = world();
+    assert.equal((await run(w, { dir })).terminalReason, "merged");
+    assert.equal(reviewers(w).length, 1);
+    assert.ok(!readLog(dir, 7).some((x) => x.event === "REVIEW_COVERAGE"));
+  });
+});
+
 describe("worktree salvage and orphaned processes (#4162)", () => {
   const T1 = "1".repeat(40), T2 = "2".repeat(40);
   const salvageRefs = (w) => w.calls.filter((c) => c[0] === "git" && c[1] === "update-ref").map((c) => c[2]);
@@ -2441,16 +2501,16 @@ describe("conformance shadow mode (the default)", () => {
     const c = { ...CONTRACT, requirements: [...CONTRACT.requirements, { id: "R2", quote: LH, disposition: "deliver", evidence: "lighthouse-nightly" }] };
     const tagged = { ...c, requirements: [c.requirements[0], { ...c.requirements[1], verify: "out_of_band" }] };
     const review = (instrumented) => conf({ issue_coverage: [...JSON.parse(conf().slice(8, -4)).issue_coverage, { quote: LH, contract_ids: ["R2"], status: "covered" }],
-      requirements: [{ id: "R1", status: "implemented", evidence: "src/foo.js:3", validated_by: "V1" }, { id: "R2", status: "partial", evidence: instrumented ? "src/foo.js:3" : "", validated_by: "V1", instrumented, note: "measured by lighthouse-nightly" }] });
+      requirements: [{ id: "R1", status: "implemented", evidence: "src/foo.js:3", validated_by: "V1" }, { id: "R2", status: "partial", evidence: instrumented ? "src/foo.js:3" : "", validated_by: "V1", instrumented, artifact: instrumented ? "lhci: 3/3 pass" : "", note: "measured by lighthouse-nightly" }] });
     const dir = tmpDir("oob-");
-    const w = world({ contract: c, issueBodies: [body], claims: [{ id: "R1", status: "implemented", evidence: "src/foo.js:3" }, { id: "R2", status: "partial", instrumented: true, evidence: "src/foo.js:3" }], reviews: [review(true)] });
+    const w = world({ contract: c, issueBodies: [body], claims: [{ id: "R1", status: "implemented", evidence: "src/foo.js:3" }, { id: "R2", status: "partial", instrumented: true, artifact: "lhci: 3/3 pass", evidence: "src/foo.js:3" }], reviews: [review(true)] });
     assert.equal((await run(w, { dir })).terminalReason, "merged");
     assert.deepEqual(readLog(dir, 7).filter((e) => e.event === "CONTRACT_OUT_OF_BAND_TAGGED").map((e) => e.ids), [["R2"]]);
     assert.ok(w.comments.find((x) => x.includes("FORGE:CONTRACT")).includes('"verify": "out_of_band"'), "the frozen contract carries the tag");
     assert.ok(traj(w).some((t) => /R2 tagged verify out_of_band at contract freeze/.test(t)));
     assert.match(w.prs[0][w.prs[0].indexOf("--body") + 1], /## Verified out of band\n- R2: Lighthouse performance score >= 95 on the landing page\. \(job `lighthouse-nightly`\)/);
     // without the instrumentation it is still unimplemented
-    const no = world({ contract: tagged, issueBodies: [body], claims: [{ id: "R1", status: "implemented", evidence: "src/foo.js:3" }, { id: "R2", status: "partial", instrumented: true, evidence: "src/foo.js:3" }], reviews: [review(false), review(false)] });
+    const no = world({ contract: tagged, issueBodies: [body], claims: [{ id: "R1", status: "implemented", evidence: "src/foo.js:3" }, { id: "R2", status: "partial", instrumented: true, artifact: "lhci: 3/3 pass", evidence: "src/foo.js:3" }], reviews: [review(false), review(false)] });
     const r = await run(no);
     assert.equal(r.code, "conformance.unimplemented");
   });
@@ -2790,6 +2850,14 @@ describe("structure delta (forge#4159): undeclared package edges block, import g
   });
 });
 
+describe("plan prompt facts: #6496 CHECK constraints reach the contract preserve list", () => {
+  it("the plan prompt tells the investigation to copy written tables' CHECK sets and constants into a preserve row", () => {
+    const plan = builderPlanPrompt(7);
+    assert.match(plan, /for every table a deliverable writes, copy its CHECK\/enum constraints and protocol constants/);
+    assert.match(plan, /into a preserve row; assign only those values, never an invented literal/);
+  });
+});
+
 describe("hotspot prevention (forge#4195): plan facts, build rule, unexempted growth blocks", () => {
   const facts = (files, o = {}) => ({ enabled: true, file_lines: 2000, growth_lines: 150, files, ...o });
   const HOT = { path: "src/foo.js", lines: 2400, commits_90d: 40, hotspot: 96000, over: true, excluded: false, base_lines: null, growth: null };
@@ -2816,7 +2884,7 @@ describe("hotspot prevention (forge#4195): plan facts, build rule, unexempted gr
     assert.equal(hotspotBuildRule(null), ""); assert.equal(hotspotBuildRule(facts([], { enabled: false })), "");
     const plan = builderPlanPrompt(7) + hotspotPlanNote(facts([HOT, { ...HOT, path: "a/b.py" }, { ...HOT, path: "c/d.py" }]));
     // 2750: #5750 (outcome vs guidance rows). 2650: #5557 (classification record line) on top of the base's growth. 1850: #4404 (verify out_of_band) and #4396 (split size rule) grew the plan prompt to ~1803 tokens on CI paths; 1900: #4589 (check timeout is not a block, one block-rule line). 2050: #4724 (deferred-row bucket rule). 1675 (hotspot case): #5284 (rubric prod_parity clause). 2375/1825: #5345 (self-check and pitfall lines).
-    assert.ok(approxTokens(plan) <= 2900, `plan prompt with hotspots is ${approxTokens(plan)} tokens`); // 2900: #6310 (first-pass prompt text) // 2800: #6137 (base merge is base-sync)
+    assert.ok(approxTokens(plan) <= 2975, `plan prompt with hotspots is ${approxTokens(plan)} tokens`); // 2975: #6496 (constraints preserve rule) // 2900: #6310 (first-pass prompt text) // 2800: #6137 (base merge is base-sync)
     assert.ok(approxTokens(builderImplementPrompt() + hotspotBuildRule(facts([]))) <= 2175, `implement prompt with the hotspot rule is ${approxTokens(builderImplementPrompt() + hotspotBuildRule(facts([])))} of 2175 tokens`); // 2175: #6403 (run forgedock check precheck before done) and #6377 (new tests join a discovered suite) // 2125: #6310 // 2075: #5979 (substitute-validate and out-of-band from the shared amendment schema); 2025: #5752 (mechanism supersedes, negative examples, outcome evidence) // 1600: #4591 (never hand-name migration files) and #4596 (i18n translate rule), one line each; 1650: #4726 (e2e rule) // 1925: #5760 (CI budget rule)
   });
 
@@ -3458,7 +3526,7 @@ describe("comment templates", () => {
 
   it("plan and implement prompts carry the stage templates and the contract schema within budget", () => {
     const plan = builderPlanPrompt(7), impl = builderImplementPrompt();
-    assert.ok(approxTokens(plan) <= 2800, `plan prompt is ${approxTokens(plan)} tokens`); // 2800: #6310 // 2700: #5750 (outcome vs guidance split) on top of 2650; 2550: first-pass check-id + dependency-block rule; 2500: #5445 (Test plan heading); 2475: staging; 2375: #5432 (duplicate rule); 2075: #5284 (prod_parity plan line); 2050: #4769 (activation-row rule); 2000: #4730 (owner-step remainder); 1950: #4724 (deferred-row bucket rule) // 2325: #5333 (git stash rule + stage stamp line)
+    assert.ok(approxTokens(plan) <= 2900, `plan prompt is ${approxTokens(plan)} tokens`); // 2900: #6496 CHECK-constraint preserve line (+44) // 2800: #6310 // 2700: #5750 (outcome vs guidance split) on top of 2650; 2550: first-pass check-id + dependency-block rule; 2500: #5445 (Test plan heading); 2475: staging; 2375: #5432 (duplicate rule); 2075: #5284 (prod_parity plan line); 2050: #4769 (activation-row rule); 2000: #4730 (owner-step remainder); 1950: #4724 (deferred-row bucket rule) // 2325: #5333 (git stash rule + stage stamp line)
     assert.ok(approxTokens(impl) <= 2150, `implement prompt is ${approxTokens(impl)} of 2150 tokens`); // 2150: staging #6377 grew the prompt to 2103 (#6080) // 2100: #6310 // 2050: #5979; 2000: #5752 // 1650: #4726 e2e rule; 1550: #4596 i18n translate rule // 1850: #5333 (git stash rule + stage stamp) // 1900: #5760 (CI budget rule)
     for (const h of ["### What Was Claimed", "### What We Found", "### Root Cause", "### Affected Files", "### Sibling Sweep", "### History", "### Recommendation", "### Related Issues", "### Test plan",
       "investigation.md", "contract.json", "PLANNING ONLY", '"requirements"', '"deliverables"', '"preserve"', '"validate"', "verbatim", "defer", "post-deploy"]) assert.ok(plan.includes(h), h);
@@ -4704,6 +4772,42 @@ describe("base-sync (#4100)", () => {
     assert.equal((await run(h, { ciMaxMinutes: 1 })).terminalReason, "ci-pending");
     assert.equal(h.merges.length, 0);
   });
+  // #6525: merge.staging_red: an open staging-red tracker holds the lane merge into staging
+  const redWorld = ({ tracker, prBody = "", prLabels = [], fail = false }) => {
+    const w = world({ releasePrs: [] }), gh = w.io.gh, state = { calls: 0, tracker };
+    w.io.gh = async (a, opts) => {
+      if (a[0] === "issue" && a[1] === "list" && a.includes("staging-red")) { state.calls++; if (fail) throw new Error("gh down"); return JSON.stringify(typeof state.tracker === "function" ? state.tracker(state.calls) : state.tracker); }
+      if (a[0] === "pr" && a[1] === "view" && a.includes("body,labels")) return JSON.stringify({ body: prBody, labels: prLabels });
+      return gh(a, opts);
+    };
+    return { w, state };
+  };
+  const RED = { branches: { staging: "staging", stagingRedLabel: "staging-red" } };
+  const TRACKER = [{ number: 43145, url: "https://x/issues/43145" }];
+  it("#6525 merge.staging_red: an open tracker holds the merge (ci-pending), naming the tracker URL", async () => {
+    const { w } = redWorld({ tracker: TRACKER }), progress = [];
+    const r = await run(w, { ...RED, ciMaxMinutes: 1, onProgress: (p) => progress.push(p) });
+    assert.equal(r.terminalReason, "ci-pending");
+    assert.equal(w.merges.length, 0);
+    assert.ok(progress.some((p) => /merge\.staging_red: .*https:\/\/x\/issues\/43145/.test(p.detail ?? "")));
+  });
+  it("#6525 merge.staging_red: closing the tracker resumes the merge", async () => {
+    const { w } = redWorld({ tracker: (n) => (n <= 2 ? TRACKER : []) });
+    assert.equal((await run(w, { ...RED })).terminalReason, "merged");
+    assert.equal(w.merges.length, 1);
+  });
+  it("#6525 merge.staging_red: a fixes-staging-red label or a tracker reference in the body merges", async () => {
+    assert.equal((await run(redWorld({ tracker: TRACKER, prLabels: [{ name: "fixes-staging-red" }] }).w, { ...RED })).terminalReason, "merged");
+    assert.equal((await run(redWorld({ tracker: TRACKER, prBody: "Fixes the jobs of #43145" }).w, { ...RED })).terminalReason, "merged");
+  });
+  it("#6525 merge.staging_red: a gh error fails open with a warning; no label set makes no lookup", async () => {
+    const warns = [], f = redWorld({ tracker: TRACKER, fail: true });
+    assert.equal((await run(f.w, { ...RED, onProgress: (p) => p.event === "warning" && warns.push(p) })).terminalReason, "merged");
+    assert.ok(warns.length === 1 && /gh down/.test(warns[0].detail));
+    const off = redWorld({ tracker: TRACKER });
+    assert.equal((await run(off.w, {})).terminalReason, "merged");
+    assert.equal(off.state.calls, 0);
+  });
   it("#5709 no release PR, or the hold disabled, leaves merge behaviour unchanged", async () => {
     assert.equal((await run(world({ releasePrs: [] }))).terminalReason, "merged");
     const w = world({ releasePrs: RELEASE_PENDING });
@@ -4784,6 +4888,28 @@ describe("usage limit, lease takeover, worktree setup, run tmp (#4101-#4104)", (
     assert.equal(sleeps.length, 0);
     assert.equal(w.edits.some((e) => e.includes("needs-human")), false);
     assert.equal(w.leaseWrites.at(-1).lease, null, "lease released");
+  });
+
+  it("#6575 a dispatcher checkpoint request commits and pushes the WIP at the next lease renewal, once; a rerun then resumes from that branch", async () => {
+    const w = world({ dirty: true }); w.leaseWrites = [];
+    const req = { reason: "dispatcher stop", batch: "b1", at: "2026-12-07T12:00:00.000Z" };
+    w.io.projector = { readState: async () => ({ v: 1, checkpoint: req }), writeState: async (_i, st) => { w.leaseWrites.push(st); } };
+    const orig = w.io.runner;
+    w.io.runner = async (c) => { if (c.role === "builder") await new Promise((r) => setTimeout(r, 120)); return orig(c); }; // the lease timer fires while the builder works
+    await run(w, { batchId: "b1", leaseRenewMs: 10 });
+    const commits = w.calls.filter((c) => c[0] === "git" && c[1] === "commit" && c.includes("wip(forge): checkpoint after dispatcher stop"));
+    assert.equal(commits.length, 1, "one checkpoint commit per request, however often the lease renews");
+    assert.ok(w.pushes >= 1, "the checkpoint is pushed to the lane branch");
+    // negative: another batch's request is not this lane's
+    const x = world({ dirty: true }); x.io.projector = { readState: async () => ({ v: 1, checkpoint: { ...req, batch: "other" } }), writeState: async () => {} };
+    const o2 = x.io.runner; x.io.runner = async (c) => { if (c.role === "builder") await new Promise((r) => setTimeout(r, 120)); return o2(c); };
+    await run(x, { batchId: "b1", leaseRenewMs: 10 });
+    assert.equal(x.calls.some((c) => c[0] === "git" && c[1] === "commit" && c.includes("wip(forge): checkpoint after dispatcher stop")), false);
+    // the relaunch: HEAD is a checkpoint commit on the pushed branch, so the lane resumes from origin/<branch> and continues
+    const re = world({ prList: [], remote: "abc\trefs/heads/feat/issue-7-lean", lastSubject: "wip(forge): checkpoint after dispatcher stop" });
+    await run(re);
+    assert.ok(re.calls.some((c) => c[0] === "git" && c[1] === "worktree" && c[2] === "add" && c.includes("origin/feat/issue-7-lean")));
+    assert.match(builders(re)[0][4], /This is a rerun/);
   });
 
   it("#5762 a CLI exit that never reached the API defers backend.cli_failed with the result text and account", async () => {
@@ -5232,7 +5358,7 @@ describe("batch robustness (#4112-#4115)", () => {
   it("#4115a the builder prompt pins targeted tests, no extra checkouts, no browsers, scratch in $TMPDIR (within budget)", () => {
     for (const p of [builderPlanPrompt(7), builderImplementPrompt()]) {
       for (const needle of ["run only targeted tests", "never the full suite", "Never create extra checkouts, copies or base clones", "git show or git diff origin/<base>", "Never install browsers", "$TMPDIR"]) assert.ok(p.includes(needle), needle);
-      assert.ok(approxTokens(p) <= 2800, `builder prompt is ${approxTokens(p)} tokens`);
+      assert.ok(approxTokens(p) <= 2900, `builder prompt is ${approxTokens(p)} tokens`);
     }
   });
 
@@ -6998,7 +7124,7 @@ describe("host-aware verification concurrency (#4182)", () => {
   it("#4182 both builder prompts tell verification to cap workers at $FORGE_HOST_PARALLELISM (within budget)", () => {
     for (const p of [builderPlanPrompt(7), builderImplementPrompt()]) {
       for (const needle of ["$FORGE_HOST_PARALLELISM", "turbo --concurrency", "--maxWorkers", "playwright --workers", "--test-concurrency", "eslint via turbo"]) assert.ok(p.includes(needle), needle);
-      assert.ok(approxTokens(p) <= 2800, `builder prompt is ${approxTokens(p)} tokens`);
+      assert.ok(approxTokens(p) <= 2900, `builder prompt is ${approxTokens(p)} tokens`);
     }
   });
 
@@ -7113,7 +7239,7 @@ describe("shared dependency cache wiring (#4220)", () => {
   it("#4220 both builder prompts tell the builder how to treat a shared read-only node_modules/.venv (within budget)", () => {
     for (const p of [builderPlanPrompt(7), builderImplementPrompt()]) {
       for (const needle of ["hardlinked read-only from a shared cache", "rm -rf", "EACCES"]) assert.ok(p.includes(needle), needle);
-      assert.ok(approxTokens(p) <= 2800, `builder prompt is ${approxTokens(p)} tokens`);
+      assert.ok(approxTokens(p) <= 2900, `builder prompt is ${approxTokens(p)} tokens`);
     }
   });
 
@@ -8212,7 +8338,7 @@ describe("enumerating tests + sequence numbers at hand-off (#4322)", () => {
     assert.equal((await run(w)).terminalReason, "merged");
     const [plan, impl] = builders(w);
     assert.match(plan[4], /Enumerating tests \(found by the engine\)[\s\S]*src\/foo\.js -> test\/registry\.test\.js:4/);
-    assert.match(impl[4], /one test-list edit per new symbol[\s\S]*not_members[\s\S]*test\/registry\.test\.js:4/);
+    assert.match(impl[4], /one test-list edit per new symbol[\s\S]*test\/registry\.test\.js:4/);
   });
 
   it("a new symbol missing from an enumerating test: one builder resume; still missing is an anomaly, not needs-human", async () => {
@@ -9467,7 +9593,7 @@ describe("#4395 lane profile", () => {
       assert.match(p, /Read each file's ranges once .* and keep notes; don't re-read it\./);
     }
     assert.ok(approxTokens(builderImplementPrompt()) <= 2150, `implement prompt is ${approxTokens(builderImplementPrompt())} of 2150 tokens`); // 2150: #6080 (staging #6377) // 2100: #6310 // 2050: #5979; 1900: #5760; 2000: #5752
-    assert.ok(approxTokens(builderPlanPrompt(7)) <= 2800, `plan prompt is ${approxTokens(builderPlanPrompt(7))} of 2800 tokens`);
+    assert.ok(approxTokens(builderPlanPrompt(7)) <= 2900, `plan prompt is ${approxTokens(builderPlanPrompt(7))} of 2900 tokens`);
   });
 
   it("runCliBackendAsync reports the first stream turn's context as baselineTokens; makeLeanRunner drops it on resume", async () => {
@@ -10239,7 +10365,7 @@ describe("#5469: --adopt takes over a hand-built open PR", () => {
 
 describe("design gate routing in the lane (#5330 R11, R13, R15)", () => {
   const PAGE = "web/app/hands/page.tsx";
-  const pageContract = { ...CONTRACT, deliverables: [{ id: "D1", path: PAGE, change: "new hands page", requirements: ["R1"] }] };
+  const pageContract = { ...CONTRACT, deliverables: [{ id: "D1", path: PAGE, change: "new hands page", requirements: ["R1"] }], test_plan: [{ requirement: "R1", proof: "the hands page renders", level: "e2e", level_reason: "browser", repro: "no-repro", reason: "ui", command: "npx playwright test e2e/hands.spec.ts" }] }; // R3: a user-visible deliverable names its e2e proof at freeze
   const dg = (gate = "blocking") => ({ system: [], routes: ["web/app/**/page.tsx"], exclude: [], gate, specLabel: "design:approved", neededLabel: "design:needed", viewports: [390, 1440], requireVisual: true });
   const mk = (o = {}) => world({ contract: pageContract, changed: [PAGE, "test/foo.test.js"], reviews: [conf({}, pageContract, [PAGE, "test/foo.test.js"])], ...o });
 
@@ -10464,7 +10590,7 @@ describe("#5820 required CI checks run in the lane before the PR opens", () => {
     const w = world(); w.ran = []; let n = 0, reqCalls = 0;
     w.io.ciLocalPlan = plan;
     w.io.requiredChecks = async () => (reqCalls++ ? [] : required); // the first read is the precheck's; the merge policy then sees none
-    w.io.runCommand = async ({ command }) => { w.ran.push(command); w.seq.push(isCi(command) ? "ci-precheck" : "check"); return isCi(command) ? ciRun(command, n++) : { rc: 0, output: "" }; };
+    w.io.runCommand = async ({ command, cwd }) => { w.ran.push(command); if (isCi(command) && cwd !== WT) return { rc: 0, output: "CI_LOCAL_RESULT: PASS" }; /* #6565: the merge-base run of a failing job is green unless a test says otherwise */ w.seq.push(isCi(command) ? "ci-precheck" : "check"); return isCi(command) ? ciRun(command, n++) : { rc: 0, output: "" }; };
     return w;
   };
 
@@ -10488,6 +10614,25 @@ describe("#5820 required CI checks run in the lane before the PR opens", () => {
     assert.equal(fix.length, 1); assert.match(fix[0][4], /CI job "Lint"/); assert.match(fix[0][4], /no-unused-vars/);
     assert.ok(w.seq.indexOf("ci-precheck") < w.seq.indexOf("pr"), "the precheck runs before the PR");
     assert.ok(log.findIndex((e) => e.event === "CI_PRECHECK_PLAN") < log.findIndex((e) => e.event === "PR_OPENED"));
+  });
+
+  it("#6565: a CI row failing on the merge base too is recorded base-red and spends no builder fix round; a lane-only failure still does", async () => {
+    const fail = { rc: 1, output: "src/foo.js:3 boom\nCI_LOCAL_FAIL: gha:ci:lint | step: pnpm lint | exit 1\nCI_LOCAL_RESULT: FAIL" };
+    for (const [baseRed, fixRounds] of [[true, 0], [false, 1]]) {
+      let fixed = false;
+      const w = ciWorld({ ciRun: () => (fixed ? { rc: 0, output: "CI_LOCAL_RESULT: PASS" } : fail) });
+      const inner = w.io.runCommand, runner = w.io.runner;
+      w.io.runCommand = async (c) => (isCi(c.command) && c.cwd !== WT && baseRed ? fail : inner(c));
+      w.io.runner = async (c) => { if (/declared check commands failed/.test(c.prompt)) fixed = true; return runner(c); };
+      const dir = tmpDir("core-");
+      await run(w, { dir });
+      assert.equal(builders(w).filter((b) => /declared check commands failed/.test(b[4])).length, fixRounds, `baseRed=${baseRed}`);
+      assert.equal(readLog(dir, 7).some((e) => e.event === "CI_PRECHECK_BASE_RED"), baseRed);
+    }
+  });
+
+  it("#6565: the precheck fix prompt forbids committing environmental-failure notes", () => {
+    assert.match(precheckFailurePrompt([{ command: "c", rc: 1, output: "x" }]), /Never commit a note[^.]*environmental failure/);
   });
 
   it("green: no fix round, the PR opens; no required checks falls back to the lint and unit jobs", async () => {
@@ -11071,5 +11216,38 @@ describe("#6425 untyped block escalation ladder", () => {
     const r = await run(w, opts(dir));
     assert.equal(r.code, "contract.invalid_command");
     assert.deepEqual(events(dir, "BLOCK_ESCALATION").map((e) => [e.kind, e.action]), [["contract", "contract"]]);
+  });
+});
+
+describe("hand-off refused on an empty requirement row (R1, R2)", () => {
+  it("an empty evidence row after the one resume refuses the hand-off: needs-human, no PR, nothing merged", async () => {
+    const w = world({ claims: [{ id: "R1", status: "implemented", evidence: "" }], reviews: [conf({})] });
+    const r = await run(w);
+    assert.equal(r.terminalReason, "needs-human"); assert.equal(r.code, OUTCOME_CODES.CONFORMANCE_OMISSION);
+    assert.equal(w.merges.length, 0); assert.equal(w.prs.length, 0);
+    assert.equal(builders(w).length, 3, "plan + implement + one resume");
+    assert.match(builders(w)[2][4], /matrix is missing file:line evidence|missing file:line evidence/);
+  });
+  it("a resume that fills the row lets the hand-off through", async () => {
+    const w = world({ claims: [{ id: "R1", status: "implemented", evidence: "" }], resumeClaims: [{ id: "R1", status: "implemented", evidence: "src/foo.js:3" }], reviews: [conf({})] });
+    assert.equal((await run(w)).terminalReason, "merged");
+  });
+  it("lean.mjs resumes the builder through the SELF_CHECK_RED path on a matrix finding", () => {
+    const src = readFileSync(new URL("./lean.mjs", import.meta.url), "utf8");
+    assert.match(src, /red = \(await selfCheckNow\(\)\) === "red" \? selfCheckFailures\(rec\)/);
+    assert.match(src, /CONFORMANCE_MATRIX_EMPTY\)\) ev\(\{ event: "HANDOFF_MATRIX_EMPTY"/);
+    assert.deepEqual(selfCheckFailures({ conformance: [{ code: CONFORMANCE_MATRIX_EMPTY, detail: "R2: missing" }] }).map((f) => f.code), [CONFORMANCE_MATRIX_EMPTY]);
+  });
+});
+
+describe("#6562 plan prompt skeleton", () => {
+  it("plan prompt names span ids, the symptom-to-assertion proof and the engine-filled rows within budget", () => {
+    const plan = builderPlanPrompt(7) + reproPlanNote(true);
+    assert.match(plan, /"span":"S<n>"/);
+    assert.match(plan, /add or remove requirements only by span id; fill every empty field/);
+    assert.match(plan, /symptom observed on base → assertion/);
+    assert.match(plan, /the engine adds a blank row per deliver requirement/);
+    assert.doesNotMatch(plan, /<verbatim sentence or checklist item from the issue>/);
+    assert.ok(approxTokens(builderPlanPrompt(7)) <= 2900, `plan prompt is ${approxTokens(builderPlanPrompt(7))} tokens`);
   });
 });

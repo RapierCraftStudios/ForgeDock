@@ -118,7 +118,7 @@ export async function upgradeAgentsAfterUpdate({ configPath = process.env.COMPUT
     const fresh = await (ensureRouterFresh ?? routerFresh)(configPath);
     if (!fresh.ok) { warn(`pool upgrade skipped: the router runs ${fresh.running ?? "unknown"} code but ${fresh.installed} is installed (${fresh.why}); restart computeshare-router, then run forgedock pool upgrade`); return "skipped"; }
     const run = runPoolCli ?? (await import("./cli.mjs")).runPoolCli;
-    await run(["upgrade", "--config", configPath]);
+    await run(["upgrade", "--config", configPath]); // #6537: `pool upgrade` drains a busy agent (no new lanes, restart when idle) and retries a 409, so none is left stale
     const { target, rows } = await leftBehind(configPath);
     if (rows.length) { warn(leftBehindLine(rows, target)); onLeftBehind?.(rows); }
     return "upgraded";

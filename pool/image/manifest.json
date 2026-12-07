@@ -11,6 +11,7 @@
     { "name": "docker", "binary": "docker", "kind": "apt", "package": "docker-ce-cli" },
     { "name": "python3", "binary": "python3", "kind": "apt", "package": "python3" },
     { "name": "python3.12", "binary": "python3.12", "kind": "apt", "package": "python3" },
+    { "name": "actionlint", "binary": "actionlint", "kind": "download", "marker": "rhysd/actionlint", "version": "1.7.7", "sha256": "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757" },
     { "name": "yq", "binary": "yq", "kind": "download", "marker": "/usr/local/bin/yq" },
     { "name": "node", "binary": "node", "kind": "download", "marker": "nodejs.org/dist" },
     { "name": "corepack", "binary": "corepack", "kind": "npm", "package": "corepack" },

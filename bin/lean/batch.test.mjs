@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { hostname } from "node:os";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -8,7 +9,7 @@ import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { resolveLane, makeLaneCache } from "./lane.mjs";
 import { orchestrate, deferPolicy, DEFER_BACKOFF_S, formatOutcomeLists, CAPACITY_FALLBACK_AFTER, isTransientEngineError, transientRetryDelayMs, DEFAULT_TRANSIENT_RETRIES } from "./orchestrate.mjs";
-import { openBatch, fsTypeOf, assertDiskPath, isLaneAlive, writeAtomic, launchLane, detachedLanes, stackedOnOf, keptSandboxes } from "./batch.mjs";
+import { openBatch, fsTypeOf, assertDiskPath, isLaneAlive, writeAtomic, launchLane, detachedLanes, stackedOnOf, keptSandboxes, foreignRunner } from "./batch.mjs";
 import { makeLedger } from "./ledger.mjs";
 import { placeLane } from "./execution.mjs";
 import { liveRemote } from "./live-execution.mjs";
@@ -2285,5 +2286,30 @@ describe("#6008 kept-sandbox listing", () => {
     const rows = keptSandboxes(state, { now: 61_000 });
     assert.deepEqual(rows.map((r) => [r.issue, r.ageMs, r.phase]), [[5, 60_000, "review"], [6, 57_000, null]]);
     assert.deepEqual(keptSandboxes(state, { now: 61_000, live: true }).map((r) => r.issue), [5], "a live dispatcher's running lanes are not kept");
+  });
+});
+
+describe("runner claim (#6526)", () => {
+  it("foreignRunner: a live other pid is returned; self, dead, other-host and a reused pid (script mismatch) are not", async () => {
+    
+    const claim = { pid: process.ppid, host: hostname(), script: null };
+    assert.equal(foreignRunner(claim), claim);
+    assert.equal(foreignRunner({ ...claim, pid: process.pid }), null);
+    assert.equal(foreignRunner({ ...claim, pid: 2 ** 22 + 12345 }), null);
+    assert.equal(foreignRunner({ ...claim, host: "elsewhere" }), null);
+    assert.equal(foreignRunner({ ...claim, script: "/no/such/script.mjs" }), process.platform === "linux" ? null : claim);
+    assert.equal(foreignRunner(null), null);
+  });
+  it("store claim/release: own claim is not foreign and release removes it; a foreign claim survives release", () => {
+    const b = openBatch(tmpDir("claim-"), "bC");
+    b.writePlan({ v: 1, id: "bC" });
+    b.store.claimRunner();
+    assert.equal(b.store.runnerForeign(), null);
+    b.store.releaseRunner();
+    assert.equal(existsSync(join(b.dir, "runner")), false);
+    writeFileSync(join(b.dir, "runner"), JSON.stringify({ pid: process.ppid, host: hostname(), script: null }));
+    b.store.releaseRunner();
+    assert.ok(existsSync(join(b.dir, "runner")));
+    assert.equal(b.store.runnerForeign()?.pid, process.ppid);
   });
 });

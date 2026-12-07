@@ -16,7 +16,7 @@ import {
   unlinkSync,
 } from "fs";
 import { gitignoreAdditions } from "./lean/toolstate.mjs";
-import { HOLD_LABEL, closingRefs, releaseHeld, staleHolds, STALE_HOLD_DAYS } from "./lean/hold.mjs";
+import { HOLD_LABEL, ensureHoldLabel, closingRefs, releaseHeld, staleHolds, STALE_HOLD_DAYS } from "./lean/hold.mjs";
 import { execSync, execFileSync, spawnSync } from "child_process";
 import { homedir } from "os";
 import https from "https";
@@ -4592,6 +4592,7 @@ switch (command) {
     const ok = Number.isInteger(Number(num)) && Number(num) > 0;
     try {
       if ((sub === "hold" || sub === "release") && ok) {
+        if (sub === "hold") ensureHoldLabel(gh); // #6524: a repo that never re-ran `labels setup` lacks the label
         gh(["issue", "edit", num, sub === "hold" ? "--add-label" : "--remove-label", HOLD_LABEL]);
         console.log(`#${num}: ${sub === "hold" ? `held (${HOLD_LABEL}); ForgeDock will not claim it` : "hold released; eligible on the next poll"}`);
       } else if (sub === "pr-check" && ok) {

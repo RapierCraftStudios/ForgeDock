@@ -80,6 +80,7 @@ export function realCiSeam(ctx) {
       const r = await reviewStagingJson([String(pr), "--gate-only"], { ...reviewStagingIo(), cwd: ctx.cwd ?? process.cwd(), env: process.env });
       return r.code === 0 ? null : String((r.lines ?? []).filter(Boolean).slice(-3).join(" | ")).slice(0, 400) || `exit ${r.code}`;
     },
+    hasLabel: async (pr, label) => (json(await gh(["pr", "view", String(pr), "--repo", repo, "--json", "labels"]))?.labels ?? []).some((l) => (l.name ?? l) === label),
     isDraft: async (pr) => Boolean(json(await gh(["pr", "view", String(pr), "--repo", repo, "--json", "isDraft"]))?.isDraft),
     headOf: async (pr) => String(await gh(["pr", "view", String(pr), "--repo", repo, "--json", "headRefOid", "--jq", ".headRefOid"])).trim(),
     checks: async ({ head }) => {
@@ -116,11 +117,49 @@ export function realCiSeam(ctx) {
 const ciSeamOf = (ctx) => ctx.io.ciGreen ?? (ctx.ciSeam ??= realCiSeam(ctx));
 
 /** Per-head bookkeeping: checks already rerun, the first failure of each (test name, signature) and the flakes already filed. */
-const headRec = (state, head) => ((state.ciGreen ??= { heads: {}, flakes: [] }).heads[head] ??= { reran: [], firstFail: {}, filed: [] });
+export const headRec = (state, head) => ((state.ciGreen ??= { heads: {}, flakes: [] }).heads[head] ??= { reran: [], firstFail: {}, filed: [] });
+
+/**
+ * #6519: `ci.on_request` of the release policy (a host that starts release-PR CI on purpose, by label). Disabled or absent: null, and no
+ * code path below runs. @returns {{label, trigger, resignal, marker}|null}
+ */
+export function parseOnRequest(raw) {
+  if (!raw || raw.enabled !== true) return null;
+  const s = (v, d) => (typeof v === "string" && v.trim() ? v.trim() : d);
+  return { label: s(raw.label, "ci:run"), trigger: raw.trigger === "manual" ? "manual" : "at_mark_ready", resignal: raw.resignal === "rerun" ? "rerun" : "draft_flip", marker: s(raw.not_requested_marker, "CI not requested") };
+}
+
+/**
+ * Request CI on `pr`: the label first, then the ready event. A draft PR is marked ready (the first ready_for_review run is attempt 1); an
+ * already-ready PR is re-signalled by `resignal` (a draft flip, or a rerun of the latest run). Recorded per head so it happens once.
+ */
+export async function requestCi(ctx, pr) {
+  const { io, repo } = ctx, oc = ctx.config.onRequest;
+  const view = json(await io.gh(["pr", "view", String(pr), "--repo", repo, "--json", "headRefOid,headRefName,isDraft"]));
+  await io.gh(["pr", "edit", String(pr), "--repo", repo, "--add-label", oc.label]);
+  if (view?.isDraft) await io.gh(["pr", "ready", String(pr), "--repo", repo]);
+  else if (oc.resignal === "rerun") {
+    const id = json(await io.gh(["run", "list", "--repo", repo, "--branch", String(view?.headRefName), "--limit", "1", "--json", "databaseId"]))?.[0]?.databaseId;
+    if (id) await io.gh(["run", "rerun", String(id), "--repo", repo]);
+  } else {
+    await io.gh(["pr", "ready", String(pr), "--repo", repo, "--undo"]);
+    await io.gh(["pr", "ready", String(pr), "--repo", repo]);
+  }
+  if (ctx.state && view?.headRefOid) { headRec(ctx.state, view.headRefOid).requested = true; ctx.save?.(); }
+  return { head: view?.headRefOid ?? null, wasDraft: !!view?.isDraft };
+}
+
+/** Best effort: take the request label off `pr` (cancel/abandon). */
+export async function dropRequestLabel(ctx, pr) {
+  const oc = ctx.config?.onRequest;
+  if (!oc || !pr) return false;
+  try { await ctx.io.gh(["pr", "edit", String(pr), "--repo", ctx.repo, "--remove-label", oc.label]); return true; } catch { return false; }
+}
 
 /**
  * Wait until every required check of `pr`'s head is green. @returns
- * `{ok: true, head, flakes}` | `{red: true, head, failing}` (still red after its one rerun) | `{blocked: true, reason}` (timed out).
+ * `{ok: true, head, flakes}` | `{red: true, head, failing}` (still red after its one rerun) | `{blocked: true, reason}` (timed out)
+ * | `{notRequested, head, requested}` (#6519: checks gated behind the request label, only with `ci.on_request`).
  */
 async function waitGreen(ctx, pr, seam) {
   const { state } = ctx;
@@ -147,6 +186,20 @@ async function waitGreen(ctx, pr, seam) {
       if (seam.now() >= deadline) return { blocked: true, reason: `required checks of #${pr} still pending after ${ctx.config?.ciGreen?.maxWaitMin ?? CI_GREEN_MAX_WAIT_MIN} min (${st.pending.join(", ")}); re-run the release once CI finishes` };
       await seam.sleep(CI_GREEN_POLL_MS);
       continue;
+    }
+    const oc = ctx.config?.onRequest;
+    if (oc) { // #6519: a gated (never requested) check is not red: no rerun, no firstFail, no fix round, no flake
+      const labelled = await seam.hasLabel(pr, oc.label);
+      const gated = [];
+      for (const name of st.failing) {
+        const row = checks.find((k) => k.name === name && k.bucket === "fail");
+        const id = runIdOf(row?.link);
+        if (!labelled || (id && String(await seam.failedLog(id)).includes(oc.marker))) gated.push(name);
+      }
+      if (gated.length) {
+        if (rec.requested && seam.now() < deadline) { await seam.sleep(CI_GREEN_POLL_MS); continue; } // the requested run is not registered yet
+        return { notRequested: gated, head, requested: !!rec.requested };
+      }
     }
     const fresh = st.failing.filter((n) => !rec.reran.includes(n));
     if (!fresh.length) return { red: true, head, failing: st.failing };
@@ -197,6 +250,13 @@ export async function ciGreenWait(ctx, pr, { noFix = false } = {}) {
     if (await seam.isDraft?.(pr)) return { ok: true, skipped: "draft" }; // host preflight mode: no Actions CI until mark-ready
     for (;;) {
       const w = await waitGreen(ctx, pr, seam);
+      if (w.notRequested) { // #6519: request it per trigger once, else stop; never a rerun or a fix round
+        const why = `required checks of #${pr} were not requested (${w.notRequested.join(", ")})`;
+        if (w.requested) return { blocked: true, reason: `${why}; still not requested after the request label and ${ctx.config.onRequest.resignal}` };
+        if (ctx.config.onRequest.trigger === "manual") return { blocked: true, awaiting: true, reason: `${why}; run \`forgedock release --request-ci ${ctx.state.id}\`` };
+        await requestCi(ctx, pr);
+        continue;
+      }
       if (!w.red || noFix) return w;
       if (Object.values(ctx.state.fixloop?.heads ?? {}).some((h) => !h.second)) return { blocked: true, reason: `required checks of #${pr} are red again after the fix round (${w.failing.join(", ")}); the one fix round is spent` };
       const { fixRound, seamOf } = await import("./release-review.mjs");
@@ -215,7 +275,7 @@ export async function ciGreenStep(ctx) {
   if (gate) return { blocked: true, reason: `open-finding gate: ${gate}; merge or close the open review-finding issues, then re-run the release` };
   if (await seam.isDraft?.(pr)) return { green: false, skipped: "draft PR: CI starts at mark-ready, host preflight runs first" };
   const w = await ciGreenWait(ctx, pr);
-  if (w.blocked) return w;
+  if (w.blocked) return w.awaiting ? { awaiting: w.reason } : w;
   if (w.red) return { blocked: true, reason: `required checks of #${pr} are red: ${w.failing.join(", ")}` };
   return { green: true, head: w.head, flakes: w.flakes, minutes: ctx.state.timing?.ci_green_min ?? 0 };
 }

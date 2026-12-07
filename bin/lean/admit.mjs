@@ -63,12 +63,52 @@ export function touchedByIssue(fail, issue) {
   });
 }
 
-/** Base health verdict: red only for a failing required check this issue does not touch. */
-export function baseHealth({ checks, required, issueText, issue } = {}) {
-  const failing = failingRequired({ checks, required });
+/**
+ * #6462: required checks that never report on the base head (their workflow runs only on pull_request) are judged from recent PRs of the base.
+ * `prs`: [{branch, files, checks:[{name, conclusion|state, url, completed_at, summary}]}]. A missing required name is red when its latest run is red
+ * on >= `minPrs` PRs from different branches and each failure names paths (baseRedPaths) that are none in that PR's own diff.
+ */
+export function prOnlyRedChecks({ checks = [], required = [], prs = [], minPrs = 2 } = {}) {
+  const have = new Set((checks ?? []).map((c) => String(c?.name ?? "")));
+  const out = [];
+  for (const name of new Set((required ?? []).map(String))) {
+    if (have.has(name)) continue;
+    const branches = new Set();
+    let first = null;
+    for (const pr of prs ?? []) {
+      const [fail] = failingRequired({ checks: pr?.checks ?? [], required: [name] });
+      if (!fail) continue;
+      const { src, tests } = baseRedPaths([{ command: "", output: fail.summary }]);
+      const paths = [...src, ...tests], diff = new Set((pr.files ?? []).map((f) => String(f).replace(/^\.\//, "")));
+      if (!paths.length || paths.some((p) => diff.has(p))) continue; // no named test path, or the PR broke it itself
+      branches.add(String(pr.branch ?? "")); first ??= fail;
+    }
+    if (branches.size >= minPrs) out.push({ ...first, summary: `${first.summary}\n(same job red on ${branches.size} recent PRs, outside their diffs)`.trim() });
+  }
+  return out;
+}
+
+/** Base health verdict: red only for a failing required check this issue does not touch (on the base head, or PR-only and red on recent PRs). */
+export function baseHealth({ checks, required, issueText, issue, prs } = {}) {
+  const failing = [...failingRequired({ checks, required }), ...prOnlyRedChecks({ checks, required, prs })];
   const who = issue ?? issueText;
   const foreign = failing.filter((f) => !touchedByIssue(f, who));
   return { red: foreign.length > 0, failing: foreign, touched: failing.filter((f) => !foreign.includes(f)) };
+}
+
+/** #6462: recent PRs of `lane` with their check runs and changed files. Throws on an unreadable list; the caller fails open. */
+export async function fetchRecentPrChecks({ gh, repo, lane, limit = 10 }) {
+  const parse = (t) => String(t).split("\n").flatMap((l) => { try { return l.trim() ? [JSON.parse(l)] : []; } catch { return []; } });
+  const list = parse(await gh(["api", `repos/${repo}/pulls?state=all&base=${lane}&sort=updated&direction=desc&per_page=${limit}`, "--jq", ".[] | {number, branch: .head.ref, sha: .head.sha}"]));
+  const prs = [];
+  for (const p of list.slice(0, limit)) {
+    try {
+      const checks = parse(await gh(["api", "--paginate", `repos/${repo}/commits/${p.sha}/check-runs`, "--jq", ".check_runs[] | {name, conclusion, url: .html_url, completed_at, summary: (.output.summary // .output.title // \"\")}"]));
+      const files = String(await gh(["api", "--paginate", `repos/${repo}/pulls/${p.number}/files`, "--jq", ".[].filename"])).split("\n").map((f) => f.trim()).filter(Boolean);
+      prs.push({ branch: p.branch, checks, files });
+    } catch { /* one unreadable PR is no evidence */ }
+  }
+  return prs;
 }
 
 /** Reads check runs and commit statuses of `sha` through `gh` (a function of argv, string out). Throws on an unreadable base; the caller fails open. */

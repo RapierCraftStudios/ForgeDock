@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
-import { releaseFromCli, readReleaseConfig, openRelease, newReleaseId } from "./release.mjs";
+import { releaseFromCli, readReleaseConfig, openRelease, newReleaseId, withStubs, RELEASE_STEPS } from "./release.mjs";
 import { reviewStep, fixStep, realSeam } from "./release-review.mjs";
 import { postMergeStep } from "./release-postmerge.mjs";
 
@@ -31,7 +31,7 @@ function fakeIo(world = {}) {
       if (a[0] === "pr" && a[1] === "list" && a.includes("--state") && a[a.indexOf("--state") + 1] === "open") return JSON.stringify(a.includes("--head") ? w.releasePr : w.openStaging);
       if (a[0] === "pr" && a[1] === "list") return JSON.stringify([]);
       if (a[0] === "pr" && a[1] === "create") return "https://github.com/o/r/pull/9";
-      if (a[0] === "pr" && a[1] === "view" && j.includes("--json state,mergeCommit,headRefOid")) return JSON.stringify({ state: w.prState ?? "OPEN", mergeCommit: w.prState === "MERGED" ? { oid: "m".repeat(40) } : null, headRefOid: HEAD });
+      if (a[0] === "pr" && a[1] === "view" && j.includes("--json state,mergeCommit,headRefOid")) return JSON.stringify({ state: w.prState ?? "OPEN", mergeCommit: w.prState === "MERGED" ? { oid: "m".repeat(40) } : null, headRefOid: HEAD, headRefName: "release/x" });
       if (j.includes("--json headRefOid")) return JSON.stringify({ headRefOid: HEAD });
       if (j.includes("--json comments")) return JSON.stringify({ comments: w.comments });
       if (a[0] === "api" && /\/commits\/[^/]+\/status$/.test(a[1])) return JSON.stringify(io.reran && w.afterRerun ? [{ name: "forge/deploy-gate", conclusion: w.afterRerun }] : w.statusGate ? [{ name: "forge/deploy-gate", conclusion: w.statusGate }] : []);
@@ -558,21 +558,21 @@ describe("managed merge (#5561)", () => {
   it("merge carries --match-head-commit, Forge-Release and Forge-Epoch trailers", async () => {
     const { ctx, merges } = mk();
     const { managedPromotion } = await import("./release.mjs");
-    assert.deepEqual(await managedPromotion(ctx, { pr: 7, head: HEAD }), { merged: true, head: HEAD });
+    assert.deepEqual(await managedPromotion(ctx, { pr: 7, head: HEAD, headRef: "release/x" }), { merged: true, head: HEAD });
     assert.deepEqual(merges[0], ["pr", "merge", "7", "--repo", REPO, "--merge", "--match-head-commit", HEAD, "--body", "Forge-Release: r20240101-000000-1\nForge-Epoch: 3"]);
   });
   it("merge.method picks the gh flag", async () => {
     const { managedPromotion } = await import("./release.mjs");
     for (const [m, flag] of [["squash", "--squash"], ["rebase", "--rebase"]]) {
       const { ctx, merges } = mk({}, m);
-      await managedPromotion(ctx, { pr: 7, head: HEAD });
+      await managedPromotion(ctx, { pr: 7, head: HEAD, headRef: "release/x" });
       assert.ok(merges[0].includes(flag), m);
     }
   });
   it("a refused guard (moved head, stale approval, no gate status, unreadable gate) merges nothing", async () => {
     const { managedPromotion } = await import("./release.mjs");
     const { ctx, merges } = mk({ mergeGuard: async () => ({ ok: false, why: "no forge/release-gate on x" }) });
-    const r = await managedPromotion(ctx, { pr: 7, head: HEAD });
+    const r = await managedPromotion(ctx, { pr: 7, head: HEAD, headRef: "release/x" });
     assert.match(r.why, /merge guard: no forge\/release-gate/);
     assert.equal(merges.length, 0);
   });
@@ -580,7 +580,7 @@ describe("managed merge (#5561)", () => {
     const { managedPromotion } = await import("./release.mjs");
     const { ctx, merges } = mk();
     ctx.fence = fence("lane");
-    assert.match((await managedPromotion(ctx, { pr: 7, head: HEAD })).refused, /role lane may not merge/);
+    assert.match((await managedPromotion(ctx, { pr: 7, head: HEAD, headRef: "release/x" })).refused, /role lane may not merge/);
     assert.equal(merges.length, 0);
   });
 });
@@ -666,5 +666,50 @@ describe("realReleaseIo.batches reports paused/cancelled (#6178)", () => {
     assert.deepEqual([by[1].paused, by[1].cancelled], [false, false]);
     assert.deepEqual([by[2].paused, by[2].cancelled], [true, false]);
     assert.deepEqual([by[3].paused, by[3].cancelled], [false, true]);
+  });
+});
+
+describe("realReleaseIo.batches live/engineVersion and admitted (#6487)", () => {
+  it("a batch dir without state.json is not live; a saved state is, and admitted reads pending/running", async () => {
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const { realReleaseIo } = await import("./release.mjs");
+    const root = tmpDir("release-6487");
+    const seed = (id, state) => {
+      const d = join(root, id); mkdirSync(join(d, "lanes"), { recursive: true });
+      writeFileSync(join(d, "plan.json"), JSON.stringify({ repo: REPO })); writeFileSync(join(d, "log.jsonl"), "");
+      if (state) writeFileSync(join(d, "state.json"), JSON.stringify(state));
+    };
+    seed("b20261019-000000-1");
+    seed("b20261203-000000-2", { engineVersion: "9.9.9", pending: [7], running: { 8: {} }, lanes: {} });
+    const io = realReleaseIo({ env: { ...process.env, FORGEDOCK_BATCH_DIR: root }, print: () => {} });
+    const by = Object.fromEntries((await io.batches(REPO)).map((b) => [b.id.slice(-1), b]));
+    assert.deepEqual([by[1].live, by[1].engineVersion], [false, null]);
+    assert.deepEqual([by[2].live, by[2].engineVersion], [true, "9.9.9"]);
+    assert.deepEqual(io.admitted("b20261203-000000-2", [7, 8, 9]), [7, 8]);
+    assert.deepEqual(io.admitted("b20261019-000000-1", [7]), []);
+  });
+});
+
+describe("awaiting-ci-request (#6519)", () => {
+  it("R3: a step result with awaiting ends the run as awaiting-ci-request (exit 3), is not marked done and names `--request-ci`", async () => {
+    const root = tmp(), io = fakeIo();
+    const steps = Object.fromEntries(RELEASE_STEPS.map((n) => [n, async () => ({})]));
+    steps["release-pr"] = async () => ({ pr: 9 }); steps["mark-ready"] = async () => ({ awaiting: "CI of #9 is request-gated" });
+    const code = await releaseFromCli(["--repo", REPO], { io, env: { FORGEDOCK_RELEASE_DIR: root }, cwd: root, mounts: DISK, steps: withStubs(steps) });
+    assert.equal(code, 3);
+    const line = io.printed.find((l) => /awaiting-ci-request at mark-ready/.test(l));
+    assert.match(line, /forgedock release --request-ci r\d/);
+    const id = /release (r[\d-]+):/.exec(line)[1];
+    assert.notEqual(openRelease(root, id).load().steps["mark-ready"]?.done, true);
+  });
+  it("R10: --request-ci is an accepted option; without ci.on_request enabled it refuses and requests nothing", async () => {
+    const root = tmp(), io = fakeIo(), id = newReleaseId(1_700_000_000_000);
+    const rel = openRelease(root, id);
+    rel.save({ v: 1, id, repo: REPO, steps: { "release-pr": { done: true, result: { pr: 9 } } }, held: [] });
+    const gh = [];
+    const code = await releaseFromCli(["--request-ci", id, "--repo", REPO], { io: { ...io, gh: async (a) => { gh.push(a); return io.gh(a); } }, env: { FORGEDOCK_RELEASE_DIR: root }, cwd: root, mounts: DISK });
+    assert.equal(code, 1);
+    assert.ok(io.printed.some((l) => /ci\.on_request is not enabled/.test(l)));
+    assert.ok(!gh.some((a) => a[0] === "pr"));
   });
 });

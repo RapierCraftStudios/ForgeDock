@@ -68,12 +68,15 @@ In July, nearly three of every four merged changes spawned another issue about t
 npx forgedock audit --repo RapierCraftStudios/ForgeDock --since 2026-06-01 --until 2026-12-01
 ```
 
-**2. Fewer agent steps cost less.** Estimated cost per merged issue at list prices (Opus-class), from the lanes' run telemetry:
+**2. Fewer agent steps cost less, but less than we first reported.** Token-priced cost per merged issue at list prices (Opus-class), counting every attempt including failed and retried ones, from the lanes' run telemetry across six repositories:
 
-- **$6.84** in v1.9–1.19, the multi-phase pipeline with review panels;
-- **$1.99** since v1.62.
+- **$3.98** on 2026-10-12, the last day of the pipeline with review panels (71 issues, a thin baseline);
+- **$3.32** from 2026-10-13 to 10-31, right after the redesign: 1.2× lower;
+- **$2.34** from 2026-11-16 to 12-01, after phases were pruned: 1.7× lower (95% interval 1.4–2.1×).
 
-That is 3.4× lower. The ratio is the same at Sonnet-class prices.
+At Sonnet-class prices the falls are 1.4× and 1.8×. Most of the saving came from later pruning, not from the redesign itself. Subagent token usage was never logged, so every figure is understated. Over the same period the share of issues that needed a human at least once rose from 13% to 32%, partly through environment failures in new remote sandboxes.
+
+An earlier version of this README said 3.4×. That figure counted only each issue's final attempt and grouped runs by pipeline version.
 
 **3. Removing phases mattered more than adding them.** In a blind A/B before the redesign, plain Claude Code fixed issues at equal quality for about a tenth of the cost of the multi-phase pipeline ([release notes](docs/RELEASE-NOTES.md)). That result is why the default lane is now one builder plus checks.
 

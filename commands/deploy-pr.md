@@ -351,6 +351,8 @@ fi
 
 Invoke `/fix-ci` to handle CI failures. Loop until green or max iterations reached.
 
+**Request-gated CI** (`ci.on_request` in `.forge/release.yaml`): before waiting, request CI per its `trigger`: `at_mark_ready` adds the label, then readies (already ready: `resignal`); `manual` stops: `forgedock release --request-ci <id>`. Never request by rerun (attempt 2).
+
 **Graceful degradation**: If `/fix-ci` is not available (not yet installed — issue #1675 is its companion), skip this phase with a warning. The review gate in Phase 4 will still run, and a failing CI will block the merge at the review stage.
 
 ```bash

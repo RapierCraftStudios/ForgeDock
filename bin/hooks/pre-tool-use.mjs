@@ -620,6 +620,14 @@ async function main() {
     return;
   }
 
+  // --- Rule 2b (#6493): an epic of a gated milestone is not closed past the acceptance gate ---
+  const epicViolation = checkEpicClose(command);
+  if (epicViolation) {
+    process.stderr.write(epicViolation);
+    process.exit(2);
+    return;
+  }
+
   // --- Rule 3: Declared precondition checks (forge-invariants.yaml) ---
   const preconditionViolation = await checkDeclaredPreconditions(command);
   if (preconditionViolation) {
@@ -851,6 +859,29 @@ async function checkPrTarget(command) {
 // ---------------------------------------------------------------------------
 // Rule 2: Label transition validation
 // ---------------------------------------------------------------------------
+
+/**
+ * #6493: refuse `gh issue close` of an epic whose milestone is gated by feature acceptance (`acceptance gate --stage close`),
+ * so an orchestrator FORGE:DECISION close cannot bypass the gate. Fails open when the issue or repo cannot be read (the engine
+ * paths fail closed); blocks only when the gate itself reports BLOCKED.
+ * @param {string} command
+ * @returns {string|null}
+ */
+function checkEpicClose(command) {
+  const m = command.match(/gh\s+issue\s+close\s+#?(\d+)/);
+  if (!m) return null;
+  const repo = extractFlag(command, "-R") || extractFlag(command, "--repo");
+  const view = spawnSync("gh", ["issue", "view", m[1], "--json", "labels,milestone", ...(repo ? ["-R", repo] : [])], { encoding: "utf-8", timeout: 8000 });
+  if (view.status !== 0) return null;
+  let iss; try { iss = JSON.parse(view.stdout); } catch { return null; }
+  if (!(iss.labels ?? []).some((l) => (typeof l === "string" ? l : l?.name) === "epic") || !iss.milestone?.title) return null;
+  const repoName = repo || (spawnSync("gh", ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], { encoding: "utf-8", timeout: 8000 }).stdout || "").trim();
+  if (!repoName) return null;
+  const mod = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), "..", "lean", "acceptance.mjs")).href;
+  const gate = spawnSync(process.execPath, ["--input-type=module", "-e", `const m = await import(${JSON.stringify(mod)}); process.exit(await m.acceptanceFromCli(["gate", "--milestone", ${JSON.stringify(iss.milestone.title)}, "--stage", "close", "--repo", ${JSON.stringify(repoName)}]));`], { encoding: "utf-8", timeout: 60000 });
+  if (gate.status !== 1) return null;
+  return [`[ForgeDock] BLOCKED: epic #${m[1]} cannot be closed: the feature-acceptance gate (--stage close) is not met.`, ``, (gate.stdout || "").trim()].join("\n");
+}
 
 /**
  * Check whether a gh issue edit --add-label command represents a valid

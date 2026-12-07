@@ -7,6 +7,7 @@
  */
 import { routeEscalation, ROUTES } from "./escalation-route.mjs";
 import { releaseMergeHold, ledgerIoFromGh } from "./release-merge-hold.mjs";
+import { stagingRedHold } from "./staging-red-hold.mjs";
 import { issuePrMarker, supersedeOlderPrs, openPrBlockingClose } from "./orphan-pr.mjs";
 import { siblingDedupeMode, siblingDuplicates, mergedDuplicate, supersededComment } from "./sibling-dup.mjs"; // #6337
 import { resolveFindingLabel } from "./findinglabel.mjs";
@@ -17,7 +18,8 @@ import { isAbsPath } from "./winspawn.mjs";
 import { hostname as osHostname, tmpdir as osTmpdir } from "node:os";
 import { appendEvent } from "../engine/runlog.mjs";
 import { testAdequacyRows, testAdequacyFailures, testAdequacyTelemetry, adequacyCounts, regressionRan } from "./testadequacy.mjs";
-import { readSelfReview, compareSelfReview, firstReviewRecord, selfCheckFailures } from "./selfreview.mjs";
+import { preflightFindings } from "./conformance-preflight.mjs";
+import { readSelfReview, compareSelfReview, firstReviewRecord, selfCheckFailures, CONFORMANCE_MATRIX_EMPTY } from "./selfreview.mjs";
 import { codeForTerminalReason, parkedLabel, OUTCOME_CODES, ENV_VALIDATE_TIMEOUT, ENV_VALIDATE_PLACEMENT, ENV_ENGINE_OWNED_CODES } from "../engine/outcome-codes.mjs";
 import { ciPollDelayMs, ENGINE_VERSION, DEFAULT_MAX_SESSION_LIMIT_PAUSES, DEFAULT_SESSION_LIMIT_WAIT_MS, parseLeaseHolder, sanitizeLeaseHost } from "../engine.mjs";
 import { openDependency, laneMergedPrs, dependencyOnLane, isTrustedComment, decomposedSubissues, isDecomposedRecord, reopenRevokedDecomposition } from "../engine/phases.mjs";
@@ -28,24 +30,25 @@ import { stampText, checkStamp } from "./stagestamp.mjs";
 import { acquireBranchLock, waitPidsExit } from "./branchlock.mjs";
 import { parseRecurrenceConfig } from "./recurrence.mjs"; // #5751: hot-area locks only; recurrence design routing was cut (#6083)
 import { areaOf, acquireHotArea } from "./hotarea.mjs"; // #5751
-import { isEnvValidateFailure, outputTail, contractRuleCounts, onlyTestPlanProblems, isTestPath, applyValidateRecipes, rewriteProjectDirCommand, deferChecklessPostDeploy, autoPostDeployE2e, applyRequirementDecisions, dedupeAddRequirements, loneE2eRows, reproEnvMiss, resolveForgedockPaths, resolvingIo, portableForgedockPaths, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, describesUnrunnableCommand, removedPathsOf, TRACKED, normalizeKindModes, blockingFailures, splitAdvisory, unverifiedRequirements, mutationTargets, mutationFailures, runMutationCheck, MUTATION_SURVIVED, isBugIssue, scopeText, explainFailures, inIssue, validateContract, snapQuotes, cliUsageError, normalizeRunnerCommand, applyAmendments, baseFailingIds, precheck, alreadyFixedOnBase, READONLY_PROD_RE, EXTERNAL_NEED_RE, intakeHostWork, repoTracks, dropScopeValidates, tagOutOfBand, parseReview, decide, mergeReviewRows, reaskable, criterionLines, closePlan, followupItems, renderPendingFollowups, bucketTally, pendingTracking, unnamedEdges, structureNote, convertDelivered } from "./conformance.mjs";
+import { isEnvValidateFailure, outputTail, contractRuleCounts, onlyTestPlanProblems, isTestPath, applyValidateRecipes, rewriteProjectDirCommand, deferChecklessPostDeploy, autoPostDeployE2e, applyRequirementDecisions, dedupeAddRequirements, loneE2eRows, reproEnvMiss, resolveForgedockPaths, resolvingIo, portableForgedockPaths, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, describesUnrunnableCommand, removedPathsOf, TRACKED, normalizeKindModes, blockingFailures, splitAdvisory, unverifiedRequirements, mutationTargets, mutationFailures, runMutationCheck, MUTATION_SURVIVED, isBugIssue, scopeText, explainFailures, inIssue, validateContract, snapQuotes, cliUsageError, normalizeRunnerCommand, applyAmendments, baseFailingIds, precheck, alreadyFixedOnBase, READONLY_PROD_RE, EXTERNAL_NEED_RE, intakeHostWork, repoTracks, dropScopeValidates, tagOutOfBand, parseReview, decide, mergeReviewRows, reviewCoverage, reaskable, criterionLines, closePlan, followupItems, renderPendingFollowups, bucketTally, pendingTracking, unnamedEdges, structureNote, convertDelivered } from "./conformance.mjs";
 import { checkAdmission, hostParallelism, quotaCores, ADMISSION_RETRY_SECONDS } from "./admission.mjs";
-import { namedPaths, isTrustedIssueComment, prodFailureSignal } from "./prefilter.mjs";
+import { namedPaths, isTrustedIssueComment, prodFailureSignal, sandboxVerdict } from "./prefilter.mjs";
 import { createStageReporter, fixReason } from "./stage.mjs";
 import { writeStatus, postUpsert, postKeyed, isKeyedPost, isStatusPost, isUpsertPost, hasSection, clearPipelineLabels, IN_PLACE_MARKERS, commentId, contractKey } from "./statuscomment.mjs";
 import { decidePost } from "./commentstate.mjs"; // #5979
 import { repeatSignature, countIdentical, shouldPark, summaryComment } from "./failure-stop.mjs"; // #5979
-import { baseHealth, fetchBaseChecks, baseRedComment, hasAdmitComment, classifyDryRun, renderStamp, stampable, repeatCounted, inputOf, fingerprintStop, stopReason, admitEvent } from "./admit.mjs"; // #6206
+import { baseHealth, fetchBaseChecks, fetchRecentPrChecks, baseRedComment, hasAdmitComment, classifyDryRun, renderStamp, stampable, repeatCounted, inputOf, fingerprintStop, stopReason, admitEvent } from "./admit.mjs"; // #6206
 import { checksAt, mergeCheckEntries, CHECKS_FILE } from "./postdeploy-check.mjs";
 import { matchBaselines, baselineFailures, foldRegression, classifyFailingRuns, baselineEnvFailures } from "./baselines.mjs";
 import { readRollouts, detectNewOffKeys, rolloutModes, liveDeferralBlocks } from "./activation.mjs";
+import { scanProdDisabled, disabledDepReqs } from "./proddefault.mjs"; // #6497
 import { toolMisses } from "./toolplace.mjs";
 import { loadImageManifest, manifestProvides } from "../pool/image-manifest.mjs";
 import { hasRecipe, installLaneTools, genericInstallCommands, missingPythonModules, RECIPES } from "../pool/lane-tools.mjs";
 import { probeValidateTools, toolProbeEvent } from "./toolprobe.mjs"; // #6269
-import { testRunnerProblems, hostOnlyProblems, preflightProbes, preflightProblems, hostEnvDefects, unsetEnvVars, runPreflight, knownToContract, declaredEnv, depInstallFailures, toolMissingInstalls, testRunSummary, projectBinDirs, withLocalBins, manifestDepOwner, collectOnlyCommand, collectImportMiss, contractCommands } from "./preflight.mjs";
+import { testRunnerProblems, hostOnlyProblems, preflightProbes, preflightProblems, hostEnvDefects, unsetEnvVars, runPreflight, knownToContract, declaredEnv, resolvesInRepo, envProbeCommand, depInstallFailures, toolMissingInstalls, testRunSummary, projectBinDirs, withLocalBins, manifestDepOwner, collectOnlyCommand, collectImportMiss, contractCommands } from "./preflight.mjs";
 import { resolveLane, isDefaultLane, isShippedLane, DEFAULT_STAGING_BRANCH } from "./lane.mjs";
-import { splitGate, rationaleLine } from "./decompose.mjs";
+import { splitGate, rationaleLine, decomposeDecision, DEFAULT_MAX_REQUIREMENTS } from "./decompose.mjs";
 import { ceilingFor, ceilingInfo, modelInfo, restartDecision, DEFAULT_CEILING, WINDOW_SHARE, RESTART_COST_USD, CACHE_READ_USD, REAL_LIMIT_SHARE, predictRestart, handoffFacts, routeHandoff, buildReadsOf, NARROW_NOTE } from "./ceiling.mjs";
 import { dockerLabels, LEDGER_TTL_MS } from "./ledger.mjs";
 import { batchImageCache, envNamesOf, provisionSandboxes } from "./testsandbox.mjs";
@@ -55,6 +58,7 @@ import { laneConfigEnv } from "./hostconfig.mjs"; // #5917
 import { prepareToolchain } from "./toolchain.mjs";
 import { toolStats } from "./toolstats.mjs";
 import { readTestMap, readTestMapAtRef, selectCommands, mergeChecks, factsPath, TEST_MAP_FILE } from "./testmap.mjs";
+import { affectedCommands } from "./affected-tests.mjs";
 import { deriveCiPrecheck, ciPrecheckOutcome, parseCiPrecheckConfig } from "./ci-precheck.mjs";
 import { attestConfigSync, attestationDecision, attestStale, postAttestations } from "./ci-budget.mjs";
 import { runChecks, runWithTimeoutRetry, splitPrecheckResults, timedOutDetail, planPrecheck, worktreeFingerprint, selfCheckState, quietFailure, checkFailureTail, CHECK_PLAN_FILE, SELF_CHECK_FILE, CHECK_LOG_DIR } from "./precheck.mjs";
@@ -80,10 +84,12 @@ export function missingToolBlock(summary) { return MISSING_TOOL_RE.test(String(s
 import { reserveForBuild, revalidate } from "./seqreserve.mjs";
 import { patchEcho, mutationsOf, runReproMutations, classifyRepro } from "./reproquality.mjs";
 import { writeDigest } from "./lane-digest.mjs";
-import { CHECKS_CLI, FORGEDOCK_CLI, REVIEWER_SYSTEM, LEAN_DIR, RESULT_FILE, INVESTIGATION_FILE, IMPLEMENTATION_FILE, CONTRACT_FILE, builderPlanPrompt, builderImplementPrompt, contractCorrectionPrompt, contractCorrectionApiPrompt, CONTRACT_CORRECTION_SYSTEM, apiEditPrompt, API_EDIT_SYSTEM, conformanceResumePrompt, reviewerPrompt, investigationVerdict, decisionNote, reviewerRepairPrompt, REVIEW_DIFF_MAX_BYTES, blockCorrectionPrompt, HUMAN_BLOCK_REASONS, structurePrompt, hotspotPlanNote, hotspotBuildRule, reproPlanNote, unrunnableValidateNote, pagePlanNote, contextPackNote, buildOpeningNote, sequenceBuildRule, ciFailurePrompt, ciUnavailablePrompt, precheckFailurePrompt, contextRestartPrompt, routeDigestPrompt, turnBudgetWrapupPrompt, syncChecks, GROUPING_SYSTEM, enumeratingPlanNote, enumeratingBuildRule, invariantsPlanNote, invariantsBuildRule, missingEntriesPrompt, sequencePrompt, sequenceSyncNote, sequenceSyncPrompt, fixSessionPrompt, postMergeFailurePrompt, duplicateExportsPrompt, execBitsPrompt, migrationGeneratorPrompt, i18nCopiesPrompt, narrowFixPrompt } from "./prompts.mjs";
+import { enumLiteralFindings, describeViolation } from "./enumconstraints.mjs";
+import { CHECKS_CLI, FORGEDOCK_CLI, REVIEWER_SYSTEM, LEAN_DIR, RESULT_FILE, INVESTIGATION_FILE, IMPLEMENTATION_FILE, CONTRACT_FILE, builderPlanPrompt, builderImplementPrompt, contractCorrectionPrompt, contractCorrectionApiPrompt, CONTRACT_CORRECTION_SYSTEM, apiEditPrompt, API_EDIT_SYSTEM, conformanceResumePrompt, reviewerPrompt, investigationVerdict, decisionNote, reviewerRepairPrompt, reviewShards, reviewShardPrompt, REVIEW_DIFF_MAX_BYTES, blockCorrectionPrompt, HUMAN_BLOCK_REASONS, structurePrompt, hotspotPlanNote, hotspotBuildRule, reproPlanNote, unrunnableValidateNote, pagePlanNote, contextPackNote, buildOpeningNote, sequenceBuildRule, ciFailurePrompt, ciUnavailablePrompt, precheckFailurePrompt, contextRestartPrompt, routeDigestPrompt, turnBudgetWrapupPrompt, syncChecks, GROUPING_SYSTEM, enumeratingPlanNote, enumeratingBuildRule, invariantsPlanNote, invariantsBuildRule, missingEntriesPrompt, sequencePrompt, sequenceSyncNote, sequenceSyncPrompt, fixSessionPrompt, postMergeFailurePrompt, duplicateExportsPrompt, execBitsPrompt, migrationGeneratorPrompt, i18nCopiesPrompt, enumLiteralsPrompt, narrowFixPrompt } from "./prompts.mjs";
 import { autoRepairContract } from "./contract-repair.mjs";
+import { segmentSpans, spanPromptBlock } from "./skeleton.mjs"; // #6562
 import { postMergeCommands } from "./postmerge.mjs";
-import { reportParityGaps, classifyBaseRed, diffTouchesGuard, attribute as attributeBaseRed, runOnBase, reportBaseRed, recordBaseVerdict, bypassesGuard } from "./basered.mjs"; // #5239
+import { reportParityGaps, splitParityGaps, classifyBaseRed, diffTouchesGuard, attribute as attributeBaseRed, runOnBase, reportBaseRed, recordBaseVerdict, bypassesGuard } from "./basered.mjs"; // #5239
 import { guardAfterMerge, withHistoryRows } from "./guards.mjs";
 import { launchSurfaceNotes } from "./launchsurfaces.mjs";
 import { parseProdParity, prodParityFailures as prodParityOf } from "./prodparity.mjs";
@@ -114,8 +120,9 @@ import { claimWarm, refillWarm, warmTreeCount, NO_HOOKS } from "./warmtree.mjs";
 import { ciSignal, cancelDecision, eventLog } from "./ci-watch.mjs";
 import { classifyCiFailure } from "./ci-classify.mjs";
 import { parseVerify, runCiVerify, collectFailedLogs, capLogs, VERIFY_MODES, VERIFY_CHECK_NAME, verifyReport, ciGate, rerunFailedOnce, rerunTarget, splitFlaky, cancelSuperseded } from "./verify.mjs";
+import { realInfraAdvisories, addRealInfraRow } from "./realinfra.mjs";
 import { e2eSpecs, e2eWanted, uiInteractiveChanged, ownFailures, runE2eGate, fakedPaths, NO_TRIGGER } from "./e2e.mjs";
-import { transferToEpic } from "./acceptance.mjs";
+import { transferToEpic, AWAITING_LABEL, shipGuard, closeGuard } from "./acceptance.mjs";
 import { laneBackendId } from "./limits.mjs";
 import { openRotator, rotatorRetry } from "./rotator.mjs";
 import { poolExhausted, exhaustedDeferral, quotaFacts } from "./quota.mjs"; // #5236
@@ -179,6 +186,7 @@ export const RECOVER_HOW = Object.freeze({
   [OUTCOME_CODES.CONFORMANCE_UNJUSTIFIED_DEFERRAL]: "an earlier run deferred a requirement without a sufficient why after one builder resume; the branch holds its work. An in-lane engineering deferral (bucket new-issue or none) must be delivered, never deferred (#5207). For each other named gap either deliver the requirement (adding any needed file as an `add-deliverable` amendment) or, when the clause is optional, unquantified or outside the issue's acceptance criteria, record a `defer` amendment with a concrete why so the engine files a tracked follow-up instead of stopping",
   [OUTCOME_CODES.CONFORMANCE_REGRESSION]: "an earlier run's review found a regression (a compile, type or test failure the diff introduced, e.g. a removed symbol still referenced) that stayed after the builder resume rounds; the branch holds its work. Re-plan from the frozen contract: fix each named failure in the code and re-run the validate commands",
   [OUTCOME_CODES.CONFORMANCE_SCOPE_CREEP]: "an earlier run changed files no deliverable names after the builder resume rounds; the branch holds its work. Re-plan from the frozen contract: revert each unnamed file or add it as an `add-deliverable` amendment with a why",
+  [OUTCOME_CODES.REVIEW_COVERAGE_LOW]: "an earlier run adopted a large PR whose review read too few of its changed files; the branch holds the work. Do not rewrite it: review every changed file the earlier pass skipped (shard by file group), fix only confirmed defects with a regression test, re-run the validate commands and push new commits only",
   [OUTCOME_CODES.ENV_REPRO_UNRUNNABLE]: "the repro harness could not run the contract's repro_test on head (timeout, missing runner or dependencies); the change may already be correct. Do not edit the deliverables or stub dependencies for it and never install anything globally: run the repro command through the repo's own toolchain and installed dependencies, and when it cannot run in this checkout, fix the repro_test command (not the code) so it does",
 });
 /** #5644: review/conformance findings a builder can fix itself (code, test, deferral or scope gaps); an empty set is not fixable. */
@@ -377,6 +385,8 @@ const defaultCredExec = (args) => {
  */
 /** #5836: the post-merge steps shared by the lane and the merge train: close the issue as completed, then (label) `workflow:merged` and (branch) delete the lane branch on origin. All best effort. */
 export async function closeMergedIssue({ gh, repo, issue, label = true, branch = null }) {
+  const acc = await closeGuard({ io: { gh }, repo, issue }); // #6493: an epic of a gated milestone stays open until its journeys pass
+  if (!acc.ok) return { closed: false, reasons: acc.reasons };
   try { await gh(["issue", "close", String(issue), "-R", repo, "--reason", "completed"]); } catch { /* the issue stays open for the sweep */ }
   if (label) {
     await clearPipelineLabels({ gh, repo, issue });
@@ -391,7 +401,7 @@ export async function runCore(o) {
   const ghMeter = makeGhMeter(), ghBudgetAtStart = o.io?.ghBudget?.stats?.() ?? null; // GH_CALLS: this lane's gh calls by kind (requested) next to what reached GitHub
   if (typeof o.io?.gh === "function") { const rawIo = o.io; o = { ...o, io: new Proxy(rawIo, { get: (t, k, r) => (k === "gh" ? ghMeter.wrap(Reflect.get(t, k, r).bind(t)) : Reflect.get(t, k, r)) }) }; }
   const { issue, repo, lane: requestedLane = null, laneOverride = false, branches = {}, cwd, dir, io, builderModel = null, reviewerModel = DEFAULT_REVIEWER_MODEL, fixModel = null,
-    toolchainOverride = null, testRunners = null, coupledFiles = null, validateRecipes = null, validateRegenerate = null, validateCatalogSources = null, routeReachability = null, docsConfig = null, launchSurfaces = null, outcomeEvidenceConfig = null, ciBudget = null, pagesConfig = null, designConfig = null, prodParity = null, envSetup = null, ciMaxMinutes = 360, mergeTrain = "off", holdMergesDuringReleaseCi = true, conformance = "shadow", conformanceKinds = null, conformanceMutation = "off", reviewIncomplete = "needs-human", reproTest = "prefer", reproQuality = "shadow", closeParent = false, mergeWait = "required", maxSessionLimitPauses = DEFAULT_MAX_SESSION_LIMIT_PAUSES, cliIdleMinutes = 15, cliMaxMinutes = 180, cliBusyMinutes = 45, contextCeilingTokens = null, contextWindowShare = WINDOW_SHARE, contextRestartCostUsd = RESTART_COST_USD, contextCeilingBySize = null, routeHandoffTokens: routeHandoffCfg = null, splitPlan = false, turnBudgets = null, laneLimits = null, maxMergeRetries = 5, contractMaxCorrections = 3, reviewMaxResumes = 3, sessionLimitMaxWaitMs = DEFAULT_SESSION_LIMIT_WAIT_MS, contextWaitSeconds = 5, onProgress = () => {}, emitTelemetry = null, random = Math.random } = o;
+    toolchainOverride = null, testRunners = null, coupledFiles = null, validateRecipes = null, validateRegenerate = null, validateCatalogSources = null, routeReachability = null, docsConfig = null, launchSurfaces = null, outcomeEvidenceConfig = null, ciBudget = null, pagesConfig = null, designConfig = null, prodParity = null, envSetup = null, ciMaxMinutes = 360, mergeTrain = "off", holdMergesDuringReleaseCi = true, conformance = "shadow", conformanceKinds = null, conformanceMutation = "off", reviewIncomplete = "needs-human", reviewShardFiles = 40, reviewMinCoverage = 0.8, reproTest = "prefer", reproQuality = "shadow", closeParent = false, maxRequirements = DEFAULT_MAX_REQUIREMENTS, mergeWait = "required", maxSessionLimitPauses = DEFAULT_MAX_SESSION_LIMIT_PAUSES, cliIdleMinutes = 15, cliMaxMinutes = 180, cliBusyMinutes = 45, contextCeilingTokens = null, contextWindowShare = WINDOW_SHARE, contextRestartCostUsd = RESTART_COST_USD, contextCeilingBySize = null, routeHandoffTokens: routeHandoffCfg = null, splitPlan = false, turnBudgets = null, laneLimits = null, maxMergeRetries = 5, contractMaxCorrections = 3, reviewMaxResumes = 3, sessionLimitMaxWaitMs = DEFAULT_SESSION_LIMIT_WAIT_MS, contextWaitSeconds = 5, onProgress = () => {}, emitTelemetry = null, random = Math.random } = o;
   // #6207: one builder session by default. The plan session is always resumed by the build (no digest restart); `engine.split_plan: true` restores the
   // two-session path, where a plan above engine.route_handoff_tokens (default 40000) hands the build a digest. An explicit route_handoff_tokens wins.
   const routeHandoffTokens = routeHandoffCfg ?? (splitPlan === true ? 40000 : 0);
@@ -578,7 +588,10 @@ export async function runCore(o) {
     leaseWrote = true;
     return io.projector.writeState(issue, { ...mergeLiveMarker(leaseState, cur, markerOpts()), ...extra, lease });
   };
-  const renew = async () => { if (io.projector && leaseState && !finishing) { /* never re-take a lease a finish (or signal) released */ try { if (o.batchId && io.projector.readState) { const m = (await io.projector.readState(issue))?.suspend; if (m && !keptMarkerSatisfied(m, markerOpts())) return; } /* #6008: the dispatcher's suspend marker stays; the lease is not renewed under it */ await writeLease(leaseObj()); } catch { /* best effort */ } } };
+  let leaseTaken = false, checkpointAt = null;
+  /** #6575: the dispatcher asked for a WIP checkpoint (`checkpoint` on FORGE:STATE) before it stops this lane: commit and push once per request. */
+  const checkpointOnRequest = async (st) => { const c = st?.checkpoint; if (!c || c.at === checkpointAt || (c.batch && o.batchId && c.batch !== o.batchId)) return; checkpointAt = c.at; try { await checkpoint(c.reason ?? "dispatcher stop"); } catch { /* best effort */ } };
+  const renew = async () => { if (io.projector && leaseState && !finishing) { /* never re-take a lease a finish (or signal) released */ try { if (o.batchId && io.projector.readState) { const cur = await io.projector.readState(issue); const m = cur?.suspend; if (m && !keptMarkerSatisfied(m, markerOpts())) { await checkpointOnRequest(cur); return; } if (cur?.lease?.by === agentId) leaseTaken = true; if (cur && !cur.lease && leaseTaken) { if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; } return; } /* #6575: the dispatcher released this lease (it recorded the lane ended): never re-take it */ await checkpointOnRequest(cur); } /* #6008: the dispatcher's suspend marker stays; the lease is not renewed under it */ await writeLease(leaseObj()); } catch { /* best effort */ } } };
   async function releaseLease(reason, code = null, mergedTo = null) {
     if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; }
     if (!io.projector || !leaseState) return;
@@ -978,6 +991,7 @@ export async function runCore(o) {
     { key: "implementation", file: IMPLEMENTATION_FILE, marker: ["FORGE:IMPLEMENTATION"], render: (md, ctx) => renderImplementation(md, ctx.result, { branch, files: ctx.files }) },
   ];
   const posted = {}; // key -> comment url (or "" when posted without a link)
+  let frozenPreserve = null; // R4: the frozen contract's preserve rows, rendered into the implement prompt's final checklist
   let stampHash = null; // #5333: the frozen contract hash the stage notes are stamped with (set before the implement call)
   const stageBad = {}; // key -> true while the stage file on disk carries another issue's or contract's stamp
   const readStage = async (st) => {
@@ -1288,7 +1302,7 @@ export async function runCore(o) {
 
   /** A timeout restart starts a fresh session; by default it continues the implementation against the frozen contract. */
   let facts = null; // #4272: path of an optional .forge/repo-facts.json (worktree, then main checkout), cited in builder prompts
-  const tcOpts = () => ({ toolchain: toolchain?.summary ?? null, sparse, ...(facts ? { facts } : {}), stamp: stampText({ issue, hash: stampHash }) });
+  const tcOpts = () => ({ toolchain: toolchain?.summary ?? null, sparse, ...(facts ? { facts } : {}), stamp: stampText({ issue, hash: stampHash }), preserve: frozenPreserve });
   let hotFacts = null; // forge#4195: scripts/hotspots.sh facts for the files the issue names, read once before the plan call
   let enumList = []; // #4322: tests enumerating the members of the paths the issue names, read once before the plan call
   let bindNote = ""; // #6335: the approved FORGE:DESIGN_SPEC and decisions for a fresh plan, carried into the implement prompt
@@ -1570,6 +1584,35 @@ export async function runCore(o) {
     if (!open.length) return { kind: "untyped", problem: `its dependencies ${b.issues.map((n) => `#${n}`).join(", ")} are not open` };
     return { kind: "dependency", issues: open, blockers };
   }
+  /** Files a split's sub-issues, posts FORGE:DECOMPOSED and ends the lane "decomposed" (the builder block of #4396 and the up-front decision of #6563). */
+  async function fileSplit(b, s, refs) {
+      const filed = [];
+      try {
+        for (const sub of b.subissues) {
+          const lines = [`**Parent**: #${issue}`, ...sub.dependsOn.map((j) => `**Depends on**: #${filed[j]}`)];
+          // #4153: the parent's milestone, so each sub-issue derives the parent's lane before any lane runs.
+          const out = String(await ghw(["issue", "create", "-R", repo, "--title", sub.title, "--body", stampBody(`${sub.body.trim()}\n\n${lines.join("\n")}`, "decompose", { parent: issue }), ...(milestone ? ["--milestone", milestone] : [])]));
+          const n = Number(/\/issues\/(\d+)/.exec(out)?.[1]);
+          if (!Number.isSafeInteger(n)) throw new Error(`cannot parse the sub-issue number from: ${out.slice(0, 200)}`);
+          filed.push(n);
+        }
+      } catch (e) { return await finish("engine-error", `filing sub-issues failed after ${refs(filed) || "none"}: ${e?.message ?? e}`, { subissues: filed }); }
+      const why = rationaleLine(b.rationale);
+      T.decisions.push(`Builder block: split into ${refs(filed)} (${why})`);
+      for (const e of b.serialized ?? []) T.decisions.push(`Serialised sub-issue #${filed[e.from]} behind #${filed[e.to]}: both edit ${e.files.slice(0, 5).join(", ")} (#4385)`);
+      let marked = false;
+      try { await post("FORGE:DECOMPOSED", `## Split into sub-issues\n${filed.map((n, i) => `- #${n} ${b.subissues[i].title}`).join("\n")}\n\nRationale: ${why}\n\n${s}`); marked = true; } catch { /* best effort */ }
+      // #4337: with decomposition.close_parent, the tracker closes only once its trail and label exist: dependents then wait on the sub-issues, not on it.
+      if (await label("decomposed") && marked && closeParent) {
+        try {
+          // #5152: the scope moved to the sub-issues, it was not dropped: `completed`, never `not planned`
+          await ghw(["issue", "close", String(issue), "-R", repo, "--reason", "completed", "--comment",
+            `Decomposed into ${refs(filed)}; this tracker is closed and its dependents wait on the sub-issues. A trusted \`FORGE:DECOMPOSED:REVOKED\` reopens it.`]);
+          T.decisions.push(`Closed the decomposed parent (completed; scope moved to sub-issues); tracked by ${refs(filed)}`);
+        } catch { /* best effort: the parent stays open, as before #4337 */ }
+      }
+      return await finish("decomposed", `split into ${refs(filed)}`, { code: OUTCOME_CODES.DECOMPOSED, subissues: filed, decomposition: b.rationale });
+  }
   /** Ends a run whose builder stayed blocked: only a typed human reason is needs-human. */
   async function endBlocked(b, summary) {
     const s = summary ?? "(no summary)";
@@ -1624,7 +1667,7 @@ export async function runCore(o) {
       try { await post("FORGE:DEPENDENCY", `## ${blocked ? "Blocked by" : "Waiting on"} ${refs(blocked ? b.blockers : b.issues)}\n${detail}\n\n_${usageLine()}_`); } catch { /* best effort */ }
       return blocked
         ? await finish("dependency-blocked", detail, { code: OUTCOME_CODES.DEPENDENCY_BLOCKED, dependencies: b.issues, blockers: b.blockers }, OUTCOME_CODES.DEPENDENCY_BLOCKED)
-        : await finish("dependency-open", detail, { code: OUTCOME_CODES.DEPENDENCY_OPEN, dependencies: b.issues }, OUTCOME_CODES.DEPENDENCY_OPEN);
+        : await finish("dependency-open", detail, { code: OUTCOME_CODES.DEPENDENCY_OPEN, dependencies: b.issues, ...(typeof b.line === "string" && b.line.trim() ? { depLine: b.line.trim() } : {}) }, OUTCOME_CODES.DEPENDENCY_OPEN); // #6568: the tracker requirement line keys the runtime edge
     }
     if (b.kind === "design-invalidated") { // #5342: one amendment issue, siblings held behind it, decision superseded
       const epic = epicOf(b, iss?.body);
@@ -1636,34 +1679,7 @@ export async function runCore(o) {
       if (b.paths.length) try { await recordDecisions([{ choice: `${b.decision} no longer holds; replaced by the amendment`, why: b.why, anchors: b.paths, ...(b.supersedes ? { supersedes: b.supersedes } : {}) }], { issue: f.amendment, repo, post }); } catch { /* the register is best effort */ }
       return await finish("dependency-open", `design invalidated; waiting on amendment #${f.amendment}`, { code: OUTCOME_CODES.DESIGN_INVALIDATED, dependencies: [f.amendment], amendment: f.amendment, epic }, OUTCOME_CODES.DESIGN_INVALIDATED);
     }
-    if (b.kind === "split") {
-      const filed = [];
-      try {
-        for (const sub of b.subissues) {
-          const lines = [`**Parent**: #${issue}`, ...sub.dependsOn.map((j) => `**Depends on**: #${filed[j]}`)];
-          // #4153: the parent's milestone, so each sub-issue derives the parent's lane before any lane runs.
-          const out = String(await ghw(["issue", "create", "-R", repo, "--title", sub.title, "--body", stampBody(`${sub.body.trim()}\n\n${lines.join("\n")}`, "decompose", { parent: issue }), ...(milestone ? ["--milestone", milestone] : [])]));
-          const n = Number(/\/issues\/(\d+)/.exec(out)?.[1]);
-          if (!Number.isSafeInteger(n)) throw new Error(`cannot parse the sub-issue number from: ${out.slice(0, 200)}`);
-          filed.push(n);
-        }
-      } catch (e) { return await finish("engine-error", `filing sub-issues failed after ${refs(filed) || "none"}: ${e?.message ?? e}`, { subissues: filed }); }
-      const why = rationaleLine(b.rationale);
-      T.decisions.push(`Builder block: split into ${refs(filed)} (${why})`);
-      for (const e of b.serialized ?? []) T.decisions.push(`Serialised sub-issue #${filed[e.from]} behind #${filed[e.to]}: both edit ${e.files.slice(0, 5).join(", ")} (#4385)`);
-      let marked = false;
-      try { await post("FORGE:DECOMPOSED", `## Split into sub-issues\n${filed.map((n, i) => `- #${n} ${b.subissues[i].title}`).join("\n")}\n\nRationale: ${why}\n\n${s}`); marked = true; } catch { /* best effort */ }
-      // #4337: with decomposition.close_parent, the tracker closes only once its trail and label exist: dependents then wait on the sub-issues, not on it.
-      if (await label("decomposed") && marked && closeParent) {
-        try {
-          // #5152: the scope moved to the sub-issues, it was not dropped: `completed`, never `not planned`
-          await ghw(["issue", "close", String(issue), "-R", repo, "--reason", "completed", "--comment",
-            `Decomposed into ${refs(filed)}; this tracker is closed and its dependents wait on the sub-issues. A trusted \`FORGE:DECOMPOSED:REVOKED\` reopens it.`]);
-          T.decisions.push(`Closed the decomposed parent (completed; scope moved to sub-issues); tracked by ${refs(filed)}`);
-        } catch { /* best effort: the parent stays open, as before #4337 */ }
-      }
-      return await finish("decomposed", `split into ${refs(filed)}`, { code: OUTCOME_CODES.DECOMPOSED, subissues: filed, decomposition: b.rationale });
-    }
+    if (b.kind === "split") return await fileSplit(b, s, refs);
     return await needsHuman(`Builder is blocked without a valid typed reason after one correction (${b.problem}): ${s}`, OUTCOME_CODES.BUILDER_BLOCK_UNTYPED);
   }
 
@@ -2501,10 +2517,12 @@ export async function runCore(o) {
         let required = [], rows = null;
         try { required = (await io.baseRequiredChecks(lane)) ?? []; } catch { /* unreadable: no evidence */ }
         if (required.length) { try { rows = await fetchBaseChecks({ gh: ghc, repo, sha: head }); } catch { rows = null; } }
+        let prs = null; // #6462: a required check with no base-head run (PR-only workflow) is judged from recent PRs
+        if (rows && required.some((n) => !rows.some((r) => r?.name === n))) { try { prs = await fetchRecentPrChecks({ gh: ghc, repo, lane }); } catch { prs = null; } }
         if (rows) {
           const cs = allComments().filter(trustedC);
           const contractText = cs.filter((c) => String(c?.body ?? "").startsWith("<!-- FORGE:CONTRACT -->")).map((c) => parseContractComment(String(c.body))?.text ?? "").pop() ?? "";
-          const h = baseHealth({ checks: rows, required, issue: { text: `${iss?.title ?? ""}\n${iss?.body ?? ""}`, contractText, labels: iss?.labels ?? [], linkedBaseRed: cs.some((c) => /<!--\s*FORGE:BASE_RED\b/.test(String(c?.body ?? ""))) } }); // #6232: whole-token name, contract files, label or link
+          const h = baseHealth({ checks: rows, required, prs, issue: { text: `${iss?.title ?? ""}\n${iss?.body ?? ""}`, contractText, labels: iss?.labels ?? [], linkedBaseRed: cs.some((c) => /<!--\s*FORGE:BASE_RED\b/.test(String(c?.body ?? ""))) } }); // #6232: whole-token name, contract files, label or link
           if (h.red) {
             const key = `base.red ${base}@${head.slice(0, 12)}`;
             if (!hasAdmitComment(allComments(), key)) { try { await post("FORGE:ADMIT_PROBE", baseRedComment({ base, sha: head, failing: h.failing })); } catch (e) { T.anomalies.push(`Admit probe comment not posted: ${String(e?.message ?? e).slice(0, 160)}`); } }
@@ -2773,6 +2791,15 @@ export async function runCore(o) {
         ev(rec); await emit(rec);
         T.decisions.push(`Pre-contract sessions provisionally routed to the ${preRoute.tier} tier (${preRoute.class}: ${preRoute.reason})`);
       }
+      if (typeof o.prefilter === "function" && !recover) { // #6529: a sandbox lane runs the pre-filter here, in its first stage, not on the dispatcher; fail-open
+        let pf = null; try { pf = await o.prefilter(issue, lane); } catch { pf = null; }
+        const v = sandboxVerdict(pf);
+        if (v) {
+          T.decisions.push(`Pre-filter (first stage): ${v.detail}`);
+          if (v.outcome === "needs-human") return await needsHuman(v.detail, OUTCOME_CODES[v.codeKey]);
+          return await finish(v.outcome, v.detail, v.outcome === "deferred" ? { code: v.code, retryInSeconds: v.retryInSeconds } : {}, v.code ?? null);
+        }
+      }
       { // #6206: the admit probe: base health, login, contract dry-run and the failure fingerprint, before any builder or plan session (zero builder spend, no LLM)
         const stop = await admitProbe(frozen);
         if (stop) return stop;
@@ -2816,7 +2843,7 @@ export async function runCore(o) {
         if (!depsDone && left > 0) await within(depsP, left);
         const f = await toolStop(toolFiles()); if (f) return f;
       }
-      const planPrompt = (base = builderPlanPrompt) => base(issue, tcOpts()) + uiBuildRule(uiOn = uiOn || uiIssue(iss ?? {}), designConfig) + hotspotPlanNote(hotFacts) + enumeratingPlanNote(enumList) + invariantsPlanNote(vcfg.invariants) + reproPlanNote(reproOn()) + pagePlanNote(pagesConfig) + unrunnableValidateNote(testRunners) + explorePlanRule(exploreCfg) + (ctxCfg.mode === "on" ? contextPackNote(ctxPack) : "");
+      const planPrompt = (base = builderPlanPrompt) => base(issue, tcOpts()) + uiBuildRule(uiOn = uiOn || uiIssue(iss ?? {}), designConfig) + hotspotPlanNote(hotFacts) + enumeratingPlanNote(enumList) + invariantsPlanNote(vcfg.invariants) + reproPlanNote(reproOn()) + pagePlanNote(pagesConfig) + unrunnableValidateNote(testRunners) + spanPromptBlock(segmentSpans(issueText)) + explorePlanRule(exploreCfg) + (ctxCfg.mode === "on" ? contextPackNote(ctxPack) : "");
       let lightDone = false, lightCommits = false;
       let ffPlan = "full", ffGo = false, lightElig = elig, lightPred = null, ffTriage = null; // #5426: how the plan call runs; ffGo = fast-forward to the light step
       const ffTriageOf = async (raw) => parseTriage(raw, await io.fs.read(`${wt}/${INVESTIGATION_FILE}`).catch(() => ""));
@@ -2841,7 +2868,7 @@ export async function runCore(o) {
         liveKeys = ["implementation"]; stage = "implement"; phaseLedger.enter("implement");
         tb.setSize(recoverySize(laneSize({ labels: (iss?.labels ?? []).map((l) => l?.name ?? l) }), recover)); // #4505
         const lightBase = pagesConfig ? String(await git(["ls-tree", "-r", "-z", "--name-only", base]).catch(() => "")).split("\0").filter(Boolean) : null; // #5648: pages already on the base are modified, not new
-        const lr = await runLightStep({ title: iss.title, issueText, riskPaths, predictedFiles: lightPred ?? namedPaths(iss.body ?? ""), cfg: o.light ?? {}, validate: (c) => validateContract(c, issueText, { repro: reproOn(), pages: pagesConfig, baseFiles: lightBase, testPlan: reproOn() }),
+        const lr = await runLightStep({ title: iss.title, issueText, riskPaths, predictedFiles: lightPred ?? namedPaths(iss.body ?? ""), cfg: o.light ?? {}, validate: (c) => validateContract(c, issueText, { repro: reproOn(), pages: pagesConfig, design: designConfig, baseFiles: lightBase, testPlan: reproOn() }),
           build: () => builder(++attemptN, (ffGo ? FF_BUILD_LEAD : "") + lightBuildPrompt(issue, tcOpts()) + hotspotBuildRule(hotFacts) + enumeratingBuildRule(enumList) + invariantsBuildRule(vcfg.invariants), ffGo ? sessionId : null, true, undefined, { trigger: "build" }),
           readResult, checkpoint: () => checkpoint("light build"), changedFiles, reproOf, numstat: () => git(["diff", "--numstat", `${base}...HEAD`]),
           runTests: async (cmds) => (io.runCommand ? runLightTests({ commands: mergeChecks(vcfg.invariants ?? [], cmds).commands, parallelism: Number(verifyParallelism()) || 1, now, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, acquire: () => heavyAcquire("precheck"), // #4451: host-capped
@@ -2937,16 +2964,17 @@ export async function runCore(o) {
         const snapContract = (c) => { // #5244: a near-verbatim quote snaps to the issue's exact sentence instead of ending needs-human
           const sq = snapQuotes(c, issueText);
           for (const x of sq.snapped) { ev({ event: "CONTRACT_QUOTE_SNAPPED", id: x.id }); T.decisions.push(`Contract quote ${x.id} snapped to the issue sentence "${x.to.slice(0, 120)}"`); }
-          const repaired = autoRepairContract(sq.contract); // deterministic fixes before any contract_correction attempt
+          const repaired = autoRepairContract(sq.contract, { spans: segmentSpans(issueText), testRunners, fillRows: reproOn() }); // deterministic fixes before any contract_correction attempt
           if (Object.keys(repaired).length) { ev({ event: "CONTRACT_AUTOREPAIR", rules: repaired }); void emit({ event: "CONTRACT_AUTOREPAIR", rules: repaired }); T.decisions.push(`Contract auto-repaired by the engine (no model attempt): ${Object.entries(repaired).map(([k, n]) => `${k} x${n}`).join(", ")}`); }
           return sq.contract;
         };
         contract = snapContract(contract);
+        { const ri = addRealInfraRow(contract, Object.keys(vcfg.sandboxes ?? {})); if (ri !== contract) { contract = ri; T.decisions.push("Real-infra V-row added at freeze (#6494): seam deliverables rerun on a test sandbox"); } }
         await classifyStage(sessionId ? (problems) => builder(++attemptN, `${contractCorrectionPrompt(problems)}\nThis concerns .forge-lean/classification.json: fix only the invalid fields.`, sessionId, false, planPrompt, { trigger: "contract_correction" }) : null);
         const wtRead = (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } }; // #5585: noindex pages are not public
         const freezeBase = pagesConfig ? String(await git(["ls-tree", "-r", "-z", "--name-only", base]).catch(() => "")).split("\0").filter(Boolean) : null; // #5648
-        let vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe });
-        { const tp = await toolProbeStep(contract); if (tp !== contract) { contract = snapContract(tp); vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe }); } } // #6269: resolve every validate tool in the lane image first
+        let vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, design: designConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe });
+        { const tp = await toolProbeStep(contract); if (tp !== contract) { contract = snapContract(tp); vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, design: designConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe }); } } // #6269: resolve every validate tool in the lane image first
         const found0 = await preflightValidates(contract); // #4328: validate commands the host cannot run share the one correction
         probeSeed = null;
         let missed = found0;
@@ -2957,7 +2985,7 @@ export async function runCore(o) {
           if (rw.applied.length) {
             contract = snapContract(rw.contract);
             for (const x of rw.applied) T.decisions.push(`validate catalogue rewrote unrunnable ${x.id}: \`${x.from}\` -> \`${x.to}\``);
-            vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe });
+            vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, design: designConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe });
             missed = await preflightValidates(contract);
           }
         }
@@ -2978,8 +3006,9 @@ export async function runCore(o) {
           await persistGenChecks();
           await refreshIssue("contract validation");
           contract = snapContract(contract);
-          vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe });
+          vc = validateContract(contract, issueText, { repro: reproOn(), pages: pagesConfig, design: designConfig, baseFiles: freezeBase, testPlan: reproOn(), readFile: wtRead, reproRecipe });
         };
+        for (const adv of realInfraAdvisories(contract)) T.decisions.push(`Real-infra advisory (shadow, #6494): ${adv}`);
         const hostOnly = () => hostOnlyProblems(contract); // #5749: a host-only wrapper or busy loop in a frozen command is corrected at freeze
         if ((!vc.ok || missed.length || testRunnerProblems(contract, testRunners).length || hostOnly().length) && sessionId) {
           await correctContract([...vc.problems, ...preflightProblems(missed), ...testRunnerProblems(contract, testRunners), ...hostOnly()], "resumed once");
@@ -3019,6 +3048,18 @@ export async function runCore(o) {
         ev({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: deferredN, named_files: namedPaths(iss.body ?? "").length });
         await emit({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: deferredN, named_files: namedPaths(iss.body ?? "").length });
         T.decisions.push(`Contract frozen (${hash}): ${frozen.requirements.length} requirement(s), ${deferredN} deferred pending review`);
+        { // #6563: requirement count is a size signal: a large frozen contract in disjoint path clusters is split before implement
+          const child = /^\*\*Parent\*\*:\s*#\d+/m.test(iss?.body ?? "") || (iss?.comments ?? []).some((c) => String(c?.body ?? c).trimStart().startsWith("<!-- FORGE:DECOMPOSED"));
+          const dd = child ? null : decomposeDecision(frozen, { maxRequirements, maxSubissues: MAX_SUBISSUES });
+          if (dd) {
+            ev({ event: "DECOMPOSE_DECISION", count: dd.count, clusters: dd.clusters.length, verdict: dd.verdict, reason: dd.reason, coupled: dd.coupled });
+            if (dd.verdict === "split") return await fileSplit({ kind: "split", rationale: dd.rationale, subissues: dd.subissues, serialized: [] }, `The frozen contract has ${dd.count} requirements in ${dd.clusters.length} disjoint path clusters (decomposition.max_requirements ${maxRequirements}).`, (ns) => ns.map((n) => `#${n}`).join(", "));
+            if (dd.coupled) {
+              T.decisions.push(`Decompose decision: ${dd.count} requirements stay one lane (${dd.reason}); work the contract as an ordered checklist, one requirement at a time`);
+              await checkpoint("decompose-checklist"); // a context restart resumes from this commit instead of redoing work
+            }
+          }
+        }
       } else {
         T.validate = lightDone ? "light lane (no plan session)" : resumed ? "resumed (existing branch)" : "recovered (frozen contract)";
       }
@@ -3039,8 +3080,10 @@ export async function runCore(o) {
       }
       { // #5447: the test plan's declared env is checked on the host the lane runs on before building; a missing runner is provisioned once, else the lane ends env.tool_missing (the orchestrator re-places it on a host that has it)
         const deps5683 = await depOwnerOf(), projEnv = () => { const e = laneEnv(); const d = projectBinDirs(wt, deps5683.files); if (d.length) e.PATH = withLocalBins(e.PATH ?? process.env.PATH ?? "", d); return e; };
-        const projDeps = declaredEnv(frozen, deps5683.files).filter((t) => deps5683.owner(t) !== null); // #5683: a sub-project's declared dependency is prepared and resolved through its bin dirs, never a host tool
-        const probeEnv = async () => { const miss = []; for (const t of declaredEnv(frozen, deps5683.files)) { if (deps5683.owner(t) !== null) continue; const r = io.runCommand ? await io.runCommand({ command: t === "pytest" ? "python3 -m pytest --version" : `command -v ${t} >/dev/null || { test -d node_modules/${t} && ! test -e node_modules/.bin/${t}; } || ls -d .venv/lib/python*/site-packages/${t} >/dev/null 2>&1`, cwd: wt, timeoutMs: 30000, env: projEnv() }).catch(() => ({ rc: 1 })) : { rc: 0 }; if ((r?.rc ?? 0) !== 0) miss.push(t); } return miss; };
+        let checkIds6480 = []; try { checkIds6480 = Object.keys(JSON.parse(readFileSync(join(wt, ".forge/post-deploy-checks.json"), "utf8"))); } catch { /* none */ } // #6480
+        const capNames6523 = [...(o.hostCaps?.hostCapabilities ?? []), ...(o.hostCaps?.offloadWrappers ?? []), ...(o.relayCaps ?? [])]; // #6523: SSH aliases and relayed capabilities are not host tools
+        const projDeps = declaredEnv(frozen, deps5683.files, { checkIds: checkIds6480, capabilities: capNames6523 }).filter((t) => deps5683.owner(t) !== null); // #5683: a sub-project's declared dependency is prepared and resolved through its bin dirs, never a host tool
+        const probeEnv = async () => { const miss = []; for (const t of declaredEnv(frozen, deps5683.files, { checkIds: checkIds6480, capabilities: capNames6523 })) { if (deps5683.owner(t) !== null) continue; const r = io.runCommand ? await io.runCommand({ command: envProbeCommand(t), cwd: wt, timeoutMs: 30000, env: projEnv() }).catch(() => ({ rc: 1 })) : { rc: 0 }; if ((r?.rc ?? 0) !== 0) miss.push(t); } return miss; };
         let envMiss = await probeEnv();
         if (projDeps.length && io.deps?.prepare) { try { await io.deps.prepare({ wt, repoKey: depcacheNamespace({ repo, fallback: repoKey(cwd) }), env: toolchain?.env ?? undefined }); ev({ event: "TESTPLAN_ENV_PROJECT_DEPS", names: projDeps }); } catch { /* the install gate reports failures */ } }
         if (envMiss.length) {
@@ -3051,6 +3094,7 @@ export async function runCore(o) {
             ev({ event: "TESTPLAN_ENV_PROVISIONED", remaining: envMiss });
           } catch { /* keep the original miss */ }
         }
+        { const inRepo = envMiss.filter((t) => resolvesInRepo(t, deps5683.files)); if (inRepo.length) { envMiss = envMiss.filter((t) => !inRepo.includes(t)); T.anomalies.push(`Test-plan env ${inRepo.join(", ")} resolves inside the repo (a module, not a host tool); not an env.tool_missing park (#6571)`); } }
         if (envMiss.length) return await needsHuman(`This host lacks ${envMiss.join(", ")}, which the contract's test plan declares in env; the lane is re-placed on a host that has it before the builder implements.`, OUTCOME_CODES.ENV_TOOL_MISSING);
       }
       { // #5450: the frozen validate entries' `env` names verify.sandboxes; none declared: no provider call
@@ -3178,6 +3222,7 @@ export async function runCore(o) {
         if (rs.length) { ev({ event: "SEQUENCE_RESERVED", reservations: rs }); T.decisions.push(`Sequence numbers reserved at build start: ${rs.map((r) => `${r.cls ?? r.dir}=${r.numbers.join(",")}`).join("; ")}`); }
       }
       stampHash = hash; // #5333
+      frozenPreserve = frozen?.preserve ?? null;
       await claimSurfaceSlots(frozen); // #5340: the full and recovered paths reach the builder here with the contract settled
       if (!ctxPack && packP) ctxPack = await packP.catch(() => null); // #5434: a pack that missed the plan wait still reaches the build
       const openPaths = (frozen?.deliverables ?? []).map((d) => d?.path); // #5347: facts for the build's opening batch
@@ -3260,12 +3305,26 @@ export async function runCore(o) {
           }
         }
       }
+      let matrixResumed = false;
       if (result?.status === "fixed" && sessionId && !result.amendments?.length) { // #5345: a red self-check on the final tree is fixed before any reviewer runs
         let rec = null; try { rec = JSON.parse(await io.fs.read(`${wt}/${SELF_CHECK_FILE}`)); } catch { /* none recorded */ }
         const red = (await selfCheckNow()) === "red" ? selfCheckFailures(rec) : [];
         if (red.length) ev({ event: "SELF_CHECK_RED", codes: red.map((f) => f.code) });
+        if (red.some((f) => f.code === CONFORMANCE_MATRIX_EMPTY)) matrixResumed = true;
+        if (red.some((f) => f.code === CONFORMANCE_MATRIX_EMPTY)) ev({ event: "HANDOFF_MATRIX_EMPTY", rows: red.filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY).map((f) => String(f.detail).split(":")[0]) }); // R2: handoff refused until every requirement row is closed
         if (red.length) await fixRound("conformance", conformanceResumePrompt(red, vcfg.mode, lane), red, "conformance", failureLog(red));
         if (red.length) result = (await readResult()) ?? result;
+      }
+      if (result?.status === "fixed" && sessionId && !isSplit && !adoptPr && frozen) { // R2 (#4149): the implement-done hand-off is refused while any requirement -> file:line -> test row is empty
+        const empty = () => preflightFindings({ contract: frozen, result }).filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY && f.kind !== "requirement_no_status"); // a row with no status at all keeps its own targeted resume and park (#6058) in the conformance check below
+        let rows = empty();
+        if (rows.length && !matrixResumed) { // not already resumed by the self-check round above: resume once
+          ev({ event: "HANDOFF_MATRIX_EMPTY", rows: rows.map((f) => String(f.detail).split(":")[0]), resumed: true });
+          await fixRound("conformance", conformanceResumePrompt(rows, vcfg.mode, lane), rows, "conformance", failureLog(rows));
+          result = (await readResult()) ?? result;
+          rows = result?.status === "fixed" ? empty() : [];
+        }
+        if (rows.length) return await needsHuman(`The builder reported done with ${rows.length} empty requirement row(s) after a resume; the engine refuses the hand-off.\n\n${rows.map((f) => `- ${f.detail}`).join("\n")}`, OUTCOME_CODES.CONFORMANCE_OMISSION);
       }
       {
         const blocked = await endIfBlocked();
@@ -3309,7 +3368,13 @@ export async function runCore(o) {
       ciAttest.gaps = p.laneGaps ?? []; ciAttest.parity = p.parity ?? [];
       if (useRelease && p.parity?.length) {
         ev({ event: "CI_PRECHECK_PARITY", round, release: releaseBranch, gaps: p.parity });
-        if (!round) { const issues = await reportParityGaps({ ghc, repo, release: releaseBranch, gaps: p.parity }); T.decisions.push(`Lane-check parity gap(s) vs ${releaseBranch}: ${p.parity.map((g) => g.context).join(", ")}${issues.length ? ` (filed ${issues.map((n) => `#${n}`).join(", ")})` : ""}`); }
+        const { acknowledged, remaining } = splitParityGaps({ gaps: p.parity, accepted: o.precheck?.parity?.accepted, noLocalCi: o.precheck?.parity?.noLocalCi }); // #6481
+        if (acknowledged.length) ev({ event: "CI_PRECHECK_PARITY_ACKNOWLEDGED", round, release: releaseBranch, gaps: acknowledged });
+        if (!round) {
+          const issues = remaining.length ? await reportParityGaps({ ghc, repo, release: releaseBranch, gaps: remaining, log: (d) => ev({ event: "CI_PRECHECK_PARITY_DEDUPE_UNVERIFIED", round, release: releaseBranch, ...d }) }) : [];
+          if (acknowledged.length) T.decisions.push(`Lane-check parity gap(s) vs ${releaseBranch} acknowledged by forge.yaml: ${acknowledged.map((g) => g.context).join(", ")}`);
+          if (remaining.length) T.decisions.push(`Lane-check parity gap(s) vs ${releaseBranch}: ${remaining.map((g) => g.context).join(", ")}${issues.length ? ` (filed ${issues.map((n) => `#${n}`).join(", ")})` : ""}`);
+        }
       }
       ev({ event: "CI_PRECHECK_PLAN", round, source: p.source, ...(p.note ? { note: p.note } : {}), commands: p.commands.map(({ job, name, workflow, kind, why, steps, command }) => ({ job, name, workflow, kind, why, steps, command })), skipped: p.skipped, unrunnable: p.unrunnable });
       if (!round) T.decisions.push(`CI precheck (${p.source}): ${p.commands.length ? p.commands.map((c) => `${c.name} (${c.why})`).join(", ") : "no job to run locally"}${p.unrunnable.length ? `; unrunnable: ${p.unrunnable.map((u) => `${u.name}: ${u.reason}`).join("; ")}` : ""}`);
@@ -3348,7 +3413,17 @@ export async function runCore(o) {
       const sy = await syncBaseForChecks("before the recovery's first check run", { parkOnConflict: true }); if (sy.ended) return sy.ended;
     }
     let ciCommands = await ciPrecheckPlan(0);
-    const pickChecks = () => planPrecheck({ testMap, files, learned: [...learnedCommands, ...ciCommands], maxMinutes: o.precheck?.maxMinutes, verify: vcfg });
+    // #6558: the tests that import a changed file ride the same round (budget, timeout, builder fix round); cached per changed-file set
+    let affectedKey = null, affected = { commands: [] };
+    const affectedNow = () => {
+      const key = files.join("\0");
+      if (key !== affectedKey) {
+        affectedKey = key; affected = affectedCommands({ cwd: wt, changed: files.filter((f) => !f.startsWith(".forge-lean/")), covered: [...learnedCommands, ...ciCommands] });
+        if (affected.commands.length) T.decisions.push(`Pre-PR checks add ${affected.tests.length} test file(s) importing the change (${affected.commands.length} command(s)${affected.dropped ? `; ${affected.dropped} farther importers left to CI` : ""})`);
+      }
+      return affected.commands;
+    };
+    const pickChecks = () => planPrecheck({ testMap, files, learned: [...learnedCommands, ...ciCommands, ...affectedNow()], maxMinutes: o.precheck?.maxMinutes, verify: vcfg });
     let picked = pickChecks();
     // #4270: the last result of each deterministic gate, as computed below; only reportVerify (verify.check_run) reads it
     const verifyFacts = { commands: null, structure: null, undeclaredEdges: [], docs: null, precheck: null, amendments: [], hotspots: false };
@@ -3394,7 +3469,8 @@ export async function runCore(o) {
         }
         precheckMs += round$.ms; phaseLedger.addStep("precheck", "checks", round$.ms); precheckDeferred += deferred.length;
         if (deferred.length) T.anomalies.push(`deferred-to-ci: pre-PR check budget ${totalMs / 1000} s reached; left to CI: ${deferred.map((c) => `\`${c}\``).join(", ")}`);
-        const { failed, timedOut } = splitPrecheckResults(results); // #5332: rc 124 is host load, never a failing check
+        let { failed, timedOut } = splitPrecheckResults(results); // #5332: rc 124 is host load, never a failing check
+        failed = await ciBaseRed(failed, round); // #6565
         const roundFailed = failed.length > 0 || timedOut.length > 0;
         ev({ event: "PRECHECK_COMMANDS", round, results: [...results.map(({ command, rc, ms }) => ({ command, rc, ms })), ...deferred.map((command) => ({ command, status: "deferred-to-ci" }))],
           ms: round$.ms, parallelism, workers, ...(picked.source !== "learned" ? { source: picked.source } : {}), ...(roundFailed ? { self_check: timedOut.length ? "timed_out" : await selfCheckNow() } : {}) });
@@ -3516,6 +3592,7 @@ export async function runCore(o) {
         missing = await missingNow();
       }
       if (!missing.length) await gatePassed("enumerating");
+      if (missing.length) T.decisions.push(`Enumerating detector still flags ${missing.slice(0, 5).map((m) => m.symbol).join(", ")} after the mechanical pass; recorded in the run log, no repo commit`); // #6566
       if (missing.length) T.anomalies.push(`Enumerating test(s) still miss new symbol(s): ${missing.slice(0, 5).map((m) => `${m.symbol} → ${m.test}`).join(", ")}`);
     }
     /**
@@ -3636,6 +3713,23 @@ export async function runCore(o) {
       if (bad.length) T.anomalies.push(`Exec-bit problem(s) remain (${trigger}): ${bad.slice(0, 5).map((f) => `${f.path} (${f.why})`).join("; ")}`);
     }
     await execBitGate("hand-off");
+    /** #6496: string literals outside a CHECK-constrained column's allowed set in changed files: one builder round, then an anomaly. Never blocks. */
+    async function enumLiteralGate(trigger) {
+      if (isSplit || vcfg.enumLiterals === false) return;
+      const found = async () => (await (io.enumLiterals ?? enumLiteralFindings)({ cwd: wt, base })) ?? [];
+      let bad = await Promise.resolve(found()).catch(() => []);
+      if (!bad.length) return;
+      ev({ event: "ENUM_LITERAL_FINDINGS", trigger, count: bad.length });
+      T.decisions.push(`Enum literal finding(s) (${trigger}): ${bad.slice(0, 5).map((f) => `${f.path}:${f.line}`).join(", ")}`);
+      if (sessionId) {
+        await fixRound("enum_literals", enumLiteralsPrompt(bad, vcfg.mode), [], "enum_literals", bad.map((f) => describeViolation(f)).join("\n"), { files: [...new Set(bad.map((f) => f.path))] });
+        result = (await readResult()) ?? result;
+        files = await changedFiles();
+        bad = await Promise.resolve(found()).catch(() => []);
+      }
+      if (bad.length) T.anomalies.push(`Enum literal problem(s) remain (${trigger}): ${bad.slice(0, 5).map((f) => describeViolation(f)).join("; ")}`);
+    }
+    await enumLiteralGate("hand-off");
     /** #4591: lane-added migrations the repo's generator did not produce: one builder round (stage "sequence"), then an anomaly. */
     async function migrationGate(trigger) {
       if (!io.migrationGenerator || isSplit) return;
@@ -3701,6 +3795,29 @@ export async function runCore(o) {
         if ((String(await git(["rev-parse", "HEAD"])).trim()) === before) { T.anomalies.push(`Post-merge check(s) failing and the builder made no new commit for them: ${names}`); break; }
       }
       return { fixed, stuck: results.filter((r) => r.rc !== 0 && guardFailing([r])), ran: results.map(({ command, rc }) => `${command}: ${rc === 0 ? "pass" : `fail (exit ${rc})`}`).join("; ") };
+    }
+    /** #6565: a failed CI-derived row is run once on the merge base (its plan minus the repo pin); red there too (no env signature), it is the base's, recorded and spent no fix round. */
+    async function ciBaseRed(failed, round) {
+      const ci = failed.filter((f) => ciDerived.has(f.command));
+      if (!ci.length || !io.runCommand || !io.fs?.read || !io.fs?.write) return failed;
+      const baseCmd = new Map();
+      for (const f of ci) {
+        const m = /(\.forge-lean\/ci-precheck\/)([^\s'"]+\.json)/.exec(f.command);
+        if (!m) continue;
+        try {
+          const plan = JSON.parse(await io.fs.read(`${wt}/${m[1]}${m[2]}`)); delete plan.repo;
+          await io.fs.write(`${wt}/${m[1]}base-${m[2]}`, `${JSON.stringify(plan)}\n`);
+          baseCmd.set(f.command, f.command.replace(m[0], `${wt}/${m[1]}base-${m[2]}`));
+        } catch { /* no base command: the failure stays the lane's */ }
+      }
+      if (!baseCmd.size) return failed;
+      const runs = await heavyStep("precheck", () => runOnBase({ commands: [...baseCmd.values()], git, runCommand: io.runCommand, mergeBase: base, cwd: wt, env: laneEnv(), timeoutMs: vcfg.precheckTimeoutSeconds * 1000 }));
+      const baseRuns = ci.filter((f) => baseCmd.has(f.command)).map((f) => ({ ...runs.find((b) => b.command === baseCmd.get(f.command)), command: f.command }));
+      const { baseRed } = classifyBaseRed({ failed: ci, baseRuns });
+      if (!baseRed.length) return failed;
+      ev({ event: "CI_PRECHECK_BASE_RED", round, jobs: baseRed.map((f) => ciDerived.get(f.command).job) });
+      T.decisions.push(`CI_PRECHECK_BASE_RED: CI job(s) ${baseRed.map((f) => `"${ciDerived.get(f.command).name}"`).join(", ")} fail identically on ${base}; recorded as the base's, no builder fix round spent`);
+      return failed.filter((f) => !baseRed.includes(f));
     }
     /** #5239: verify.invariants are the pre-merge guard set; blocking unless verify.guard_block is false. */
     function guardOn() { return vcfg.guardBlock !== false && (vcfg.invariants ?? []).length > 0; }
@@ -3932,10 +4049,28 @@ export async function runCore(o) {
     const reviewerCall = (prompt) => callRunner({ role: "reviewer", issue, cwd: wt, model: reviewerModel, resume: null, system: REVIEWER_SYSTEM, readOnly: true, prompt, apiEligible: !relaxations.length && !/\[diff is \d+ bytes, over the \d+-byte budget/.test(prompt) });
     /** #5436: the first reviewer call, started beside guard+precheck by gate(); null when none is pending. */
     let specReview = null;
+    /** #6516: reviewed files (the lane ignore list applied) and the coverage of the latest review; shard calls read a slice of a large diff each. */
+    const reviewedFilesOf = (fs) => fs.filter((x) => !IGNORE.some((pre) => x.startsWith(pre)));
+    let lastCoverage = null;
+    async function reviewShardsRun() {
+      const list = reviewShards(reviewedFilesOf(files), reviewShardFiles), out = { files: [], regressions: [] };
+      for (let i = 0; i < list.length; i++) {
+        const diff = String(await git(["diff", `${base}...HEAD`, "--", ...list[i]]).catch(() => ""));
+        const stat = Buffer.byteLength(diff, "utf-8") > REVIEW_DIFF_MAX_BYTES ? String(await git(["diff", "--stat=200", `${base}...HEAD`, "--", ...list[i]]).catch(() => "")) : "";
+        await renew();
+        const rr = await reviewerCall(reviewShardPrompt({ shard: list[i], index: i, total: list.length, diff, stat, base }));
+        await attempt("review", ++reviewN, rr, null, "review");
+        const parsed = parseReview(rr?.text);
+        for (const f of Array.isArray(parsed?.files_reviewed) ? parsed.files_reviewed : []) if (list[i].includes(String(f))) out.files.push(String(f));
+        for (const r of Array.isArray(parsed?.regressions) ? parsed.regressions : []) out.regressions.push(r);
+      }
+      return out;
+    }
     async function reviewOnceRaw() {
       const spec = specReview; specReview = null;
       const { ctx, prompt } = await reviewPrep();
-      let d = null, first = null;
+      let d = null, first = null, covered = []; // #6516: covered = files the shard calls read
+      const big = reviewedFilesOf(files).length >= reviewShardFiles;
       for (let t = 0; t < 3; t++) {
         // #4327/#5164: a third run only when the repaired reply is incomplete solely by reviewer slips (unresolved evidence paths, coverage misquotes).
         if (t === 2) {
@@ -3947,13 +4082,16 @@ export async function runCore(o) {
         await renew();
         let rr, got = false;
         if (t === 0 && spec) { try { rr = await spec.adopt(); got = true; T.decisions.push("Review started beside guard+precheck and adopted (#5436)"); } catch { got = false; } }
-        if (!got) rr = await reviewerCall(repair ? reviewerRepairPrompt({ missing: d.missing ?? [], problems: d.failures.map((f) => f.detail), rows: first, criteria: (d.missing ?? []).includes("issue_coverage") ? criterionLines(issueText) : [] }) : prompt);
+        if (!got) rr = await reviewerCall(repair ? reviewerRepairPrompt({ missing: d.missing ?? [], problems: d.failures.map((f) => f.detail), rows: first, criteria: (d.missing ?? []).includes("issue_coverage") ? criterionLines(issueText) : [], uncited: big ? reviewCoverage(first, files, IGNORE, covered).uncited : [] }) : prompt);
         await renew();
         await attempt("review", ++reviewN, rr, null, "review");
         const parsed = parseReview(rr?.text);
         review = repair ? mergeReviewRows(first, parsed) : parsed;
+        if (review && repair && first) review.files_reviewed = [...new Set([...(first.files_reviewed ?? []), ...(parsed?.files_reviewed ?? [])])];
+        if (review && t === 0 && big) { const sh = await reviewShardsRun(); covered = sh.files; review.regressions = [...(Array.isArray(review.regressions) ? review.regressions : []), ...sh.regressions]; }
         first = review;
-        d = decide(review, ctx);
+        d = decide(review, big && repair ? { ...ctx, coverageGate: { min: reviewMinCoverage, extra: covered } } : ctx);
+        if (review && big) { const cov = reviewCoverage(d.review ?? review, files, IGNORE, covered); lastCoverage = cov; ev({ event: "REVIEW_COVERAGE", round: reviewN, files_changed: cov.changed, files_reviewed: cov.reviewed, ratio: Number(cov.ratio.toFixed(3)), uncited: cov.uncited.slice(0, 50), shards: reviewShards(reviewedFilesOf(files), reviewShardFiles).length }); }
         if (d.converted?.length) effective = convertDelivered(effective, d.converted); // #5365: a defer row the review found delivered is judged as deliver
         firstReply ??= d.state;
         if (d.review) review = d.review;
@@ -4432,6 +4570,7 @@ export async function runCore(o) {
         (firstRounds ??= []).push({ state: outcome.state, failures: (outcome.failures ?? []).map((f) => f?.code) });
         firstReview = firstReviewRecord({ rounds: firstRounds, firstReply, labels: iss?.labels, files });
         for (const f of [...(outcome.failures ?? []), ...(outcome.wouldFail ?? [])]) if (f?.code) failureClasses.add(f.code);
+        if (adoptPr && !outcome.state.startsWith("review.") && !outcome.state.startsWith("already") && lastCoverage && lastCoverage.changed >= reviewShardFiles && lastCoverage.ratio < reviewMinCoverage) return await needsHuman(`Review coverage ${lastCoverage.reviewed}/${lastCoverage.changed} changed files is below ${reviewMinCoverage} on an adopted PR; nothing merged. Uncited: ${lastCoverage.uncited.slice(0, 20).join(", ")}`, OUTCOME_CODES.REVIEW_COVERAGE_LOW);
         if (outcome.state === "conforms") { await gatePassed("conformance"); firstRounds.length > 1 ? gateRec("conformance", "block", true) : gateRec("conformance", "pass"); break; } // #6208: a fix round that ended conforming means the block caught a real gap
         const explained = explainFailures(outcome.failures, effective); // #4265: name the unmet requirement, not only the code
         const list = explained.slice(0, 15).map((f) => `- ${f.code}: ${f.detail}`).join("\n");
@@ -4453,7 +4592,7 @@ export async function runCore(o) {
           return await finish("invalid", `already fixed on base ${sha}`, { close: "already-fixed" });
         }
         if (outcome.state === "review.unparseable") return await needsHuman(`The conformance reviewer returned no parseable JSON twice; nothing merged.`, OUTCOME_CODES.REVIEW_NO_VERDICT);
-        if (shadow && reviewIncomplete === "degraded" && (outcome.state === "review.incomplete" || outcome.state === "review.inconsistent")) {
+        if (shadow && reviewIncomplete === "degraded" && !outcome.coverage && (outcome.state === "review.incomplete" || outcome.state === "review.inconsistent")) {
           degraded = { state: outcome.state, missing: outcome.missing ?? [] };
           T.decisions.push(`Review degraded (${outcome.state} after the targeted re-ask${degraded.missing.length ? `: ${degraded.missing.join(", ")}` : ""}); merging with label ${REVIEW_DEGRADED_LABEL} and a tracked follow-up`);
           break;
@@ -4487,7 +4626,7 @@ export async function runCore(o) {
         await upsertStage("implementation"); // the published note follows the code after every resume
       }
       // Deferrals the reviewer accepted are filed now, before any PR: the batched follow-up must exist and be linked.
-      const toFile = pendingTracking(effective);
+      const toFile = pendingTracking(effective, { title: iss.title, labels: iss.labels }); // #6495: outcome rows of an outcome-purpose issue are transferred to the epic, never filed to a rollup
       if (toFile.length) await track(toFile, "accepted by the conformance review");
       degradedReq = degraded ? { id: "REVIEW", quote: `conformance review ${degraded.state}: re-run the review`, disposition: "defer", class: "ops", why: `${REVIEW_DEGRADED_LABEL}: rows still missing for ${degraded.missing.join(", ") || "the verdict"}` } : null;
       if (degradedReq) await track([degradedReq], "the conformance review stayed incomplete");
@@ -4518,9 +4657,17 @@ export async function runCore(o) {
     const modes = rcfg ? rolloutModes(rcfg, files, (f) => readFileSync(join(wt, f), "utf8")) : [];
     const inert = modes.filter((m) => !m.live);
     const liveBlocks = liveDeferralBlocks(effective, modes); // #5285
-    const closing = closePlan(effective, { title: iss.title, review, issueText, liveBlocks, wouldBlock: Boolean(shadowWould) && shadowWould !== "conforms" });
-    if (closing.held) T.decisions.push(`Issue kept open as partial (${closing.held === "would-block" ? "the enforced gate would block" : "more than a third of the binding requirements are deferred"}); the PR uses Refs, not Closes (#6332)`);
-    const closesIssue = !(closing.held || closing.checklist || closing.liveBlocked || closing.transferred); // #6332: only a PR that settles the issue auto-closes it
+    const closing = closePlan(effective, { title: iss.title, labels: iss.labels, review, issueText, liveBlocks, wouldBlock: Boolean(shadowWould) && shadowWould !== "conforms" });
+    if (closing.held) T.decisions.push(`Issue kept open as partial (${closing.held === "would-block" ? "the enforced gate would block" : closing.held === "outcome-purpose" ? "an acceptance/benchmark/outcome issue with a deferred outcome requirement" : "more than a third of the binding requirements are deferred"}); the PR uses Refs, not Closes (#6332, #6495)`);
+    // #6497: code reading a flag/backend that production config defaults to disabled ships dead: the epic's post-deploy journey proves it live
+    let pdEpic = null;
+    const pdDeps = scanProdDisabled({ tracked: String(await git(["ls-files"]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean), changed: files.filter((f) => !/\.(?:test|spec)\.|(?:^|\/)(?:tests?|__tests__)\//.test(f)), read: (f) => readFileSync(join(wt, f), "utf8") });
+    if (pdDeps.length) {
+      try { pdEpic = await transferToEpic({ io: { gh: ghc }, repo, milestoneTitle: milestone, issue, reqs: disabledDepReqs(pdDeps) }); } catch (e) { T.anomalies.push(`production-disabled dependency transfer failed: ${String(e?.message ?? e).slice(0, 120)}`); }
+      T.decisions.push(`Reads production-disabled ${pdDeps.map((d) => `${d.var} (${d.file}:${d.line})`).join(", ")}: ${pdEpic ? `post-deploy journey on epic #${pdEpic}, issue left open as partial (#6497)` : "no epic to hold open; prove it live after deploy (#6497)"}`);
+      if (pdEpic) { try { await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", AWAITING_LABEL]); } catch { /* label may not exist */ } }
+    }
+    const closesIssue = !(closing.held || closing.checklist || closing.liveBlocked || closing.transferred || pdEpic); // #6332: only a PR that settles the issue auto-closes it
     if (closing.liveBlocked) T.decisions.push(`Default-on rollout with live acceptance deferred (${liveBlocks.map((b) => `${b.id} on ${b.flag}`).join(", ")}): issue left open as partial (#5285)`);
     if (inert.length) T.decisions.push(`Inert in production: the change touches rollout ${inert.map((m) => `${m.flag} (mode ${m.mode})`).join(", ")}; the issue's production outcome is not claimed (#5240)`);
     const xfer = closing.transfer ?? closing.open; // #5382: a liveBlocked plan carries its transferred rows apart from the live-blocked ones
@@ -4528,6 +4675,7 @@ export async function runCore(o) {
       let epicNo = null;
       try { epicNo = await transferToEpic({ io: { gh: ghc }, repo, milestoneTitle: milestone, issue, reqs: xfer }); } catch (e) { T.anomalies.push(`transfer to the epic failed: ${String(e?.message ?? e).slice(0, 120)}`); }
       for (const r of xfer) r.transferred = epicNo ?? false;
+      if (closing.held === "outcome-purpose") { try { await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", AWAITING_LABEL]); } catch { /* label may not exist */ } } // #6495
       T.decisions.push(epicNo ? `Requirements ${xfer.map((r) => r.id).join(", ")} transferred to epic #${epicNo} (post-deploy journey): not met, issue left open as partial (#5339)` : `Requirements ${xfer.map((r) => r.id).join(", ")} need a real run and no epic exists to take them: issue left open as partial (#5339)`);
     }
     verifiedLane = !closing.transferred && !closing.liveBlocked && !closing.checklist;
@@ -5118,6 +5266,23 @@ export async function runCore(o) {
         await sleep(30000);
         await renew();
       }
+      { // #6525: a lane PR into staging does not merge while the repo's staging-red tracker is open (fail-open on a lookup error)
+        let redSince = null, warned = false;
+        for (;;) {
+          const target = String(resumed?.base ?? lane ?? "");
+          if (!branches?.stagingRedLabel || target !== (branches.staging || DEFAULT_STAGING_BRANCH)) break;
+          let pv = {};
+          try { pv = JSON.parse(String(await ghc(["pr", "view", String(pr), "-R", repo, "--json", "body,labels"])) || "{}"); } catch { pv = {}; }
+          const red = await stagingRedHold({ gh: ghc, repo, label: branches.stagingRedLabel, prBody: pv.body ?? "", prLabels: pv.labels ?? [] });
+          if (red.warning && !warned) { warned = true; T.decisions.push(`merge.staging_red: ${red.warning}`); onProgress({ event: "warning", detail: red.warning }); }
+          if (!red.held) break;
+          if (redSince === null) { redSince = now(); T.merge = [policyText, "merge.staging_red"]; T.decisions.push(`merge.staging_red: ${red.reason}; PR #${pr} stays open and green`); ev({ event: "MERGE_HELD_STAGING_RED", pr, tracker: red.number, url: red.url }); }
+          if (now() - redSince >= ciMaxMinutes * 60000) return await finish("ci-pending", `PR #${pr} merge held ${ciMaxMinutes} min (${red.reason}); rerun resumes the PR`, { pr });
+          onProgress({ event: "phase_paused", phase: "merge", detail: `merge.staging_red: ${red.reason}` });
+          await sleep(30000);
+          await renew();
+        }
+      }
       if (stackedState) { // #5832 engine guard merge.stacked_base: a stacked PR never merges while its base is not the lane or its dependency is unmerged
         let prBase = "";
         try { prBase = JSON.parse(String(await ghc(["pr", "view", String(pr), "-R", repo, "--json", "baseRefName"])) || "{}").baseRefName ?? ""; } catch { /* unknown base: refused below */ }
@@ -5131,6 +5296,10 @@ export async function runCore(o) {
       T.merge = [policyText, `merged at ${localHead.slice(0, 12)}`];
       laneGuard(resumed?.base ?? lane, "merge");
       await suspensionGuard("merge"); // #6008
+      { // #6493 engine guard merge.acceptance: a milestone/* head never merges past a red or undeclared feature-acceptance journey
+        const acc = await shipGuard({ io: { gh: ghc }, repo, pr, headRef: branch, pattern: branches?.featurePattern ?? undefined });
+        if (!acc.ok) { T.merge = [policyText, "merge.acceptance"]; T.decisions.push(`merge.acceptance: ${acc.reasons.join("; ")}; PR #${pr} not merged`); return await finish("deferred", `feature acceptance blocked PR #${pr}: ${acc.reasons.join("; ")}`, { pr, code: "merge.acceptance" }); }
+      }
       try {
         phaseLedger.enter("merge");
         await ghc(["pr", "merge", String(pr), "-R", repo, "--merge", "--match-head-commit", localHead]);

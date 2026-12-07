@@ -3807,6 +3807,12 @@ Filing: `file_issues` is **opt-in, default off** (only an explicit `file_issues:
 - `watchdog` takes a separate `restart` dep (wired in `scheddFromCli`). Heartbeat down while `unit()` is `active`/`activating`: ALERT, `schedd.unit-no-daemon`, `restart()`, never `start()`. Only an inactive or absent unit with unfinished batches goes through `start()`.
 - Result gains `restarted`; `started` is `false` (and the failure is logged) when `restart()` throws.
 
+## Entry 2026-11-25 — one GitHub read client per schedd (#5990)
+
+- `bin/lean/gh-reader.mjs` (`makeGhReader`) is the dispatcher's read path: one GraphQL call per `READER_CHUNK` (100) issues returns state, labels, milestone, comment count and `updatedAt`; results sit in a 30 s TTL cache. A failed refresh serves the last good entry, so `labelNames`, the milestone pre-read and `makeDispatchCheck` (`engine-cli.mjs`) cost no per-issue `gh` spawn. `runBatch` refreshes once per pass. Writes still use `gh` subprocesses.
+- `isNetworkError` separates transport failures from content errors. `resolveLane` returns `gh.unavailable` (transient, uncapped 60 s defer) for a network error on the milestone read, never `lane.unresolved`; other read errors keep the `lane.unresolved` retry. `orchestrate.mjs` (`retryLane`) defers it with `uncapped: true`, which `deferPolicy` honours; `gh.unavailable` is deliberately NOT in `UNCAPPED_DEFERRALS`, so the run-level #4157 deferral stays capped (the first landing's change broke `batch.test.mjs` and `recovery.test.mjs`). A failed batch refresh is negatively cached for one TTL.
+- Reads run under `nice -n 10` (`readGh` in `effects.mjs`, not on win32). Every read spawn is counted; `passBudget` (60) caps spawns per pass (the cache is served beyond it) and `endPass` logs the count. `viewOf` still spawns a full `gh issue view`, but counted and niced.
+
 ## Entry 2026-11-25 — per-resource halts instead of batch halts (#5988)
 
 - `backend.auth`: `orchestrate` probes the login every `AUTH_PROBE_MS` (5 min) through an injectable `authProbe`, resumes at once on success, and on failure tries the next rotator account (`rotator.nextAccountAfterAuthFailure`, tried first on resume). After `AUTH_ESCALATE_MS` (30 min) it escalates once (`auth-escalation` row, `onEscalate` notify + one issue comment). The pause no longer runs to the quoted reset; rate_limited/quota.exhausted holds keep their known-reset delay.
@@ -3823,7 +3829,7 @@ Filing: `file_issues` is **opt-in, default off** (only an explicit `file_issues:
 ## Release-branch lane checks (#6049)
 
 - The pre-PR CI precheck (`bin/lean/ci-precheck.mjs`) also reads the required checks of the release branch (the first default branch, skipped when it equals the lane base) and passes it to `scripts/ci-local` as `--release-branch`. The github-actions adapter then counts a workflow with `pull_request` to, or `push` on, that branch as a gate, so release-only formatter and suite-wiring jobs are selected with the why `required check "X" on release branch`. Without a release branch the plan is unchanged.
-- `CI_PRECHECK_PARITY` lists the required release checks the lane cannot run (no job maps, or the job is heavy, excluded or unrunnable). The first round files one issue per gap, deduped by the hidden marker `FORGE:PARITY_GAP <context>` (`reportParityGaps` in `bin/lean/basered.mjs`). It never blocks the PR.
+- `CI_PRECHECK_PARITY` lists the required release checks the lane cannot run (no job maps, or the job is heavy, excluded or unrunnable). The first round files one issue per gap, deduped by the hidden marker `FORGE:PARITY_GAP <context>` (`reportParityGaps` in `bin/lean/basered.mjs`). It never blocks the PR. #6569: filing is serialized per repo+context by a host-local pid lock and fails closed (an unverifiable lookup files nothing; a later lane retries); `release_only_checks` is an alias of `accepted_parity_gaps`.
 
 ## Lane audit at unhappy terminals (#6076)
 
@@ -3883,3 +3889,32 @@ Two siblings of one epic (same scope, same `**Parent**`) were built and merged 1
 ## Entry 2026-12-01 — Leak-safe run dataset export (#6422)
 
 `forgedock stats --export-dataset <path> [--repo R] [--since DATE]` (`bin/stats/dataset.mjs`) writes one JSONL row per RUN_START slice of the local run logs. The prediction point is `CONTRACT_FROZEN`: feature columns read only `INPUT_SNAPSHOT`, `BUILDER_PREROUTE`, `CONTEXT_PACK` and the frozen event itself; a run with no frozen contract has null features. `CONTRACT_FROZEN` now also carries `named_files` (additive, both sites in `lean.mjs`). `DECISION_LOG` records (builder_tier is logged after the freeze) are exported in a separate `decisions` column as the action taken, not as features; the context estimate is the `CONTEXT_PACK` size because `CONTEXT_PREDICT` is logged after the freeze. Labels use the whole run; `labels_complete:false` (first_pass and rework fields null) when attempts carry no trigger. Rows are sorted and key-ordered so the output diffs cleanly. Pinned by `bin/stats/dataset.test.mjs`.
+
+## Entry 2026-12-03 — Real-infra evidence gate, shadow (#6494)
+
+`bin/lean/realinfra.mjs` classifies deliverable paths (migration, ORM model, queue/worker, route) by script. `realInfraAdvisories` reports when such deliverables have no validate row with a sandbox `env` (#5450); `lean.mjs` calls `realInfraAdvisories` at freeze and logs it as a decision and never blocks freeze. `decide` emits `conformance.e2e_unverified` kind `runtime_fake_only` for a deliver row with a runtime verb whose cited validates all run fake/mock tests (`fakedPaths`) and none a sandbox; it follows the conformance mode (shadow by default). No LLM calls, so the cost delta is zero. Shadow exit: 2027-01-15, then enforce via `engine.conformance_kinds` or remove the gate (NORTHSTAR #8).
+Freeze also appends the mandatory V-row itself (`addRealInfraRow`): it reruns the first validate command on the first configured sandbox (`env`); with no sandbox configured only the advisory is logged. Freeze is never blocked.
+
+#### Outcome-purpose close and out-of-band artifacts (#6495)
+
+An out-of-band `deliver` row counts as satisfied only with a non-blank `artifact` on its result/review row (run output tail, `FORGE:ACCEPTANCE` or probe result); naming a command or `instrumented: true` alone is `conformance.unimplemented` (`decide`, review path, `checkCompleteness`). `outcomePurpose({title, labels})` marks acceptance/benchmark/outcome issues; for those, `closePlan` returns `partial` with `held: "outcome-purpose"`, `transferred` and `transfer` for every deferred or post-deploy row that is not in-lane engineering (`outcomeRows`). `lean.mjs` then uses `Refs`, keeps the issue open, labels it `awaiting-measurement`, transfers the rows to the epic (`transferToEpic`), and `pendingTracking(contract, meta)` leaves them out of the follow-up rollup/aggregate filing. The existing deferred-share hold (#6332) is unchanged.
+
+#### Production-disabled dependencies (#6497)
+
+`proddefault.mjs` (pure, no model call): `detectDisabledDefaults` reads production compose/`.env`/Helm values files (not test/dev/local/example/staging names) for `${VAR:-disabled|off|false|0|none|no}` and `VAR: off` style defaults; `dependenciesOf` keeps the variables a changed non-config, non-test file names; `disabledDepReqs` makes one `PD-<VAR>` requirement each. `lean.mjs` (after `closePlan`) transfers them with `transferToEpic`, so the epic close gate needs a post-deploy journey `#<issue> PD-<VAR>` (and its readiness/health entry) to pass; the issue is left open with `awaiting-measurement`. With no epic the decision is only logged. The investigation prompt asks the planner to name such dependencies.
+
+## Entry 2026-12-03 — CHECK constraint facts and the enum literal gate (#6496)
+
+Builders invented `HandsTask(execution="cloud")` although the migration's `CHECK (execution IN ('remote','local'))` and the
+protocol constants were in the repo. `bin/lean/enumconstraints.mjs` (pure, no LLM) extracts `CHECK (col IN (...))` sets from
+SQL and alembic files and the `NAME = "value"` constants carrying those values. `scripts/repo-facts.sh` writes them under
+`constraints` in `.forge/repo-facts.json`; the plan prompt (`prompts.mjs`) tells the investigation to copy the constraints
+of every written table into a preserve row. `enumLiteralGate` (`lean.mjs`, next to `execBitGate`) runs the same module over
+files changed `base...HEAD`: a string literal outside the allowed set in a model constructor or `.update(...)` call gets one
+builder round (trigger `enum_literals`), then an anomaly; it never blocks. Off when
+`vcfg.enumLiterals === false`. Literals inside the set are never flagged. Fixture: `bin/lean/fixtures/enum-literals/`.
+
+### Staging-red merge hold (#6525)
+
+`staging-red-hold.mjs` `stagingRedHold({gh, repo, label, prBody, prLabels})` reads `gh issue list --label <label> --state open --limit 1`: an open issue holds; the PR label `fixes-staging-red` or `#<tracker>` in its body exempts (`exempt`); a gh error returns `{held:false, warning}` (fail open); a null label is off (no gh call). `lane.mjs` `readBranches` returns `stagingRedLabel` from `branches.staging_red_label` (absent/`false` = null, `true` = `staging-red`, string = itself; `parseForgeYaml` drops a bare empty value). Two call sites: the `lean.mjs` merge gate (after `releaseMergeHold`; lanes whose base is `branches.staging`; 30 s poll, `ci-pending` after `ciMaxMinutes` so a rerun resumes; decision `merge.staging_red` and event `MERGE_HELD_STAGING_RED` carry the tracker URL) and the `orchestrate.mjs` admission hold (`stagingRedHold` dep `{staging, check}` wired in `engine-cli.mjs`; polled at most once a minute; held issues show the URL in `heldDetail` and a `staging.red` row; the tracker's own fix issues and issues referencing it are exempt). The tracker is never closed by the engine. `--hold`/`--pause` and `baseRedHold` are unchanged. Tests: `staging-red-hold.test.mjs`, `orchestrate-stagingred.test.mjs`, `lean.test.mjs` "#6525", `lane.test.mjs` "#6525".
+- #6565: a CI-derived precheck job that fails with an un-run setup step behind it is an environment gap, not the builder's. `scripts/ci-local/run.mjs` prints an additive `CI_LOCAL_SETUP_GAP: <job> | <step> | <command>` line for a failed job that has noop install steps (python/ruby/php installs, an install with `node_modules` present) when its tail is empty or shows a missing module/command; `ciPrecheckOutcome` turns rc 1 plus that line (and no other failure evidence, `setupGapOnly`) into `unrunnable` with reason `env.setup_step: <step>`. A CI row that still fails is run once on the merge base (`ciBaseRed` in `lean.mjs`, its one-job plan minus the `repo` pin); red there too (no env signature) it is recorded as `CI_PRECHECK_BASE_RED` and spends no fix round. `precheckFailurePrompt` forbids committing environmental-failure notes.

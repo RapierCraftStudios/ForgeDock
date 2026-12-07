@@ -39,11 +39,11 @@ The built-in registry is in `bin/audit/registry.mjs`: coding-agent accounts, AI 
 - **Agents running under a human account are invisible** unless their branch prefix gives them away, as with Codex or Claude Code over the CLI.
 - **Review posted as plain comments is not counted** in the AI review footprint. Only GitHub reviews are counted, and ForgeDock's own reviewer posts comments.
 - **Labels drive the origin split.** A repository that files review findings without a label or a link reads as `requested`.
-- **The m interval treats self-filed issues as a Poisson count.** It is wide for small windows.
+- **The m interval is a seeded day-block bootstrap.** Days are resampled with replacement (4,000 draws), so bursty filing widens it. Windows with fewer than 7 active days use the exact Poisson (Garwood) interval, which is wide for small counts. Each row's `ci_method` (`day-block-bootstrap` or `garwood`) says which was used. The release m halt reads the same interval.
 - **GitHub limits are reported, never hidden.** A search window that still exceeds 1,000 results at the one-hour split floor, and PRs with more than 30 reviews or 40 commits, are counted in the report's `truncation` block and flagged with a warning line. Affected figures are lower bounds.
 - **Unbounded W is explicit.** At m ≥ 1, W is `null` in JSON with `W_unbounded: true` (and `W_eff_unbounded` for m_eff), so it can't be mistaken for missing data. The text report prints ∞.
 - **An unwritable `--out` path fails at once** (exit 2), before any GitHub call; the check never creates or truncates the file. If the final write fails anyway, the report is still printed and the exit code is 1.
 
 ## Background
 
-The self-generation ratio and its critical point at m = 1 come from a 13-month study of agent-authored development. In that study, a review-heavy pipeline reached m ≈ 1.27 in one period, and replacing the review panels with deterministic checks brought it to about 0.04. `forgedock audit` packages the measurement so any team can check its own repository.
+The self-generation ratio and its critical point at m = 1 come from a 13-month study of agent-authored development. In that study, while LLM review panels filed their findings as new issues, effective m was 0.49–0.73 in each full working month: subcritical, but enough that self-filed work took 22–55% of merged PRs. Fixing findings inside the change that caused them brought filed self-work on the main codebase to m ≤ 0.04. Across 70 public repositories, AI review that stays inside pull requests produced almost no self-filed work. Measured per merged PR, m also rises when PRs get larger, so read it with PR size in mind. `forgedock audit` packages the measurement so any team can check its own repository.

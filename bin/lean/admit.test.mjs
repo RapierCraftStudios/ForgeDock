@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { failingRequired, baseHealth, baseRedComment, hasAdmitComment, classifyDryRun, renderStamp, stampable, isNonStoppable, NON_STOPPABLE_CODES, REPEAT_COUNTED_CODES, repeatCounted, inputOf, fingerprintStop, admitEvent, fetchBaseChecks } from "./admit.mjs";
+import { failingRequired, baseHealth, baseRedComment, hasAdmitComment, classifyDryRun, renderStamp, stampable, isNonStoppable, NON_STOPPABLE_CODES, REPEAT_COUNTED_CODES, repeatCounted, inputOf, fingerprintStop, admitEvent, fetchBaseChecks, prOnlyRedChecks, fetchRecentPrChecks } from "./admit.mjs";
 import { OUTCOME_CODES } from "../engine/outcome-codes.mjs";
 
 const run = (name, conclusion, extra = {}) => ({ name, conclusion, url: `https://x/${name}`, completed_at: "2026-11-28T10:00:00Z", ...extra });
@@ -125,4 +125,43 @@ test("classifyAuthStatus: logged-out is ok:false, success ok:true, other non-zer
   assert.equal(classifyAuthStatus({ status: 1, out: "ECONNREFUSED proxy" }).ok, null); // a non-logged-out failure is not backend.auth
   assert.equal(classifyAuthStatus({ error: Object.assign(new Error("x"), { code: "ENOENT" }), status: null }).ok, null);
   assert.equal(classifyAuthStatus({ status: null }).ok, null);
+});
+
+const prRun = (branch, files, name = "shard", summary = "FAIL test/billing/a.spec.mjs") => ({ branch, files, checks: [run(name, "failure", { summary })] });
+const IDLE = { checks: [run("lint", "success")], required: ["lint", "shard"], issueText: "Fix a typo in the README" };
+
+test("PR-only required check red on 2 PRs defers base.red (#6462)", () => {
+  const h = baseHealth({ ...IDLE, prs: [prRun("a", ["README.md"]), prRun("b", ["docs/x.md"])] });
+  assert.equal(h.red, true);
+  assert.equal(h.failing[0].name, "shard");
+});
+
+test("PR-only required check red on 1 PR admits (#6462)", () => {
+  assert.equal(baseHealth({ ...IDLE, prs: [prRun("a", ["README.md"])] }).red, false);
+  assert.equal(baseHealth({ ...IDLE, prs: [prRun("a", ["README.md"]), prRun("a", ["README.md"])] }).red, false); // same branch twice
+});
+
+test("PR-only required check red inside the PR diff admits (#6462)", () => {
+  assert.equal(baseHealth({ ...IDLE, prs: [prRun("a", ["test/billing/a.spec.mjs"]), prRun("b", ["README.md"])] }).red, false);
+  assert.equal(baseHealth({ ...IDLE, prs: [prRun("a", ["x"], "shard", "boom"), prRun("b", ["y"], "shard", "boom")] }).red, false); // no named path: no evidence
+});
+
+test("PR-only: a name that reports on the base head ignores PR runs; the issue naming the check exempts (#6462)", () => {
+  const prs = [prRun("a", []), prRun("b", [])];
+  assert.deepEqual(prOnlyRedChecks({ checks: [run("shard", "success")], required: ["shard"], prs }), []);
+  assert.equal(baseHealth({ ...IDLE, issueText: "the shard check is red", prs }).red, false);
+});
+
+test("fetchRecentPrChecks reads PR heads, runs and files; one unreadable PR is skipped (#6462)", async () => {
+  const gh = async (a) => {
+    const u = a.find((x) => x.startsWith("repos/"));
+    if (u.includes("/pulls?")) return '{"number":1,"branch":"a","sha":"s1"}\n{"number":2,"branch":"b","sha":"s2"}\n';
+    if (u.includes("s2/")) throw new Error("boom");
+    if (u.endsWith("/files")) return "README.md\n";
+    return `${JSON.stringify(run("shard", "failure"))}\n`;
+  };
+  const prs = await fetchRecentPrChecks({ gh, repo: "o/r", lane: "staging" });
+  assert.equal(prs.length, 1);
+  assert.deepEqual(prs[0].files, ["README.md"]);
+  assert.equal(prs[0].checks[0].name, "shard");
 });

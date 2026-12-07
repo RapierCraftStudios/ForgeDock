@@ -46,6 +46,14 @@ describe("mergetrain (#5836)", () => {
     assert.deepEqual((await t.tick()).map((e) => e.issue), [1, 3]);
     assert.deepEqual((await t.tick()).map((e) => e.issue), [2]);
   });
+  it("#6493 refuses to merge a milestone/* PR whose acceptance gate is not ok, handing it back with the reasons", async () => {
+    const f = fake({ 5: { head: H, branch: "milestone/m-one", checks: [ok("build")] } });
+    const gh = async (a) => (/milestones\?state=all/.test(a[1] ?? "") ? JSON.stringify([{ number: 3, title: "M One" }]) : /issues\?milestone=3/.test(a[1] ?? "") ? JSON.stringify([{ number: 7, state: "open", body: "no journey", labels: [{ name: "epic" }] }]) : /issues\/7\/comments/.test(a[1] ?? "") ? "" : /\/branches\//.test(a[1] ?? "") ? `${H}\n` : f.gh(a));
+    const t = createMergeTrain({ gh, repo: "o/r" }); t.add(entry(1, 5, { branch: "milestone/m-one" }));
+    const ev = await t.tick();
+    assert.ok(!f.calls.some((a) => a[1] === "merge"), "no gh pr merge");
+    assert.ok(ev.some((e) => /feature acceptance blocked PR #5/.test(JSON.stringify(e))));
+  });
   it("keeps a pending PR waiting and does not merge it", async () => {
     const f = fake({ 5: { head: H, checks: [{ name: "build", status: "IN_PROGRESS", conclusion: "" }] } });
     const t = createMergeTrain({ gh: f.gh, repo: "o/r" }); t.add(entry(1, 5));

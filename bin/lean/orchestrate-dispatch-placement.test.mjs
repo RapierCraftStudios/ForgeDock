@@ -45,6 +45,18 @@ describe("#5746 remote mode keeps lanes off the host", () => {
   });
 });
 
+// #6529: a remote lane runs the pre-filter in its own first stage; the dispatcher spends no gh on it
+describe("#6529 pre-filter placement", () => {
+  it("sandboxPrefilter skips the dispatcher pre-filter for a remote lane only", async () => {
+    const calls = [];
+    const prefilter = async (n) => { calls.push(n); return null; };
+    await runRemote(() => ({ where: "remote", reason: "mode remote" }), { prefilter, sandboxPrefilter: true });
+    assert.deepEqual(calls, []);
+    await runRemote(() => ({ where: "remote", reason: "mode remote" }), { prefilter });
+    assert.deepEqual(calls, [5], "without the flag the dispatcher still pre-filters");
+  });
+});
+
 // dispatch stall: a release after a long hold is not hours of idle
 describe("dispatch-stall clock after an operator release", () => {
   const MIN = 60000;

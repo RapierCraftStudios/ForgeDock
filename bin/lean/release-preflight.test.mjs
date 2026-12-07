@@ -25,8 +25,8 @@ function fakeIo({ preflightOk = () => true, draft = true } = {}) {
       if (a[0] === "pr" && a[1] === "list" && a.includes("open") && a.includes("--head")) return "[]";
       if (a[0] === "pr" && a[1] === "list") return "[]";
       if (a[0] === "pr" && a[1] === "create") return "https://github.com/o/r/pull/9";
-      if (a[0] === "pr" && a[1] === "view") return JSON.stringify({ headRefOid: HEAD, isDraft: draft, state: "OPEN" });
-      if (a[0] === "pr" && a[1] === "ready") return "";
+      if (a[0] === "pr" && a[1] === "view") return JSON.stringify({ headRefOid: HEAD, headRefName: "release/x", isDraft: draft, state: "OPEN" });
+      if (a[0] === "pr" && (a[1] === "ready" || a[1] === "edit")) return "";
       if (a[0] === "issue" && a[1] === "list") return "[]";
       if (a[0] === "issue" && a[1] === "create") return "https://github.com/o/r/issues/50";
       throw new Error(`unexpected gh ${j}`);
@@ -163,6 +163,15 @@ describe("staging-health gate (#6013)", () => {
     assert.match(r.refused, /suite \(runner\)/);
     assert.equal(r.failed.length, 2);
   });
+  it("#6482: a cancelled 0-step macOS job is refused with its annotation, as runner, not an unexplained regression", async () => {
+    const list = [{ id: 77, name: "Shell Compatibility (macos-14)", status: "completed", conclusion: "cancelled", text: "" }];
+    const io = { ...fakeIo(), gh: async (a) => (a[1].includes("/annotations") ? "The configuration 'macos-14-arm64-us-default' is not supported" : a[1].includes("/check-runs") ? JSON.stringify(list) : `${HEAD}\n`) };
+    const r = await stagingHealthStep(ctxOf(io));
+    assert.match(r.refused, /macos-14\) \(runner: The configuration 'macos-14-arm64-us-default' is not supported\)/);
+    assert.equal(r.failed[0].cause, "runner");
+    const plain = await stagingHealthStep(ctxOf({ ...fakeIo(), gh: async (a) => (a[1].includes("/annotations") ? "" : a[1].includes("/check-runs") ? JSON.stringify([{ id: 5, name: "t", status: "completed", conclusion: "failure", text: "assertion failed" }]) : `${HEAD}\n`) }));
+    assert.doesNotMatch(plain.refused, /t \(regression:/, "no annotation read for a plain failure");
+  });
   it("R3: names failed checks that lane merges do not require as a parity gap", async () => {
     const io = { ...fakeIo(), gh: async (a) => (a[1].includes("/check-runs") ? JSON.stringify(red) : a[1].includes("required_status_checks") ? JSON.stringify(["suite"]) : `${HEAD}\n`) };
     const r = await stagingHealthStep(ctxOf(io));
@@ -186,5 +195,46 @@ describe("staging-health gate (#6013)", () => {
     fixed = true; // one batched fix merged
     if ((await stagingHealthStep(ctxOf(io))).ok) cuts++; // round 2
     assert.equal(cuts, 1);
+  });
+});
+
+describe("ci.on_request at mark-ready (#6519)", () => {
+  const OC = { label: "ci:run", trigger: "at_mark_ready", resignal: "draft_flip", marker: "CI not requested" };
+  const names = (io) => io.calls.filter((a) => a[0] === "pr" && ["edit", "ready"].includes(a[1])).map((a) => a.slice(0, 2).concat(a.includes("--undo") ? ["--undo"] : []).join(" "));
+  it("R2: the label goes on before the draft is marked ready, once, with no flip (the ready event is attempt 1)", async () => {
+    const io = fakeIo();
+    const out = await run(io, { ...CFG, onRequest: OC });
+    assert.equal(out.status, "done");
+    assert.deepEqual(names(io), ["pr edit", "pr ready"]);
+    assert.ok(io.calls.find((a) => a[1] === "edit").includes("ci:run"));
+    assert.ok(!io.calls.some((a) => a[0] === "run" && a[1] === "rerun"), "never a rerun (attempt=2)");
+  });
+  it("R9: an already-ready PR is re-signalled by a draft flip after the label", async () => {
+    const io = fakeIo({ draft: false });
+    await run(io, { ...CFG, onRequest: OC });
+    assert.deepEqual(names(io), ["pr edit", "pr ready --undo", "pr ready"]);
+  });
+  it("R3: trigger manual stops at awaiting-ci-request, labels and readies nothing; a recorded request resumes it", async () => {
+    const io = fakeIo();
+    const cfg = { ...CFG, onRequest: { ...OC, trigger: "manual" } };
+    const out = await run(io, cfg);
+    assert.equal(out.status, "awaiting-ci-request");
+    assert.match(out.reason, /--request-ci/);
+    assert.deepEqual(names(io), []);
+    const ctx = { io, repo: REPO, config: cfg, state: { id: "r1", ciRequested: true, steps: { "release-pr": { result: { pr: 9 } } } }, save() {} };
+    const r = await markReadyStep(ctx);
+    assert.equal(r.ready, true);
+    assert.deepEqual(names(io), ["pr edit", "pr ready"]);
+  });
+  it("co-start: the label precedes the ready event there too", async () => {
+    const io = fakeIo();
+    const r = await coStartCi({ io, repo: REPO, state: { id: "r1", steps: {} }, config: { onRequest: OC, fix: { coStart: true } } }, { pr: 9 });
+    assert.equal(r.ready, true);
+    assert.deepEqual(names(io), ["pr edit", "pr ready"]);
+  });
+  it("P1: disabled (no onRequest) makes the identical calls: ready only, never an edit", async () => {
+    const io = fakeIo();
+    await run(io, CFG);
+    assert.deepEqual(names(io), ["pr ready"]);
   });
 });

@@ -40,12 +40,19 @@ test("launch prefers the agent on the orchestrator engine over one with more fre
   assert.equal(r.body.agent, "new");
 });
 
-test("only the old agent free and min_lane_engine unset: the lane runs there and says its engine", async () => {
-  const { router } = fixture({ newFree: false });
+test("stale agent is never placed: min_lane_engine unset, the old agent has more room, the lane goes to the current agent", async () => {
+  const { router, posts } = fixture();
+  for (const id of ["s1", "s2"]) assert.equal((await router.launch(spec(id))).body.agent, "new");
+  assert.ok(posts.every((p) => p.startsWith("new/")), posts.join());
+});
+
+test("stale agent is never placed: only the old agent free defers with pool.engine_old and POSTs nothing", async () => {
+  const { router, posts } = fixture({ newFree: false });
   const r = await router.launch(spec("l2"));
-  assert.equal(r.status, 201);
-  assert.equal(r.body.agent, "old");
-  assert.equal(r.body.engine_version, "1.66.0");
+  assert.equal(r.status, 503);
+  assert.equal(r.body.code, "pool.engine_old");
+  assert.ok(r.retryAfter > 0);
+  assert.deepEqual(posts, []);
 });
 
 test("min_lane_engine above the only free agent defers with pool.engine_old", async () => {
@@ -177,4 +184,25 @@ test("#6399 status forwards an agent's upgrade state and error", async () => {
   assert.equal(old.upgrading, "failed");
   assert.equal(old.upgrade_error, "apt-get update exit 6");
   assert.equal(neu.upgrading, undefined);
+});
+
+// #6537: a per-agent upgrade_window: no lane until upgraded, upgraded by the router inside the window only
+test("upgrade_window: a stale windowed agent takes no lane even under a lowered min_lane_engine", async () => {
+  const { router, posts } = fixture({ oldExtra: { active: 0 } });
+  router.store.data.agents.old.upgrade_window = { start: "10:00", end: "11:00" };
+  const r = await router.launch(spec("w1", { min_lane_engine: "1.0" }));
+  assert.equal(r.body.agent, "new");
+  assert.ok(!posts.includes("old/admin/update"), "outside the window it is not restarted");
+});
+
+test("upgrade_window: inside the window an idle stale agent is upgraded by the router, once", async () => {
+  const { router, posts } = fixture({ oldExtra: { active: 0 } });
+  router.store.data.agents.old.upgrade_window = { start: "00:00", end: "06:00" };
+  await router.status(); await router.status();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(posts.filter((p) => p === "old/admin/update").length, 1);
+  const busy = fixture({ oldExtra: { active: 2 } });
+  busy.router.store.data.agents.old.upgrade_window = { start: "00:00", end: "06:00" };
+  await busy.router.status(); await new Promise((r) => setImmediate(r));
+  assert.ok(!busy.posts.includes("old/admin/update"), "a busy agent is left to drain");
 });

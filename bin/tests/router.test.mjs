@@ -2324,6 +2324,29 @@ describe("pool router upgrade guard (#5726)", () => {
   });
 });
 
+describe("#6537 upgrade_window", () => {
+  it("an agent outside its window is not restarted, even forced; inside it is", async () => {
+    const [{ createRouter }, { createServer }] = await Promise.all([import("../pool/router.mjs"), import("node:http")]);
+    const seen = [];
+    const mk = async (at, window) => {
+      const fetchFn = async (url, init) => { const u = new URL(url); seen.push(`${init.method} ${u.pathname}`); return new Response(JSON.stringify({ active: 0, ok: true }), { status: 200, headers: { "content-type": "application/json" } }); };
+      const router = createRouter({ state_dir: tmpDir("cs-router-"), lane: { cpus: 2, mem_gb: 3 }, enroll_token: "e", forgedock_token: "fd", repos: {} }, { fetchFn, now: () => Date.UTC(2026, 11, 7, at, 30) });
+      router.store.data.agents.a1 = { url: "http://a1:7711", token: "t", upgrade_window: window };
+      const server = createServer(router.handle); await new Promise((r) => server.listen(0, "127.0.0.1", r));
+      const post = async (body) => { const r = await fetch(`http://127.0.0.1:${server.address().port}/agents/a1/upgrade`, { method: "POST", headers: { authorization: "Bearer fd", "content-type": "application/json" }, body: JSON.stringify(body) }); return { status: r.status, data: await r.json() }; };
+      return { post, close: () => { server.closeAllConnections(); server.close(); } };
+    };
+    const out = await mk(12, { start: "02:00", end: "04:00" });
+    try {
+      const r = await out.post({ force: true });
+      assert.equal(r.status, 423); assert.equal(r.data.code, "pool.upgrade_window_closed");
+      assert.ok(!seen.includes("POST /admin/update"));
+    } finally { out.close(); }
+    const wrap = await mk(1, { start: "23:00", end: "03:00" }); // wraps midnight: 01:30 is inside
+    try { assert.equal((await wrap.post({})).status, 200); assert.ok(seen.includes("POST /admin/update")); } finally { wrap.close(); }
+  });
+});
+
 describe("#6399 min_lane_engine", () => {
   it("#6399 min_lane_engine places on the new agent only, and defers while only the old one is free", async () => {
     const { createRouter } = await import("../pool/router.mjs");

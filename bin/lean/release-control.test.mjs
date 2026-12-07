@@ -202,3 +202,19 @@ describe("release control regate verb (#5584)", () => {
     assert.match(w.controls, /"verb":"merge-release"/);
   });
 });
+
+describe("cancel drops the CI request label (#6519)", () => {
+  const onLedger = (w, state) => { const orig = w.io.api; w.io.api = async (m, p, b) => (m === "GET" && /git\/ref\/heads\/forge-ledger/.test(p) ? { object: { sha: "L0" } } : m === "GET" && /contents\/state\.json/.test(p) ? { content: Buffer.from(JSON.stringify(state)).toString("base64") } : orig(m, p, b)); };
+  const state = { v: 1, id: RID, steps: { "release-pr": { done: true, result: { pr: 9 } } } };
+  it("R6: with ci.on_request enabled the label comes off the release PR", async () => {
+    const w = world(); onLedger(w, state);
+    const r = await runControl("cancel", [RID, "--reason", "r"], base(w, { policy: { ci: { on_request: { enabled: true, label: "ci:go" } } } }));
+    assert.equal(r.ok, true);
+    assert.ok(w.gh.some((a) => a.join(" ").startsWith("pr edit 9") && a.includes("--remove-label") && a.includes("ci:go")));
+  });
+  it("disabled: cancel makes no pr edit", async () => {
+    const w = world(); onLedger(w, state);
+    assert.equal((await runControl("cancel", [RID, "--reason", "r"], base(w))).ok, true);
+    assert.ok(!w.gh.some((a) => a[0] === "pr"));
+  });
+});

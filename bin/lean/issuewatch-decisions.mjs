@@ -14,6 +14,7 @@
 import { settle, classify, tally, isVetoed, revertVeto, effectiveMode, NEEDS_HUMAN_LABEL } from "./decision-engine.mjs";
 import { codeOf } from "./context.mjs";
 import { noComments } from "./render.mjs";
+import { closeGuard } from "./acceptance.mjs";
 import { listAssociations } from "./gh-assoc.mjs";
 import { parseProdWatch } from "./prodwatch.mjs";
 import { resolveOwnLogins } from "./prefilter.mjs";
@@ -143,6 +144,8 @@ async function handle({ item, issue, watch, repo, io, state, ctx, shared, launch
       await shared.fold({ issue: { number: n, title: item.title ?? `#${n}` }, watch, repo, io, state });
       await post(null, `## Post-deploy only\n${key}\nEvery remaining item is post-deploy: folded into #${watch.postdeploy_rollup} (the release checklist) and closed.`, n);
       await setLabels({ issue: n, remove: [NEEDS_HUMAN_LABEL] });
+      const acc = await closeGuard({ io, repo, issue: n }); // #6493: an epic of a gated milestone is not closed by a decision
+      if (!acc.ok) return { ...row, action: "post-deploy-kept", reason: `feature acceptance: ${acc.reasons.join("; ")}` };
       await io.gh(["issue", "close", String(n), "-R", repo, "--reason", "completed"]);
       return { ...row, folded: true };
     }

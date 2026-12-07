@@ -252,11 +252,16 @@ function absorbGhFiles(ghFiles, env) {
   } catch { /* files are best effort */ }
 }
 
+/** #6565: tail lines that show a tool or module a skipped setup step should have installed. */
+const SETUP_GAP_TAIL = /ModuleNotFoundError|No module named|ImportError|Cannot find (?:module|package)|command not found|: not found$|No such file or directory/;
+
 async function runJob(job, ctx) {
   const t0 = Date.now(); const res = { id: job.id, name: job.name, source: job.source, status: 'pass', steps: [], reason: '', duration_ms: 0, wait_ms: 0 };
   const jobTimeout = (job.timeout_s || ctx.jobTimeoutS) * 1000;
   const log = (m) => { res.notes = (res.notes || []).concat(m); };
   const runnableSteps = job.steps.filter((s) => !s.noop);
+  // #6565: install steps ci-local does not run (python/ruby/php pip-style installs): a later failure may be this gap, not the code
+  const setupGaps = job.steps.filter((s) => s.noop && s.kind === 'install').map((s) => ({ step: s.name, command: String(s.command || '').split('\n')[0].slice(0, 200) }));
   if (!runnableSteps.length) { res.status = 'pass'; res.reason = 'nothing to run'; res.duration_ms = Date.now() - t0; return res; }
   let svc = null; let release = null;
   // forge#4040 (REG-5): the job timeout clock starts when the job starts executing, never while it waits for a slot.
@@ -352,7 +357,7 @@ async function runJob(job, ctx) {
       if (step.continue_on_error) { sr.status = 'allowed-failure'; continue; }
       // forge#4040 (REG-4): a failure under a tool-version drift (setup-node 18 vs host 26) cannot be attributed to the change.
       if (job.version_drift && job.version_drift.length) { res.status = 'deferred'; res.reason = `version drift (${job.version_drift[0]}); step "${step.name}" failed locally (exit ${r.code}), CI proves it on the pinned toolchain`; res.tail = text; return res; }
-      sr.status = 'fail'; sr.exit = r.code; res.status = 'fail'; res.failed_step = step.name; res.exit = r.code; res.failed_command = step.command; res.tail = text;
+      sr.status = 'fail'; sr.exit = r.code; res.status = 'fail'; res.failed_step = step.name; res.exit = r.code; res.failed_command = step.command; res.tail = text; if (setupGaps.length) res.setup_gaps = setupGaps;
       failedGroup = step.group || null; if (!failedGroup) break;
     }
     return res;
@@ -456,6 +461,11 @@ function printJob(r) {
   console.log(`CI_LOCAL_JOB: ${r.status === 'pass' ? 'pass' : r.status} ${r.id} | ${r.name} | ${secs}s | steps=${stepsRun}/${r.steps.length}${hit ? ` cached=${hit}` : ''}${dedup ? ` dedup=${dedup}` : ''} wait=${waitS}s${r.reason ? ` | ${r.reason}` : ''}`);
   if (r.status === 'fail' || r.status === 'degraded') {
     console.log(`${r.status === 'fail' ? 'CI_LOCAL_FAIL' : 'CI_LOCAL_DEGRADED_STEP'}: ${r.id} | step: ${r.failed_step || '?'}${r.exit !== undefined ? ` | exit ${r.exit}` : ''}`);
+    // #6565: a failing job with un-run setup steps and an empty or missing-module/command tail names the setup gap (additive line)
+    if (r.status === 'fail' && r.setup_gaps?.length && (!(r.tail || []).some((l) => String(l).trim()) || (r.tail || []).some((l) => SETUP_GAP_TAIL.test(l)))) {
+      const g = r.setup_gaps[0];
+      console.log(`CI_LOCAL_SETUP_GAP: ${r.id} | ${g.step} | ${g.command}`);
+    }
     if (r.failed_command) console.log(`CI_LOCAL_FAIL_COMMAND: ${r.failed_command.split('\n')[0].slice(0, 300)}`);
     for (const l of r.tail || []) console.log(`  | ${l}`);
   }

@@ -208,6 +208,9 @@ function reach(sctx) {
   for (let depth = 0; depth < 3 && frontier.length; depth++) {
     const hits = grepFiles(sctx, dedupe(frontier.flatMap(stemsOf)));
     if (hits === null) { out.widen = 'git-grep-failed'; return out; }
+    // #6482: past the first hop the transitive walk is bounded, not widened: the direct importers are already in out.files, so a
+    // huge second/third hop (one shared module imported everywhere) no longer turns the whole job into an unrunnable full run.
+    if (hits.size > 600 && depth > 0) { out.bounded = `fan-out-cap at hop ${depth + 1}: ${hits.size} files; direct importers kept`; break; }
     if (hits.size > 600) { out.widen = `fan-out-cap: ${hits.size} files reference the change`; return out; }
     const next = [];
     // Documents that merely mention a file are leaves: a link is not a dependency, so they are not expanded further.
@@ -234,6 +237,7 @@ function reachFile(sctx, f) {
   for (let depth = 0; depth < 3 && frontier.length; depth++) {
     const hits = grepFiles(sctx, dedupe(frontier.flatMap(stemsOf)));
     if (hits === null) { out.widen = 'git-grep-failed'; return out; }
+    if (hits.size > 600 && depth > 0) { out.bounded = `fan-out-cap at hop ${depth + 1}: ${hits.size} files; direct importers kept`; break; } // #6482
     if (hits.size > 600) { out.widen = `fan-out-cap: ${hits.size} files reference ${f}`; return out; }
     const next = [];
     for (const h of hits) { out.files.add(h); if (!isTestFile(h) && !DOC_EXT.has(extOf(h)) && !seen.has(h)) { seen.add(h); next.push(h); } }
@@ -268,13 +272,15 @@ function ecosystemTests(sctx, tests) {
 // #5583 follow-up: a test that enumerates the tree itself (git ls-files, find -name/-path, git grep), directly or through a
 // script it names, is a repo-wide lint: any change can trip it (a new file that breaks a convention names no test), so the
 // reference graph can never select it. Such tests are always selected; they are cheap scans by nature.
+// #6482: `forge:suite-invariant` in a test's first 15 lines marks a directory/registry invariant (reads files via fs, not git): always selected.
+const SUITE_INVARIANT_RE = /forge:suite-invariant/;
 const TREE_SCAN_RE = /\bgit\s+(ls-files|grep)\b|\bfind\s+\S+(\s+-maxdepth\s+\d+)?\s+-(name|path|iname|type)\b/;
 export function treeScanTest(sctx, t) {
   const memo = (sctx.cache.treeScan ??= new Map());
   if (memo.has(t)) return memo.get(t);
   const read = (f) => { try { return fs.readFileSync(path.join(sctx.repo, f), 'utf8'); } catch { return ''; } };
   const body = read(t);
-  let hit = TREE_SCAN_RE.test(body);
+  let hit = TREE_SCAN_RE.test(body) || SUITE_INVARIANT_RE.test(body.split('\n', 15).join('\n')); // #6482: a registry/dir invariant test says so itself
   if (!hit) { // one hop: scripts the test names (e.g. foo.test.sh runs foo.sh)
     const named = [...new Set(body.match(/[\w./-]+\.(sh|bash|mjs|js|py)\b/g) ?? [])].flatMap((x) => x.split('/').map((_, i, a) => a.slice(i).join('/'))).filter((x) => x && x !== t && sctx.present.has(x)); // every path suffix: $ROOT/scripts/x.sh -> scripts/x.sh
     hit = named.some((f) => TREE_SCAN_RE.test(read(f)));
