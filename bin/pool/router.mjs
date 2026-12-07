@@ -48,6 +48,9 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
     if (!Number.isInteger(since) || since < 0 || !Number.isFinite(waitS) || waitS < 0 || waitS > MAX_WAIT_S) return { status: 400, body: { error: `since must be a non-negative integer and wait 0-${MAX_WAIT_S}` } };
     return { q: { repo, ...(sha ? { sha } : {}), ...(pr ? { pr: Number(pr) } : {}) }, since, waitS };
   };
+  // State maps are keyed by caller input (install codes, agent names, sandbox ids): read own keys only, so a key like
+  // "__proto__" or "constructor" never resolves to an inherited member.
+  const own = (map, key) => (typeof key === "string" && Object.hasOwn(map, key) ? map[key] : undefined);
   // #6528: base-probe verdicts per (repo, base, sha): a rebuildable cache (a miss only costs one probe job), newest 64 kept.
   const baseVerdicts = () => (store.data.baseVerdicts ??= {});
   const baseVerdictKey = (url) => { const q = (k) => url.searchParams.get(k) ?? ""; return /^[0-9a-f]{40}$/.test(q("sha")) && q("base") ? `${q("repo")}\u0000${q("base")}\u0000${q("sha")}` : null; };
@@ -69,9 +72,6 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   const lane = { cpus: cfg.lane?.cpus ?? 2, mem_gb: cfg.lane?.mem_gb ?? 3 };
   const abandonMs = (cfg.abandon_after_s ?? 1800) * 1000;
   const codes = () => (store.data.codes ??= {});
-  // State maps are keyed by caller input (install codes, agent names, sandbox ids): read own keys only, so a key like
-  // "__proto__" or "constructor" never resolves to an inherited member.
-  const own = (map, key) => (typeof key === "string" && Object.hasOwn(map, key) ? map[key] : undefined);
   const codeTtlMs = (cfg.code_ttl_s ?? 1800) * 1000;
   // #4778: relay queue, sandbox id -> {rid -> {argv, done?, rc, stdout, stderr}}; not persisted.
   const relayQ = new Map();

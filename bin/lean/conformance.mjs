@@ -86,6 +86,8 @@ const quoteMiss = (id, quote, issueText) => {
   return `${id}: quote is not verbatim from the issue (at least ${MIN_QUOTE_CHARS} characters)${near ? `; nearest issue text: "${near}"` : ""}`;
 };
 const ITEM_PREFIX_RE = /^\s*(?:[-*+]\s+)?(?:\[[ xX]\]\s+)?(?:\d+[.)]\s+)?/;
+/** #5244: alphanumerics only, so `SLI_X` retyped as "SLI X" or a dropped punctuation mark still compares equal. */
+const compact = (s) => norm(s).replace(/[^a-z0-9]/g, "");
 /**
  * A quote must be verbatim (whitespace and markdown emphasis aside) from the issue text: a substring of at least
  * MIN_QUOTE_CHARS, or a shorter quote that is a whole line or list item (e.g. "- [ ] add --dry-run").
@@ -96,8 +98,6 @@ export function inIssue(quote, issueText) {
   if (q.length < 3) return false;
   return String(issueText ?? "").split("\n").some((l) => norm(l.replace(ITEM_PREFIX_RE, "")) === q);
 }
-/** #5244: alphanumerics only, so `SLI_X` retyped as "SLI X" or a dropped punctuation mark still compares equal. */
-const compact = (s) => norm(s).replace(/[^a-z0-9]/g, "");
 /** #5244: a quote shortened with "..." (norm folds the ellipsis char): every segment is in the issue, in order, and one is a full-length quote. */
 function elidedIn(q, issue) {
   if (!q.includes("...")) return false;
