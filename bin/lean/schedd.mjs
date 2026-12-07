@@ -417,20 +417,22 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
       const b = openBatch(root, req.id);
       if (!b.exists()) throw new Error(`no batch ${req.id} in ${root}`);
       const { added, skipped, requeued = [] } = b.addIssues(req.issues ?? []);
+      const liveRunner = b.store.runnerForeign(); // #6526: a foreground runner owns it and drains the add file itself
       // #4687/#5000/#4917: a re-queued skipped issue or a newly added one reopens a finished, unhosted batch like --requeue does
-      const reopen = (added.length > 0 || requeued.length > 0 || b.unrunAdds().length > 0 || b.unrunRequeues().length > 0) && !hosted.has(req.id) && !starting.has(req.id);
+      const reopen = (added.length > 0 || requeued.length > 0 || b.unrunAdds().length > 0 || b.unrunRequeues().length > 0) && !hosted.has(req.id) && !starting.has(req.id) && !liveRunner;
       if (reopen) await hostBounded({ argv: ["--resume", req.id], cwd: process.cwd(), env: {} }, null, `batch ${req.id}`);
-      return send({ type: "ok", added, skipped, requeued, hosted: hosted.has(req.id), reopened: reopen }, true);
+      return send({ type: "ok", added, skipped, requeued, hosted: hosted.has(req.id) || !!liveRunner, reopened: reopen }, true);
     }
     if (req.op === "requeue") {
       // #4550: the runner applies the entries on its next pass; a finished, unhosted batch is reopened (hosted as a resume).
       const b = openBatch(root, req.id);
       if (!b.exists()) throw new Error(`no batch ${req.id} in ${root}`);
       const { requeued, refused } = b.requeue(req.issues ?? [], { reason: req.reason, by: req.by });
+      const liveRunner = b.store.runnerForeign(); // #6526
       // #4917: a refused repeat requeue still reopens when an earlier entry was never applied
-      const reopen = (requeued.length > 0 || b.unrunRequeues().length > 0) && !hosted.has(req.id) && !starting.has(req.id);
+      const reopen = (requeued.length > 0 || b.unrunRequeues().length > 0) && !hosted.has(req.id) && !starting.has(req.id) && !liveRunner;
       if (reopen) await hostBounded({ argv: ["--resume", req.id], cwd: process.cwd(), env: {} }, null, `batch ${req.id}`);
-      return send({ type: "ok", requeued, refused, hosted: hosted.has(req.id), reopened: reopen }, true);
+      return send({ type: "ok", requeued, refused, hosted: hosted.has(req.id) || !!liveRunner, reopened: reopen }, true);
     }
     if (req.op === "hold" || req.op === "release") {
       const b = openBatch(root, req.id);

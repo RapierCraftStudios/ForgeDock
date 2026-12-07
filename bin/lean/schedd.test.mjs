@@ -333,6 +333,29 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
     } finally { await h.cleanup(); }
   });
 
+  it("#6526: live runner claim: add does not reopen a batch a foreground runner owns; a dead claim still reopens", async () => {
+    const h = host();
+    try {
+      await h.daemon();
+      const client = { ...h.client, io: { gh: async (a) => (a[0] === "issue" ? JSON.stringify({ state: "OPEN", labels: [] }) : "o/r\n") } };
+      await withRoot(h, () => capture(async () => {
+        writeFileSync(h.release, "");
+        await orchestrateFromCli(["1", "--parallel", "2", "--repo", "o/r", "--no-prefilter"], h.client);
+        const [id] = listBatches(h.root);
+        const b = openBatch(h.root, id);
+        const claim = { pid: process.ppid, host: (await import("node:os")).hostname(), script: null, startedAt: Date.now() };
+        writeFileSync(join(b.dir, "runner"), JSON.stringify(claim));
+        const res = await orchestrateFromCli(["--add", id, "6"], client);
+        assert.deepEqual(res.added, [6]);
+        assert.equal(res.reopened, false, "a live runner drains the add file itself");
+        assert.ok(!h.launched().includes(6), "no second dispatcher launched it");
+        writeFileSync(join(b.dir, "runner"), JSON.stringify({ ...claim, pid: 2 ** 22 + 12345 }));
+        const rq = await orchestrateFromCli(["--add", id, "7"], client);
+        assert.equal(rq.reopened, true, "a dead claim does not block the reopen");
+      }));
+    } finally { await h.cleanup(); }
+  });
+
   it("#4917: a held (pending) issue is flagged unhosted by status once its report is gone; --requeue re-hosts it and says so", async () => {
     const h = host();
     try {
