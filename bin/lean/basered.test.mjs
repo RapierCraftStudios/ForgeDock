@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
+import { readParityAck } from "../engine-cli.mjs";
 import { classifyBaseRed, baseRedPaths, issueOf, attribute, runOnBase, reportBaseRed, reportParityGaps, splitParityGaps, probeBase, bypassesGuard, acquireProbeLock, sweepOrphans, cachedBaseVerdict, recordBaseVerdict, clearBaseVerdicts, BASE_PROBE_TTL_MS } from "./basered.mjs";
 
 const SHA = "13834f1c51".padEnd(40, "0");
@@ -273,6 +274,37 @@ describe("#6238 engine-filed issue dedupe", () => {
     const gaps = [{ context: "A" }, { context: "B" }];
     assert.deepEqual(splitParityGaps({ gaps, noLocalCi: true }).remaining, []);
     assert.deepEqual(splitParityGaps({ gaps, accepted: ["A"] }).remaining, [{ context: "B" }]);
+  });
+  const slow = (t) => async (a) => { await new Promise((r) => setTimeout(r, 5)); return t.ghc(a); };
+  const lockDir = () => mkdtempSync(join(tmpdir(), "parity-lock-"));
+  it("#6569 concurrent reportParityGaps files one issue", async () => {
+    const t = tracker(); const ghc = slow(t); const dir = lockDir();
+    await reportParityGaps({ ghc: t.ghc, repo: "o/r", release: "main", gaps: [{ context: "CI", reason: "no job" }], lockDir: dir });
+    t.issues[0].state = "CLOSED"; t.issues[0].stateReason = "NOT_PLANNED"; t.issues[0].closedAt = new Date().toISOString();
+    await Promise.all(Array.from({ length: 10 }, () => reportParityGaps({ ghc, repo: "o/r", release: "main", gaps: [{ context: "CI", reason: "job skipped: heavy" }], lockDir: dir })));
+    assert.equal(t.issues.length, 2); // the original plus exactly one re-armed copy
+  });
+  it("#6569 40 lanes two gaps", async () => {
+    const t = tracker(); const ghc = slow(t); const dir = lockDir();
+    const gaps = [{ context: "CI", reason: "r" }, { context: "Shadow", reason: "r" }];
+    await Promise.all(Array.from({ length: 40 }, () => reportParityGaps({ ghc, repo: "o/r", release: "main", gaps, lockDir: dir })));
+    assert.ok(t.issues.length <= 2);
+  });
+  it("#6569 unverifiable dedupe files nothing", async () => {
+    const t = tracker(); const dir = lockDir(); const logs = []; let down = true;
+    const ghc = async (a) => { if (down && a[1] === "list") throw new Error("rate limited"); return t.ghc(a); };
+    const gaps = [{ context: "CI", reason: "r" }];
+    assert.deepEqual(await reportParityGaps({ ghc, repo: "o/r", release: "main", gaps, lockDir: dir, log: (d) => logs.push(d) }), []);
+    assert.equal(t.issues.length, 0); assert.equal(logs.length, 1);
+    down = false;
+    assert.deepEqual(await reportParityGaps({ ghc, repo: "o/r", release: "main", gaps, lockDir: dir }), [1]);
+  });
+  it("#6569 release_only_checks alias", () => {
+    const d = mkdtempSync(join(tmpdir(), "parity-yaml-"));
+    writeFileSync(join(d, "forge.yaml"), 'verification:\n  ci_local:\n    release_only_checks: ["CI", "Shadow-Database Migration Dry Run"]\n');
+    const ack = readParityAck(d);
+    assert.deepEqual(ack.accepted.map((a) => a.context), ["CI", "Shadow-Database Migration Dry Run"]);
+    assert.deepEqual(splitParityGaps({ gaps: [{ context: "CI" }, { context: "X" }], ...ack }).remaining, [{ context: "X" }]);
   });
   it("base-red reported repeatedly for one base sha is one issue", async () => {
     const t = tracker();

@@ -26,11 +26,26 @@ const LOG = [
   { sha: "c1".padEnd(40, "1"), subject: "chore: ok (#101)", checks: [run("Unit tests", "success")] },
 ];
 
-test("commitState: cancelled counts as red, pending and empty are not", () => {
-  assert.equal(commitState([run("a", "cancelled")]).state, "red");
+test("commitState: cancelled is unsettled, not red", () => {
+  assert.equal(commitState([run("a", "cancelled")]).state, "pending");
+  assert.equal(commitState([run("a", "cancelled"), run("b", "success")]).state, "pending");
+  const mixed = commitState([run("a", "cancelled"), run("b", "failure")]);
+  assert.equal(mixed.state, "red");
+  assert.deepEqual(mixed.failing, [{ name: "b", conclusion: "failure" }]);
+  assert.equal(commitState([run("a", "timed_out")]).state, "red");
+});
+
+test("commitState: pending and empty are not red", () => {
   assert.equal(commitState([run("a", null, "in_progress")]).state, "pending");
   assert.equal(commitState([run("a", "success"), run("b", "skipped")]).state, "green");
   assert.equal(commitState([]).state, "none");
+});
+
+test("attribution: a superseded (cancelled) head files nothing and does not bound the look-back", () => {
+  const log = [{ sha: "d", subject: "s (#9)", ...commitState([run("x", "cancelled")]) }];
+  assert.equal(attributeRed(log), null);
+  const withRed = [log[0], { sha: "c", subject: "bad (#8)", ...commitState([run("x", "failure")]) }, { sha: "b", subject: "ok (#7)", ...commitState([run("x", "success")]) }];
+  assert.equal(attributeRed(withRed).subject, "bad (#8)");
 });
 
 test("attribution: the first red after the last green, not the newest red", () => {
