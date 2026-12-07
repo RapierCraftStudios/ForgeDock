@@ -286,7 +286,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
       const message = e?.message ?? String(e);
       if (e?.code === "batch.stopped") { log(`schedd: batch ${ent.id ?? argv.join(" ")} stopped (lanes keep running; resumed by the next daemon)`); if (!started) reject(new Error(message)); return; }
       if (!started) reject(new Error(message)); else { log(`schedd: batch ${ent.id} failed: ${message}`); emit({ type: "error", message }); }
-    }).finally(() => { if (ent.id) hosted.delete(ent.id); ent.subs.clear(); runs.delete(run); touch(); if (ent.id && endedClean) rehostUnrun(ent.id); });
+    }).finally(() => { if (ent.id && hosted.get(ent.id) === ent) hosted.delete(ent.id); ent.subs.clear(); runs.delete(run); touch(); if (ent.id && endedClean) rehostUnrun(ent.id); });
     ent.run = run;
     runs.set(run, ac);
   });
@@ -651,8 +651,9 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
     if (ent) {
       ent.ac.abort();
       let timer;
-      await Promise.race([ent.run?.catch(() => {}), new Promise((r) => { timer = setTimeout(r, stopMs); })]);
+      const settled = await Promise.race([ent.run?.then(() => true, () => true), new Promise((r) => { timer = setTimeout(() => r(false), stopMs); })]);
       clearTimeout(timer);
+      if (!settled && runs.has(ent.run)) { log(`schedd: re-host ${id} deferred: the aborted runner did not stop within ${stopMs} ms (#6561)`); return; } // a successor beside a live runner would dispatch the batch twice
       if (hosted.get(id) === ent) hosted.delete(id);
     }
     if (closing) return;
