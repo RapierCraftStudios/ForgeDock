@@ -19,7 +19,7 @@ import { readBranches, DEFAULT_STAGING_BRANCH } from "./lane.mjs";
 import { ghRunner } from "./issuewatch.mjs";
 import { parseForgeYaml } from "../forge-utils.mjs";
 import { reviewStep, fixStep } from "./release-review.mjs";
-import { ciGreenStep, ciGreenKeys } from "./release-cigreen.mjs";
+import { ciGreenStep, ciGreenKeys, parseOnRequest, requestCi } from "./release-cigreen.mjs";
 import { postMergeStep } from "./release-postmerge.mjs";
 import { deployStep } from "./release-deploy.mjs";
 import { riskClass } from "./release-verify.mjs";
@@ -400,7 +400,7 @@ export const withStubs = (over = {}) => ({ ...STEP_FNS, ...over });
 /**
  * Run the job: each step not yet done, in order. A step result with `refused`, `blocked` or `stopped` ends the run and is not
  * marked done (the next resume retries it). Batches are restored on every exit that ends the job (finished, refused, thrown).
- * @returns {{id, status: "done"|"refused"|"blocked"|"stopped", step?, reason?}}
+ * @returns {{id, status: "done"|"refused"|"blocked"|"stopped"|"awaiting-ci-request", step?, reason?}}
  */
 export async function runRelease({ io, repo, opts = {}, config = {}, branches = {}, root, id, steps = STEP_FNS, mounts }) {
   const rel = openRelease(root, id, mounts);
@@ -415,6 +415,7 @@ export async function runRelease({ io, repo, opts = {}, config = {}, branches = 
   };
   const state = led?.state ?? rel.load() ?? { v: 1, id, repo, startedAt: new Date(io.now()).toISOString(), steps: {}, held: [] };
   state.opts = { merge: !!(opts.merge || state.opts?.merge) };
+  if (opts.ciRequested) state.ciRequested = true; // #6519: `release --request-ci` survives a ledger-restored state
   if (lctx) {
     state.lane = opts.lane || state.lane || "release";
     if (!Object.values(state.steps).some((x) => x?.done)) {
@@ -451,6 +452,7 @@ export async function runRelease({ io, repo, opts = {}, config = {}, branches = 
       const result = await steps[step](ctx);
       if (result?.refused) { out = { id, status: "refused", step, reason: result.refused }; break; }
       if (result?.blocked) { out = { id, status: "blocked", step, reason: result.reason }; break; }
+      if (result?.awaiting) { out = { id, status: "awaiting-ci-request", step, reason: result.awaiting }; break; } // #6519: request-gated CI, resumed by `release --request-ci`
       if (result?.skipped && OPTIONAL_STEPS.includes(step)) continue; // unconfigured: leaves no trace in the state
       if (result?.stopped) { state.steps[step] = { done: false, at: new Date(io.now()).toISOString(), result }; out = { id, status: "stopped", step, reason: result.why }; break; }
       state.steps[step] = { done: true, at: new Date(io.now()).toISOString(), result };
@@ -535,7 +537,7 @@ export function realReleaseIo({ env = process.env, exec = execFileSync, print = 
 }
 
 const flag = (argv, f) => { const i = argv.indexOf(f); return i >= 0 ? argv[i + 1] : null; };
-export const RELEASE_USAGE = "usage: forgedock release [--repo owner/repo] [--merge] [--watch] [--resume <id>] | forgedock release p0 <#issue | --branch B> [--units a,b] [--preempt] [--yes] | forgedock release verify <sha | release id> [--repo owner/repo] | forgedock release recover <release id> [--repo owner/repo] | forgedock release deploy --plan [<release id>] [--sha <sha>] [--json] | forgedock release deploy --resume <release id> [--sha <sha>] | forgedock release rollback <release id> --reason <text> [--to flag|unit|full] [--later id,id] [--repo owner/repo] [--json] | forgedock release plan [--lane auto|train|release|p0] [--milestone <slug>] [--issues N,N] [--repo owner/repo] [--json] | forgedock release start [--plan <id|hash>] [--approve] [--wave train|release|all] [--milestone <slug>] [--repo owner/repo] | forgedock release go <id> [--plan|--merge|--activate <key>] [--repo owner/repo] | forgedock release status [<id>] [--watch] [--interval s] [--json] | forgedock release explain <id | #issue | PR> [--json] | forgedock release check-config [--ref <git ref>] [--coverage] | forgedock release init [--conductor] | forgedock release control <hold|resume|cancel|lane|exempt|freeze|unfreeze> ... --reason <text> [--repo owner/repo] [--json] (the verbs also work as `forgedock release <verb>`) | forgedock release gates [check [--base <ref>] | demote] [--since 30d] [--json] | forgedock release gates record <release-id> --file <jsonl> | forgedock release promote --check|--gate [--sha <sha>] [--digests <file|json>] [--json] | forgedock release promote --attest [--sha <sha>] [--digests <file|json>] [--dry-run] | forgedock release promote --observed pass|fail [--sha <sha>] [--minutes N] | forgedock release promote --report [--last N] | forgedock release promote --images [--base <ref> | --changed a,b] [--previous <file|json>] [--json] | forgedock release report";
+export const RELEASE_USAGE = "usage: forgedock release [--repo owner/repo] [--merge] [--watch] [--resume <id>] | forgedock release --request-ci <id> [--repo owner/repo] | forgedock release p0 <#issue | --branch B> [--units a,b] [--preempt] [--yes] | forgedock release verify <sha | release id> [--repo owner/repo] | forgedock release recover <release id> [--repo owner/repo] | forgedock release deploy --plan [<release id>] [--sha <sha>] [--json] | forgedock release deploy --resume <release id> [--sha <sha>] | forgedock release rollback <release id> --reason <text> [--to flag|unit|full] [--later id,id] [--repo owner/repo] [--json] | forgedock release plan [--lane auto|train|release|p0] [--milestone <slug>] [--issues N,N] [--repo owner/repo] [--json] | forgedock release start [--plan <id|hash>] [--approve] [--wave train|release|all] [--milestone <slug>] [--repo owner/repo] | forgedock release go <id> [--plan|--merge|--activate <key>] [--repo owner/repo] | forgedock release status [<id>] [--watch] [--interval s] [--json] | forgedock release explain <id | #issue | PR> [--json] | forgedock release check-config [--ref <git ref>] [--coverage] | forgedock release init [--conductor] | forgedock release control <hold|resume|cancel|lane|exempt|freeze|unfreeze> ... --reason <text> [--repo owner/repo] [--json] (the verbs also work as `forgedock release <verb>`) | forgedock release gates [check [--base <ref>] | demote] [--since 30d] [--json] | forgedock release gates record <release-id> --file <jsonl> | forgedock release promote --check|--gate [--sha <sha>] [--digests <file|json>] [--json] | forgedock release promote --attest [--sha <sha>] [--digests <file|json>] [--dry-run] | forgedock release promote --observed pass|fail [--sha <sha>] [--minutes N] | forgedock release promote --report [--last N] | forgedock release promote --images [--base <ref> | --changed a,b] [--previous <file|json>] [--json] | forgedock release report";
 
 /** `forgedock release ...`; @returns the process exit code (0 done or stopped at GATE_PASS, 1 refused, 3 blocked on a manual step). */
 export async function releaseFromCli(argv, deps = {}) {
@@ -688,14 +690,15 @@ export async function releaseFromCli(argv, deps = {}) {
     return controlFromCli(cv, cargs, { io, policy, actor: deps.actor, host: deps.host, rel });
   }
   if (argv[0] === "control") throw new Error(`unknown control verb ${argv[1] ?? ""}; ${RELEASE_USAGE}`);
-  const unknown = argv.filter((a, i) => a.startsWith("--") && !["--repo", "--merge", "--watch", "--resume", "--lane", "--interval"].includes(a) && !(argv[i - 1] === "--resume" || argv[i - 1] === "--repo" || argv[i - 1] === "--lane" || argv[i - 1] === "--interval"));
+  const unknown = argv.filter((a, i) => a.startsWith("--") && !["--repo", "--merge", "--watch", "--resume", "--lane", "--interval", "--request-ci"].includes(a) && !(argv[i - 1] === "--resume" || argv[i - 1] === "--request-ci" || argv[i - 1] === "--repo" || argv[i - 1] === "--lane" || argv[i - 1] === "--interval"));
   if (unknown.length) throw new Error(`unknown option ${unknown[0]}; ${RELEASE_USAGE}`);
   if (argv.includes("--watch") && !argv.includes("--merge")) { // the bare flag delegates to the status loop (#5554); `--merge` is a start (#5848)
     const pick = (f) => (flag(argv, f) ? [f, flag(argv, f)] : []);
     return statusCli(["status", ...(flag(argv, "--resume") ? [flag(argv, "--resume")] : []), "--watch", ...pick("--repo"), ...pick("--interval")], { io, cwd, env, deps });
   }
   const root = releaseRoot(env);
-  const resume = flag(argv, "--resume");
+  const requestCiId = flag(argv, "--request-ci");
+  const resume = flag(argv, "--resume") ?? requestCiId;
   let id = resume ?? newReleaseId(io.now());
   let repo = flag(argv, "--repo");
   let raw = ""; try { raw = readFileSync(join(cwd, "forge.yaml"), "utf8"); } catch { /* no forge.yaml: defaults */ }
@@ -714,7 +717,7 @@ export async function releaseFromCli(argv, deps = {}) {
     const noConductor = conductorGuard({ io, policy: pol, def: readBranches(cwd).default || "main" });
     if (noConductor) { io.print(`release: refused: ${noConductor}`); return 1; }
     if (!pol && !resume) { io.print("release: refused: no valid .forge/release.yaml on the default branch (run release check-config)"); return 1; } // #5848: same reason as `release plan`
-    config.policy = pol; config.fix = parseFixConfig(pol?.ci?.fix); // #5567: ci.fix.max_rounds / co_start / full_run_workflow
+    config.policy = pol; config.fix = parseFixConfig(pol?.ci?.fix); config.onRequest = parseOnRequest(pol?.ci?.on_request); // #5567: ci.fix.max_rounds / co_start / full_run_workflow
     config.deployPipeline = pol?.lanes?.[flag(argv, "--lane")]?.pipeline ?? "full"; // service/hotfix lanes dispatch with unit inputs
     if (pol?.verify) { // #5562: verification layers; risk class picks the soak minutes
       config.verify = pol.verify;
@@ -732,11 +735,19 @@ export async function releaseFromCli(argv, deps = {}) {
     try { io.print(await budgetReportLine({ cwd, repo, gh: (a) => io.gh(a), now: io.now(), release: since ? await releaseRuns({ gh: (a) => io.gh(a), repo, sinceMs: since }) : null })); } catch { /* best effort */ }
   };
   await budget(null);
-  const r = await runRelease({ io, repo, opts: { merge: argv.includes("--merge"), lane: flag(argv, "--lane") }, config, branches: readBranches(cwd), root, id, mounts: deps.mounts, steps: deps.steps });
-  const line = r.status === "done" ? `release ${id}: done` : `release ${id}: ${r.status} at ${r.step}: ${r.reason} (resume: forgedock release --resume ${id})`;
+  if (requestCiId) { // #6519: label + resignal now, then resume the run from the recorded step
+    const rel = openRelease(root, id), st = rel.load(), pr = st?.steps?.["release-pr"]?.result?.pr;
+    if (!config.onRequest) { io.print("release: refused: ci.on_request is not enabled in .forge/release.yaml"); return 1; }
+    if (!st || !pr) { io.print(`release: refused: release ${id} has no release PR to request CI on`); return 1; }
+    st.ciRequested = true;
+    await requestCi({ io, repo, config, state: st, save: () => rel.save(st) }, pr);
+    rel.save(st);
+  }
+  const r = await runRelease({ io, repo, opts: { merge: argv.includes("--merge"), lane: flag(argv, "--lane"), ciRequested: !!requestCiId }, config, branches: readBranches(cwd), root, id, mounts: deps.mounts, steps: deps.steps });
+  const line = r.status === "done" ? `release ${id}: done` : `release ${id}: ${r.status} at ${r.step}: ${r.reason} (resume: forgedock release ${r.status === "awaiting-ci-request" ? "--request-ci" : "--resume"} ${id})`;
   io.print(line);
   try { await budget(Date.parse(openRelease(root, id).load()?.startedAt) || null); } catch { /* best effort */ }
-  const code = r.status === "refused" ? 1 : r.status === "blocked" ? BLOCKED_EXIT : 0;
+  const code = r.status === "refused" ? 1 : r.status === "blocked" || r.status === "awaiting-ci-request" ? BLOCKED_EXIT : 0;
   if (argv.includes("--watch") && code === 0 && r.status !== "done") return statusCli(["status", id, "--watch", "--repo", repo, ...(flag(argv, "--interval") ? ["--interval", flag(argv, "--interval")] : [])], { io, cwd, env, deps }); // #5848: watch the record this start created
   return code;
 }

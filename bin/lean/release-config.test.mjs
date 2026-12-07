@@ -198,3 +198,15 @@ describe("features.flag_policy (#5571)", () => {
     assert.match(check(OK + "release: {hold_merges_during_release_ci: maybe}\n").join(), /hold_merges_during_release_ci/);
   });
 });
+
+describe("ci.on_request schema (#6519)", () => {
+  const withOn = (on) => OK.replace("ci:\n", `ci:\n  on_request: ${on}\n`);
+  it("R1/R7: valid keys are accepted; unknown key, bad enum and empty label/marker (when enabled) are findings", () => {
+    assert.deepEqual(validatePolicy(parsePolicy(withOn('{enabled: true, label: "ci:run", trigger: manual, resignal: rerun, not_requested_marker: "CI not requested"}')).policy), []);
+    assert.deepEqual(validatePolicy(parsePolicy(withOn("{enabled: false}")).policy), []);
+    assert.ok(validatePolicy(parsePolicy(withOn("{enabled: true, bogus: 1}")).policy).some((f) => /bogus/.test(f)));
+    assert.ok(validatePolicy(parsePolicy(withOn("{enabled: true, trigger: sometimes}")).policy).some((f) => /trigger/.test(f)));
+    assert.ok(validatePolicy(parsePolicy(withOn('{enabled: true, label: ""}')).policy).some((f) => /on_request\.label/.test(f)));
+    assert.ok(validatePolicy(parsePolicy(withOn('{enabled: true, not_requested_marker: " "}')).policy).some((f) => /not_requested_marker/.test(f)));
+  });
+});

@@ -3,7 +3,7 @@
 // #6164: the default ci-green step: wait for required checks, rerun a failed check once, flake = green + issue, real red = one fix round.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ciGreenStep, ciGreenWait, flakyTestName, blockSetOf, ciGreenKeys, addTiming } from "./release-cigreen.mjs";
+import { ciGreenStep, ciGreenWait, flakyTestName, blockSetOf, ciGreenKeys, addTiming, parseOnRequest } from "./release-cigreen.mjs";
 import { RELEASE_STEPS, readReleaseConfig } from "./release.mjs";
 
 const H = "c".repeat(40);
@@ -156,5 +156,76 @@ describe("helpers (#6164)", () => {
     assert.deepEqual(ciGreenKeys({ block_severity: "medium", ci_green_max_wait_min: "25" }), { blockSeverity: "MEDIUM", ciGreen: { maxWaitMin: 25 } });
     assert.deepEqual(ciGreenKeys({}), {}, "no key switches the flow off; absent keys leave the defaults");
     assert.deepEqual(readReleaseConfig("release:\n  block_severity: critical\n").blockSeverity, "CRITICAL");
+  });
+});
+
+describe("ci.on_request: a not-requested check is gated, not red (#6519)", () => {
+  const OC = { label: "ci:run", trigger: "at_mark_ready", resignal: "draft_flip", marker: "CI not requested" };
+  /** gh fake + seam: the check reads "not requested" red until the label is on and the PR was re-signalled. */
+  function world(o = {}) {
+    const calls = []; let labelled = o.labelled ?? false, requested = false;
+    const s = seam([[row("fail", 5)]], { log: o.log ?? "CI not requested" });
+    s.checks = async () => (requested ? [row("pass", 6)] : [row("fail", 5)]);
+    s.hasLabel = async () => labelled;
+    const gh = async (a) => {
+      calls.push(a.join(" "));
+      if (a[1] === "view") return JSON.stringify({ headRefOid: H, headRefName: "release/x", isDraft: false });
+      if (a[1] === "edit") labelled = true;
+      if (a[1] === "ready" && !a.includes("--undo")) requested = true;
+      return "";
+    };
+    return { s, calls, c: ctx(s, { io: { ciGreen: s, print() {}, gh }, config: { onRequest: { ...OC, ...o.oc } } }) };
+  }
+  it("R4/R11: an unlabelled red check never reruns, fix-rounds or files a flake; the request label + draft flip turns it green", async () => {
+    const { s, calls, c } = world();
+    const r = await ciGreenStep(c);
+    assert.equal(r.green, true);
+    assert.deepEqual(r.flakes, []);
+    assert.deepEqual(s.log.filter((x) => x !== "sleep"), [], "no rerun, no flake");
+    assert.equal(c.state.ciGreen.heads[H].reran.length, 0);
+    assert.deepEqual(Object.keys(c.state.ciGreen.heads[H].firstFail), []);
+    const edit = calls.findIndex((x) => x.includes("--add-label ci:run")), undo = calls.findIndex((x) => x.includes("--undo")), ready = calls.findLastIndex((x) => x.startsWith("pr ready"));
+    assert.ok(edit >= 0 && edit < undo && undo < ready, calls.join(" | "));
+  });
+  it("R11: a labelled PR whose failed log carries the marker is also not requested", async () => {
+    const { s, c } = world({ labelled: true });
+    assert.equal((await ciGreenStep(c)).green, true);
+    assert.ok(!s.log.some((x) => x.startsWith("rerun")));
+  });
+  it("a labelled red check without the marker is real: it keeps its one rerun (P2)", async () => {
+    const { s, c } = world({ labelled: true, log: "not ok 1 - real failure" });
+    s.checks = async () => [row("fail", 5)];
+    const r = await ciGreenWait(c, 7, { noFix: true });
+    assert.equal(r.red, true);
+    assert.deepEqual(s.log.filter((x) => x.startsWith("rerun")), ["rerun:5"]);
+  });
+  it("R9: resignal rerun reruns the latest run instead of flipping the draft", async () => {
+    const { c, calls } = world({ oc: { resignal: "rerun" } });
+    const gh = c.io.gh;
+    c.io.gh = async (a) => (a[0] === "run" && a[1] === "list" ? (calls.push(a.join(" ")), JSON.stringify([{ databaseId: 99 }])) : (a[0] === "run" ? (calls.push(a.join(" ")), c.io.ciGreen.checks = async () => [row("pass", 6)], "") : gh(a)));
+    assert.equal((await ciGreenStep(c)).green, true);
+    assert.ok(calls.some((x) => x.startsWith("run rerun 99")) && !calls.some((x) => x.includes("--undo")));
+  });
+  it("R3: trigger manual stops with awaiting and requests nothing", async () => {
+    const { c, calls } = world({ oc: { trigger: "manual" } });
+    c.state.id = "r1";
+    const r = await ciGreenStep(c);
+    assert.match(r.awaiting, /--request-ci r1/);
+    assert.ok(!calls.some((x) => x.includes("--add-label")));
+  });
+  it("a request that never produces a run blocks instead of looping or rerunning", async () => {
+    const { s, c } = world();
+    s.checks = async () => [row("fail", 5)];
+    const r = await ciGreenStep(c);
+    assert.equal(r.blocked, true); assert.match(r.reason, /still not requested/);
+    assert.ok(!s.log.some((x) => x.startsWith("rerun")));
+  });
+  it("P1: disabled config reads no label and makes no gh call (identical to today)", async () => {
+    const s = seam([[row("pass")]]);
+    s.hasLabel = async () => { throw new Error("label read while disabled"); };
+    assert.equal((await ciGreenStep(ctx(s, { io: { ciGreen: s, print() {}, gh: async () => { throw new Error("gh while disabled"); } } }))).green, true);
+    assert.equal(parseOnRequest(undefined), null);
+    assert.equal(parseOnRequest({ enabled: false }), null);
+    assert.deepEqual(parseOnRequest({ enabled: true }), OC);
   });
 });

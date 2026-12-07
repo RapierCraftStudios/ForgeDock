@@ -9,6 +9,7 @@
 import { fileBlocker, tail } from "./release-rehearsal.mjs";
 import { classifyFailure } from "./release-flakes.mjs";
 import { fenced } from "./release-fence.mjs";
+import { headRec, requestCi } from "./release-cigreen.mjs";
 
 export const PREFLIGHT_TIMEOUT_MS = 20 * 60_000;
 const json = (s) => JSON.parse(String(s || "null"));
@@ -120,6 +121,11 @@ export async function markReadyStep(ctx) {
   const view = json(await io.gh(["pr", "view", String(pr), "--repo", repo, "--json", "headRefOid,isDraft"]));
   const r = await runHostPreflight(ctx, { head: view?.headRefOid, pr });
   if (!r.ok && r.blocking) return stopOf(r);
+  const oc = ctx.config.onRequest; // #6519: request-gated CI: the label goes on before the ready event
+  if (oc) {
+    if (oc.trigger === "manual" && !ctx.state.ciRequested) return { awaiting: `CI of #${pr} is request-gated (ci.on_request.trigger: manual); run \`forgedock release --request-ci ${ctx.state.id}\``, ...r };
+    if (!headRec(ctx.state, view?.headRefOid).requested) { await requestCi(ctx, pr); return { ...r, ready: true, wasDraft: !!view?.isDraft, requested: true }; }
+  }
   if (view?.isDraft) await io.gh(["pr", "ready", String(pr), "--repo", repo]);
   return { ...r, ready: true, wasDraft: !!view?.isDraft };
 }
@@ -135,7 +141,10 @@ export async function coStartCi(ctx, { pr }) {
   if (!fix?.coStart) return { skipped: true };
   const { io, repo } = ctx;
   const view = json(await io.gh(["pr", "view", String(pr), "--repo", repo, "--json", "headRefOid,headRefName,isDraft"]));
-  if (view?.isDraft) await io.gh(["pr", "ready", String(pr), "--repo", repo]);
+  const oc = ctx.config?.onRequest;
+  if (oc?.trigger === "at_mark_ready" || (oc && ctx.state?.ciRequested)) { if (!headRec(ctx.state, view?.headRefOid).requested) await requestCi(ctx, pr); } // #6519: label before ready
+  else if (oc && view?.isDraft) return { awaiting: `CI of #${pr} is request-gated (ci.on_request.trigger: manual); run \`forgedock release --request-ci ${ctx.state.id}\`` };
+  else if (view?.isDraft) await io.gh(["pr", "ready", String(pr), "--repo", repo]);
   let fullRun = false;
   if (fix.fullRunWorkflow) {
     const f = await fenced(ctx.fence, { action: "dispatch", key: `fullrun:${pr}:${view?.headRefOid}` }, (epoch) => io.gh(["workflow", "run", fix.fullRunWorkflow, "--repo", repo, "--ref", view?.headRefName, ...(epoch != null ? ["-f", `forge_epoch=${epoch}`] : [])]));

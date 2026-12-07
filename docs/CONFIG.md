@@ -1114,6 +1114,12 @@ One row per key path of `POLICY_SCHEMA` (`bin/lean/release-config.mjs`). `<name>
 | `ci.flake` | object | - | Flake handling (#5568). |
 | `ci.flake.quarantine_after` | number | none | Flakes of one test before it is quarantined. |
 | `ci.flake.window_days` | number | none | Days over which flakes are counted. |
+| `ci.on_request` | object | - | Request-gated release CI (#6519): the host starts CI on the release PR by label, not by push. Default off: nothing below runs. |
+| `ci.on_request.enabled` | boolean | `false` | Turn the request handling on. |
+| `ci.on_request.label` | string | `ci:run` | Request label. Added before the PR is marked ready; kept on while fixing; removed by `release cancel`. |
+| `ci.on_request.trigger` | at_mark_ready\|manual | `at_mark_ready` | `at_mark_ready` requests CI when the PR is marked ready; `manual` stops the release as `awaiting-ci-request` until `forgedock release --request-ci <id>` (label + resignal, then resumes). |
+| `ci.on_request.resignal` | draft_flip\|rerun | `draft_flip` | How an already-ready PR is re-signalled: a draft flip (fresh `ready_for_review` run, attempt 1) or a rerun of the latest run. |
+| `ci.on_request.not_requested_marker` | string | `CI not requested` | Log text that marks a failed check as gated, not failed. A required check with this marker, or any red check while the PR lacks the label, is "not requested": no rerun, no fix round, no `flaky-test` issue. |
 | `ci.unskippable` | array | none | Job-name substrings that can never be skipped or waived. |
 | `ci.tiers` | map | none | Named CI tiers, each a job list. |
 | `ci.tiers.<name>.jobs` | array | none | Job names in the tier. |
