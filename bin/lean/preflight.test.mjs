@@ -354,3 +354,19 @@ describe("#6523 declaredEnv ignores non-tool env values", () => {
     assert.deepEqual(declaredEnv(plan([{ env: "ruff", level: "unit", command: "node --test x" }])), ["ruff"]);
   });
 });
+
+describe("#6571 repo modules are never host tools", () => {
+  const c = { test_plan: [{ env: "app.routers, ruff", level: "unit" }], deliverables: [{ id: "D1", path: "services/api/app/routers/health.py" }] };
+  it("#6571 a module the change adds (deliverable path, untracked) is not a declared env tool", () => {
+    assert.deepEqual(declaredEnv(c, []), ["ruff"]);
+  });
+  it("#6571 negatives: an unrelated dotted name still counts", () => {
+    assert.deepEqual(declaredEnv({ ...c, test_plan: [{ env: "other.mod" }] }, []), ["other.mod"]);
+  });
+  it("#6571 resolvesInRepo: dotted names under a tracked dir resolve; bare tools and unknown modules do not", async () => {
+    const { resolvesInRepo } = await import("./preflight.mjs");
+    assert.equal(resolvesInRepo("app.routers", ["services/api/app/main.py"]), true);
+    assert.equal(resolvesInRepo("ruff", ["services/api/app/main.py"]), false);
+    assert.equal(resolvesInRepo("other.mod", ["services/api/app/main.py"]), false);
+  });
+});
