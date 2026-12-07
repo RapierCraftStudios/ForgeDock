@@ -19,3 +19,6 @@ New batch file `runner`. A claim from a dead pid, another host or a reused pid i
 
 ## Precheck
 spec-markers failure is the host lacking ts-morph for symbol-move-ts.test.sh (SYMBOL_MOVE_REQUIRE_TS_MORPH=1); unrelated to this diff (bin/lean only). Recorded as an environment amendment in result.json.
+
+### Precheck follow-up
+The `spec-markers` job's only failure is `scripts/symbol-move-ts.test.sh`: `SYMBOL_MOVE_REQUIRE_TS_MORPH=1` is set but this sandbox has no `ts-morph` (SYMBOL_MOVE_TS_NODE_MODULES unset, no node_modules/ts-morph). It is a toolchain/environment problem, not a code defect: this change touches no file under scripts/ and none of its ts-morph paths. Without the require flag the script passes (12 passed, 0 failed); every other script in that job passed.
