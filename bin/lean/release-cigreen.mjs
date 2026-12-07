@@ -32,6 +32,8 @@ export function ciGreenKeys(r) {
   const out = {};
   const wait = Number(r?.ci_green?.max_wait_min ?? r?.ci_green_max_wait_min);
   if (Number.isFinite(wait) && wait > 0) out.ciGreen = { maxWaitMin: Math.min(wait, 240) };
+  const br = r?.ci_green?.base_relative_checks; // #6603: names (substrings) of checks always awaited on the release head
+  if (Array.isArray(br) && br.length) out.ciGreen = { ...out.ciGreen, baseRelative: br.map(String) };
   const sev = String(r?.block_severity ?? "").trim().toUpperCase();
   if (SEVERITY_ORDER.includes(sev)) out.blockSeverity = sev;
   if (/^(true|on|yes|1)$/i.test(String(r?.review_fixes ?? ""))) out.reviewFixes = true; // compatibility knob, default off: the #5212 review fix lanes and delta passes
@@ -97,6 +99,8 @@ export function realCiSeam(ctx) {
       const read = await requiredChecksRead({ gh, repo, lane: ctx.def });
       return requiredSet(read, ctx.config?.requiredChecks ?? []);
     },
+    // #6603: tree SHA of a commit, null when unreadable (reuse then never applies).
+    treeOf: async (sha) => { try { return String(await gh(["api", `repos/${repo}/commits/${sha}`, "--jq", ".commit.tree.sha"])).trim() || null; } catch { return null; } },
     runAttempt: async (id) => { try { return json(await gh(["run", "view", id, "--repo", repo, "--json", "attempt"]))?.attempt ?? null; } catch { return null; } },
     failedLog: async (id) => { try { return String(await gh(["run", "view", id, "--repo", repo, "--log-failed"])).slice(-20_000); } catch { return ""; } },
     rerunFailed: (id) => gh(["run", "rerun", id, "--repo", repo, "--failed"]),
@@ -116,6 +120,26 @@ export function realCiSeam(ctx) {
   };
 }
 const ciSeamOf = (ctx) => ctx.io.ciGreen ?? (ctx.ciSeam ??= realCiSeam(ctx));
+
+/** #6603: checks judged against the base branch, so a green staging run says nothing about them; they are always awaited on the release head. */
+export const BASE_RELATIVE_DEFAULT = ["codeql", "code scanning", "code-scanning", "dco"];
+const baseRelativeOf = (config) => { const l = (Array.isArray(config?.ciGreen?.baseRelative) ? config.ciGreen.baseRelative : BASE_RELATIVE_DEFAULT).map((x) => String(x).toLowerCase()); return (name) => l.some((x) => String(name).toLowerCase().includes(x)); };
+
+/**
+ * #6603: when the release head's tree equals the tree of the staging SHA preflight found green, the required checks that are not base-relative
+ * already passed on it. @returns the staging SHA (the non-base-relative required checks are green there), else null; any unreadable read is null.
+ */
+async function stagingReuse(ctx, seam, head, required) {
+  const sha = ctx.state?.stagingGreen?.sha;
+  if (!sha || !seam.treeOf) return null;
+  try {
+    const [a, b] = [await seam.treeOf(head), await seam.treeOf(sha)];
+    if (!a || a !== b) return null;
+    const baseRel = baseRelativeOf(ctx.config);
+    const st = ciState(await seam.checks({ pr: null, head: sha }), required.filter((n) => !baseRel(n)));
+    return st.green ? sha : null;
+  } catch { return null; }
+}
 
 /** Per-head bookkeeping: checks already rerun, the first failure of each (test name, signature) and the flakes already filed. */
 export const headRec = (state, head) => ((state.ciGreen ??= { heads: {}, flakes: [] }).heads[head] ??= { reran: [], firstFail: {}, filed: [] });
@@ -167,9 +191,15 @@ async function waitGreen(ctx, pr, seam) {
   const deadline = seam.now() + (ctx.config?.ciGreen?.maxWaitMin ?? CI_GREEN_MAX_WAIT_MIN) * 60_000;
   for (;;) {
     const head = await seam.headOf(pr);
-    const [checks, required] = [await seam.checks({ pr, head }), await seam.required()];
-    const st = ciState(checks, required);
+    let [checks, required] = [await seam.checks({ pr, head }), await seam.required()];
     const rec = headRec(state, head);
+    if (rec.reusedFrom === undefined) rec.reusedFrom = await stagingReuse(ctx, seam, head, required);
+    if (rec.reusedFrom) { // #6603: only the base-relative required checks are awaited on this head
+      const baseRel = baseRelativeOf(ctx.config);
+      required = required.filter(baseRel); checks = checks.filter((k) => baseRel(k.name));
+      if (!rec.reuseNoted) { rec.reuseNoted = true; ctx.io.print?.(`release: ci-green: tree of ${String(head).slice(0, 7)} equals green staging ${String(rec.reusedFrom).slice(0, 7)}; awaiting only base-relative checks (${required.join(", ") || "none"})`); ctx.save?.(); }
+    }
+    const st = required.length || !rec.reusedFrom ? ciState(checks, required) : { green: true, pending: [], failing: [] };
     if (st.green) {
       const flakes = [];
       for (const [check, ff] of Object.entries(rec.firstFail)) {
