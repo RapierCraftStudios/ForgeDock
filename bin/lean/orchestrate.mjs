@@ -504,7 +504,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if (!budgetLocal) return { where: "remote", reason: `retry remotely, host fallback off: recovering ${rec.code}` };
     }
     if (hostFallbackOn()) { // #5331: a frozen contract naming a tool the sandbox is known to lack runs on the host (`remote.lacks`, `remote.contractOf(n)`; both optional)
-      const lk = lackedTools(remote.contractOf?.(n), remote.lacks);
+      const lk = lackedTools(remote.contractOf?.(n), remote.lacks, { files: [] }); // #6571: repo modules resolve via the contract's deliverable paths (declaredEnv)
       if (lk.tools.length) return { where: "local", reason: `host tool: sandbox lacks ${lk.tools.join(", ")}` };
     }
     if (budgetLocal) return { where: "local", reason: `fallback to local: execution budget: ${budgetHit ?? "cap reached"}` };
