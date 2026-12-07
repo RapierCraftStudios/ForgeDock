@@ -16,7 +16,7 @@ const REPO = "o/r", HEAD = "a".repeat(40);
 /** io fake; `world` tunes the gh answers. */
 function fakeIo(world = {}) {
   const calls = [], par = [], printed = [];
-  const w = { lanes: [], openStaging: [], batches: [], releasePr: [{ number: 7, headRefOid: HEAD, url: "u" }], comments: [{ body: "FORGE:GATE_PASS" }], gate: "success", ...world };
+  const w = { lanes: [], openStaging: [], batches: [], releasePr: [{ number: 7, headRefOid: HEAD, url: "u" }], comments: [{ body: "<!-- FORGE:GATE_PASS:TYPE=staging-review -->" }], gate: "success", ...world };
   const io = {
     calls, par, printed, now: () => 1_700_000_000_000, print: (l) => printed.push(l),
     sleeps: [], ran: [], sleep: async (ms) => { io.sleeps.push(ms); },
@@ -204,6 +204,14 @@ describe("release job (#5211)", () => {
     const create = b.io.calls.find((c) => c[1] === "create");
     assert.ok(create);
     assert.doesNotMatch(body(create), /scorecard/i);
+  });
+
+  it("#6603: preflight records the green staging SHA for ci-green's tree reuse", async () => {
+    const io = fakeIo(), root = tmp(), id = newReleaseId();
+    const mod = await import("./release.mjs");
+    const steps = mod.withStubs({ "ci-green": ok, review: ok, fixes: ok, "post-merge": ok });
+    await mod.runRelease({ io, repo: REPO, root, mounts: DISK, id, opts: { merge: true }, config: {}, branches: {}, steps });
+    assert.match(String(openRelease(root, id).load().stagingGreen?.sha), /^[0-9a-f]{7,40}$|^\S+$/);
   });
 
   it("R5: a killed job resumes from the last completed step", async () => {
@@ -647,6 +655,8 @@ describe("default ci-green flow in the conductor (#6164)", () => {
     assert.equal(readReleaseConfig("release:\n  auto_merge: true\n").ciGreen, undefined);
     assert.equal(readReleaseConfig("release:\n  auto_merge: true\n").reviewFixes, undefined, "review fix lanes are off unless release.review_fixes: true (compatibility)");
     assert.equal(readReleaseConfig("release:\n  review_fixes: true\n").reviewFixes, true);
+    assert.equal(readReleaseConfig("release:\n  auto_merge: true\n").fixForward, undefined, "fix-forward is on unless release.fix_forward: false (#6601)");
+    assert.equal(readReleaseConfig("release:\n  fix_forward: false\n").fixForward, false);
   });
 });
 

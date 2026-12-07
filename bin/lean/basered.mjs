@@ -18,7 +18,8 @@ import { stampBody } from "./origin-stamp.mjs";
 // #6570: one base probe per repo at a time across processes (a pid lock file), and probe worktrees abandoned by a dead process are swept.
 const OWNER_SUFFIX = ".owner", LOCK_WAIT_MS = 15 * 60 * 1000, LOCK_POLL_MS = 500, ORPHAN_AGE_MS = 60 * 60 * 1000;
 const pidAlive = (pid) => { try { process.kill(Number(pid), 0); return true; } catch (e) { return e?.code === "EPERM"; } };
-const TIMEOUT_RC = 124, MISSING_RC = 127;
+const TIMEOUT_RC = 124;
+export const MISSING_RC = 127;
 const FILE_RE = /(?:^|[\s"'`(=:])((?:\.{0,2}\/)?[\w.-]+(?:\/[\w.-]+)+\.(?:py|mjs|cjs|js|jsx|ts|tsx|go|rs|rb|sh|ya?ml|json))\b/g;
 const ENV_RE = /ModuleNotFoundError|ImportError|fail(?:s|ed)? closed|unknown revision|bad revision|not a valid ref|Needed a single revision|failed to open file [`'\"]?[^\n]*[\\/]hostconfig[\\/]/i;
 const OUTPUT_TAIL = 4096, DAY_MS = 86400000;
@@ -125,7 +126,7 @@ export async function runOnBase({ commands = [], git, runCommand, mergeBase, cwd
 
 const MISSING_FILE_RE = /FileNotFoundError|No such file or directory/i;
 /** #6570: true when the output reports a missing file whose path is tracked at `sha` (git ls-tree): the probe worktree, not the base, is broken. */
-async function missingTrackedFile({ output, git, sha }) {
+export async function missingTrackedFile({ output, git, sha }) {
   try {
     const lines = String(output).split("\n").filter((l) => MISSING_FILE_RE.test(l));
     if (!lines.length) return false;

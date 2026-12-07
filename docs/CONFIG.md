@@ -916,6 +916,7 @@ release:
   block_severity: high        # lowest blocking severity: critical | high | medium (default high)
   ci_green_max_wait_min: 40   # how long ci-green waits for pending checks before it blocks (max 240)
   review_fixes: false         # compatibility only: true restores the #5212 review fix lanes and delta passes
+  fix_forward: on             # #6601: a blocking finding dispatches its fix lane at once, the fix is picked onto the release branch and one delta review covers it; off stops the release at the blocker (queued in the open batch)
   max_filed_nonblocking: 1    # #6443: non-blocking review findings filed per release (0 valid); the rest become PR notes
   self_filing_guard: on       # #6443: off skips the trailing-28d m check (no halt at m >= 1; the budget still applies)
 ```

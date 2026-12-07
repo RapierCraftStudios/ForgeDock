@@ -34,7 +34,7 @@ function fakeIo(world = {}) {
     gh: async (a) => {
       gh.push(a); const j = a.join(" ");
       if (j.includes("repo view")) return JSON.stringify({ nameWithOwner: REPO });
-      if (j.includes("--json comments")) return JSON.stringify({ comments: w.marker ? [{ body: `FORGE:GATE_${w.marker.toUpperCase()}` }] : [] });
+      if (j.includes("--json comments")) return JSON.stringify({ comments: w.marker ? [{ body: `<!-- FORGE:GATE_${w.marker.toUpperCase()}:TYPE=staging-review -->` }] : [] });
       if (j.includes("--json headRefOid")) return JSON.stringify({ headRefOid: HEAD });
       if (a[0] === "api" && /\/status$/.test(a[1])) return JSON.stringify([]);
       if (a[0] === "api") return JSON.stringify([{ name: "forge/deploy-gate", conclusion: w.deployGate }, ...w.checks]);
@@ -279,5 +279,21 @@ describe("release status / explain (#5554)", () => {
     assert.ok(watched.length && watched.every((w) => w === created), out); // the watch shows the created release only
     assert.ok(!out.includes(ID), out);
     assert.doesNotMatch(out, /no valid \.forge\/release\.yaml/);
+  });
+});
+
+describe("gateState marker (#6605)", () => {
+  const io = (bodies) => ({ gh: async (a) => (a[0] === "pr" ? JSON.stringify({ comments: bodies.map((body) => ({ body })) }) : "[]") });
+  const state = (bodies) => gateState({ io: io(bodies), repo: REPO, pr: 7, head: "a".repeat(40) });
+  const pre = "<!-- FORGE:OPEN_FINDING_PASS -->\n<!-- FORGE:OPEN_FINDING_PASS:TYPE=open-review-finding -->";
+  const legacy = "<!-- FORGE:GATE_PASS -->\n<!-- FORGE:GATE_PASS:TYPE=open-review-finding -->";
+  const final = "<!-- FORGE:GATE_PASS -->\n<!-- FORGE:GATE_PASS:TYPE=staging-review|BUNDLE=1 -->";
+  it("gateState ignores the open-finding pre-check comment", async () => {
+    assert.equal((await state([pre])).marker, null);
+    assert.equal((await state([legacy])).marker, null);
+  });
+  it("only the staging-review verdict is the pass marker, one per head", async () => {
+    assert.equal((await state([pre, final])).marker, "pass");
+    assert.equal((await state([final, pre])).marker, "pass");
   });
 });
