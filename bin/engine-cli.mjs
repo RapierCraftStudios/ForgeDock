@@ -57,7 +57,7 @@ import { USER_ERRORS } from "./help-text.mjs";
 import * as batchHealth from "./lean/batch-health.mjs";
 import { makeAttemptsSeam } from "./lean/attempts.mjs";
 import { cmpVersion } from "./pool/version.mjs";
-import { skewPin, allStaleLine } from "./lean/engine-skew.mjs";
+import { defaultMinLaneEngine, allStaleLine } from "./lean/engine-skew.mjs";
 import * as _autoChildren from "./lean/autochildren.mjs";
 import { ensureFiledIssueDetailed, updateWaiters, withIssueLock, withWaiters } from "./lean/filed-issue.mjs";
 import { ENV_ISSUE_LABEL, DEFAULT_ENGINE_FILED_CAP } from "./lean/engine-filed.mjs";
@@ -2248,7 +2248,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
     }, adopt: l.adopt });
     const execMod = await import("./lean/execution.mjs");
     const exec0 = deps.execution !== undefined ? deps.execution : await withPublicDefault(readExecution(cwd), { cwd, repo, gh: (a) => leanIo.gh(a, { cwd }), deps }); // #5748
-    const minLane = readMinLaneEngine(cwd) ?? skewPin(ENGINE_VERSION); // R2: execution.min_lane_engine; #6537: unset = the dispatcher's own engine, so a stale agent is never placed
+    const minLane = defaultMinLaneEngine(readMinLaneEngine(cwd), ENGINE_VERSION); // R2: execution.min_lane_engine; #6537: unset = the dispatcher's own engine, so a stale agent is never placed
     const exec = exec0 && minLane && exec0.minLaneEngine === undefined ? { ...exec0, minLaneEngine: minLane } : exec0;
     execForNeeds = exec ?? null;
     hybrid = exec?.mode === "hybrid" && Number.isInteger(exec.maxRemote) && exec.maxRemote >= 1;

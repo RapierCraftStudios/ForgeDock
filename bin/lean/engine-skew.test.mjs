@@ -3,7 +3,7 @@
 // #6399: pure helpers for the engine_skew re-admit pin, the repeat stop and the stale-agent report.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { isSkewSig, skewPin, staleAgents, staleText, skewRepeats, failedUpgradeLines, allStaleLine } from "./engine-skew.mjs";
+import { isSkewSig, skewPin, staleAgents, staleText, skewRepeats, failedUpgradeLines, allStaleLine, defaultMinLaneEngine } from "./engine-skew.mjs";
 
 describe("#6399 engine-skew", () => {
   it("pins to the host major.minor, so a patch difference is not skew", () => {
@@ -51,5 +51,13 @@ describe("#6399 engine-skew", () => {
   it("#6537 the dispatcher default pin is its major.minor.0 and refuses an older agent", () => {
     assert.equal(skewPin("1.79.2"), "1.79.0");
     assert.equal(skewPin(undefined), null);
+  });
+
+  it("#6537 the dispatcher sends its own engine as the minimum unless forge.yaml sets one, and engine-cli uses it", async () => {
+    assert.equal(defaultMinLaneEngine(undefined, "1.79.2"), "1.79.0");
+    assert.equal(defaultMinLaneEngine("1.67", "1.79.2"), "1.67", "an explicit forge.yaml value wins");
+    assert.equal(defaultMinLaneEngine(undefined, undefined), null, "unknown dispatcher version: no gate");
+    const { readFileSync } = await import("node:fs");
+    assert.match(readFileSync(new URL("../engine-cli.mjs", import.meta.url), "utf8"), /defaultMinLaneEngine\(readMinLaneEngine\(cwd\), ENGINE_VERSION\)/, "engine-cli wires the default into the execution config");
   });
 });

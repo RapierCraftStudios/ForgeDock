@@ -34,3 +34,6 @@ export const failedUpgradeLines = (list) => (Array.isArray(list) ? list : []).fi
 export const allStaleLine = (stale, total) => (Array.isArray(stale) && stale.length > 0 && Number(total) > 0 && stale.length >= Number(total)
   ? `all ${total} pool agent(s) are stale (${staleText(stale)}); lanes wait for an upgraded agent, run: forgedock pool upgrade --wait`
   : "");
+
+/** #6537: the minimum lane engine a launch carries: forge.yaml's `execution.min_lane_engine` when set, else the dispatcher's own major.minor.0 (null when its version is unknown). */
+export const defaultMinLaneEngine = (configured, dispatcherVersion) => configured || skewPin(dispatcherVersion);
