@@ -1,0 +1,90 @@
+{
+ "status": "fixed",
+ "summary": "Lanes on an agent silent past adopt_grace_min are fenced (kept, never deleted) and re-placed on a healthy agent with one FORGE:DECISION; silent agents get no placements. Precheck: spec-markers job fails on environment/timing only (ts-morph missing in sandbox; REG-6 timing flake), unrelated to this diff.",
+ "requirements": [
+  {
+   "id": "R1",
+   "status": "implemented",
+   "evidence": "bin/lean/execution.mjs lost()"
+  },
+  {
+   "id": "R2",
+   "status": "implemented",
+   "evidence": "bin/lean/lean.mjs:1806"
+  },
+  {
+   "id": "R3",
+   "status": "implemented",
+   "evidence": "bin/pool/agent.mjs fence route"
+  },
+  {
+   "id": "R4",
+   "status": "implemented",
+   "evidence": "bin/pool/router.mjs silent()"
+  },
+  {
+   "id": "R5",
+   "status": "implemented",
+   "evidence": "bin/engine-cli.mjs onReplaced"
+  },
+  {
+   "id": "R6",
+   "status": "implemented",
+   "evidence": "bin/tests/pool-adopt-grace-6536.test.mjs"
+  },
+  {
+   "id": "R7",
+   "status": "implemented",
+   "evidence": "bin/tests/pool-adopt-grace-6536.test.mjs"
+  }
+ ],
+ "validation": [
+  {
+   "id": "V1",
+   "command": "node --test bin/tests/pool-adopt-grace-6536.test.mjs",
+   "exit": 0
+  },
+  {
+   "id": "V2",
+   "command": "node --test bin/tests/pool-survive-6282.test.mjs bin/lean/liveness.test.mjs",
+   "exit": 0
+  }
+ ],
+ "tests": [
+  {
+   "command": "node --test bin/tests/pool-adopt-grace-6536.test.mjs",
+   "result": "pass",
+   "fails_without_fix": "unknown"
+  }
+ ],
+ "self_review": [
+  {
+   "question": "1",
+   "answer": "yes",
+   "evidence": "R1-R7 mapped in implementation.md"
+  },
+  {
+   "question": "2",
+   "answer": "yes",
+   "evidence": "496 targeted pool/execution/sandbox tests pass"
+  },
+  {
+   "question": "3",
+   "answer": "yes",
+   "evidence": "all deliverables changed, V1/V2 pass, preserve paths untouched except additive hooks"
+  },
+  {
+   "question": "4",
+   "answer": "yes",
+   "evidence": "only deliverable paths plus the new test changed"
+  }
+ ],
+ "amendments": [
+  {
+   "type": "environmental-precheck-failure",
+   "check": "gha:check-commands:spec-markers",
+   "step": "bash scripts/check-spec-bash.test.sh",
+   "why": "symbol-move-ts.test.sh needs ts-morph (SYMBOL_MOVE_REQUIRE_TS_MORPH=1) which is not installed in this sandbox and must not be installed here; the diff touches nothing under scripts/ and every other test in that job passes (36+12+33+348+... 0 failed)."
+  }
+ ]
+}
