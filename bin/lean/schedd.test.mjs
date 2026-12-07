@@ -614,7 +614,7 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
     utimesSync(join(b.dir, "state.json"), old, old);
     const runBatch = async ({ sink, signal }) => { sink.batch({ id, dir: b.dir }); return await new Promise((_, rej) => signal.addEventListener("abort", () => rej(Object.assign(new Error("stopped"), { code: "batch.stopped" })))); }; // wedged in setup, ends when aborted
     const restarts = [], lines = [];
-    const d = await startDaemon({ dir, root, runBatch: (a) => { restarts.push(id); return runBatch(a); }, log: (m) => lines.push(m), stallCheckMs: 50, stallMin: 0.001 });
+    const d = await startDaemon({ dir, root, runBatch: (a) => { restarts.push(id); return runBatch(a); }, log: (m) => lines.push(m), stallCheckMs: 50, stallMin: 0.001, rehostGapMin: 0.001 });
     try {
       await until(() => restarts.length === 2, 8000); // the start-up host, then the per-batch re-host
       assert.deepEqual(restarts, [id, id]);
@@ -642,7 +642,7 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
       sink.batch({ id, dir: openBatch(root, id).dir });
       return await new Promise((_, rej) => signal.addEventListener("abort", () => rej(Object.assign(new Error("stopped"), { code: "batch.stopped" }))));
     };
-    const lines = [], d = await startDaemon({ dir, root, runBatch, log: (m) => lines.push(m), stallCheckMs: 50, stallMin: 0.001 });
+    const lines = [], d = await startDaemon({ dir, root, runBatch, log: (m) => lines.push(m), stallCheckMs: 50, stallMin: 0.001, rehostGapMin: 0.001 });
     try {
       await until(() => hosts[ids[0]] >= 2, 8000);
       assert.ok(lines.some((l) => /stall-recovery: re-host the batch alone.*diagnosis: /.test(l)), "the re-host logs why the admission loop was idle");
@@ -661,7 +661,7 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
     const old = new Date(Date.now() - 10 * 60000);
     utimesSync(join(b.dir, "state.json"), old, old);
     const calls = [];
-    const d = await startDaemon({ dir, root, runBatch: async ({ argv }) => { calls.push(argv); return await new Promise(() => {}); }, log: () => {}, resumeOnStart: false, stallCheckMs: 50, stallMin: 0.001 });
+    const d = await startDaemon({ dir, root, runBatch: async ({ argv }) => { calls.push(argv); return await new Promise(() => {}); }, log: () => {}, resumeOnStart: false, stallCheckMs: 50, stallMin: 0.001, rehostGapMin: 0.001 });
     try {
       await until(() => existsSync(join(b.dir, "health.json")) && readFileSync(join(b.dir, "health.json"), "utf8").includes("probed: batch env"), 8000);
       assert.deepEqual(calls, [], "a resume would stall the same way");

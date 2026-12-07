@@ -362,7 +362,7 @@ export function evaluateDispatchStall(state, { held = [], parallel = null, hoste
 /** #5988: the diagnosis a stall recovery acts on: the `dispatch-stalled` cause plus the gates in force. */
 export const stallCause = (stall) => `${stall.code ?? "dispatch-stalled"}${stall.gates?.length ? `[${[...stall.gates].sort().join(",")}]` : ""}`;
 
-export function decideStallAction(stall, { recovery = null, probe = null, hosted = false, maxRecoveries = MAX_STALL_RECOVERIES, now = Date.now(), windowMin = DEFAULT_STALL_MIN } = {}) {
+export function decideStallAction(stall, { recovery = null, probe = null, hosted = false, maxRecoveries = MAX_STALL_RECOVERIES, now = Date.now(), windowMin = DEFAULT_STALL_MIN, rehostGapMin = MIN_REHOST_GAP_MIN } = {}) {
   const sig = stall.ready.join(",");
   if (stall.code === "pool-capacity") return { action: "wait", sig, cause: `pool capacity: ${stall.reason}` }; // #6082: an intended wait, never recovered or alerted
   if (probe && !probe.ok) return { action: "alert", sig, cause: `batch env: ${probe.detail}; fix it with --set-env <id> PATH=<dirs holding the tools>, then --resume` };
@@ -371,7 +371,7 @@ export function decideStallAction(stall, { recovery = null, probe = null, hosted
   // #6082: a repeat stall is recovered again once the backoff (one window, doubling per recovery, capped at an hour) has passed
   const at = Date.parse(recovery?.at ?? ""), cooldownMs = Math.min(60, windowMin * 2 ** Math.max(0, count - 1)) * 60000;
   if (recovery && Number.isFinite(at) && now - at < cooldownMs) return { action: "wait", sig, cause: `recovered ${recovery.action} at ${recovery.at}; next attempt after the backoff` };
-  if (hosted && recovery && Number.isFinite(at) && now - at < MIN_REHOST_GAP_MIN * 60000) return { action: "wait", sig, cause: `re-host cap: last recovery ${recovery.at}, at most one per ${MIN_REHOST_GAP_MIN} min`, capped: true };
+  if (hosted && recovery && Number.isFinite(at) && now - at < rehostGapMin * 60000) return { action: "wait", sig, cause: `re-host cap: last recovery ${recovery.at}, at most one per ${rehostGapMin} min`, capped: true };
   return { action: hosted ? "rehost" : "resume", sig, cause: null };
 }
 
