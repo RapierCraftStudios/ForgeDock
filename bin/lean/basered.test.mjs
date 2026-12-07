@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
-import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import assert from "node:assert/strict";
 import { readParityAck } from "../engine-cli.mjs";
-import { classifyBaseRed, baseRedPaths, issueOf, attribute, runOnBase, reportBaseRed, reportParityGaps, splitParityGaps, probeBase, bypassesGuard, cachedBaseVerdict, recordBaseVerdict, clearBaseVerdicts, BASE_PROBE_TTL_MS } from "./basered.mjs";
+import { classifyBaseRed, baseRedPaths, issueOf, attribute, runOnBase, reportBaseRed, reportParityGaps, splitParityGaps, probeBase, bypassesGuard, acquireProbeLock, sweepOrphans, cachedBaseVerdict, recordBaseVerdict, clearBaseVerdicts, BASE_PROBE_TTL_MS } from "./basered.mjs";
 
 const SHA = "13834f1c51".padEnd(40, "0");
 
@@ -92,7 +93,7 @@ describe("base red dedupe and env classification (#5945)", () => {
     assert.match(body, /boom ENDTAIL/); assert.ok(body.includes(`staging@${SHA12}`));
   });
 
-  it("a closed match is reopened only when closed after the commit; within 24h it is commented, not duplicated", async () => {
+  it("a closed match closed after the commit is left closed; within 24h it is commented, not duplicated", async () => {
     const key = `<!-- FORGE:BASE_RED_KEY staging@${SHA12} -->`;
     const old = new Date(Date.now() - 3 * 86400000).toISOString(), recent = new Date(Date.now() - 3600000).toISOString();
     let f = fake([{ number: 7, state: "CLOSED", author: { login: "forge-bot", is_bot: true }, createdAt: old, closedAt: old, body: key }]);
@@ -101,7 +102,7 @@ describe("base red dedupe and env classification (#5945)", () => {
     assert.ok(f.log.some((a) => a[1] === "create"), "older than a day: a new issue");
     f = fake([{ number: 7, state: "CLOSED", author: { login: "forge-bot", is_bot: true }, createdAt: old, closedAt: recent, body: key }]);
     assert.equal(await reportBaseRed(args(f.ghc, { commitDate: new Date(Date.now() - 86400000).toISOString() })), 7);
-    assert.ok(f.log.some((a) => a[1] === "reopen"));
+    assert.ok(!f.log.some((a) => a[1] === "reopen" || a[1] === "comment" || a[1] === "create"), "#6570: an operator close after the commit is never reopened");
     f = fake([{ number: 8, state: "CLOSED", author: { login: "forge-bot", is_bot: true }, createdAt: recent, closedAt: recent, body: key }]);
     assert.equal(await reportBaseRed(args(f.ghc)), 8, "rate limit: one issue per base+sha per day");
     assert.ok(!f.log.some((a) => a[1] === "create" || a[1] === "reopen"));
@@ -311,5 +312,106 @@ describe("#6238 engine-filed issue dedupe", () => {
     const x = await reportBaseRed(a), y = await reportBaseRed(a);
     assert.equal(x, y);
     assert.equal(t.issues.length, 1);
+  });
+});
+
+describe("base red probe fixes (#6570)", () => {
+  const sh = (cwd, ...a) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
+  const repo = () => {
+    const d = mkdtempSync(join(tmpdir(), "r6570-"));
+    sh(d, "init", "-q"); sh(d, "config", "user.email", "t@t"); sh(d, "config", "user.name", "t");
+    mkdirSync(join(d, "scripts")); mkdirSync(join(d, "app")); mkdirSync(join(d, "web"));
+    writeFileSync(join(d, "app/feasibility_checker.py"), "x=1\n"); writeFileSync(join(d, "web/openapi.json"), "{}\n");
+    sh(d, "add", "."); sh(d, "commit", "-qm", "feat: checker (#43363)");
+    writeFileSync(join(d, "scripts/lane-checks.sh"), "echo\n"); sh(d, "add", "."); sh(d, "commit", "-qm", "chore: guard script (#43297)");
+    return d;
+  };
+  const gitIn = (d) => async (a) => execFileSync("git", a, { cwd: d, encoding: "utf8" });
+  const failed = [{ command: "bash scripts/lane-checks.sh", output: "Would reformat: app/feasibility_checker.py" }];
+
+  it("6570 attribute names the failing file not the wrapper script", async () => {
+    const d = repo();
+    try {
+      const att = await attribute({ failed, git: gitIn(d), base: "HEAD" });
+      assert.equal(att.issue, 43363); assert.deepEqual(att.files, ["app/feasibility_checker.py"]);
+      assert.deepEqual(baseRedPaths([{ command: "bash scripts/lane-checks.sh", output: "" }]).src, ["scripts/lane-checks.sh"], "no output paths: the command is the fallback");
+    } finally { rmSync(d, { recursive: true, force: true }); }
+  });
+
+  const key = `<!-- FORGE:BASE_RED_KEY staging@${"a".repeat(12)} -->`;
+  const op = (comments, state = "CLOSED") => { const log = []; const ghc = async (a) => { log.push(a); if (a[1] === "view") return `${state}\n${comments}`; if (a[1] === "list") return "[]"; if (a[1] === "create") return "https://github.com/o/r/issues/99\n"; return ""; }; return { log, ghc }; };
+  const rb = (ghc, att) => reportBaseRed({ ghc, repo: "o/r", base: "staging", att, baseSha: "a".repeat(40), laneIssue: 5, commands: ["g"], outputs: {} });
+
+  it("6570 no reopen after key: a closed issue that already carries the key files the tracking issue instead", async () => {
+    const { log, ghc } = op(`x\n${key}\ny`);
+    assert.equal(await rb(ghc, { sha: "a".repeat(40), subject: "s", issue: 43138 }), 99);
+    assert.ok(!log.some((a) => a[1] === "reopen"));
+    assert.ok(!log.some((a) => a[1] === "comment" && a[2] === "43138"));
+    assert.equal(log.filter((a) => a[1] === "create").length, 1);
+  });
+
+  it("6570 no reopen after key: an open issue is commented once, a first report on a closed one still reopens", async () => {
+    let t = op(key, "OPEN");
+    assert.equal(await rb(t.ghc, { sha: "a".repeat(40), subject: "s", issue: 7 }), 7);
+    assert.ok(!t.log.some((a) => a[1] === "comment" || a[1] === "create"));
+    t = op("", "CLOSED");
+    await rb(t.ghc, { sha: "a".repeat(40), subject: "s", issue: 7 });
+    assert.deepEqual(t.log.map((a) => a[1]), ["view", "reopen", "comment"]);
+  });
+
+  it("6570 replay 43138: red probe after an operator close gives no reopen and attributes to the failing file's commit", async () => {
+    const d = repo();
+    try {
+      const att = await attribute({ failed, git: gitIn(d), base: "HEAD" });
+      const { log, ghc } = op(`${key.replace("a".repeat(12), att.sha.slice(0, 12))}`);
+      const n = await reportBaseRed({ ghc, repo: "o/r", base: "staging", att, baseSha: att.sha, laneIssue: 5, commands: ["bash scripts/lane-checks.sh"], outputs: {} });
+      assert.equal(att.issue, 43363); assert.equal(n, 99);
+      assert.ok(!log.some((a) => a[1] === "reopen"));
+    } finally { rmSync(d, { recursive: true, force: true }); }
+  });
+
+  it("6570 missing tracked file is no verdict", async () => {
+    const d = repo();
+    try {
+      const run = (output) => runOnBase({ commands: ["gen"], git: gitIn(d), mergeBase: "HEAD", cwd: d, timeoutMs: 1000, runCommand: async () => ({ rc: 1, output }) });
+      const [a] = await run("FileNotFoundError: [Errno 2] No such file or directory: '/tmp/basered-x/web/openapi.json'");
+      assert.equal(a.rc, 127); assert.equal(classifyBaseRed({ failed: [{ command: "gen" }], baseRuns: [a] }).baseRed.length, 0);
+      const [b] = await run("FileNotFoundError: No such file or directory: '/tmp/basered-x/web/untracked.json'");
+      assert.equal(b.rc, 1, "an untracked path is a real failure");
+      const [c] = await run("AssertionError");
+      assert.equal(c.rc, 1);
+    } finally { rmSync(d, { recursive: true, force: true }); }
+  });
+
+  it("6570 lock serializes probes per repo and a dead owner's lock is taken over", async () => {
+    const key = `k-${process.pid}-${Math.random()}`;
+    const release = await acquireProbeLock({ key, sleep: async () => {} });
+    let second = false;
+    const p = acquireProbeLock({ key, waitMs: 5000, sleep: async () => { if (!second) { second = true; release(); } } });
+    const r2 = await p; assert.ok(second, "the second probe waited for the first"); r2();
+    const k2 = `${key}-dead`;
+    const dead = await acquireProbeLock({ key: k2, sleep: async () => {} });
+    const r3 = await acquireProbeLock({ key: k2, alive: () => false, sleep: async () => { throw new Error("must not wait"); } });
+    dead(); r3();
+    const k3 = `${key}-live`, held = await acquireProbeLock({ key: k3, sleep: async () => {} });
+    const r4 = await acquireProbeLock({ key: k3, waitMs: 0, alive: () => true, sleep: async () => {} }); // wait budget spent: proceeds unlocked
+    r4(); held();
+  });
+
+  it("6570 lock and sweep: dead-owner worktrees are removed with uncommitted work saved; live-owner ones are kept", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "sweep6570-"));
+    try {
+      const mk = (name, pid) => { mkdirSync(join(tmp, name)); if (pid) writeFileSync(join(tmp, `${name}.owner`), String(pid)); };
+      mk("basered-dead", 111); mk("basered-live", 222); mk("basered-fresh", null); mk("other-dir", null);
+      mk("basered-old", null); const old = new Date(Date.now() - 2 * 3600_000); utimesSync(join(tmp, "basered-old"), old, old);
+      const calls = [];
+      const git = async (a) => { calls.push(a.join(" ")); return a.includes("status") ? " M f.py" : a.includes("diff") ? "+new" : ""; };
+      const removed = await sweepOrphans({ git, tmp, alive: (p) => p === 222 });
+      assert.deepEqual(removed.map((d) => d.split("/").pop()).sort(), ["basered-dead", "basered-old"]);
+      assert.ok(existsSync(join(tmp, "basered-live")) && existsSync(join(tmp, "basered-fresh")) && existsSync(join(tmp, "other-dir")));
+      assert.ok(!existsSync(join(tmp, "basered-dead")));
+      assert.match(readFileSync(join(tmp, "basered-dead.uncommitted.patch"), "utf8"), /M f\.py[\s\S]*\+new/);
+      assert.ok(calls.includes("worktree prune"));
+    } finally { rmSync(tmp, { recursive: true, force: true }); }
   });
 });
