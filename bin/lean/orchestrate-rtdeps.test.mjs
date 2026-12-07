@@ -6,9 +6,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { orchestrate, trackerLineTicked, satisfiedDepsOf } from "./orchestrate.mjs";
 import { openBatch } from "./batch.mjs";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { tmpDir } from "../tests/_tmp.mjs";
 
 const memStore = () => { let st = null; return { load: () => (st ? JSON.parse(JSON.stringify(st)) : null), save: (s) => { st = JSON.parse(JSON.stringify(s)); }, log: () => {}, peek: () => st }; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -60,7 +58,7 @@ describe("#6568 runtime edge on a host-task tracker", () => {
   });
 
   it("R3: --release drops the runtime edge (batch file path)", async () => {
-    const b = openBatch(mkdtempSync(join(process.env.TMPDIR || tmpdir(), "rt-")), "b1");
+    const b = openBatch(tmpDir("rt-"), "b1");
     b.releaseIssues([DEP]);
     assert.deepEqual(b.takeEdgeReleases(), [DEP]);
     assert.deepEqual(b.takeEdgeReleases(), []);

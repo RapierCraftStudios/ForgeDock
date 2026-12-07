@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import assert from "node:assert/strict";
+import { tmpDir } from "../tests/_tmp.mjs";
 import { readParityAck } from "../engine-cli.mjs";
 import { classifyBaseRed, baseRedPaths, issueOf, attribute, runOnBase, reportBaseRed, reportParityGaps, splitParityGaps, probeBase, bypassesGuard, acquireProbeLock, sweepOrphans, cachedBaseVerdict, recordBaseVerdict, clearBaseVerdicts, BASE_PROBE_TTL_MS } from "./basered.mjs";
 
@@ -276,7 +276,7 @@ describe("#6238 engine-filed issue dedupe", () => {
     assert.deepEqual(splitParityGaps({ gaps, accepted: ["A"] }).remaining, [{ context: "B" }]);
   });
   const slow = (t) => async (a) => { await new Promise((r) => setTimeout(r, 5)); return t.ghc(a); };
-  const lockDir = () => mkdtempSync(join(tmpdir(), "parity-lock-"));
+  const lockDir = () => tmpDir("parity-lock-");
   it("#6569 concurrent reportParityGaps files one issue", async () => {
     const t = tracker(); const ghc = slow(t); const dir = lockDir();
     await reportParityGaps({ ghc: t.ghc, repo: "o/r", release: "main", gaps: [{ context: "CI", reason: "no job" }], lockDir: dir });
@@ -300,7 +300,7 @@ describe("#6238 engine-filed issue dedupe", () => {
     assert.deepEqual(await reportParityGaps({ ghc, repo: "o/r", release: "main", gaps, lockDir: dir }), [1]);
   });
   it("#6569 release_only_checks alias", () => {
-    const d = mkdtempSync(join(tmpdir(), "parity-yaml-"));
+    const d = tmpDir("parity-yaml-");
     writeFileSync(join(d, "forge.yaml"), 'verification:\n  ci_local:\n    release_only_checks: ["CI", "Shadow-Database Migration Dry Run"]\n');
     const ack = readParityAck(d);
     assert.deepEqual(ack.accepted.map((a) => a.context), ["CI", "Shadow-Database Migration Dry Run"]);
@@ -318,7 +318,7 @@ describe("#6238 engine-filed issue dedupe", () => {
 describe("base red probe fixes (#6570)", () => {
   const sh = (cwd, ...a) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
   const repo = () => {
-    const d = mkdtempSync(join(tmpdir(), "r6570-"));
+    const d = tmpDir("r6570-");
     sh(d, "init", "-q"); sh(d, "config", "user.email", "t@t"); sh(d, "config", "user.name", "t");
     mkdirSync(join(d, "scripts")); mkdirSync(join(d, "app")); mkdirSync(join(d, "web"));
     writeFileSync(join(d, "app/feasibility_checker.py"), "x=1\n"); writeFileSync(join(d, "web/openapi.json"), "{}\n");
@@ -399,7 +399,7 @@ describe("base red probe fixes (#6570)", () => {
   });
 
   it("6570 lock and sweep: dead-owner worktrees are removed with uncommitted work saved; live-owner ones are kept", async () => {
-    const tmp = mkdtempSync(join(tmpdir(), "sweep6570-"));
+    const tmp = tmpDir("sweep6570-");
     try {
       const mk = (name, pid) => { mkdirSync(join(tmp, name)); if (pid) writeFileSync(join(tmp, `${name}.owner`), String(pid)); };
       mk("basered-dead", 111); mk("basered-live", 222); mk("basered-fresh", null); mk("other-dir", null);
