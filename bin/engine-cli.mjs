@@ -2355,9 +2355,10 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       await clearLease({ projector: leanIo.projector, issue: n, holder: why.holder ?? null,
         onReleased: ({ issue, holder }) => batch.store.log({ outcome: "lease-released", event: "LEASE_RELEASED", issue, holder, reason: why.reason ?? "ended" }),
         shouldClear: () => !batchMod.batchesOwning(root, repo, n, { exceptId: batch.id }).some((o) => !o.cancelled && o.running) }); } : null);
+    const leaseHolderOf = deps.leaseHolderOf ?? (leanIo?.projector ? async (n) => { const l = (await leanIo.projector.readState(n))?.lease; return l?.batch === batch.id && l.until > Date.now() ? l.by ?? null : null; } : null); // #6575: the lane's lease token, read from its FORGE:STATE
     // #6008: hold/pause/keep reach a kept sandbox through the `suspend` marker on the issue's FORGE:STATE (the sandbox cannot read batch files)
     const suspendLane = deps.suspendLane ?? (leanIo?.projector ? suspendMarker(leanIo.projector, batch.id) : null);
-    lanes = { ...lanes, stopLane, releaseLease, suspendLane };
+    lanes = { ...lanes, stopLane, releaseLease, leaseHolderOf, suspendLane };
   }
   const orch = deps.orchestration ?? readOrchestration(cwd);
   const train = orch.mergeTrain === "on" ? (deps.train ?? (await import("./lean/mergetrain.mjs")).createMergeTrain({ gh: (a) => leanIo.gh(a), repo, batchSize: orch.mergeTrainBatch ?? 4,

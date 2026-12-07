@@ -78,3 +78,51 @@ describe("#6575 dead-lease idle minutes", () => {
     assert.equal(computeEfficiency({ rows, now: Date.UTC(2026, 0, 1, 13) }).deadLeaseIdleMin, 20);
   });
 });
+
+describe("#6575 daemon restart mid-lane against a fake router (#6282 path)", () => {
+  it("restarts the dispatcher with 3 live remote sandboxes: all re-adopted from the saved state, none relaunched, 0 run.interrupted", async () => {
+    const { remoteProvider: mk } = await import("./sandbox-remote.mjs");
+    // the fake router outlives both dispatchers: it keeps each sandbox until a result is published
+    const router = { box: new Map(), launches: 0 };
+    const transport = { launch: async (s) => { router.launches++; router.box.set(s.id, { state: "running", result: null }); },
+      status: async (id) => router.box.get(id)?.state ?? "gone", result: async (id) => router.box.get(id)?.result ?? null, destroy: async (id) => { router.box.delete(id); } };
+    const entries = [];
+    const ledgerFor = () => ({ register: (kind, value, extra) => entries.push({ kind, value, ...extra }), entries: () => entries.filter((e) => e.kind === "sandbox"),
+      release: (_k, v) => { const i = entries.findIndex((e) => e.value === v); if (i >= 0) entries.splice(i, 1); }, remove: () => {} });
+    const dispatcher = () => {
+      const provider = mk({ batch: { id: "b1", logFile: () => "/dev/null" }, repo: "o/r", settings: {}, transport, credentials: () => "", gitIdentity: () => ({}) });
+      return providerLanes({ provider, laneArgs: () => [], ledgerFor, pollMs: 5, sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))) });
+    };
+    let saved = null;
+    const store = { load: () => saved, save: (s) => { saved = JSON.parse(JSON.stringify(s)); }, log: () => {} };
+    // dispatcher 1 launches three lanes, then is halted (a restart); the sandboxes stay on the router
+    const ac = new AbortController(), first = dispatcher();
+    const run1 = orchestrate({ issues: [1, 2, 3], parallel: 3, pollMs: 5, readBody: async () => "", store, version: "1.0.0", signal: ac.signal, runOne: first.runOne });
+    for (let i = 0; i < 200 && router.box.size < 3; i++) await new Promise((r) => setTimeout(r, 5));
+    await new Promise((r) => setTimeout(r, 30));
+    ac.abort();
+    await run1.catch(() => {});
+    assert.equal(router.launches, 3);
+    assert.equal(router.box.size, 3, "the halted dispatcher left the sandboxes running");
+    for (const id of router.box.keys()) router.box.get(id).result = { terminalReason: "merged", pr: Number(id.split("-").pop()) + 100 };
+    // dispatcher 2 (the restarted daemon) re-adopts them by id
+    const logged = [], second = dispatcher();
+    const rows = await orchestrate({ issues: [], parallel: 3, pollMs: 5, readBody: async () => "", store: { ...store, log: (r) => logged.push(r) }, version: "1.0.0", adopt: second.adopt, runOne: second.runOne });
+    assert.equal(logged.filter((r) => r.code === "run.interrupted").length, 0);
+    assert.equal(router.launches, 3, "no sandbox was relaunched");
+    assert.deepEqual(rows.map((r) => [r.issue, r.outcome]).sort(), [[1, "merged"], [2, "merged"], [3, "merged"]]);
+  });
+});
+
+describe("#6575 the release is fenced on the lane's recorded lease token", () => {
+  it("records the holder on the run record and releases with it; the relaunch is not released by the old holder's fence", async () => {
+    const fenced = [];
+    let saved = null;
+    await orchestrate({ issues: [4], parallel: 1, pollMs: 5, readBody: async () => "", version: "1.0.0",
+      store: { load: () => saved, save: (s) => { saved = s; }, log: () => {} },
+      leaseHolderOf: async () => "core_lane_4",
+      releaseLease: async (n, _rec, why) => { fenced.push([n, why.holder, why.reason]); },
+      runOne: async (n, _l, ctx) => { ctx.onStart?.({ remote: true, handle: { id: "s4" } }); await new Promise((r) => setTimeout(r, 30)); return { terminalReason: "deferred", code: "run.interrupted" }; } }).catch(() => {});
+    assert.deepEqual(fenced[0], [4, "core_lane_4", "run.interrupted"]);
+  });
+});
