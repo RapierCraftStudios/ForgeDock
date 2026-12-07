@@ -197,6 +197,10 @@ The router ships agents only `AGENT_BUNDLE_PATHS` (`package.json`, `bin/pool`, `
 - A memory-paused sandbox keeps the host `host_mem_low` for admission even when the probe returns nothing.
 - `heavyAcquire` refuses under the floor for at most `heavy_mem_max_wait_s` (600) per sandbox; then it replies `denied: true` (reason ends `env`), `acquireRemote` returns `{denied, env}` at once and `heavy.mjs run` exits 75 with the `forgedock heavy:` line (infra, not a code failure). Tests: `bin/tests/pool-host-mem-gate.test.mjs`, `pool-heavy-token.test.mjs`, `bin/lean/heavy.test.mjs`.
 
+## Silent agent: fence and re-place (#6536)
+
+A poll-transport agent that stops polling is reported with `silent_for_s` (`capacities()`, `GET /agents`) and is never chosen for a launch or seed once past `poll_offline_s`. The dispatcher (`providerLanes`, `adopt_grace_min`, default 10) asks `provider.agentSilentMs`; past the grace it calls `POST /sandboxes/:id/fence`. The router refuses while the agent answers, otherwise re-keys the record to `<id>~fenced-<ts>` (`fenced:true`, `origId`) so the id is free; nothing is deleted and `tick` never destroys a fenced record. When the agent is reachable again, `tick` calls the agent's `POST /sandboxes/:id/fence`: it marks the sandbox fenced, stops the lane (TERM), answers 409 `fenced` to lease renewal, refuses a relaunch of that id (409 `pool.fenced`) and the reaper skips it, so the directory is preserved. The lane restarts fresh; `run-issue` resumes from the pushed branch or open PR. `onReplaced` posts one `FORGE:DECISION` per lane.
+
 ## Entry 2026-12-07 — host power gate (#6518)
 
 - `bin/pool/health.mjs` `hostPower` returns `{on_battery, percent, source}` or null (no battery or unreadable: no field, no gate). WSL reads Win32_Battery over powershell.exe (BatteryStatus 1/4/5 = discharging) and falls back to the `/sys/class/power_supply` passthrough; Linux reads `/sys/class/power_supply` (Mains online=1 is AC, Battery status Discharging is on battery).

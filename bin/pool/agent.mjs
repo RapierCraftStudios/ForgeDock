@@ -617,6 +617,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     let existing = own(spec.id);
     if (existing?.drained && existing.state === "exited") { await destroy(existing.id, "drained: relaunch"); existing = null; } // #5856: the router/dispatcher rescheduled a drained lane under the same id
     if ((existing?.diskPressure || existing?.memPressure) && existing.state === "exited") { await destroy(existing.id, "host pressure: resume", { keepWork: true }); existing = null; } // #5891: the worktree stays, the lane adopts it
+    if (existing?.fenced) return { status: 409, body: { error: "this sandbox id was fenced (re-placed elsewhere) and is preserved here", code: "pool.fenced" } }; // #6536
     if (existing) { existing.lease = now(); store.save(); return { status: 200, body: view(existing) }; }
     if (now() - lastLaunchSweep > 60000) { lastLaunchSweep = now(); await cacheSweep(now()).catch(() => {}); } // #5901: trim the depcache to its cap before this lane can write a new entry (throttled; the periodic sweep also runs)
     if (Number.isInteger(spec.warm)) warm.configure({ spec, cpus, mem_gb, limit, n: spec.warm }); // #4912: the lane's execution.warm_sandboxes sizes the repo's pool
@@ -1060,6 +1061,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     for (const id of [...graveyard.keys()]) grave(id); // #6117: expired grace entries go
     for (const r of Object.values(sb())) {
       try { await refresh(r); } catch { /* docker hiccup: judge by lease only */ }
+      if (r.fenced) continue; // #6536: preserved for the operator, never reaped
       const why = t - r.lease > leaseTtlMs && !r.diskPaused && !r.memPaused ? "lease expired" : t - r.startedAt > maxLifeMs ? "max lifetime" : r.state === "exited" && r.finishedAt && t - r.finishedAt > ((r.diskPressure || r.memPressure) ? keepPressureMs : keepExitedMs) ? "exited retention" : null;
       if (why) await destroy(r.id, why);
     }
@@ -1274,7 +1276,15 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     [route("GET", "/sandboxes/:id/runlog"), async ({ id }) => { const e = await evidence(id); return e ? { status: 200, body: e } : { status: 404, body: { error: "no run log" } }; }], // #6117
     [route("GET", "/sandboxes/:id/result"), async ({ id }) => { const r = own(id); const x = r ? readResult(r) : grave(id)?.result; if (!x && r) await refresh(r).catch(() => {}); /* #6538 */ if (!x && r?.drained) return { status: 200, body: { drained: true, reason: r.drained } }; if (!x && r?.diskPressure) return { status: 200, body: { disk_pressure: true, code: "sandbox.disk_pressure", reason: "host drive below the hard floor" } }; /* #5891 */ if (!x && r?.memPressure) return { status: 200, body: { mem_pressure: true, code: "sandbox.mem_pressure", reason: "host memory stayed below the floor past the max pause" } }; /* #6270 */ if (!x && r?.endReason) return { status: 200, body: { end_reason: r.endReason.reason, exit_code: r.exitCode ?? null, ...(r.endReason.code ? { code: r.endReason.code } : {}) } }; /* #6538 */ return x ? { status: 200, body: x } : { status: 404, body: { error: "no result" } }; }], // #5856: a drained lane without its own result is reported so the dispatcher reschedules it
     [route("GET", "/sandboxes/:id/usage"), async ({ id }) => { const r = own(id); return r ? { status: 200, body: { minutes: Math.round((((r.finishedAt ?? now()) - r.startedAt) / 60000) * 10) / 10 } } : { status: 404, body: {} }; }],
-    [route("POST", "/sandboxes/:id/lease"), async ({ id }) => { const r = own(id); if (!r) return { status: 404, body: { state: "gone" } }; r.lease = now(); store.save(); return { status: 200, body: { ok: true } }; }],
+    [route("POST", "/sandboxes/:id/fence"), async ({ id }) => { // #6536: the router re-placed this lane while we were silent: save and stop it, keep the directory
+      const r = own(id);
+      if (!r) return { status: 404, body: { state: "gone" } };
+      r.fenced = true; store.save();
+      await refresh(r);
+      if (r.state !== "exited") await docker.kill(r.name, "TERM");
+      return { status: 200, body: { ok: true, fenced: true } };
+    }],
+    [route("POST", "/sandboxes/:id/lease"), async ({ id }) => { const r = own(id); if (!r) return { status: 404, body: { state: "gone" } }; if (r.fenced) return { status: 409, body: { state: "fenced" } }; r.lease = now(); store.save(); return { status: 200, body: { ok: true } }; }],
     // #5274: SIGTERM the lane (PID 1) so its teardown checkpoints and reports deferred run.interrupted; the sandbox is kept, never destroyed.
     [route("POST", "/sandboxes/:id/stop"), async ({ id }) => {
       const r = own(id);
