@@ -3544,6 +3544,7 @@ export async function runCore(o) {
         missing = await missingNow();
       }
       if (!missing.length) await gatePassed("enumerating");
+      if (missing.length) T.decisions.push(`Enumerating detector still flags ${missing.slice(0, 5).map((m) => m.symbol).join(", ")} after the mechanical pass; recorded in the run log, no repo commit`); // #6566
       if (missing.length) T.anomalies.push(`Enumerating test(s) still miss new symbol(s): ${missing.slice(0, 5).map((m) => `${m.symbol} → ${m.test}`).join(", ")}`);
     }
     /**

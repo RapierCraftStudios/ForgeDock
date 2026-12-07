@@ -8315,7 +8315,7 @@ describe("enumerating tests + sequence numbers at hand-off (#4322)", () => {
     assert.equal((await run(w)).terminalReason, "merged");
     const [plan, impl] = builders(w);
     assert.match(plan[4], /Enumerating tests \(found by the engine\)[\s\S]*src\/foo\.js -> test\/registry\.test\.js:4/);
-    assert.match(impl[4], /one test-list edit per new symbol[\s\S]*not_members[\s\S]*test\/registry\.test\.js:4/);
+    assert.match(impl[4], /one test-list edit per new symbol[\s\S]*test\/registry\.test\.js:4/);
   });
 
   it("a new symbol missing from an enumerating test: one builder resume; still missing is an anomaly, not needs-human", async () => {
