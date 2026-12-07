@@ -1100,7 +1100,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       r = { ...r, terminalReason: "deferred", code: OUTCOME_CODES.NET_TRANSIENT, retryInSeconds: Math.round(transientRetryDelayMs(k) / 1000), detail: r.detail };
     }
     // #5241: the lane ended: its lease goes with it. #5654: also an interrupted or engine-error end, which is requeued at once
-    if (releaseLease && (cancelled || (r?.terminalReason ?? "engine-error") === "engine-error" || (r?.terminalReason === "deferred" && r?.code === "run.interrupted"))) { try { await releaseLease(n, rec); } catch { /* best effort: the lease expires */ } }
+    if (releaseLease && (cancelled || (r?.terminalReason ?? "engine-error") === "engine-error" || (r?.terminalReason === "deferred" && r?.code === "run.interrupted"))) { try { await releaseLease(n, rec, { holder: rec?.leaseHolder ?? null, reason: cancelled ? "cancelled" : r?.code === "run.interrupted" ? "run.interrupted" : "engine-error" }); } catch { /* best effort: the lease expires */ } }
     // #4304: the pre-filter runs once per issue; a recovery pass's row adds the earlier attempt's cost, which already holds it.
     const pfCost = recovering.has(n) ? 0 : (pf?.cost_usd ?? 0);
     const row = { issue: n, outcome: r?.terminalReason ?? "engine-error", pr: r?.pr ?? null, cost_usd: (r?.cost_usd ?? 0) + pfCost, minutes: Math.round((now() - rec.startedAt) / 6000) / 10, detail: r?.detail, ...(r?.code ? { code: r.code } : {}), ...(r?.culprit ? { culprit: r.culprit } : {}), ...(pf ? { prefilter: pf } : {}), ...(rec?.stackedOn ? { stacked: true, stackedOn: rec.stackedOn } : {}),
@@ -1633,7 +1633,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     runRecs.delete(n);
     if (pending.includes(n) || results.has(n)) return;
     // #5654: the lost lane's own lease would defer the requeue as lease.held for its whole TTL
-    if (releaseLease) { try { await releaseLease(n, rec); } catch { /* best effort: the lease expires */ } }
+    if (releaseLease) { try { await releaseLease(n, rec, { holder: rec?.leaseHolder ?? null, reason: `lane lost (${why})` }); } catch { /* best effort: the lease expires */ } } // #6575: fenced, logged as LEASE_RELEASED by the seam; the requeue below starts in this pass
     if (pending.includes(n) || results.has(n)) return;
     pending.unshift(n); enqueued.set(n, now());
     update({ issue: n, outcome: "deferred", code: "run.interrupted", pr: null, cost_usd: 0, minutes: 0, detail: `interrupted: ${interruptCause}; ${why}; requeued` });

@@ -585,7 +585,10 @@ export async function runCore(o) {
     leaseWrote = true;
     return io.projector.writeState(issue, { ...mergeLiveMarker(leaseState, cur, markerOpts()), ...extra, lease });
   };
-  const renew = async () => { if (io.projector && leaseState && !finishing) { /* never re-take a lease a finish (or signal) released */ try { if (o.batchId && io.projector.readState) { const m = (await io.projector.readState(issue))?.suspend; if (m && !keptMarkerSatisfied(m, markerOpts())) return; } /* #6008: the dispatcher's suspend marker stays; the lease is not renewed under it */ await writeLease(leaseObj()); } catch { /* best effort */ } } };
+  let leaseTaken = false, checkpointAt = null;
+  /** #6575: the dispatcher asked for a WIP checkpoint (`checkpoint` on FORGE:STATE) before it stops this lane: commit and push once per request. */
+  const checkpointOnRequest = async (st) => { const c = st?.checkpoint; if (!c || c.at === checkpointAt || (c.batch && o.batchId && c.batch !== o.batchId)) return; checkpointAt = c.at; try { await checkpoint(c.reason ?? "dispatcher stop"); } catch { /* best effort */ } };
+  const renew = async () => { if (io.projector && leaseState && !finishing) { /* never re-take a lease a finish (or signal) released */ try { if (o.batchId && io.projector.readState) { const cur = await io.projector.readState(issue); const m = cur?.suspend; if (m && !keptMarkerSatisfied(m, markerOpts())) { await checkpointOnRequest(cur); return; } if (cur?.lease?.by === agentId) leaseTaken = true; if (cur && !cur.lease && leaseTaken) { if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; } return; } /* #6575: the dispatcher released this lease (it recorded the lane ended): never re-take it */ await checkpointOnRequest(cur); } /* #6008: the dispatcher's suspend marker stays; the lease is not renewed under it */ await writeLease(leaseObj()); } catch { /* best effort */ } } };
   async function releaseLease(reason, code = null, mergedTo = null) {
     if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; }
     if (!io.projector || !leaseState) return;
