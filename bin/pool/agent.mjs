@@ -23,6 +23,7 @@ import { step as laneStep, drainState, pressured } from "./lane-target.mjs";
 import { makeMirrorSeed, dockerRunner } from "./mirror-seed.mjs";
 import { planIdleEviction, CACHE_LABEL, agentLabel } from "./cache-sweep.mjs";
 import { cpuQuotaEnv } from "./docker.mjs";
+import { classifySandboxEnd } from "../engine/sandbox-end.mjs";
 
 const LABEL = "computeshare=1";
 /** #5695: ephemeral CI runner containers; a different label than LABEL so the orphan reaper never removes them. */
@@ -164,7 +165,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   };
   let pendingResize = null;
   let pendingUpgrade = null; // #6290: `/admin/update` with sandboxes active and wait:true: admit nothing, restart once idle
-  const view = (r) => ({ id: r.id, state: r.state, issue: r.issue, cpus: r.cpus, mem_gb: r.mem_gb, started_at: new Date(r.startedAt).toISOString(), ...imageView(), ...(r.error ? { error: r.error } : {}), ...(r.diskPaused ? { status_detail: "paused (disk)" } : {}), ...(r.memPaused ? { status_detail: "paused (host memory)" } : {}), ...(r.diskPressure ? { code: "sandbox.disk_pressure", status_detail: "stopped (disk pressure): worktree kept for resume" } : {}), ...(r.memPressure ? { code: "sandbox.mem_pressure", status_detail: "stopped (host memory pressure): worktree kept for resume" } : {}) });
+  const view = (r) => ({ id: r.id, state: r.state, issue: r.issue, cpus: r.cpus, mem_gb: r.mem_gb, started_at: new Date(r.startedAt).toISOString(), ...imageView(), ...(r.error ? { error: r.error } : {}), ...(r.endReason ? { exit_code: r.exitCode ?? null, end_reason: r.endReason.reason, ...(r.endReason.code ? { code: r.endReason.code } : {}) } : {}), ...(r.diskPaused ? { status_detail: "paused (disk)" } : {}), ...(r.memPaused ? { status_detail: "paused (host memory)" } : {}), ...(r.diskPressure ? { code: "sandbox.disk_pressure", status_detail: "stopped (disk pressure): worktree kept for resume" } : {}), ...(r.memPressure ? { code: "sandbox.mem_pressure", status_detail: "stopped (host memory pressure): worktree kept for resume" } : {}) });
   let warm; // assigned below once launch/destroy exist
   const activeRecs = () => Object.values(sb()).filter((s) => s.state !== "exited");
   // Sandbox ids come from requests: read own keys only, so "__proto__" or "constructor" never resolves to an inherited member (#4566).
@@ -238,11 +239,11 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     return histRows;
   }
   const pct = (xs, p) => { const a = [...xs].sort((x, y) => x - y); return a[Math.min(a.length - 1, Math.ceil(p * a.length) - 1)]; };
-  /** Per-sandbox projection for a repo: p90 mem_peak_gb / p75 cpu_avg over the last N finished sandboxes, never below the slice. */
+  /** Per-sandbox projection for a repo over the last N finished sandboxes: p90 mem_peak_gb (never below the slice) and p75 cpu_avg + 0.05 margin (#6531: measured, minimum 0.1, may sit below the slice). */
   function estimateFor(repo, slice) {
     const rows = repo ? usageRows().filter((x) => x.repo === repo && Number.isFinite(x.mem_peak_gb) && Number.isFinite(x.cpu_avg)).slice(-(cfg.estimate_window ?? 20)) : [];
     if (rows.length < (cfg.estimate_min_samples ?? 3)) return { cpus: slice.cpus, mem: slice.mem, samples: rows.length };
-    return { cpus: Math.max(slice.cpus, pct(rows.map((x) => x.cpu_avg), 0.75)), mem: Math.max(slice.mem, pct(rows.map((x) => x.mem_peak_gb), 0.9)), samples: rows.length };
+    return { cpus: Math.max(0.1, pct(rows.map((x) => x.cpu_avg), 0.75) + 0.05), mem: Math.max(slice.mem, pct(rows.map((x) => x.mem_peak_gb), 0.9)), samples: rows.length };
   }
   const runners = () => (store.data.runners ??= {}); // #5695: name -> {label, cpus, mem_gb, startedAt}; counted like a lane
   const used = () => Object.values({ ...sb(), ...Object.fromEntries(Object.entries(runners()).map(([k, r]) => [`runner:${k}`, { cpus: r.cpus, mem_gb: r.mem_gb }])) }).filter((s) => s.state !== "exited").reduce((a, s) => ({ cpus: a.cpus + s.cpus, mem: a.mem + s.mem_gb }), { cpus: 0, mem: 0 });
@@ -285,7 +286,11 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   const hist = () => (store.data.disk_hist ??= {});
   const reservationGb = (slug) => {
     const xs = [...(hist()[slug] ?? [])].sort((a, b) => a - b);
-    return xs.length >= (cfg.disk_min_samples ?? 3) ? Math.max(0.1, xs[Math.min(xs.length - 1, Math.ceil(xs.length * 0.9) - 1)] / 1024) : (cfg.sandbox_disk_growth_gb ?? 3.5);
+    const min = cfg.disk_min_samples ?? 3, p90Gb = (a) => Math.max(0.1, a[Math.min(a.length - 1, Math.ceil(a.length * 0.9) - 1)] / 1024);
+    if (xs.length >= min) return p90Gb(xs);
+    // #6531: a repo short of samples borrows the p90 of every repo's samples on this agent before falling back to the static default.
+    const pooled = Object.values(hist()).flat().filter(Number.isFinite).sort((a, b) => a - b);
+    return pooled.length >= min ? p90Gb(pooled) : (cfg.sandbox_disk_growth_gb ?? 3.5);
   };
   const diskPaused = () => activeRecs().some((r) => r.diskPaused);
   const hostDiskLow = (free, active, slug = null) => free < floorGb() || diskPaused() || free - (activeRecs().reduce((a, r) => a + reservationGb(r.slug), 0) + reservationGb(slug)) < floorGb();
@@ -345,7 +350,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   const PRIORITIES = ["reserved", "normal", "borrow"];
   const reservations = () => (Array.isArray(cfg.reservations) ? cfg.reservations.filter((r) => r && typeof r.name === "string" && r.cpus > 0 && r.mem_gb > 0) : []);
   const prioOf = (r) => r.priority ?? "normal";
-  const peakUse = () => activeRecs().reduce((a, r) => { const e = estimateFor(r.repo ?? null, { cpus: r.cpus, mem: r.mem_gb }); return { cpus: a.cpus + Math.max(r.cpus, e.cpus), mem: a.mem + Math.max(r.mem_gb, e.mem) }; }, { cpus: 0, mem: 0 });
+  const peakUse = () => activeRecs().reduce((a, r) => { const e = estimateFor(r.repo ?? null, { cpus: r.cpus, mem: r.mem_gb }); return { cpus: a.cpus + e.cpus, mem: a.mem + Math.max(r.mem_gb, e.mem) }; }, { cpus: 0, mem: 0 });
   // #6047: heavy tokens (cfg.elastic_lanes, default on since #6204). A lane is admitted on its base reservation; each heavy step leases a token
   // (weight = max(default, p90 history - base)) from this host's pool. Tokens live in store.data.heavy and expire with their lease,
   // when the sandbox exits or when it is destroyed.
@@ -636,7 +641,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     // Burst model: reservations are small, so also refuse when the VM is genuinely short of memory or overloaded right now.
     // A reserved launch skips the load gate: it must never be refused because lanes are busy (they are throttled/drained below).
     if (prio !== "reserved") { // #5858: ramp-aware: the admitted lanes' projected peaks plus this one must fit, however low the load is right now
-      const e = effectiveCapacity(), pu = projectedUse(), est = elastic() ? { cpus, mem: mem_gb } : estimateFor(slugOf(spec), { cpus, mem: mem_gb }), ch = charge(cpus, mem_gb, undefined, heavyRemote), nm = elastic() ? ch.mem : Math.max(mem_gb, est.mem), nc = elastic() ? ch.cpus : Math.max(cpus, est.cpus);
+      const e = effectiveCapacity(), pu = projectedUse(), est = elastic() ? { cpus, mem: mem_gb } : estimateFor(slugOf(spec), { cpus, mem: mem_gb }), ch = charge(cpus, mem_gb, undefined, heavyRemote), nm = elastic() ? ch.mem : Math.max(mem_gb, est.mem), nc = elastic() ? ch.cpus : est.cpus;
       const availMem = e.mem - coTenant.mem_gb, availCpus = e.cpus - coTenant.cpus;
       if (pu.mem + nm > availMem + 1e-9 || pu.cpus + nc > availCpus + 1e-9) return { status: 503, body: { error: `projected peak ${r1(pu.mem + nm)} GB / ${r1(pu.cpus + nc)} cpus exceeds capacity ${r1(availMem)} GB / ${r1(availCpus)} cpus`, code: "pool.projected_peak", capacity: c }, retryAfter: 60 };
     }
@@ -753,8 +758,8 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   async function refresh(r) {
     if (r.state === "exited") return r;
     const s = await docker.inspect(r.name);
-    if (!s) { r.state = "exited"; r.finishedAt ??= now(); }
-    else if (!s.running && r.state !== "starting") { r.state = "exited"; r.exitCode = s.exitCode; r.finishedAt = Date.parse(s.finishedAt) || now(); }
+    if (!s) { r.state = "exited"; r.finishedAt ??= now(); r.endReason = classifySandboxEnd({ gone: true }); } // #6538
+    else if (!s.running && r.state !== "starting") { r.state = "exited"; r.exitCode = s.exitCode; r.endReason = classifySandboxEnd({ exitCode: s.exitCode, oomKilled: s.oomKilled, error: s.error }); r.finishedAt = Date.parse(s.finishedAt) || now(); }
     else if (s.running) r.state = r.diskPaused || r.memPaused ? "paused" : "running";
     return r;
   }
@@ -1267,7 +1272,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     [route("GET", "/sandboxes/:id"), async ({ id }) => { const r = own(id); if (!r) return { status: 404, body: { state: "gone" } }; await refresh(r); store.save(); return { status: 200, body: view(r) }; }],
     [route("GET", "/sandboxes/:id/logs"), async ({ id }, _b, url) => { const r = own(id), g = !r && grave(id); return r ? { status: 200, body: readLog(r, url.searchParams.get("cursor")) } : g ? { status: 200, body: graveLog(g, url.searchParams.get("cursor")) } : { status: 404, body: { text: "", cursor: 0 } }; }],
     [route("GET", "/sandboxes/:id/runlog"), async ({ id }) => { const e = await evidence(id); return e ? { status: 200, body: e } : { status: 404, body: { error: "no run log" } }; }], // #6117
-    [route("GET", "/sandboxes/:id/result"), async ({ id }) => { const r = own(id); const x = r ? readResult(r) : grave(id)?.result; if (!x && r?.drained) return { status: 200, body: { drained: true, reason: r.drained } }; if (!x && r?.diskPressure) return { status: 200, body: { disk_pressure: true, code: "sandbox.disk_pressure", reason: "host drive below the hard floor" } }; /* #5891 */ if (!x && r?.memPressure) return { status: 200, body: { mem_pressure: true, code: "sandbox.mem_pressure", reason: "host memory stayed below the floor past the max pause" } }; /* #6270 */ return x ? { status: 200, body: x } : { status: 404, body: { error: "no result" } }; }], // #5856: a drained lane without its own result is reported so the dispatcher reschedules it
+    [route("GET", "/sandboxes/:id/result"), async ({ id }) => { const r = own(id); const x = r ? readResult(r) : grave(id)?.result; if (!x && r) await refresh(r).catch(() => {}); /* #6538 */ if (!x && r?.drained) return { status: 200, body: { drained: true, reason: r.drained } }; if (!x && r?.diskPressure) return { status: 200, body: { disk_pressure: true, code: "sandbox.disk_pressure", reason: "host drive below the hard floor" } }; /* #5891 */ if (!x && r?.memPressure) return { status: 200, body: { mem_pressure: true, code: "sandbox.mem_pressure", reason: "host memory stayed below the floor past the max pause" } }; /* #6270 */ if (!x && r?.endReason) return { status: 200, body: { end_reason: r.endReason.reason, exit_code: r.exitCode ?? null, ...(r.endReason.code ? { code: r.endReason.code } : {}) } }; /* #6538 */ return x ? { status: 200, body: x } : { status: 404, body: { error: "no result" } }; }], // #5856: a drained lane without its own result is reported so the dispatcher reschedules it
     [route("GET", "/sandboxes/:id/usage"), async ({ id }) => { const r = own(id); return r ? { status: 200, body: { minutes: Math.round((((r.finishedAt ?? now()) - r.startedAt) / 60000) * 10) / 10 } } : { status: 404, body: {} }; }],
     [route("POST", "/sandboxes/:id/lease"), async ({ id }) => { const r = own(id); if (!r) return { status: 404, body: { state: "gone" } }; r.lease = now(); store.save(); return { status: 200, body: { ok: true } }; }],
     // #5274: SIGTERM the lane (PID 1) so its teardown checkpoints and reports deferred run.interrupted; the sandbox is kept, never destroyed.

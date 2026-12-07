@@ -11,7 +11,8 @@ import { startRouter } from "./router.mjs";
 import { dockerCli } from "./docker.mjs";
 import { readSecret } from "./store.mjs";
 import { call as httpCall } from "./http.mjs";
-import { agentsLeftBehind, leftBehindLine } from "./version.mjs";
+import { agentsLeftBehind, leftBehindLine, versionOf } from "./version.mjs";
+import { staleAgents, staleStatusLines } from "../lean/engine-skew.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const loadJson = (p) => JSON.parse(readFileSync(p, "utf8"));
@@ -166,6 +167,7 @@ export async function runPoolCli(argv, deps = {}) {
       if (!rest.includes("--json")) for (const l of keptLines(kept)) console.log(l); // #6008
       // #5735: lane sandboxes used/ceiling per agent, and the lane total across all batches
       for (const a of Array.isArray(r.data?.agents) ? r.data.agents : []) if (a?.lanes) console.log(`${a.name}: lanes ${a.lanes.used}/${a.lanes.ceiling ?? "-"}`);
+      if (!rest.includes("--json") && r.ok) { let hv = null; try { hv = versionOf().version; } catch { /* unknown host version: only failed upgrades show */ } for (const l of staleStatusLines(staleAgents(r.data?.agents, hv), hv)) console.log(l); } // #6531
       if (Number.isInteger(r.data?.remote_lanes)) console.log(`remote lanes across batches: ${r.data.remote_lanes}`);
       for (const a of r.data?.agents ?? []) {
         if (a.transport) console.log(`${a.name}: transport ${a.transport}`); // #5882

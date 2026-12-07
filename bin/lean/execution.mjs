@@ -61,6 +61,7 @@ import { isLaneAlive, launchLane, writeAtomic } from "./batch.mjs";
 import { schedDir } from "./sched.mjs";
 import { dockerLabels, safeSegment } from "./ledger.mjs";
 import { OUTCOME_CODES } from "../engine/outcome-codes.mjs";
+import { classifySandboxEnd } from "../engine/sandbox-end.mjs";
 import { validateLaneTools, validateRepoRecipes } from "../pool/lane-tools.mjs";
 import { resolveCredential, memoKeychain, defaultKeychain } from "./credentials.mjs";
 import { httpTransport, isActionsEndpoint, remoteProvider } from "./sandbox-remote.mjs";
@@ -799,7 +800,7 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
       if (st !== "running") {
         const last = await g(() => provider.fetchResult(h)); // it may have written the result just before exiting
         if (last) return last;
-        const why = `sandbox ${h.id} ${st} without a result`;
+        const why = `sandbox ${h.id} ${st} without a result${h.endReason ? ` (${h.endReason})` : ""}`; // #6538: the agent's reason, e.g. "exit code 0"
         const tail = await tailOf(h);
         // #5095: the pool account hit its usage limit: a known-time wait (held, never the breaker), not an engine-error
         const lim = usageLimitInTail(tail);
@@ -808,6 +809,8 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
           return { terminalReason: "deferred", code: OUTCOME_CODES.RATE_LIMITED, resetAt: lim.resetAt ?? "unknown", resetAtEpochMs: Number.isFinite(at) ? at : null,
             detail: `${why}: usage limit hit; resets at ${lim.resetAt ?? "unknown"}` };
         }
+        const full = classifySandboxEnd({ tail }); // #6538: out of disk shows in the tail even when the agent saw a plain exit
+        if (full.code) return { terminalReason: "deferred", code: full.code, retryInSeconds: 60, detail: `${why}: ${full.reason}; rescheduled` };
         // #5859: tagged with its pool agent so the runner can tell an agent/VM restart (many lost on one agent) from one dead sandbox
         if (isEgressTimeout(tail)) return egressDeferred(h.id, why);
         return isCloneFailure(tail) ? cloneDeferred(h.id, why) : { terminalReason: "engine-error", detail: why, lostWithoutResult: true, ...(typeof h?.agent === "string" && h.agent ? { agent: h.agent } : {}) };
