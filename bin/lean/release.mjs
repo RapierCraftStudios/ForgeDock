@@ -139,7 +139,9 @@ const json = (s) => JSON.parse(String(s || "null"));
 
 /** The bundle list of PRs merged into `base` since the last release PR (the newest merged head->base PR). */
 export async function bundleList({ io, repo, head, base }) {
-  const last = json(await io.gh(["pr", "list", "--repo", repo, "--base", base, "--head", head, "--state", "merged", "--limit", "1", "--json", "mergedAt"]))?.[0]?.mergedAt;
+  // the last release into base: a staging PR or a snapshot release/* branch (a --head staging lookup never saw snapshot releases, so every bundle hit the 200 cap)
+  const prior = json(await io.gh(["pr", "list", "--repo", repo, "--base", base, "--state", "merged", "--limit", "30", "--json", "mergedAt,headRefName"])) ?? [];
+  const last = prior.filter((p) => p.headRefName === head || /^release\//.test(String(p.headRefName))).map((p) => p.mergedAt).sort().pop();
   const merged = json(await io.gh(["pr", "list", "--repo", repo, "--base", head, "--state", "merged", "--limit", "200", "--json", "number,title,mergedAt,closingIssuesReferences"])) ?? [];
   return merged.filter((p) => !last || p.mergedAt > last).sort((a, b) => a.number - b.number);
 }
@@ -232,7 +234,9 @@ async function releasePrStep(ctx) {
 /** The per-release scorecard (#6084) as a PR-body section with its regressions line; "" on any error (never blocks the PR). */
 async function scorecardBody({ io, repo, state }) {
   try {
-    const sc = io.scorecard ? await io.scorecard({ repo, release: state.release?.version ?? state.id }) : await (await import("../stats/scorecard.mjs")).gatherScorecard({ repo, release: state.release?.version ?? state.id }, { gh: io.gh, useCache: false });
+    // the scorecard is a PR-body nicety: a repo-wide comment crawl took 27-68 min per release (past GitHub's 30k-comment cap), so it reads the cache and gets 60 s
+    const SCORECARD_MS = 60_000;
+    const sc = io.scorecard ? await io.scorecard({ repo, release: state.release?.version ?? state.id }) : await Promise.race([(await import("../stats/scorecard.mjs")).gatherScorecard({ repo, release: state.release?.version ?? state.id }, { gh: io.gh, useCache: true }), new Promise((r) => { const t = setTimeout(() => r(null), SCORECARD_MS); t.unref?.(); })]);
     if (!sc) return "";
     const { renderScorecard } = await import("../stats/scorecard.mjs");
     return `\n\n${renderScorecard(sc)}\n`;

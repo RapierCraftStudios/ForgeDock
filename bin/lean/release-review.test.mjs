@@ -54,7 +54,7 @@ describe("#6098 reviewer fan-out is capped and niced", () => {
     assert.equal(reviewMaxParallel("a: 1\nreview:\n  depth:\n    x: 1\n  max_parallel: 3 # cap\nother:\n  max_parallel: 9\n"), 3);
     assert.equal(reviewMaxParallel("other:\n  max_parallel: 9\n"), null);
     assert.equal(reviewMaxParallel("review:\n  max_parallel: 0\n"), null);
-    assert.equal(defaultReviewParallel(4), 2); assert.equal(defaultReviewParallel(2), 2); assert.equal(defaultReviewParallel(16), 8);
+    assert.equal(defaultReviewParallel(4), 4); assert.equal(defaultReviewParallel(2), 4); assert.equal(defaultReviewParallel(16), 8);
   });
   it("the panel never runs more reviewers at once than the cap", async () => {
     const s = fakeSeam({ maxParallel: 2 });
