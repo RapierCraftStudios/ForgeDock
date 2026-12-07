@@ -1,0 +1,90 @@
+{
+ "status": "fixed",
+ "summary": "owned waits are not stalls, an all-owned fixed batch ends owned-elsewhere, re-host capped at 1 per 30 min with a log line",
+ "requirements": [
+  {
+   "id": "R1",
+   "status": "implemented",
+   "evidence": "bin/lean/batch-health.mjs evaluateDispatchStall owned filter"
+  },
+  {
+   "id": "R2",
+   "status": "implemented",
+   "evidence": "bin/lean/orchestrate.mjs owned-elsewhere branch"
+  },
+  {
+   "id": "R3",
+   "status": "implemented",
+   "evidence": "bin/lean/batch-health.mjs decideStallAction cap; bin/lean/schedd.mjs log"
+  },
+  {
+   "id": "R4",
+   "status": "implemented",
+   "evidence": "bin/engine-cli.mjs:2144 (already on base)"
+  },
+  {
+   "id": "A1",
+   "status": "implemented",
+   "evidence": "bin/lean/orchestrate-owned.test.mjs #6572 test"
+  }
+ ],
+ "validation": [
+  {
+   "id": "V1",
+   "command": "node --test --test-name-pattern='owned wait' bin/lean/batch-health.test.mjs",
+   "exit": 0
+  },
+  {
+   "id": "V2",
+   "command": "node --test bin/lean/orchestrate-owned.test.mjs",
+   "exit": 0
+  },
+  {
+   "id": "V3",
+   "command": "node --test bin/lean/batch-health.test.mjs bin/lean/schedd.test.mjs",
+   "exit": 0
+  }
+ ],
+ "tests": [
+  {
+   "command": "node --test --test-name-pattern='owned wait' bin/lean/batch-health.test.mjs",
+   "result": "pass",
+   "fails_without_fix": true
+  }
+ ],
+ "self_review": [
+  {
+   "question": "1",
+   "answer": "yes",
+   "evidence": "R1-R4, A1 mapped above"
+  },
+  {
+   "question": "2",
+   "answer": "yes",
+   "evidence": "schedd and batch-health suites 122 pass"
+  },
+  {
+   "question": "3",
+   "answer": "yes",
+   "evidence": "validate commands pass; conformance PASS"
+  },
+  {
+   "question": "4",
+   "answer": "yes",
+   "evidence": "only bin/lean deliverables and tests changed"
+  }
+ ],
+ "amendments": [
+  {
+   "type": "environment-limitation",
+   "what": "ci-local gha:check-commands:spec-markers fails only in scripts/symbol-move-ts.test.sh",
+   "why": "The CI step exports SYMBOL_MOVE_REQUIRE_TS_MORPH=1 and installs ts-morph into RUNNER_TEMP; this sandbox has no ts-morph, so the test fails by design. The script passes (12/0) without the flag. This change touches only bin/lean/*, no scripts/."
+  },
+  {
+   "type": "flaky-test",
+   "what": "ci-local.test.sh 4059 lock-queue wait assertion failed once (wait 69ms, want >= 500)",
+   "why": "Timing-sensitive test under shared-host load, in scripts this change does not touch (only bin/lean/*). Rerun passes 348/0."
+  }
+ ],
+ "precheck_note": "check precheck: only symbol-move-ts.test.sh fails (ts-morph not installed on this host, SYMBOL_MOVE_REQUIRE_TS_MORPH=1); environment problem, unrelated to bin/lean changes; left to CI"
+}
