@@ -105,6 +105,7 @@ test("tools tag helper groups variants with their base tag", () => {
 /** A code tree the agent can run from: package.json plus the two hashed dirs (versionOf reads them). */
 function codeTree(dir, version) {
   mkdirSync(join(dir, "bin", "pool"), { recursive: true }); mkdirSync(join(dir, "pool", "image"), { recursive: true });
+  writeFileSync(join(dir, "bin", "pool", "cli.mjs"), "export {};\n"); // #6615: selfUpdate imports the entry point before swapping
   writeFileSync(join(dir, "package.json"), JSON.stringify({ version }));
   writeFileSync(join(dir, "pool", "image", "Dockerfile"), `FROM scratch # ${version}\n`);
 }
