@@ -335,3 +335,22 @@ describe("#6480 declaredEnv and envProbeCommand", () => {
     assert.notEqual(run("xvfb", empty), 0, "no alias installed: still missing");
   });
 });
+
+describe("#6523 declaredEnv ignores non-tool env values", () => {
+  const plan = (rows) => ({ test_plan: rows });
+  it("#6523 declaredEnv ignores capability aliases and repo modules", () => {
+    const c = plan([{ env: "netcup-monitor, app.routers, ruff", level: "unit" }]);
+    assert.deepEqual(declaredEnv(c, ["services/api/app/routers/a.py"], { capabilities: ["netcup-monitor"] }), ["ruff"]);
+    assert.deepEqual(declaredEnv(plan([{ env: "app.routers" }]), ["services/api/app/routers.py"]), []);
+  });
+  it("#6523 negatives: unknown dotted names, python3.12 and uncapabilitied aliases still count", () => {
+    assert.deepEqual(declaredEnv(plan([{ env: "python3.12" }]), ["src/a.py"]), ["python3.12"]);
+    assert.deepEqual(declaredEnv(plan([{ env: "netcup-monitor" }]), []), ["netcup-monitor"]);
+    assert.deepEqual(declaredEnv(plan([{ env: "other.mod" }]), ["services/api/app/routers.py"]), ["other.mod"]);
+  });
+  it("#6523 live row without env token contributes nothing; one that invokes it still gates", () => {
+    assert.deepEqual(declaredEnv(plan([{ env: "netcup-monitor", level: "live", command: "bash -n scripts/x.sh" }])), []);
+    assert.deepEqual(declaredEnv(plan([{ env: "netcup-monitor", level: "live", command: "ssh netcup-monitor uptime" }])), ["netcup-monitor"]);
+    assert.deepEqual(declaredEnv(plan([{ env: "ruff", level: "unit", command: "node --test x" }])), ["ruff"]);
+  });
+});

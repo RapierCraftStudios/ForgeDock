@@ -1555,3 +1555,12 @@ describe("remote provider: the sub-phase from the sandbox run log (#6245)", () =
     t += 31000; await p.status(h); assert.equal(polls, 2);
   });
 });
+
+describe("#6523 lane_tool_recipes", () => {
+  it("#6523 parseExecution exposes valid repo recipes and reports bad ones", () => {
+    const e = parseExecution({ lane_tool_recipes: { hadolint: { steps: ["RUN true"] }, bad: { steps: ["nope"] } } });
+    assert.deepEqual(Object.keys(e.laneToolRecipes), ["hadolint"]);
+    assert.equal(e.laneToolRecipeErrors.length, 1);
+    assert.equal(parseExecution({}).laneToolRecipes, undefined);
+  });
+});

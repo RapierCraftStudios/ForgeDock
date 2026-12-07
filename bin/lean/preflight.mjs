@@ -354,14 +354,26 @@ export function testRunSummary({ contract, failures = [], repro = null } = {}) {
  */
 /** #6447: `env: none` and friends say "no requirement"; they are not host tools. */
 const NO_ENV = new Set(["none", "n/a", "na", "-"]);
-export function declaredEnv(contract, files = [], { checkIds = [] } = {}) {
+export function declaredEnv(contract, files = [], { checkIds = [], capabilities = [] } = {}) {
   const plan = contract?.test_plan;
-  const raw = Array.isArray(plan) ? plan.map((r) => r?.env) : [plan?.env];
-  const names = raw.flatMap((e) => (Array.isArray(e) ? e : typeof e === "string" ? e.split(",") : [])).map((e) => String(typeof e === "string" ? e : e?.tool ?? "").trim());
+  const rows = Array.isArray(plan) ? plan : [plan];
+  // #6523: a live/post-deploy row whose command never names its env value does not need it on this host
+  const names = rows.flatMap((r) => {
+    const e = r?.env, list = (Array.isArray(e) ? e : typeof e === "string" ? e.split(",") : []).map((x) => String(typeof x === "string" ? x : x?.tool ?? "").trim());
+    return /^(?:live|post-deploy)$/i.test(String(r?.level ?? r?.kind ?? "")) && typeof r?.command === "string" ? list.filter((t) => commandNames(r.command, t)) : list;
+  });
   const dirs = trackedDirs(files);
   // #6480: a post-deploy / contract check id names a check, not an executable
   const checks = new Set([...(Array.isArray(checkIds) ? checkIds : []), ...(Array.isArray(contract?.requirements) ? contract.requirements.map((r) => r?.check) : [])].filter((x) => typeof x === "string" && x));
-  return [...new Set(names.filter((t) => !NO_ENV.has(t.toLowerCase()) && !checks.has(t) && /^[\w.+-]+$/.test(t) && isExecutableName(t) && !dirs.has(t)))];
+  // #6523: an SSH alias / relayed host capability is no host tool; a dotted name that is a tracked repo path is a repo module
+  const caps = new Set((Array.isArray(capabilities) ? capabilities : []).map((c) => String(c).toLowerCase()));
+  const tracked = Array.isArray(files) ? files.map(String) : [];
+  const repoModule = (t) => t.includes(".") && ((p) => tracked.some((f) => f === `${p}.py` || f.endsWith(`/${p}.py`) || f.startsWith(`${p}/`) || f.includes(`/${p}/`)))(t.split(".").join("/"));
+  return [...new Set(names.filter((t) => !NO_ENV.has(t.toLowerCase()) && !checks.has(t) && !caps.has(t.toLowerCase()) && /^[\w.+-]+$/.test(t) && isExecutableName(t) && !dirs.has(t) && !repoModule(t)))];
+}
+/** #6523: true when `command` has `name` as a whole token (not a substring of a longer word or path segment). */
+function commandNames(command, name) {
+  return String(command).split(/[^\w.+-]+/).some((tok) => tok === name);
 }
 /** #6499: distro package names whose binaries differ; a declared package is present when any of its binaries is. */
 const ENV_ALIASES = { xvfb: ["xvfb-run", "Xvfb"], chromium: ["chromium-browser"], "chromium-browser": ["chromium"], "postgresql-client": ["psql"], "build-essential": ["gcc", "make"] };
