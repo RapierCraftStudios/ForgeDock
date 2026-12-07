@@ -135,8 +135,8 @@ export async function provideLaneImage({ docker, image, version, recipe, digest 
   }
   try { await withIpv4Fallback(build, { ...pinOpts, log }); } catch (e) {
     if (!pullErr) throw e;
-    // keep the pull failure next to the build failure so upgrade_error / upgrade.log show both
-    throw Object.assign(new Error(`lane image pull failed: ${errText(pullErr).slice(-500)}\nlane image build failed: ${errText(e)}`), { cause: e });
+    // bounded (500 + 1200 chars) so the pull text survives upgradeErrorText's 2000-char tail
+    throw Object.assign(new Error(`lane image pull failed: ${errText(pullErr).slice(-500)}\nlane image build failed: ${errText(e).slice(-1200)}`), { cause: e });
   }
   return "built";
 }
