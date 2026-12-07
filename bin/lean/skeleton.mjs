@@ -16,7 +16,9 @@ const SPAN_PROMPT_MAX = 120, SPAN_TEXT_MAX = 160;
  * @returns {{id:string,text:string}[]}
  */
 export function segmentSpans(issueText) {
-  const text = String(issueText ?? "").replace(/<!--[\s\S]*?-->/g, "");
+  let text = String(issueText ?? ""), prev;
+  do { prev = text; text = text.replace(/<!--[\s\S]*?-->/g, ""); } while (text !== prev); // to a fixed point: `<!<!-- x -->-->` must not leave `<!--`
+  text = text.replace(/<!--[\s\S]*$/, ""); // an unterminated comment hides the rest
   const seen = new Set(), spans = [];
   const add = (raw) => {
     const t = raw.trim();

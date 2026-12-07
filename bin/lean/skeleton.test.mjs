@@ -39,6 +39,11 @@ describe("skeleton spans", () => {
     assert.ok(texts.includes("`parseConfig` returns undefined for an empty file."));
     assert.ok(texts.includes("The CLI exits 0 even when the config is invalid, which hides the failure."));
   });
+  it("leaves no <!-- from nested comments in any span", () => {
+    const nested = "<!<!-- x -->-- a visible line that is long enough to quote\n<!-- unterminated comment tail that is long enough to quote";
+    const texts = segmentSpans(nested).map((s) => s.text);
+    assert.ok(!texts.some((t) => t.includes("<!--")), JSON.stringify(texts));
+  });
   it("lists spans in the prompt block and is empty without spans", () => {
     assert.equal(spanPromptBlock([]), "");
     assert.match(spanPromptBlock(segmentSpans(TS)), /S1: .*parseConfig/);
