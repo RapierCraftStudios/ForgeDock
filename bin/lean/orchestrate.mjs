@@ -415,7 +415,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const vmm2 = (x) => (/^v?(\d+\.\d+)/.exec(String(x ?? "")) ?? [])[1] ?? null;
   const skewPins = toMap(saved?.skewPins), skewReadmits = toMap(saved?.skewReadmits); // #6399: issue -> required engine / {sig} of a skew re-admit
   let staleNow = Array.isArray(saved?.staleAgents) ? saved.staleAgents : []; // #6399: agents the pool reports behind the host or with a failed upgrade
-  const refreshStale = async () => { try { const a = await envHold?.agents?.(); if (Array.isArray(a)) staleNow = staleAgents(a, curVersion()); } catch { /* status only */ } };
+  let agentsTotal = Number(saved?.agentsTotal) || 0; // #6537: pool agents reported at the last refresh, so --status can tell all-stale
+  const refreshStale = async () => { try { const a = await envHold?.agents?.(); if (Array.isArray(a)) { staleNow = staleAgents(a, curVersion()); agentsTotal = a.length; } } catch { /* status only */ } };
   const agentVersionOf = async () => { try { const v = (await envHold?.agentVersion?.()) ?? null; await refreshStale(); return v; } catch { return null; } };
   const curEnvValues = () => { try { return envHold?.envValues?.() ?? null; } catch { return null; } }; // #5931
   const curEnv = () => { try { return envHold?.envFingerprint?.() ?? null; } catch { return null; } };
@@ -581,7 +582,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       ...(requeueApplied.size ? { requeueApplied: [...requeueApplied], requeued: toObj(requeuedInfo) } : {}),
       ...(relabelled.size ? { relabelled: [...relabelled] } : {}), ...(cancelled ? { cancelled } : {}), ...(train ? { train: train.snapshot() } : {}),
       ...(estimate ? { estimates: toObj(estimates), enqueued: toObj(enqueued) } : {}), queueClock: queueClock.toJSON(), ...(heads.size ? { heads: [...heads] } : {}),
-      ...(engineSigs.size ? { engineSigs: toObj(engineSigs) } : {}), ...(skewPins.size ? { skewPins: toObj(skewPins), skewReadmits: toObj(skewReadmits) } : {}), ...(staleNow.length ? { staleAgents: staleNow } : {}), ...(heldSigs.size ? { heldSigs: toObj(heldSigs) } : {}), ...(deterministic.size ? { deterministicSigs: [...deterministic] } : {}), ...(toolReadmits.size ? { toolReadmits: [...toolReadmits] } : {}), ...(select ? { select } : {}), ...(readmit.size ? { readmit: toObj(readmit) } : {}), ...(envSigs.size ? { envSigs: toObj(envSigs) } : {}), ...(ledgers.size ? { attempts: toObj(ledgers) } : {}), ...(selMatched.size ? { selMatched: [...selMatched] } : {}), ...(engineAdmitted.size ? { engineAdmitted: [...engineAdmitted] } : {}) });
+      ...(engineSigs.size ? { engineSigs: toObj(engineSigs) } : {}), ...(skewPins.size ? { skewPins: toObj(skewPins), skewReadmits: toObj(skewReadmits) } : {}), ...(staleNow.length ? { staleAgents: staleNow, agentsTotal } : {}), ...(heldSigs.size ? { heldSigs: toObj(heldSigs) } : {}), ...(deterministic.size ? { deterministicSigs: [...deterministic] } : {}), ...(toolReadmits.size ? { toolReadmits: [...toolReadmits] } : {}), ...(select ? { select } : {}), ...(readmit.size ? { readmit: toObj(readmit) } : {}), ...(envSigs.size ? { envSigs: toObj(envSigs) } : {}), ...(ledgers.size ? { attempts: toObj(ledgers) } : {}), ...(selMatched.size ? { selMatched: [...selMatched] } : {}), ...(engineAdmitted.size ? { engineAdmitted: [...engineAdmitted] } : {}) });
   };
   const update = (row) => { row = withParked(row); /* #6205: typed parked{reason, auto_clear} */ store?.log?.(row); onUpdate(row); };
   // #5978 R11: a merge into a staging lane branch does not fire `Closes`: the seam closes the issue and folds its post-deploy checks into the release rollup.

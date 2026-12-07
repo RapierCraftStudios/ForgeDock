@@ -57,6 +57,7 @@ import { USER_ERRORS } from "./help-text.mjs";
 import * as batchHealth from "./lean/batch-health.mjs";
 import { makeAttemptsSeam } from "./lean/attempts.mjs";
 import { cmpVersion } from "./pool/version.mjs";
+import { defaultMinLaneEngine, allStaleLine } from "./lean/engine-skew.mjs";
 import * as _autoChildren from "./lean/autochildren.mjs";
 import { ensureFiledIssueDetailed, updateWaiters, withIssueLock, withWaiters } from "./lean/filed-issue.mjs";
 import { ENV_ISSUE_LABEL, DEFAULT_ENGINE_FILED_CAP } from "./lean/engine-filed.mjs";
@@ -1524,7 +1525,7 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   const kept = b.keptSandboxes(!b.readReport() && b.lastProgressMs() !== null && Date.now() - b.lastProgressMs() <= 10 * 60000); // #6008: a batch with no progress for 10 min has no dispatcher
   const showKept = () => { if (kept.length) print(`kept sandboxes (${kept.length}): ${kept.map((k) => `#${k.issue} age ${Math.round((k.ageMs ?? 0) / 60000)}m phase ${k.phase ?? "?"}`).join(", ")}`); };
   showKept();
-  { const { failedUpgradeLines } = await import("./lean/engine-skew.mjs"); for (const l of failedUpgradeLines(st.staleAgents)) print(l); } // #6399
+  { const { failedUpgradeLines } = await import("./lean/engine-skew.mjs"); for (const l of failedUpgradeLines(st.staleAgents)) print(l); const all = allStaleLine(st.staleAgents, st.agentsTotal); if (all) print(all); } // #6399, #6537
   const { laneStageLines, quietMinOf } = await import("./lean/stage.mjs");
   const stageLines = () => { for (const l of laneStageLines(st, { quietMin: quietMinOf() })) print(`  ${l}`); }; // #6245: per running lane `#N <sub-phase> for Xm (last activity Ys ago)`
   const select = flag(plan.argv ?? [], "--select");
@@ -2255,7 +2256,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
     }, adopt: l.adopt });
     const execMod = await import("./lean/execution.mjs");
     const exec0 = deps.execution !== undefined ? deps.execution : await withPublicDefault(readExecution(cwd), { cwd, repo, gh: (a) => leanIo.gh(a, { cwd }), deps }); // #5748
-    const minLane = readMinLaneEngine(cwd); // R2: execution.min_lane_engine, unset = lower-engine agents are a fallback
+    const minLane = defaultMinLaneEngine(readMinLaneEngine(cwd), ENGINE_VERSION); // R2: execution.min_lane_engine; #6537: unset = the dispatcher's own engine, so a stale agent is never placed
     const exec = exec0 && minLane && exec0.minLaneEngine === undefined ? { ...exec0, minLaneEngine: minLane } : exec0;
     execForNeeds = exec ?? null;
     hybrid = exec?.mode === "hybrid" && Number.isInteger(exec.maxRemote) && exec.maxRemote >= 1;
