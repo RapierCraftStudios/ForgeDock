@@ -580,6 +580,19 @@ export function makePrefilter(opts) {
   return (issue, lane) => prefilterIssue({ ...opts, selfLogins, issue, ...(lane ? { lane } : {}) });
 }
 
+/**
+ * #6529: what a lane does with a pre-filter result when it runs in the lane's first stage (the sandbox), mirroring the dispatcher's
+ * branches in orchestrate.mjs `start`. `null` = go on. `outcome`: invalid | needs-human | deferred; `codeKey` names an OUTCOME_CODES entry.
+ */
+export function sandboxVerdict(pf) {
+  if (!pf) return null;
+  if (pf.closed) return { outcome: "invalid", detail: `pre-filter: ${pf.detail}` };
+  if (!pf.parked) return null;
+  if (pf.kind === "design-spec-required") return { outcome: "needs-human", codeKey: "DESIGN_SPEC_REQUIRED", detail: `pre-filter (#6285): ${pf.detail}; run /design, a FORGE:DESIGN_SPEC comment or the spec label lifts the hold` };
+  if (pf.kind === "northstar-review") return { outcome: "needs-human", codeKey: "NORTHSTAR_REVIEW", detail: `${pf.detail}; label northstar:approved (or rescope the issue) releases it` };
+  return { outcome: "deferred", code: "prefilter.parked", retryInSeconds: 3600, detail: `pre-filter: parked (${pf.kind}): ${pf.detail}` }; // post-deploy parks are re-checked by the sweep, not a lane
+}
+
 /** One report line: how many the pre-filter checked, flagged and closed, what validation cost, and the spend avoided. */
 export function formatPrefilterSummary(rows) {
   const pf = rows.filter((r) => r?.prefilter);
