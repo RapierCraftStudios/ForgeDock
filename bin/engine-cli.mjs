@@ -2263,6 +2263,10 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       const holdId = execMod.remoteHoldId(provider); // #5095: the pool account's usage-limit hold key
       const remoteLanes = execMod.providerLanes({ provider, laneArgs, ...(leanIo?.projector ? { suspendKept: (n) => suspendMarker(leanIo.projector, batch.id)(n, true, "kept for adopt"), resumeKept: (n) => suspendMarker(leanIo.projector, batch.id)(n, false, "adopted") } : {}), ...(typeof provider.agentOnline === "function" ? { agentOnline: (h) => provider.agentOnline(h) } : {}), ledgerFor, env, secrets: exec.secrets, costPerMinute: bud.costPerMinute ?? 0, holdId,
         ...(Number.isFinite(exec.unreachableWindowMin) ? { unreachableWindowMs: exec.unreachableWindowMin * 60000 } : {}),
+        adoptGraceMs: (Number.isFinite(exec.adoptGraceMin) ? exec.adoptGraceMin : 10) * 60000, // #6536
+        onReplaced: async ({ issue, oldHost, newHost, offlineMs }) => { // #6536: one decision per re-placed lane
+          try { await leanIo.gh(["issue", "comment", String(issue), "-R", repo, "--body", `<!-- FORGE:DECISION -->\nLane re-placed: its pool agent \`${oldHost ?? "unknown"}\` stopped polling for ${Math.round(offlineMs / 60000)} min (adopt_grace_min). The old sandbox is fenced and kept on that agent (never deleted); the lane restarted on \`${newHost ?? "a healthy agent"}\` and resumes from the pushed branch or open PR.`]); } catch { /* best effort */ }
+        },
         ...(deps.now ? { now: deps.now } : {}), ...(deps.pollMs ? { pollMs: deps.pollMs } : {}),
         logTail: (h) => { try { return readFileSync(batch.logFile(h.issue), "utf8").slice(-4000); } catch { return ""; } } }); // #4866: a clone failure in the lane log types sandbox.clone
       remoteStop = remoteLanes.stopLane;

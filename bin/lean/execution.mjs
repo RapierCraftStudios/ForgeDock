@@ -155,6 +155,7 @@ export function parseExecution(sec = {}) {
   const uw = Number(str(s.unreachable_window_min));
   // #5094: rotator.mjs reads its per-account quota state; #5205: off/none/false disables auto-detection, anything else is unset (auto)
   const rot = str(s.account_rotator).toLowerCase(), accountRotator = rot === "tokenbaton" ? "tokenbaton" : ["off", "none", "false"].includes(rot) ? "off" : null;
+  const aw = Number(str(s.adopt_grace_min)), adoptGraceMin = str(s.adopt_grace_min) !== "" && Number.isFinite(aw) && aw >= 0 ? aw : null; // #6536: unset: the engine defaults to 10
   const unreachableWindowMin = str(s.unreachable_window_min) !== "" && Number.isFinite(uw) && uw >= 0 ? uw : null; // unset: providerLanes defaults to 5
   // #5748: the `actions` provider's plan (concurrent-job limit), explicit job_limit, CI reserve and dispatcher identity
   const jl = Number(str(s.job_limit)), cr = Number(str(s.ci_reserve));
@@ -163,7 +164,7 @@ export function parseExecution(sec = {}) {
   const plan = ["free", "pro", "team", "enterprise"].includes(str(s.plan).toLowerCase()) ? str(s.plan).toLowerCase() : null;
   const publicDefault = str(s.public_default).toLowerCase() === "actions" ? "actions" : null; // #5900: opt-in only
   const dispatcher = /^[A-Za-z0-9][A-Za-z0-9-]*(\[bot\])?$/.test(str(s.dispatcher)) ? str(s.dispatcher) : null;
-  return { mode, maxRemote, provider, image, secrets, budget, ...(jobLimit ? { jobLimit } : {}), ...(ciReserve !== null ? { ciReserve } : {}), ...(plan ? { plan } : {}), ...(publicDefault ? { publicDefault } : {}), ...(dispatcher ? { dispatcher } : {}), ...(hostFallback !== null ? { hostFallback } : {}), ...(hostCapabilities.length ? { hostCapabilities } : {}), ...(offloadWrappers.length ? { offloadWrappers } : {}), ...(hostCapabilityPatterns.length ? { hostCapabilityPatterns } : {}), ...(endpoint ? { endpoint } : {}), ...(tokenEnv ? { tokenEnv } : {}), ...(tokenFile ? { tokenFile } : {}), ...(cacheStore ? { cacheStore } : {}), ...(allowActions ? { allowActions } : {}), ...(fallbackLocal ? { fallbackLocal } : {}), ...(capacityFallbackAfter !== null ? { capacityFallbackAfter } : {}), ...(heavy !== null ? { heavy } : {}), ...(unreachableWindowMin !== null ? { unreachableWindowMin } : {}), ...(Object.keys(relay).length ? { relay } : {}), ...(warmSandboxes ? { warmSandboxes } : {}), ...(repoSource ? { repoSource } : {}), ...(accountRotator ? { accountRotator } : {}), ...(lt.tools.length ? { laneTools: lt.tools } : {}), ...(lt.errors.length ? { laneToolsErrors: lt.errors } : {}) };
+  return { mode, maxRemote, provider, image, secrets, budget, ...(adoptGraceMin !== null ? { adoptGraceMin } : {}), ...(jobLimit ? { jobLimit } : {}), ...(ciReserve !== null ? { ciReserve } : {}), ...(plan ? { plan } : {}), ...(publicDefault ? { publicDefault } : {}), ...(dispatcher ? { dispatcher } : {}), ...(hostFallback !== null ? { hostFallback } : {}), ...(hostCapabilities.length ? { hostCapabilities } : {}), ...(offloadWrappers.length ? { offloadWrappers } : {}), ...(hostCapabilityPatterns.length ? { hostCapabilityPatterns } : {}), ...(endpoint ? { endpoint } : {}), ...(tokenEnv ? { tokenEnv } : {}), ...(tokenFile ? { tokenFile } : {}), ...(cacheStore ? { cacheStore } : {}), ...(allowActions ? { allowActions } : {}), ...(fallbackLocal ? { fallbackLocal } : {}), ...(capacityFallbackAfter !== null ? { capacityFallbackAfter } : {}), ...(heavy !== null ? { heavy } : {}), ...(unreachableWindowMin !== null ? { unreachableWindowMin } : {}), ...(Object.keys(relay).length ? { relay } : {}), ...(warmSandboxes ? { warmSandboxes } : {}), ...(repoSource ? { repoSource } : {}), ...(accountRotator ? { accountRotator } : {}), ...(lt.tools.length ? { laneTools: lt.tools } : {}), ...(lt.errors.length ? { laneToolsErrors: lt.errors } : {}) };
 }
 
 const round1 = (x) => Math.round(x * 10) / 10;
@@ -726,7 +727,7 @@ const HALTED = { terminalReason: "deferred", detail: "batch halted (schedd hando
  * (`backendId`; the sandbox's own id kept as `laneBackendId`), so orchestrate can place lanes away from a limited pool.
  */
 export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env, secrets = [], pollMs = 5000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
-  costPerMinute = 0, now = () => Date.now(), unreachableWindowMs = 300000, logTail = null, holdId = null, agentOnline = null, suspendKept = null, resumeKept = null, phaseOf = null }) {
+  costPerMinute = 0, now = () => Date.now(), unreachableWindowMs = 300000, logTail = null, holdId = null, agentOnline = null, suspendKept = null, resumeKept = null, phaseOf = null, adoptGraceMs = 0, onReplaced = null }) {
   // #6008: a sandbox kept for adopt keeps running with no dispatcher: record it (issue, since, phase) and tell it to suspend (the lane refuses push/merge until adopted)
   const keepNote = (r, n, h) => {
     if (!Number.isInteger(n)) return r;
@@ -784,6 +785,23 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
     ? { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_AUTH, retryInSeconds: 300, detail: `sandbox ${h.id} kept answering 401 (${e.hop === "agent" ? "the pool agent refused the router" : "check the pool token"}): ${errText(e)}; kept for adopt on resume` }
     : { terminalReason: "deferred", code: OUTCOME_CODES.SANDBOX_UNREACHABLE, retryInSeconds: 60,
       detail: `sandbox ${h.id} ${errText(e)}; kept for adopt on resume` });
+  // #6536: a sandbox whose pool agent has been silent for `adoptGraceMs` is declared lost: the router fences it (re-keyed, kept on the
+  // agent, never deleted) and the lane starts fresh on a healthy agent (run-issue resumes from the pushed branch or open PR itself).
+  const replacedFrom = new Map(); // issue -> {host, ms}: fenced here, reported once the replacement has started
+  const lost = async (n, h) => {
+    if (!(adoptGraceMs > 0) || typeof provider.agentSilentMs !== "function" || typeof provider.fence !== "function") return false;
+    const sil = await provider.agentSilentMs(h).catch(() => null);
+    if (!sil || !Number.isFinite(sil.ms) || sil.ms < adoptGraceMs) return false;
+    let ok = false; try { ok = (await provider.fence(h)) === true; } catch { ok = false; }
+    if (ok) replacedFrom.set(n, { host: sil.agent ?? null, ms: sil.ms });
+    return ok;
+  };
+  const reportReplaced = async (n, h) => {
+    const from = replacedFrom.get(n);
+    if (!from) return;
+    replacedFrom.delete(n);
+    try { const to = await provider.agentSilentMs?.(h).catch(() => null); await onReplaced?.({ issue: n, oldHost: from.host, newHost: h.agent ?? to?.agent ?? null, offlineMs: from.ms }); } catch { /* best effort */ }
+  };
   const unreachable = (h, e) => keepNote(unreachable0(h, e), h?.issue, h);
   const tailOf = async (h) => { try { return typeof logTail === "function" ? String(await logTail(h) ?? "") : ""; } catch { return ""; } };
   const settleClone = (r, id) => (r?.terminalReason === "engine-error" && r.code === undefined && isEgressTimeout(r.detail) ? egressDeferred(id, errLine(r.detail))
@@ -852,7 +870,7 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
       const left = (led?.entries("sandbox") ?? []).find((e) => e.value === base.id);
       if (left) {
         // #4672: a sandbox kept as unreachable is adopted when the provider answers again; it is torn down only when it is gone.
-        const kept = await adoptLeft(n, left, ctx);
+        const kept = (await lost(n, left.handle ?? base)) ? null : await adoptLeft(n, left, ctx); // #6536: a fenced sandbox is not adopted
         if (kept) return kept;
         if (!(await tear(led, base))) return { terminalReason: "engine-error", detail: `sandbox ${base.id} from an earlier attempt could not be torn down` };
       }
@@ -862,6 +880,7 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
         h = { ...base, ...(await provider.start({ issue: n, args: laneArgs(n, lane), env, secrets, ...(ctx.minLaneEngine ? { minLaneEngine: ctx.minLaneEngine } : {}) })) };
         if (!Number.isFinite(h.startedAt)) h.startedAt = base.startedAt;
         started = true;
+        await reportReplaced(n, h); // #6536
         ctx.onStart?.({ ...(Number.isInteger(h.pid) ? { pid: h.pid } : {}), handle: h, remote: true });
         r = settleClone(await wait(h, undefined, ctx.signal, ctx.onStage), base.id);
         if (ctx.signal?.aborted) return keepNote(HALTED, n, h); // #5669: the sandbox stays for adopt, whatever `r` is
@@ -907,7 +926,7 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
         else { ctx.onLive?.(); r = await wait(h, g, ctx.signal, ctx.onStage); } // #4504: a live sandbox is awaited in the background
         if (ctx.signal?.aborted) { keepNote(HALTED, n, h); return null; } // #5669: halted: left for the next adopt, no tear
       } catch (e) {
-        if (e?.unreachable) return withUsage(unreachable(h, e), h); // #4672: same tolerance; no tear, left for the next adopt
+        if (e?.unreachable) { if (await lost(n, h)) return null; return withUsage(unreachable(h, e), h); } // #4672: same tolerance; no tear, left for the next adopt; #6536: unless the agent stayed silent past the grace
         r = { terminalReason: "engine-error", detail: `sandbox ${h.id}: ${errText(e)}` };
       }
       return withUsage(tearAfter(led, h, r), h); // #5808: teardown runs after the result is handed back
