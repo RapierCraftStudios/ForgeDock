@@ -3,7 +3,7 @@
 // #6238: the shared dedupe helper for engine-filed issues.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ensureFiledIssue, resetEngineLogin, plainToken, parseWaiters, withWaiters, updateWaiters } from "./filed-issue.mjs";
+import { findFiledIssuesStrict, findFiledIssues, ensureFiledIssue, resetEngineLogin, plainToken, parseWaiters, withWaiters, updateWaiters } from "./filed-issue.mjs";
 
 const tracker = (author = { login: "forge-bot", is_bot: true }) => {
   const issues = [], comments = [], assoc = {};
@@ -143,5 +143,13 @@ describe("#6261 concurrency", () => {
     const nos = await Promise.all([1, 2, 3].map(() => ensureFiledIssue({ ghc, repo: "o/r", key: KEY, title: "t", body: `b\n${KEY}` })));
     assert.deepEqual(nos, [1, 1, 1]);
     assert.equal(t.issues.length, 1);
+  });
+});
+
+describe("#6569 strict lookup", () => {
+  it("throws on gh failure while the soft lookup returns empty", async () => {
+    const ghc = async () => { throw new Error("rate limited"); };
+    await assert.rejects(findFiledIssuesStrict({ ghc, repo: "o/r", key: "<!-- K -->" }));
+    assert.deepEqual(await findFiledIssues({ ghc, repo: "o/r", key: "<!-- K -->" }), []);
   });
 });

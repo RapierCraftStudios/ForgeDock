@@ -12,16 +12,17 @@ import { ensureFiledIssueDetailed } from "./filed-issue.mjs";
 
 export const STAGING_RED_LABEL = "staging-red";
 export const DEFAULT_CAP = 3, DEFAULT_WINDOW = 10;
-const BAD = new Set(["failure", "timed_out", "cancelled", "startup_failure", "action_required"]);
+const BAD = new Set(["failure", "timed_out", "startup_failure", "action_required"]);
 const sha12 = (s) => String(s ?? "").slice(0, 12);
 
-/** Check-runs of one commit -> {state: red|pending|green|none, failing: [{name, conclusion}]}. A cancelled job counts as red (it never ran). */
+/** Check-runs of one commit -> {state: red|pending|green|none, failing: [{name, conclusion}]}. A cancelled job (cancel-in-progress superseded it) is not red: a commit with cancelled rows and no failure is `pending` (unsettled, never a green bound). */
 export function commitState(checks) {
   const rows = (Array.isArray(checks) ? checks : []).filter((c) => c && typeof c.name === "string");
   if (!rows.length) return { state: "none", failing: [] };
   const failing = rows.filter((c) => c.status === "completed" && BAD.has(c.conclusion)).map((c) => ({ name: c.name, conclusion: c.conclusion }));
   if (failing.length) return { state: "red", failing };
-  return { state: rows.some((c) => c.status !== "completed") ? "pending" : "green", failing: [] };
+  const unsettled = rows.some((c) => c.status !== "completed" || c.conclusion === "cancelled");
+  return { state: unsettled ? "pending" : "green", failing: [] };
 }
 
 /**
