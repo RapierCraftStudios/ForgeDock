@@ -47,7 +47,7 @@ import { hasRecipe, installLaneTools, genericInstallCommands, missingPythonModul
 import { probeValidateTools, toolProbeEvent } from "./toolprobe.mjs"; // #6269
 import { testRunnerProblems, hostOnlyProblems, preflightProbes, preflightProblems, hostEnvDefects, unsetEnvVars, runPreflight, knownToContract, declaredEnv, resolvesInRepo, envProbeCommand, depInstallFailures, toolMissingInstalls, testRunSummary, projectBinDirs, withLocalBins, manifestDepOwner, collectOnlyCommand, collectImportMiss, contractCommands } from "./preflight.mjs";
 import { resolveLane, isDefaultLane, isShippedLane, DEFAULT_STAGING_BRANCH } from "./lane.mjs";
-import { splitGate, rationaleLine } from "./decompose.mjs";
+import { splitGate, rationaleLine, decomposeDecision, DEFAULT_MAX_REQUIREMENTS } from "./decompose.mjs";
 import { ceilingFor, ceilingInfo, modelInfo, restartDecision, DEFAULT_CEILING, WINDOW_SHARE, RESTART_COST_USD, CACHE_READ_USD, REAL_LIMIT_SHARE, predictRestart, handoffFacts, routeHandoff, buildReadsOf, NARROW_NOTE } from "./ceiling.mjs";
 import { dockerLabels, LEDGER_TTL_MS } from "./ledger.mjs";
 import { batchImageCache, envNamesOf, provisionSandboxes } from "./testsandbox.mjs";
@@ -400,7 +400,7 @@ export async function runCore(o) {
   const ghMeter = makeGhMeter(), ghBudgetAtStart = o.io?.ghBudget?.stats?.() ?? null; // GH_CALLS: this lane's gh calls by kind (requested) next to what reached GitHub
   if (typeof o.io?.gh === "function") { const rawIo = o.io; o = { ...o, io: new Proxy(rawIo, { get: (t, k, r) => (k === "gh" ? ghMeter.wrap(Reflect.get(t, k, r).bind(t)) : Reflect.get(t, k, r)) }) }; }
   const { issue, repo, lane: requestedLane = null, laneOverride = false, branches = {}, cwd, dir, io, builderModel = null, reviewerModel = DEFAULT_REVIEWER_MODEL, fixModel = null,
-    toolchainOverride = null, testRunners = null, coupledFiles = null, validateRecipes = null, validateRegenerate = null, validateCatalogSources = null, routeReachability = null, docsConfig = null, launchSurfaces = null, outcomeEvidenceConfig = null, ciBudget = null, pagesConfig = null, designConfig = null, prodParity = null, envSetup = null, ciMaxMinutes = 360, mergeTrain = "off", holdMergesDuringReleaseCi = true, conformance = "shadow", conformanceKinds = null, conformanceMutation = "off", reviewIncomplete = "needs-human", reviewShardFiles = 40, reviewMinCoverage = 0.8, reproTest = "prefer", reproQuality = "shadow", closeParent = false, mergeWait = "required", maxSessionLimitPauses = DEFAULT_MAX_SESSION_LIMIT_PAUSES, cliIdleMinutes = 15, cliMaxMinutes = 180, cliBusyMinutes = 45, contextCeilingTokens = null, contextWindowShare = WINDOW_SHARE, contextRestartCostUsd = RESTART_COST_USD, contextCeilingBySize = null, routeHandoffTokens: routeHandoffCfg = null, splitPlan = false, turnBudgets = null, laneLimits = null, maxMergeRetries = 5, contractMaxCorrections = 3, reviewMaxResumes = 3, sessionLimitMaxWaitMs = DEFAULT_SESSION_LIMIT_WAIT_MS, contextWaitSeconds = 5, onProgress = () => {}, emitTelemetry = null, random = Math.random } = o;
+    toolchainOverride = null, testRunners = null, coupledFiles = null, validateRecipes = null, validateRegenerate = null, validateCatalogSources = null, routeReachability = null, docsConfig = null, launchSurfaces = null, outcomeEvidenceConfig = null, ciBudget = null, pagesConfig = null, designConfig = null, prodParity = null, envSetup = null, ciMaxMinutes = 360, mergeTrain = "off", holdMergesDuringReleaseCi = true, conformance = "shadow", conformanceKinds = null, conformanceMutation = "off", reviewIncomplete = "needs-human", reviewShardFiles = 40, reviewMinCoverage = 0.8, reproTest = "prefer", reproQuality = "shadow", closeParent = false, maxRequirements = DEFAULT_MAX_REQUIREMENTS, mergeWait = "required", maxSessionLimitPauses = DEFAULT_MAX_SESSION_LIMIT_PAUSES, cliIdleMinutes = 15, cliMaxMinutes = 180, cliBusyMinutes = 45, contextCeilingTokens = null, contextWindowShare = WINDOW_SHARE, contextRestartCostUsd = RESTART_COST_USD, contextCeilingBySize = null, routeHandoffTokens: routeHandoffCfg = null, splitPlan = false, turnBudgets = null, laneLimits = null, maxMergeRetries = 5, contractMaxCorrections = 3, reviewMaxResumes = 3, sessionLimitMaxWaitMs = DEFAULT_SESSION_LIMIT_WAIT_MS, contextWaitSeconds = 5, onProgress = () => {}, emitTelemetry = null, random = Math.random } = o;
   // #6207: one builder session by default. The plan session is always resumed by the build (no digest restart); `engine.split_plan: true` restores the
   // two-session path, where a plan above engine.route_handoff_tokens (default 40000) hands the build a digest. An explicit route_handoff_tokens wins.
   const routeHandoffTokens = routeHandoffCfg ?? (splitPlan === true ? 40000 : 0);
@@ -1579,6 +1579,35 @@ export async function runCore(o) {
     if (!open.length) return { kind: "untyped", problem: `its dependencies ${b.issues.map((n) => `#${n}`).join(", ")} are not open` };
     return { kind: "dependency", issues: open, blockers };
   }
+  /** Files a split's sub-issues, posts FORGE:DECOMPOSED and ends the lane "decomposed" (the builder block of #4396 and the up-front decision of #6563). */
+  async function fileSplit(b, s, refs) {
+      const filed = [];
+      try {
+        for (const sub of b.subissues) {
+          const lines = [`**Parent**: #${issue}`, ...sub.dependsOn.map((j) => `**Depends on**: #${filed[j]}`)];
+          // #4153: the parent's milestone, so each sub-issue derives the parent's lane before any lane runs.
+          const out = String(await ghw(["issue", "create", "-R", repo, "--title", sub.title, "--body", stampBody(`${sub.body.trim()}\n\n${lines.join("\n")}`, "decompose", { parent: issue }), ...(milestone ? ["--milestone", milestone] : [])]));
+          const n = Number(/\/issues\/(\d+)/.exec(out)?.[1]);
+          if (!Number.isSafeInteger(n)) throw new Error(`cannot parse the sub-issue number from: ${out.slice(0, 200)}`);
+          filed.push(n);
+        }
+      } catch (e) { return await finish("engine-error", `filing sub-issues failed after ${refs(filed) || "none"}: ${e?.message ?? e}`, { subissues: filed }); }
+      const why = rationaleLine(b.rationale);
+      T.decisions.push(`Builder block: split into ${refs(filed)} (${why})`);
+      for (const e of b.serialized ?? []) T.decisions.push(`Serialised sub-issue #${filed[e.from]} behind #${filed[e.to]}: both edit ${e.files.slice(0, 5).join(", ")} (#4385)`);
+      let marked = false;
+      try { await post("FORGE:DECOMPOSED", `## Split into sub-issues\n${filed.map((n, i) => `- #${n} ${b.subissues[i].title}`).join("\n")}\n\nRationale: ${why}\n\n${s}`); marked = true; } catch { /* best effort */ }
+      // #4337: with decomposition.close_parent, the tracker closes only once its trail and label exist: dependents then wait on the sub-issues, not on it.
+      if (await label("decomposed") && marked && closeParent) {
+        try {
+          // #5152: the scope moved to the sub-issues, it was not dropped: `completed`, never `not planned`
+          await ghw(["issue", "close", String(issue), "-R", repo, "--reason", "completed", "--comment",
+            `Decomposed into ${refs(filed)}; this tracker is closed and its dependents wait on the sub-issues. A trusted \`FORGE:DECOMPOSED:REVOKED\` reopens it.`]);
+          T.decisions.push(`Closed the decomposed parent (completed; scope moved to sub-issues); tracked by ${refs(filed)}`);
+        } catch { /* best effort: the parent stays open, as before #4337 */ }
+      }
+      return await finish("decomposed", `split into ${refs(filed)}`, { code: OUTCOME_CODES.DECOMPOSED, subissues: filed, decomposition: b.rationale });
+  }
   /** Ends a run whose builder stayed blocked: only a typed human reason is needs-human. */
   async function endBlocked(b, summary) {
     const s = summary ?? "(no summary)";
@@ -1645,34 +1674,7 @@ export async function runCore(o) {
       if (b.paths.length) try { await recordDecisions([{ choice: `${b.decision} no longer holds; replaced by the amendment`, why: b.why, anchors: b.paths, ...(b.supersedes ? { supersedes: b.supersedes } : {}) }], { issue: f.amendment, repo, post }); } catch { /* the register is best effort */ }
       return await finish("dependency-open", `design invalidated; waiting on amendment #${f.amendment}`, { code: OUTCOME_CODES.DESIGN_INVALIDATED, dependencies: [f.amendment], amendment: f.amendment, epic }, OUTCOME_CODES.DESIGN_INVALIDATED);
     }
-    if (b.kind === "split") {
-      const filed = [];
-      try {
-        for (const sub of b.subissues) {
-          const lines = [`**Parent**: #${issue}`, ...sub.dependsOn.map((j) => `**Depends on**: #${filed[j]}`)];
-          // #4153: the parent's milestone, so each sub-issue derives the parent's lane before any lane runs.
-          const out = String(await ghw(["issue", "create", "-R", repo, "--title", sub.title, "--body", stampBody(`${sub.body.trim()}\n\n${lines.join("\n")}`, "decompose", { parent: issue }), ...(milestone ? ["--milestone", milestone] : [])]));
-          const n = Number(/\/issues\/(\d+)/.exec(out)?.[1]);
-          if (!Number.isSafeInteger(n)) throw new Error(`cannot parse the sub-issue number from: ${out.slice(0, 200)}`);
-          filed.push(n);
-        }
-      } catch (e) { return await finish("engine-error", `filing sub-issues failed after ${refs(filed) || "none"}: ${e?.message ?? e}`, { subissues: filed }); }
-      const why = rationaleLine(b.rationale);
-      T.decisions.push(`Builder block: split into ${refs(filed)} (${why})`);
-      for (const e of b.serialized ?? []) T.decisions.push(`Serialised sub-issue #${filed[e.from]} behind #${filed[e.to]}: both edit ${e.files.slice(0, 5).join(", ")} (#4385)`);
-      let marked = false;
-      try { await post("FORGE:DECOMPOSED", `## Split into sub-issues\n${filed.map((n, i) => `- #${n} ${b.subissues[i].title}`).join("\n")}\n\nRationale: ${why}\n\n${s}`); marked = true; } catch { /* best effort */ }
-      // #4337: with decomposition.close_parent, the tracker closes only once its trail and label exist: dependents then wait on the sub-issues, not on it.
-      if (await label("decomposed") && marked && closeParent) {
-        try {
-          // #5152: the scope moved to the sub-issues, it was not dropped: `completed`, never `not planned`
-          await ghw(["issue", "close", String(issue), "-R", repo, "--reason", "completed", "--comment",
-            `Decomposed into ${refs(filed)}; this tracker is closed and its dependents wait on the sub-issues. A trusted \`FORGE:DECOMPOSED:REVOKED\` reopens it.`]);
-          T.decisions.push(`Closed the decomposed parent (completed; scope moved to sub-issues); tracked by ${refs(filed)}`);
-        } catch { /* best effort: the parent stays open, as before #4337 */ }
-      }
-      return await finish("decomposed", `split into ${refs(filed)}`, { code: OUTCOME_CODES.DECOMPOSED, subissues: filed, decomposition: b.rationale });
-    }
+    if (b.kind === "split") return await fileSplit(b, s, refs);
     return await needsHuman(`Builder is blocked without a valid typed reason after one correction (${b.problem}): ${s}`, OUTCOME_CODES.BUILDER_BLOCK_UNTYPED);
   }
 
@@ -3041,6 +3043,18 @@ export async function runCore(o) {
         ev({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: deferredN, named_files: namedPaths(iss.body ?? "").length });
         await emit({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: deferredN, named_files: namedPaths(iss.body ?? "").length });
         T.decisions.push(`Contract frozen (${hash}): ${frozen.requirements.length} requirement(s), ${deferredN} deferred pending review`);
+        { // #6563: requirement count is a size signal: a large frozen contract in disjoint path clusters is split before implement
+          const child = /^\*\*Parent\*\*:\s*#\d+/m.test(iss?.body ?? "") || (iss?.comments ?? []).some((c) => String(c?.body ?? c).trimStart().startsWith("<!-- FORGE:DECOMPOSED"));
+          const dd = child ? null : decomposeDecision(frozen, { maxRequirements, maxSubissues: MAX_SUBISSUES });
+          if (dd) {
+            ev({ event: "DECOMPOSE_DECISION", count: dd.count, clusters: dd.clusters.length, verdict: dd.verdict, reason: dd.reason, coupled: dd.coupled });
+            if (dd.verdict === "split") return await fileSplit({ kind: "split", rationale: dd.rationale, subissues: dd.subissues, serialized: [] }, `The frozen contract has ${dd.count} requirements in ${dd.clusters.length} disjoint path clusters (decomposition.max_requirements ${maxRequirements}).`, (ns) => ns.map((n) => `#${n}`).join(", "));
+            if (dd.coupled) {
+              T.decisions.push(`Decompose decision: ${dd.count} requirements stay one lane (${dd.reason}); work the contract as an ordered checklist, one requirement at a time`);
+              await checkpoint("decompose-checklist"); // a context restart resumes from this commit instead of redoing work
+            }
+          }
+        }
       } else {
         T.validate = lightDone ? "light lane (no plan session)" : resumed ? "resumed (existing branch)" : "recovered (frozen contract)";
       }
