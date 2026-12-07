@@ -226,7 +226,7 @@ function world(o = {}) {
           if (fix && n > 2 && /does not conform/.test(c.prompt) && o.resumeChanged) w.changed = o.resumeChanged;
           if (/Merging origin\//.test(c.prompt) && o.syncChanged) w.changed = o.syncChanged;
           if (r?.status === "blocked" || ["invalid", "already-fixed"].includes(r?.status)) put("result.json", JSON.stringify(r));
-          else if (r) put("result.json", JSON.stringify({ ...r, requirements: (fix && n > 2 ? o.resumeClaims : null) ?? o.claims ?? w.contract.requirements.filter((x) => x.disposition === "deliver").map((x) => ({ id: x.id, status: "implemented", evidence: "src/foo.js:3" })),
+          else if (r) put("result.json", JSON.stringify({ ...r, requirements: ((fix && n > 2 ? o.resumeClaims : null) ?? o.claims)?.map((c) => ({ evidence: "src/foo.js:3", ...c })) ?? w.contract.requirements.filter((x) => x.disposition === "deliver").map((x) => ({ id: x.id, status: "implemented", evidence: "src/foo.js:3" })),
             validation: (fix && n > 2 ? o.resumeValidation : null) ?? o.validation ?? (w.contract.validate ?? []).map((v) => ({ id: v.id, command: v.command, exit: 0 })), amendments: (fix && n > 2 ? o.resumeAmendments : null) ?? o.amendments ?? [] }));
         }
         if ((fix && !o.freshNoCommit) || /Merging origin\//.test(c.prompt)) { w.head = `bbbb${w.calls.length}`.padEnd(16, "0"); if (!o.leaveConflicts) { w.conflictFiles = []; w.mergeInProgress = false; } }
@@ -11179,6 +11179,18 @@ describe("#6425 untyped block escalation ladder", () => {
 });
 
 describe("hand-off refused on an empty requirement row (R1, R2)", () => {
+  it("an empty evidence row after the one resume refuses the hand-off: needs-human, no PR, nothing merged", async () => {
+    const w = world({ claims: [{ id: "R1", status: "implemented", evidence: "" }], reviews: [conf({})] });
+    const r = await run(w);
+    assert.equal(r.terminalReason, "needs-human"); assert.equal(r.code, OUTCOME_CODES.CONFORMANCE_OMISSION);
+    assert.equal(w.merges.length, 0); assert.equal(w.prs.length, 0);
+    assert.equal(builders(w).length, 3, "plan + implement + one resume");
+    assert.match(builders(w)[2][4], /matrix is missing file:line evidence|missing file:line evidence/);
+  });
+  it("a resume that fills the row lets the hand-off through", async () => {
+    const w = world({ claims: [{ id: "R1", status: "implemented", evidence: "" }], resumeClaims: [{ id: "R1", status: "implemented", evidence: "src/foo.js:3" }], reviews: [conf({})] });
+    assert.equal((await run(w)).terminalReason, "merged");
+  });
   it("lean.mjs resumes the builder through the SELF_CHECK_RED path on a matrix finding", () => {
     const src = readFileSync(new URL("./lean.mjs", import.meta.url), "utf8");
     assert.match(src, /red = \(await selfCheckNow\(\)\) === "red" \? selfCheckFailures\(rec\)/);

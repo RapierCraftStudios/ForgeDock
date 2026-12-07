@@ -29,7 +29,7 @@ describe("preflightFindings (in-session conformance preflight)", () => {
     assert.deepEqual(preflightFindings({ contract: contract(), validate: [{ id: "V1", status: "ci" }] }), []);
   });
   it("a requirement with no linked test is unverified whatever ran", () => {
-    const c = contract({ deliverables: [{ path: "src/p.js", requirements: ["R1"] }] });
+    const c = contract({ deliverables: [{ path: "src/p.js", requirements: ["R1"] }], validate: [{ id: "V1", command: "make check" }] });
     assert.match(preflightFindings({ contract: c, validate: [{ id: "V1", rc: 0 }] })[0].detail, /no test deliverable linked/);
   });
   it("agrees with the engine's own unverifiedRequirements for the same evidence", () => {
@@ -70,7 +70,8 @@ describe("requirement -> file:line -> test matrix (R1, R2)", () => {
   });
   it("a missing status row is an empty row; no result yet is not judged; out-of-band needs no test id", () => {
     assert.equal(preflightFindings({ contract: contract(), result: done([]), validate: [{ id: "V1", rc: 0 }] }).filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY).length, 1);
-    assert.equal(requirementMatrix(contract(), null)[0].empty.length, 2);
+    assert.deepEqual(requirementMatrix(contract(), null)[0].empty, ["file:line evidence"], "the linked test deliverable supplies the test id");
+    assert.equal(requirementMatrix(contract({ deliverables: [{ path: "src/p.js", requirements: ["R1"] }], validate: [] }), null)[0].empty.length, 2, "no linked test and no validate row: the test id is empty too");
     assert.deepEqual(requirementMatrix(contract({ requirements: [{ id: "R1", disposition: "deliver", verify: "out_of_band" }] }), done([{ id: "R1", evidence: "a/b.js:3" }]))[0].empty, []);
   });
   it("the matrix finding makes the builder's red self-check record fail the hand-off", () => {
