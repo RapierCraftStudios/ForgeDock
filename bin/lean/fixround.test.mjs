@@ -149,3 +149,4 @@ describe("#5348 narrow fix profile: prompt budget", () => {
 });
 
 // #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.
+// #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.

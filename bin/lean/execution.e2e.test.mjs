@@ -80,3 +80,4 @@ else writeFileSync(rf, JSON.stringify(n === 1 ? { terminalReason: "merged", pr: 
     assert.equal(existsSync(dead.path), false);
   });
 });
+// #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.

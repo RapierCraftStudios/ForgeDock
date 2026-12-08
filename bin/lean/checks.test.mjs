@@ -261,3 +261,4 @@ test("Python: a configured typescript.lint or python.lint never replaces ruff", 
 });
 
 // #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.
+// #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.

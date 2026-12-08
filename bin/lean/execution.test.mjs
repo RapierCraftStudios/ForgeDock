@@ -1565,3 +1565,4 @@ describe("#6523 lane_tool_recipes", () => {
     assert.equal(parseExecution({}).laneToolRecipes, undefined);
   });
 });
+// #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.

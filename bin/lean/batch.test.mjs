@@ -2357,3 +2357,4 @@ describe("runner claim (#6526)", () => {
     assert.equal(b.store.runnerForeign()?.pid, process.ppid);
   });
 });
+// #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.
