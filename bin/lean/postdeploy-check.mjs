@@ -129,10 +129,22 @@ export function tickItems(body, ids = null) {
 }
 
 /** #4755: per checklist item `{id, done}`: its check id (null when none) and whether it is already ticked. */
-const itemStates = (body) => {
+const DUE_TOKEN_RE = /\bdue:(\d{4})-(\d{2})-(\d{2})\b/; // #6716: `due:YYYY-MM-DD` or `[due:YYYY-MM-DD]` in the item text
+export const itemStates = (body) => {
   const ids = itemCheckIds(body);
-  return noComments(String(body ?? ""), " ").split("\n").map((l) => ITEM_RE.exec(l)).filter(Boolean).map((m, i) => ({ id: ids[i], done: /^\s*[-*]\s+\[[xX]\]/.test(m[0]) }));
+  return noComments(String(body ?? ""), " ").split("\n").map((l) => ITEM_RE.exec(l)).filter(Boolean).map((m, i) => {
+    const d = DUE_TOKEN_RE.exec(m[1]);
+    return { id: ids[i], done: /^\s*[-*]\s+\[[xX]\]/.test(m[0]), dueMs: d ? Date.UTC(+d[1], +d[2] - 1, +d[3]) : null, text: m[1] };
+  });
 };
+/** #6716: tick the `index`-th checklist item and append `note` (`measured: ...` or `stale: reason`, one line); others are untouched. */
+export function tickItemAt(body, index, note) {
+  let i = 0;
+  return String(body ?? "").split("\n").map((l) => {
+    if (!ITEM_RE.test(l) || i++ !== index) return l;
+    return `${l.replace(/\[ \]/, "[x]")} — ${String(note).replace(/\s+/g, " ").trim().slice(0, 300)}`;
+  }).join("\n");
+}
 const ROLLUP_RE = /<!--\s*FORGE:POSTDEPLOY_ROLLUP:/;
 /** #4755: the check ids a FORGE:PROBE record of `fix` reported failing. */
 const failedIdsOf = (body, fix) => {
