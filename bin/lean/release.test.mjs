@@ -206,6 +206,17 @@ describe("release job (#5211)", () => {
     assert.doesNotMatch(body(create), /scorecard/i);
   });
 
+  it("#6621: without release.scorecard the cut never crawls comments for the scorecard and the PR body has none", async () => {
+    const a = await promote({ releasePr: [] });
+    const create = a.io.calls.find((c) => c[1] === "create");
+    assert.ok(create);
+    assert.doesNotMatch(create[create.indexOf("--body") + 1], /scorecard/i);
+    assert.ok(!a.io.calls.some((c) => c.some((x) => /issues\/comments|pulls\/comments/.test(String(x)))), "no comment crawl on the release path");
+    const { readReleaseConfig } = await import("./release.mjs");
+    assert.equal(readReleaseConfig("release:\n  scorecard: true\n").scorecard, true);
+    assert.equal(readReleaseConfig("release:\n  mode: snapshot\n").scorecard, undefined);
+  });
+
   it("#6603: preflight records the green staging SHA for ci-green's tree reuse", async () => {
     const io = fakeIo(), root = tmp(), id = newReleaseId();
     const mod = await import("./release.mjs");

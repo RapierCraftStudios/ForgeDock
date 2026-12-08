@@ -68,7 +68,7 @@ export function readReleaseConfig(raw) {
   let r = {};
   try { r = parseForgeYaml(String(raw ?? ""))?.release ?? {}; } catch { r = {}; }
   const off = (v) => ["false", "off", "no", "0", ""].includes(String(v ?? "").trim().toLowerCase());
-  return { autoMerge: !off(r.auto_merge), artifactCheck: r.artifact_check || null, versionSync: !off(r.version_sync), publishWorkflow: r.publish_workflow || null, ...(r.managed !== undefined && !off(r.managed) ? { managed: true } : {}), ...managedKeys(raw, r), ...freezeKeys(raw, r), ...optKeys(r), ...snapshotKeys(r), ...ciGreenKeys(r) };
+  return { ...(r.scorecard !== undefined && !off(r.scorecard) ? { scorecard: true } : {}), autoMerge: !off(r.auto_merge), artifactCheck: r.artifact_check || null, versionSync: !off(r.version_sync), publishWorkflow: r.publish_workflow || null, ...(r.managed !== undefined && !off(r.managed) ? { managed: true } : {}), ...managedKeys(raw, r), ...freezeKeys(raw, r), ...optKeys(r), ...snapshotKeys(r), ...ciGreenKeys(r) };
 }
 
 /** `{nightly, budget}` (#5569) only when `release.managed` is on: the forge.yaml `nightly:` and `budget:` blocks. */
@@ -233,11 +233,12 @@ async function releasePrStep(ctx) {
 }
 
 /** The per-release scorecard (#6084) as a PR-body section with its regressions line; "" on any error (never blocks the PR). */
-async function scorecardBody({ io, repo, state }) {
+async function scorecardBody({ io, repo, state, config }) {
+  // #6621: opt-in (forge.yaml release.scorecard: true). The repo-wide comment crawl took 27-68 min per cut and runs on synchronous gh
+  // calls, so no in-process timeout can bound it; a release never pays for it unless asked. A test/host seam (io.scorecard) still renders.
+  if (!io.scorecard && config?.scorecard !== true) return "";
   try {
-    // the scorecard is a PR-body nicety: a repo-wide comment crawl took 27-68 min per release (past GitHub's 30k-comment cap), so it reads the cache and gets 60 s
-    const SCORECARD_MS = 60_000;
-    const sc = io.scorecard ? await io.scorecard({ repo, release: state.release?.version ?? state.id }) : await Promise.race([(await import("../stats/scorecard.mjs")).gatherScorecard({ repo, release: state.release?.version ?? state.id }, { gh: io.gh, useCache: true }), new Promise((r) => { const t = setTimeout(() => r(null), SCORECARD_MS); t.unref?.(); })]);
+    const sc = io.scorecard ? await io.scorecard({ repo, release: state.release?.version ?? state.id }) : await (await import("../stats/scorecard.mjs")).gatherScorecard({ repo, release: state.release?.version ?? state.id }, { gh: io.gh, useCache: true });
     if (!sc) return "";
     const { renderScorecard } = await import("../stats/scorecard.mjs");
     return `\n\n${renderScorecard(sc)}\n`;

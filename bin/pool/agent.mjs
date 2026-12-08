@@ -8,6 +8,7 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { appendFileSync, closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, statfsSync, lstatSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { cpus, hostname } from "node:os";
 import { bearerOk, call, readJson, route, sameSecret, send } from "./http.mjs";
 import { repoRoot, versionOf, laneImageTag, laneBuildArgs, cmpVersion, upgradeGate } from "./version.mjs";
@@ -24,6 +25,13 @@ import { makeMirrorSeed, dockerRunner } from "./mirror-seed.mjs";
 import { planIdleEviction, CACHE_LABEL, agentLabel } from "./cache-sweep.mjs";
 import { cpuQuotaEnv } from "./docker.mjs";
 import { classifySandboxEnd } from "../engine/sandbox-end.mjs";
+
+/** #6615: the extracted tree must load its entry point before it replaces the running one; a tree that cannot start keeps the old one. */
+export async function assertTreeImports(dir, runCmd = promisify(execFile)) {
+  const entry = join(dir, "bin/pool/cli.mjs");
+  await runCmd(process.execPath, ["--input-type=module", "-e", `await import(${JSON.stringify(pathToFileURL(entry).href)});`], { timeout: 60000 })
+    .catch((e) => { throw new Error(`new tree does not import (${entry}); keeping the current tree: ${String(e?.stderr ?? e?.message ?? e).trim().split("\n").slice(-3).join(" | ")}`); });
+}
 
 const LABEL = "computeshare=1";
 /** #5695: ephemeral CI runner containers; a different label than LABEL so the orphan reaper never removes them. */
@@ -1154,6 +1162,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
       writeFileSync(tgz, Buffer.from(await res.arrayBuffer()));
       rmSync(next, { recursive: true, force: true }); mkdirSync(next, { recursive: true });
       await run("tar", ["-xzf", tgz, "-C", next]);
+      await assertTreeImports(next); // #6615: before any image work or the swap
       const want = versionOf(next);
       if (want.image !== running.image || want.version !== running.version) {
         const nextImage = cfg.image && cfg.image !== "computeshare-lane:1" ? cfg.image : laneImageTag(want.version);
@@ -1174,6 +1183,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
       upgrade.state = "restarting";
       setTimeout(() => process.exit(0), 500);
     } catch (e) {
+      rmSync(next, { recursive: true, force: true }); // #6615: a rejected tree never lingers; the running tree was not touched
       upgrade.state = "failed"; upgrade.error = upgradeErrorText(e); // #5919: the tail, where the failing command's output is
       try { writeFileSync(join(stateDir, "upgrade.log"), `${new Date(now()).toISOString()}\n${upgradeErrorText(e, 200000)}\n`); upgrade.log = join(stateDir, "upgrade.log"); } catch { /* best effort */ }
       log.error?.(`self-update failed: ${upgrade.error}`);

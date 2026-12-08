@@ -346,9 +346,16 @@ export async function fixRound(ctx, seam, r) {
   const issue = await seam.fileFixIssue({ pr: r.pr, head: r.head, brief, blocking: r.blocking ?? [] });
   if (!issue) return blocked(`could not file the fix issue for #${r.pr}`);
   // A resume after the fix already merged (by this job or by an intake lane): its lane would end invalid on a closed issue.
-  if (!(await seam.issueMerged?.(issue))) {
+  const ended = fl.lanes?.[r.head];
+  if (!(await seam.issueMerged?.(issue, { base: ctx.staging }))) {
+    // #6620: a lane that already ended for this head is not dispatched again on resume
+    if (ended?.issue === issue && ended.terminalReason !== "merged") return blocked(`fix lane for #${issue} ended ${ended.terminalReason}`);
     const lane = await seam.runLane({ issue, lane: ctx.staging });
-    if (lane?.terminalReason !== "merged") return blocked(`fix lane for #${issue} ended ${lane?.terminalReason ?? "without a result"}`);
+    (fl.lanes ??= {})[r.head] = { issue, terminalReason: lane?.terminalReason ?? "without a result" };
+    ctx.save();
+    // #6620: invalid/already-fixed with the fix on staging (a hand-merged PR) counts as merged
+    const onStaging = ["invalid", "already-fixed"].includes(lane?.terminalReason) && (await seam.issueMerged?.(issue, { base: ctx.staging }));
+    if (lane?.terminalReason !== "merged" && !onStaging) return blocked(`fix lane for #${issue} ended ${lane?.terminalReason ?? "without a result"}`);
   }
   // Snapshot mode (#5276): the fixes are merged on staging; bring exactly those onto release/<id> (or recut it) before the delta review.
   if (ctx.config?.mode === "snapshot") {
@@ -505,10 +512,16 @@ export function realSeam({ repo, def, env = process.env, laneStrip = [], cwd = p
       return { clusters, skill: resolveSkillName("test-gate", { configDir: env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude") }) };
     },
     // closed by a merged fix: state CLOSED with the workflow:merged label (a read failure is "not merged", so the lane runs)
-    issueMerged: async (issue) => {
+    // #6620: or closed with a merged PR into `base` that references it (a hand-merged staging fix never gets the label)
+    issueMerged: async (issue, { base } = {}) => {
       try {
         const v = JSON.parse(gh(["issue", "view", String(issue), "-R", repo, "--json", "state,labels"]));
-        return v.state === "CLOSED" && (v.labels ?? []).some((l) => l.name === "workflow:merged");
+        if (v.state !== "CLOSED") return false;
+        if ((v.labels ?? []).some((l) => l.name === "workflow:merged")) return true;
+        if (!base) return false;
+        const prs = JSON.parse(gh(["pr", "list", "-R", repo, "--base", base, "--state", "merged", "--search", `${issue} in:body,title`, "--json", "number,body,headRefName", "--limit", "50"]));
+        const closes = new RegExp(`\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s*:?\\s+#${issue}\\b`, "i"), branch = new RegExp(`(?:^|[^0-9])${issue}(?:[^0-9]|$)`);
+        return prs.some((p) => closes.test(p.body ?? "") || branch.test(p.headRefName ?? ""));
       } catch { return false; }
     },
     // fail-late (#5567): wait (bounded, CI_WAIT_MS, a line per poll) until every CI run on `head` finished, then read the log of each
