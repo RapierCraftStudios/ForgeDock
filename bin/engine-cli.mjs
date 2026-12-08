@@ -39,6 +39,7 @@ import { makeEventEmitter, probeSweepEvents, experimentEvent } from "./engine/ev
 import { readExperiment } from "./experiment.mjs";
 import { readBranches, resolveLane, isDefaultLane, makeLaneCache } from "./lean/lane.mjs";
 import { parseVerify } from "./lean/verify.mjs";
+import { e2eSpecs, fakedPaths } from "./lean/e2e.mjs";
 import { coerceVerify as coerceCiVerify, budgetReportLine, recordHostCheck } from "./lean/ci-budget.mjs";
 import { normalizeKindModes } from "./lean/conformance.mjs";
 import { parseEnforceDomains } from "./lean/review-trigger.mjs";
@@ -3262,7 +3263,9 @@ export async function checkFromCli(argv, deps = {}) {
   const readResultFile = await readJson(".forge-lean/result.json");
   const { preflightFindings } = await import("./lean/conformance-preflight.mjs");
   const readFileSync2 = deps.readFileSync ?? ((f) => readFileSync(join(repo, f), "utf8"));
-  const conformance = preflightFindings({ contract, result: readResultFile, validate: r.validate, readFile: readFileSync2 });
+  const cmdPaths = [...new Set((contract.validate ?? []).flatMap((v) => String(v.command ?? "").split(/\s+/)).map((t) => t.replace(/^["']+|["']+$/g, "")).filter((t) => t && !t.startsWith("-")))];
+  const faked = fakedPaths(cmdPaths, (x) => readFileSync2(x)); // same inputs as the reviewer's decide(): unreadable paths are not faked
+  const conformance = preflightFindings({ contract, result: readResultFile, validate: r.validate, readFile: readFileSync2, e2e: { faked, checks: verify.e2e?.checks ?? [], sandboxes: Object.keys(verify.sandboxes ?? {}), isSpec: (x) => e2eSpecs([x], verify.e2e).length > 0 } });
   const engineOk = r.ok; // the record's ok stays the engine's own definition (post-hand-off check unchanged); the command's exit code adds the preflight
   if (conformance.length) { r.conformance = conformance; r.ok = false; }
   // #4390: each failure's full output goes to .forge-lean/logs/ (git-excluded); the table shows its tail, ids and the path
