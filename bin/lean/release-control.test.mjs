@@ -203,6 +203,18 @@ describe("release control regate verb (#5584)", () => {
   });
 });
 
+describe("release allow (#6634)", () => {
+  it("records an audited per-PR freeze exception", async () => {
+    const w = world();
+    assert.match((await runControl("allow", ["12"], base(w))).error, /--reason is required/);
+    assert.match((await runControl("allow", ["--reason", "r"], base(w))).error, /PR number required/);
+    const r = await runControl("allow", ["#12", "--reason", "ci fix"], base(w));
+    assert.equal(r.ok, true);
+    assert.equal(w.active.releaseAllow["12"].reason, "ci fix");
+    assert.match(w.controls, /"verb":"allow"/);
+  });
+});
+
 describe("cancel drops the CI request label (#6519)", () => {
   const onLedger = (w, state) => { const orig = w.io.api; w.io.api = async (m, p, b) => (m === "GET" && /git\/ref\/heads\/forge-ledger/.test(p) ? { object: { sha: "L0" } } : m === "GET" && /contents\/state\.json/.test(p) ? { content: Buffer.from(JSON.stringify(state)).toString("base64") } : orig(m, p, b)); };
   const state = { v: 1, id: RID, steps: { "release-pr": { done: true, result: { pr: 9 } } } };

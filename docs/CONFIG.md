@@ -1032,6 +1032,8 @@ One row per key path of `POLICY_SCHEMA` (`bin/lean/release-config.mjs`). `<name>
 | `branches.hotfix` | string | none | Branch prefix or name for hotfix (P0) branches. |
 | `release` | object | - | Release-merge settings. |
 | `release.hold_merges_during_release_ci` | boolean | `true` | While a release PR (head = the integration branch, base = the default branch) has CI running, lane merges into the integration branch wait (`merge.held_release`) so they do not restart that CI; `false` disables the hold. |
+| `release.freeze_during_release_pr` | boolean | `true` | While a non-draft release PR (head = the integration branch, base = the default branch) is open, lane merges into the integration branch wait, whatever the release PR's CI state (#6634). A lane PR labelled `release.fix_label`, or allowed with `forgedock release allow <pr> --reason ...`, still merges (the exception is logged). `false` keeps only the pending-CI hold above. |
+| `release.fix_label` | string | `release-fix` | The PR label that exempts a lane PR from the release freeze (#6634). |
 | `trust` | object | - | Who the pipeline believes. |
 | `trust.actors` | array | none | Logins whose control comments and commits are trusted. |
 | `trust.require_verified_commits` | boolean | off | Refuse release commits that are not verified. |
@@ -1229,7 +1231,7 @@ These keys are rejected by `release check-config` until their phase ships:
 | `forgedock release explain` | Rule trace for an id, issue or PR. |
 | `forgedock release check-config` | Validate the policy file (`--ref`, `--coverage`). |
 | `forgedock release init` | Write the zero-config profile. |
-| `forgedock release control` | Audited controls: `hold`, `resume`, `cancel`, `lane`, `exempt`, `freeze`, `unfreeze`; each also runs as `forgedock release <verb>` and needs `--reason`. `demote`, `promote`, `rollback` and `regate` are control verbs too. |
+| `forgedock release control` | Audited controls: `hold`, `resume`, `cancel`, `lane`, `exempt`, `freeze`, `unfreeze`, `allow`; each also runs as `forgedock release <verb>` and needs `--reason`. `demote`, `promote`, `rollback` and `regate` are control verbs too. |
 | `forgedock release gates` | Gate telemetry (`check`, `demote`, `record`). |
 | `forgedock release promote` | With `--check`, `--gate`, `--attest`, `--observed`, `--report` or `--images`: build once, promote (`deploy.promote` in forge.yaml, #5711). With a gate id and `--fixture`: the control verb. |
 | `forgedock release report` | Model vs measured Actions minutes. |
