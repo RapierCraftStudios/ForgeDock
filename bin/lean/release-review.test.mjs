@@ -270,6 +270,42 @@ describe("fixStep", () => {
     assert.equal(r.blocked, undefined);
   });
 
+  it("6620 a lane ending invalid on a fix already merged to staging by hand does not block", async () => {
+    const s = fakeSeam({ heads: [H2], lanes: [{ terminalReason: "invalid" }] });
+    let calls = 0;
+    s.issueMerged = async (n, o) => { assert.equal(o?.base, "staging"); return ++calls > 1 && n === 100; };
+    const r = await fixStep(ctx(s, { review: { result: failed } }));
+    assert.equal(s.log.filter((e) => e[0] === "lane").length, 1);
+    assert.equal(r.blocked, undefined);
+  });
+
+  it("6620 a lane ending invalid with no fix on staging still blocks", async () => {
+    const s = fakeSeam({ lanes: [{ terminalReason: "invalid" }] });
+    const r = await fixStep(ctx(s, { review: { result: failed } }));
+    assert.match(r.reason, /ended invalid/);
+  });
+
+  it("6620 resume after lane ended on the same head does not re-dispatch", async () => {
+    const s = fakeSeam({ heads: [H2], lanes: [{ terminalReason: "invalid" }, { terminalReason: "merged" }] });
+    s.fileFixIssue = async () => 100; // the real seam reuses the issue filed for the same head
+    const c = ctx(s, { review: { result: failed } });
+    const first = await fixStep(c);
+    assert.match(first.reason, /ended invalid/);
+    const again = await fixStep(c);
+    assert.equal(s.log.filter((e) => e[0] === "lane").length, 1);
+    assert.match(again.reason, /ended invalid/);
+  });
+
+  it("6620 realSeam.issueMerged accepts a closed issue fixed by a merged staging PR", async () => {
+    const mk = (prs, labels = []) => realSeam({ repo: "o/r", def: "main", env: {}, cwd: "/tmp", gh: (a) => JSON.stringify(a[0] === "issue" ? { state: "CLOSED", labels } : prs) });
+    const pr = (body, headRefName = "x") => [{ number: 9, body, headRefName }];
+    assert.equal(await mk(pr("Closes #6618")).issueMerged(6618, { base: "staging" }), true);
+    assert.equal(await mk(pr("", "fix/issue-6618-x")).issueMerged(6618, { base: "staging" }), true);
+    assert.equal(await mk(pr("Closes #66180")).issueMerged(6618, { base: "staging" }), false);
+    assert.equal(await mk([], [{ name: "workflow:merged" }]).issueMerged(6618), true);
+    assert.equal(await mk([]).issueMerged(6618, { base: "staging" }), false);
+  });
+
   it("realSeam.fileFixIssue reuses the issue already filed for the same release head", async () => {
     const calls = [];
     const gh = (args) => { calls.push(args); if (args[0] === "issue" && args[1] === "list") return JSON.stringify([{ number: 5396, title: "Release PR #7: one-round fix at b48bae6" }]); throw new Error("unexpected"); };

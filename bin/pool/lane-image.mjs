@@ -12,6 +12,8 @@ export const RECIPE_LABEL = "forgedock.recipe";
 export const REGISTRY_HOSTS = ["ghcr.io", "pkg-containers.githubusercontent.com", "registry-1.docker.io", "auth.docker.io", "production.cloudflare.docker.com"];
 /** dockerd/BuildKit dial the AAAA record and do not fall back to A (WSL mirrored networking has no IPv6 route). */
 export const IPV6_DIAL_RE = /cannot assign requested address|network is unreachable|dial tcp \[[0-9a-f:]+\]/i;
+/** A pull failure worth retrying: DNS, IPv6 dial or connect/timeout errors (not a digest or recipe mismatch). */
+const TRANSIENT_PULL_RE = new RegExp(`${DNS_FAIL_RE.source}|${IPV6_DIAL_RE.source}|i/o timeout|connection (?:reset|refused)|TLS handshake|unexpected EOF|EAI_AGAIN|temporary failure in name resolution`, "i");
 const PIN_MARK = "# forgedock-ipv4-pin";
 
 const errText = (e) => String(e?.stderr || e?.stdout || e?.message || e || "");
@@ -112,17 +114,30 @@ export async function pullLaneImage({ docker, image, version, recipe, digest, lo
  * Make `image` exist locally: already present, else pulled by recorded digest (only the default `forgedock-lane:<version>` tag has a published
  * counterpart), else built by `build()`. Resolves "present" | "pulled" | "built". `build` is wrapped in the IPv4 fallback too.
  */
-export async function provideLaneImage({ docker, image, version, recipe, digest = null, publishable = true, build, log = null, pinOpts = {} }) {
+export async function provideLaneImage({ docker, image, version, recipe, digest = null, publishable = true, build, log = null, pinOpts = {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), pullBackoffMs = [5000, 20000] }) {
   if (await docker.hasImage?.(image)) return "present";
   // #6185: no known digest -> no pull (the recipe label is self-declared by the image); build locally.
+  let pullErr = null;
   if (publishable && recipe && digest && docker.pull && docker.tag && docker.imageLabel) {
-    try {
-      await pullLaneImage({ docker, image, version, recipe, digest, log, pinOpts });
-      log?.info?.(`${image} pulled from ${LANE_REGISTRY_IMAGE}@${digest}; no build`);
-      return "pulled";
-    } catch (e) { log?.warn?.(`pull of ${LANE_REGISTRY_IMAGE}@${digest} failed, building locally: ${errText(e).slice(-300)}`); }
+    // #6623: WSL's DNS tunnel fails intermittently; a published digest is retried with backoff on a transient error before a from-scratch build.
+    for (let i = 0; ; i++) {
+      try {
+        await pullLaneImage({ docker, image, version, recipe, digest, log, pinOpts });
+        log?.info?.(`${image} pulled from ${LANE_REGISTRY_IMAGE}@${digest}; no build`);
+        return "pulled";
+      } catch (e) {
+        if (i < pullBackoffMs.length && TRANSIENT_PULL_RE.test(errText(e))) { log?.warn?.(`pull of ${LANE_REGISTRY_IMAGE}@${digest} failed (${errText(e).slice(-200)}); retrying in ${pullBackoffMs[i]}ms`); await sleep(pullBackoffMs[i]); continue; }
+        pullErr = e;
+        log?.warn?.(`pull of ${LANE_REGISTRY_IMAGE}@${digest} failed, building locally: ${errText(e).slice(-300)}`);
+        break;
+      }
+    }
   }
-  await withIpv4Fallback(build, { ...pinOpts, log });
+  try { await withIpv4Fallback(build, { ...pinOpts, log }); } catch (e) {
+    if (!pullErr) throw e;
+    // bounded (500 + 1200 chars) so the pull text survives upgradeErrorText's 2000-char tail
+    throw Object.assign(new Error(`lane image pull failed: ${errText(pullErr).slice(-500)}\nlane image build failed: ${errText(e).slice(-1200)}`), { cause: e });
+  }
   return "built";
 }
 

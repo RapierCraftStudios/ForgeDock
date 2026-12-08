@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createAgent } from "../pool/agent.mjs";
+import { createAgent, upgradeErrorText } from "../pool/agent.mjs";
 import { versionOf, repoRoot, laneImageTag, laneBuildArgs } from "../pool/version.mjs";
 import { provideLaneImage, withIpv4Fallback, withIpv4Pins, sweepIpv4Pins, fetchLaneDigest, laneDigestUrl, LANE_REGISTRY_IMAGE, RECIPE_LABEL, IPV6_DIAL_RE } from "../pool/lane-image.mjs";
 import { ensureDaemonDns, DNS_FAIL_RE } from "../pool/docker-dns.mjs";
@@ -241,4 +241,33 @@ test("a non-DNS error is not intercepted by the DNS repair", async () => {
   assert.throws(() => readFileSync(file), /ENOENT/);
   assert.doesNotMatch("lookup of the thing failed: no such host", DNS_FAIL_RE);
   assert.match("lookup ghcr.io on 10.255.255.254:53: server misbehaving", DNS_FAIL_RE);
+});
+
+
+test("#6623: transient pull failure is retried with backoff and pulled, not built", async () => {
+  const d = fake({ pull: async (n) => { if (n < 3) throw dnsErr; } });
+  const sleeps = [];
+  const how = await provideLaneImage({ docker: d, image: local, version, recipe, digest: DIG, sleep: async (ms) => { sleeps.push(ms); }, build: async () => { throw new Error("must not build"); } });
+  assert.equal(how, "pulled");
+  assert.equal(d.pulls.length, 3);
+  assert.equal(sleeps.length, 2);
+});
+
+test("#6623: pull error recorded in thrown error when the build fallback also fails; non-transient pull errors are not retried", async () => {
+  const d = fake({ pull: async () => { throw dnsErr; } });
+  await assert.rejects(provideLaneImage({ docker: d, image: local, version, recipe, digest: DIG, sleep: async () => {}, build: async () => { throw new Error("apt failed"); } }), (e) => /no such host/.test(e.message) && /apt failed/.test(e.message));
+  assert.equal(d.pulls.length, 3);
+  const n = fake({ pull: async () => { throw new Error("manifest unknown"); } });
+  await assert.rejects(provideLaneImage({ docker: n, image: local, version, recipe, digest: DIG, sleep: async () => {}, build: async () => { throw new Error("apt failed"); } }), /manifest unknown[\s\S]*apt failed/);
+  assert.equal(n.pulls.length, 1);
+});
+
+test("#6623: the pull error survives upgradeErrorText's tail when the build error is huge", async () => {
+  const d = fake({ pull: async () => { throw dnsErr; } });
+  let err;
+  try { await provideLaneImage({ docker: d, image: local, version, recipe, digest: DIG, sleep: async () => {}, build: async () => { throw new Error("apt failed ".repeat(500)); } }); } catch (e) { err = e; }
+  assert.ok(err);
+  const text = upgradeErrorText(err);
+  assert.match(text, /no such host/);
+  assert.match(text, /lane image build failed/);
 });
