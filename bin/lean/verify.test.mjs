@@ -325,7 +325,7 @@ describe("#5480 enumerating_mechanical", () => {
 
 describe("verify.budget (#6714)", () => {
   it("parseVerify reads budget keys, ignores bad values and omits the default", () => {
-    assert.equal("budget" in parseVerify({ budget: { probes: "20" } }), false);
+    assert.equal("budget" in parseVerify({ budget: { probes: "15" } }), false);
     assert.deepEqual(parseVerify({ budget: { probes: "4", turns: "0", seconds: "90", rounds: "2" } }).budget, { probes: 4, turns: 12, seconds: 90, rounds: 2 });
     assert.equal("budget" in parseVerify({ budget: "x" }), false);
   });

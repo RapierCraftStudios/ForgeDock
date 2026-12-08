@@ -8,7 +8,7 @@ import { routeProbes } from "./probes.mjs";
 export const VERIFY_MARKER = "FORGE:VERIFY";
 export const ENV_UNRUNNABLE = "env.unrunnable"; // same label as precheck.mjs (#6693)
 export const VERDICTS = Object.freeze(["pass", "fail", "no_delta", "inconclusive"]);
-export const DEFAULT_BUDGET = Object.freeze({ probes: 20, turns: 12, seconds: 600, rounds: 1 });
+export const DEFAULT_BUDGET = Object.freeze({ probes: 15, turns: 12, seconds: 600, rounds: 1 });
 export const REGRESSION_MAX = 3; // previously passing probes re-run (head only) with a re-verify
 export const EVIDENCE_CAP = 600;
 export const TESTER_RUN_SYSTEM = "You are an independent acceptance tester. Run the probe with throwaway scripts in the scratch directory only, never edit the repo. Reply with one JSON object and nothing else.";

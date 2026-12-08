@@ -1539,7 +1539,7 @@ branches:
 # validate entry declares `env: ["postgres"]`. One line per entry; see docs/CONFIG.md `verify.sandboxes`.
 # verify:
 #   probes: off   # #6713: off (default) | shadow | enforce; independent tester writes acceptance probes at contract time (verify.mode stays local|ci|hybrid)
-#   budget: { probes: 20, turns: 12, seconds: 600, rounds: 1 }   # #6714: limits of the in-process probe run (defaults shown)
+#   budget: { probes: 15, turns: 12, seconds: 600, rounds: 1 }   # #6714: limits of the in-process probe run (defaults shown)
 #   sandboxes:
 #     postgres: { image: postgres:16, init: "make migrate DB_URL=$SANDBOX_URL", ttl: 30m }
 #     redis: { image: redis:7 }
