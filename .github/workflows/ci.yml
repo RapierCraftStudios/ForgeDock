@@ -55,6 +55,9 @@ jobs:
       - name: Test temp cleanup lint tests
         run: bash scripts/check-test-tmp-cleanup.test.sh
 
+      - name: Lean test fixture root (bin/lean/lean.test.mjs writes /wt/lean-7; real-fs evidence read, see follow-up)
+        run: sudo install -d -o "$USER" /wt
+
       - name: Run unit tests
         run: npm test
 

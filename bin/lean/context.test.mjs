@@ -190,11 +190,11 @@ describe("context pack (forge#4275)", () => {
   });
 
   it("config, lane type and parsers", () => {
-    assert.deepEqual(parseContextPackConfig({}), { mode: "shadow", sources: ["graph", "attempts", "pitfalls", "ledger", "facts"], budgetBytes: 6144, days: 30, pitfallLanes: 50 });
+    assert.deepEqual(parseContextPackConfig({}), { mode: "on", sources: ["graph", "attempts", "pitfalls", "ledger", "facts"], budgetBytes: 65536, days: 30, pitfallLanes: 50 });
     assert.equal(parseContextPackConfig({ pitfallLanes: 12 }).pitfallLanes, 12);
     assert.equal(parseContextPackConfig({ pitfallLanes: -3 }).pitfallLanes, 50);
     assert.equal(parseContextPackConfig({ mode: "ON" }).mode, "on");
-    assert.equal(parseContextPackConfig({ mode: "nope" }).mode, "shadow");
+    assert.equal(parseContextPackConfig({ mode: "nope" }).mode, "on");
     assert.equal(laneType({ body: "x\n**Parent**: #3" }), "child");
     assert.equal(laneType({ body: "x\n**Parent**: #3", attempts: 1 }), "rerun");
     assert.equal(laneType({ resumed: true }), "rerun");
@@ -373,7 +373,7 @@ describe("#4298 context-pack cache and shared names", () => {
     assert.deepEqual(readContextPack(d, (m) => warns.push(m)), { mode: "ab" });
     assert.equal(warns.length, 0);
     assert.equal(parseContextPackConfig({ mode: "AB" }).mode, "ab");
-    assert.equal(parseContextPackConfig({}).mode, "shadow", "the default stays shadow");
+    assert.equal(parseContextPackConfig({}).mode, "on", "the default is on (2026-12-08)");
     for (const mode of ["shadow", "on", "off"]) assert.deepEqual(contextArm({ mode, repo: "o/r", issue: 1 }), { mode, ab: false });
     const arms = Array.from({ length: 40 }, (_, i) => contextArm({ mode: "ab", repo: "o/r", issue: i + 1 }));
     assert.ok(arms.every((a) => a.ab && ["on", "shadow"].includes(a.mode)));
@@ -628,11 +628,11 @@ describe("#5152 builder context: delivered or moved scope never reads as dropped
 
 describe("#5340 sibling-aware context", () => {
   const base = (raw) => parseContextPackConfig(raw ?? {});
-  it("a milestone or parent lane defaults to on; explicit modes win; other lanes stay shadow; the parse default is unchanged", () => {
-    assert.equal(parseContextPackConfig({}).mode, "shadow");
+  it("a milestone or parent lane defaults to on; explicit modes win; every lane defaults to on (2026-12-08)", () => {
+    assert.equal(parseContextPackConfig({}).mode, "on");
     assert.equal(resolveContextMode(undefined, base(), { milestone: "M1" }), "on");
     assert.equal(resolveContextMode({}, base(), { parent: 7 }), "on");
-    assert.equal(resolveContextMode(undefined, base(), {}), "shadow");
+    assert.equal(resolveContextMode(undefined, base(), {}), "on");
     for (const mode of ["shadow", "off", "ab"]) assert.equal(resolveContextMode({ mode }, base({ mode }), { milestone: "M1" }), mode);
   });
   it("sibling facts and in-flight declarations rank before other lanes' facts; milestone issues are read", async () => {
