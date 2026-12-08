@@ -114,7 +114,7 @@ import { floorRoute, parseBuilderRouting, provisionalRoute, routeBuilder, should
 import { makeTurnBudget, TURN_BUDGET_DEFAULTS, scaledExtra, laneSize, recoverySize, wrapupGrant, budgetDigest } from "./budget.mjs";
 import { pendingPitfall, pitfallRecord, foldPitfalls, selectPitfalls, failureLog } from "./pitfalls.mjs";
 import { unjustified } from "./enumerating.mjs";
-import { applyEnumerating, renameDuplicates, verifyApplied } from "./mechfix.mjs"; // #5348
+import { applyEnumerating, enumeratingTestCommand, renameDuplicates, verifyApplied } from "./mechfix.mjs"; // #5348
 import { addLaneWorktree, DEFAULT_SPARSE_MAX_KB, isSpawnError, repoMissing } from "./worktree.mjs";
 import { ceilingEnv, listedWorktree } from "./laneconfine.mjs";
 import { claimWarm, refillWarm, warmTreeCount, NO_HOOKS } from "./warmtree.mjs";
@@ -2717,8 +2717,10 @@ export async function runCore(o) {
       const r = await mech.applyEnumerating({ missing, cwd: wt });
       if (!r.applied.length) return r;
       const runTest = async (t) => {
-        if (!io.runCommand || !/\.[cm]?js$/.test(t)) return false;
-        const x = await io.runCommand({ command: `node --test ${/^[\w./@-]+$/.test(t) ? t : `'${t.replace(/'/g, "'\\''")}'`}`, cwd: wt, timeoutMs: 120000, env: laneEnv() }).then((y) => y?.r ?? y).catch(() => null);
+        const command = enumeratingTestCommand(t);
+        if (!command) return null; // #6660: no known runner (ts/tsx): the detector re-run after the commit is the check
+        if (!io.runCommand) return false;
+        const x = await io.runCommand({ command, cwd: wt, timeoutMs: 120000, env: laneEnv() }).then((y) => y?.r ?? y).catch(() => null);
         return x?.rc === 0;
       };
       return io.mechFix ? r : await verifyApplied({ result: r, cwd: wt, runTest });
