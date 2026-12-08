@@ -107,6 +107,22 @@ export const SUCCESSOR_MS = 10 * 1000; // #5966: how long a handover waits for t
 export const LOCK_CHECK_MS = 5 * 1000;
 export const ADMIT_MS = 120 * 1000; // #4775: how long one add/requeue/attach/resume waits for its batch to start before answering an error
 export const LAG_MS = 5 * 1000; // #4775: an event-loop stall longer than this is logged
+export const SPAN_MIN_MS = 200; // #6677: a synchronous daemon step at least this long is remembered for stall attribution
+/** #6677: bounded record of slow synchronous steps; a stall line names the ones that overlap it. */
+export function createSpanLog({ minMs = SPAN_MIN_MS, keep = 50, clock = Date.now } = {}) {
+  const spans = [];
+  return {
+    /** Run `fn` synchronously and remember it when it took at least `minMs`. */
+    time(name, fn) {
+      const t0 = clock();
+      try { return fn(); } finally { const t1 = clock(); if (t1 - t0 >= minMs) { spans.push({ name, t0, t1 }); if (spans.length > keep) spans.shift(); } }
+    },
+    /** Longest first, at most `top`, as `name 3.2s` text; spans overlapping [from, to]. */
+    attribute(from, to, top = 3) {
+      return spans.filter((x) => x.t1 >= from && x.t0 <= to).sort((a, b) => (b.t1 - b.t0) - (a.t1 - a.t0)).slice(0, top).map((x) => `${x.name} ${((x.t1 - x.t0) / 1000).toFixed(1)}s`).join(", ");
+    },
+  };
+}
 export const REQUEST_MS = 15 * 1000; // #4775: default bound of a control/status request
 /**
  * #5469: the unhosted batches of `root` that still have pending issues and are not cancelled, split by idle time:
@@ -230,7 +246,7 @@ function takeLock(lock, pid, alive) {
  */
 export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(process.env.FORGEDOCK_SCHEDD_IDLE_MS) || IDLE_MS,
   root = batchRoot(), log = (m) => console.log(m), pid = process.pid, alive = pidAlive, resumeOnStart = true, stopMs = STOP_MS,
-  lockCheckMs = LOCK_CHECK_MS, admitMs = Number(process.env.FORGEDOCK_SCHEDD_ADMIT_MS) || ADMIT_MS, lagMs = LAG_MS, stallCheckMs = Number(process.env.FORGEDOCK_SCHEDD_STALL_CHECK_MS) || 60_000, stallMin = Number(process.env.FORGEDOCK_SCHEDD_STALL_MIN) || DEFAULT_STALL_MIN, rehostGapMin = Number(process.env.FORGEDOCK_SCHEDD_REHOST_GAP_MIN) || MIN_REHOST_GAP_MIN, unrunStaleMs = UNRUN_STALE_MS, due = null, dueMs = Number(process.env.FORGEDOCK_SCHEDD_DUE_MS) || DUE_MS, preflight = null,
+  lockCheckMs = LOCK_CHECK_MS, admitMs = Number(process.env.FORGEDOCK_SCHEDD_ADMIT_MS) || ADMIT_MS, lagMs = LAG_MS, spanMinMs = SPAN_MIN_MS, stallCheckMs = Number(process.env.FORGEDOCK_SCHEDD_STALL_CHECK_MS) || 60_000, stallMin = Number(process.env.FORGEDOCK_SCHEDD_STALL_MIN) || DEFAULT_STALL_MIN, rehostGapMin = Number(process.env.FORGEDOCK_SCHEDD_REHOST_GAP_MIN) || MIN_REHOST_GAP_MIN, unrunStaleMs = UNRUN_STALE_MS, due = null, dueMs = Number(process.env.FORGEDOCK_SCHEDD_DUE_MS) || DUE_MS, preflight = null,
   abandonMs = (Number(process.env.FORGEDOCK_SCHEDD_ABANDON_DAYS) > 0 ? Number(process.env.FORGEDOCK_SCHEDD_ABANDON_DAYS) * 24 * 3600 * 1000 : ABANDON_AGE_MS), killChildren = killTrackedChildren,
   hostLoad = liveOverload(), installedVersion = readInstalledVersion, respawn = undefined, probeEnv = (env) => probeBatchEnv(env),
   exit = null, hardExitMs = HARD_EXIT_MS, unit = unitState, probe = undefined, successorMs = SUCCESSOR_MS, successorPollMs = 200, rehost = undefined, sloGh = undefined, introspect = undefined,
@@ -260,6 +276,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
   let lastActive = Date.now();
   const touch = () => { lastActive = Date.now(); };
   let lastTick = Date.now();
+  const spanLog = createSpanLog({ minMs: spanMinMs }), timed = (name, fn) => spanLog.time(name, fn); // #6677
   let lastPhase = { name: "idle", at: Date.now() };
   const phase = (name) => { lastPhase = { name, at: Date.now() }; };
   // #5531: long-unhosted batches this daemon abandoned (cancel reason "abandoned") or re-hosted; the next `status` reports each once
@@ -471,7 +488,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
       const live = hosted.get(req.id);
       if (live) {
         // Synchronous read + subscribe: no row is lost or doubled between the replay and the live stream.
-        for (const row of openBatch(root, req.id).readLog()) send({ type: "row", row, replay: true });
+        for (const row of timed(`attach-replay ${req.id}`, () => openBatch(root, req.id).readLog())) send({ type: "row", row, replay: true });
         live.subs.add(sub);
         return send({ type: "batch", id: live.id, dir: live.dir });
       }
@@ -598,7 +615,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
   }, Math.min(idleMs, 30_000));
   idleTimer.unref?.();
   // #5204: the version this daemon runs; an install that moves under it hands over on the next tick.
-  const versionOf = () => { try { return installedVersion?.() ?? null; } catch { return null; } };
+  const versionOf = () => { try { return timed("installedVersion", () => installedVersion?.() ?? null); } catch { return null; } };
   const loadedVersion = versionOf();
   let movedAt = null, deferLogged = -1;
   // #6282: remote (pool) lanes live in the hosted batches' saved state (`running[n].remote`); unreadable state counts as none (fail-open to the old handover).
@@ -637,7 +654,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
   lagTimer = setInterval(() => {
     const now = Date.now(), lag = now - lagAt - 1000;
     lagAt = now;
-    if (lag >= lagMs && now - lagLogged >= 60_000) { lagLogged = now; log(`schedd: event loop stalled ${Math.round(lag / 1000)}s (host overloaded?; last phase: ${lastPhase.name}, started ${Math.round((now - lastPhase.at) / 1000)}s ago)`); }
+    if (lag >= lagMs && now - lagLogged >= 60_000) { lagLogged = now; log(`schedd: event loop stalled ${Math.round(lag / 1000)}s (host overloaded?; last phase: ${lastPhase.name}, started ${Math.round((now - lastPhase.at) / 1000)}s ago${((a) => (a ? `; slow sync steps: ${a}` : ""))(spanLog.attribute(now - lag - 1000, now))})`); }
   }, 1000);
   lagTimer.unref?.();
   // #5314: a batch with ready issues, free lanes and no dispatch for `stallMin` is re-hosted once per ready set, else one needs-you
@@ -677,7 +694,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
       let cfg;
       try { cfg = parseSloConfig(parseForgeYaml(readFileSync(join(repoCwd, "forge.yaml"), "utf8"))); } catch { cfg = parseSloConfig({}); }
       const ceiling = b.readParallel() ?? Number(state.parallel ?? plan.parallel) ?? 0, running = Object.keys(state.running ?? {}).length;
-      const sample = reported ? null : { t: now, running, ceiling: Number.isFinite(ceiling) ? ceiling : running, ready: (state.pending ?? []).length, ...((c) => (c ? { cause: c } : {}))(b.readPause?.() ? "auth-pause" : idleCause(b.readLog(), now) ?? (b.readHeld().length ? "hold" : undefined)) };
+      const sample = reported ? null : { t: now, running, ceiling: Number.isFinite(ceiling) ? ceiling : running, ready: (state.pending ?? []).length, ...((c) => (c ? { cause: c } : {}))(b.readPause?.() ? "auth-pause" : idleCause(timed(`readLog ${b.id ?? ""}`, () => b.readLog()), now) ?? (b.readHeld().length ? "hold" : undefined)) };
       const r = await ledgerPass({ batch: b, sample, cfg, gh: sloGh ?? sloGhDefault, now, repo: plan.repo ?? null, operator: operatorEvents(b.dir), compute: computeEfficiency, readEff: readEfficiency, writeEff: writeEfficiency, reportPath: cfg.fileIssues ? introspectReportPath(repoCwd) : null });
       if (r?.actions?.length) log(`schedd: slo ${r.actions.map((a) => `${a.op} ${a.sig} #${a.issue}`).join(", ")}`);
       const mark = join(b.dir, "introspect.json");
@@ -692,6 +709,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
     const now = Date.now();
     for (const id of listBatches(root)) {
       await yieldLoop(); // #5531: one batch per loop turn, so status and dispatch are never starved by a long history
+      phase(`watch ${id}`); // #6677
       if (closing) return;
       try {
         const b = openBatch(root, id), plan = b.readPlan();
