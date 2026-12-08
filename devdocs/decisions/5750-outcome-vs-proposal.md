@@ -25,3 +25,5 @@ Lanes were judged on whether they followed the issue author's guessed fix. A lan
 ## Consequences
 
 `derived_outcome` travels on the deliver row and is judged like `amendment.text`. Guidance rows render with their stance and reason in the review table and are excluded from the issue-coverage count.
+
+See also: `6647-outcome-state.md` (outcome rows identified here get an outcome state after merge).
