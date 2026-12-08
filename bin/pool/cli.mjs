@@ -324,12 +324,13 @@ export async function runPoolCli(argv, deps = {}) {
           const target = r.data.target.version, deadline = clock() + timeoutS * 1000;
           const seen = async () => { try { return (await call(base, "GET", "/status", { token: cfg.forgedock_token })).data?.agents?.find((x) => x.name === a.name)?.engine_version; } catch { return undefined; } };
           let v = await seen();
-          while (cmpVersion(v, target) < 0) {
+          const reached = () => { const c = cmpVersion(v, target); return c !== null && c >= 0; }; // #6630: an unknown version is not the target (null coerces to 0)
+          while (!reached()) {
             if (clock() >= deadline) { failures.push(`${a.name}: still on ${v ?? "unknown"} after ${timeoutS}s; target ${target} not reported`); break; }
             await sleep(deps.pollMs ?? 10000);
             v = await seen();
           }
-          if (cmpVersion(v, target) >= 0) console.log(`${a.name}: now on ${v}`);
+          if (reached()) console.log(`${a.name}: now on ${v}`);
         }
       }
       // R5: name the agents still on an older engine once the pushes are done (an agent restarts asynchronously, so this can lag briefly).
