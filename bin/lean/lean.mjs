@@ -168,7 +168,8 @@ import { planStale, stackedBaseBlock, validStackedOn, cascadeDecision, invalidat
 import { runLightStep, runLightTests, lightBuildPrompt, upgradeNote, renderLiteReceipt } from "./lightlane.mjs";
 
 import { stampBody } from "./origin-stamp.mjs";
-import { bindOutcome } from "./outcomestate.mjs"; // #6654
+import { bindOutcome, bindDeclared } from "./outcomestate.mjs"; // #6654
+import { parseOutcomeSection, darkMerge, diagnosticsOnly } from "./outcomecheck.mjs"; // #6739
 import { keptMarkerSatisfied, mergeLiveMarker } from "./suspend-marker.mjs"; // #6400
 /**
  * #4267: what a recovery lane does per code. Codebase-agnostic: the repo's own checks and logs only. Keys stay in step
@@ -4756,8 +4757,9 @@ export async function runCore(o) {
     const modes = rcfg ? rolloutModes(rcfg, files, (f) => readFileSync(join(wt, f), "utf8")) : [];
     const inert = modes.filter((m) => !m.live);
     const liveBlocks = liveDeferralBlocks(effective, modes); // #5285
-    const closing = closePlan(effective, { title: iss.title, labels: iss.labels, review, issueText, liveBlocks, wouldBlock: Boolean(shadowWould) && shadowWould !== "conforms" });
-    if (closing.held) T.decisions.push(`Issue kept open as partial (${closing.held === "would-block" ? "the enforced gate would block" : closing.held === "outcome-purpose" ? "an acceptance/benchmark/outcome issue with a deferred outcome requirement" : "more than a third of the binding requirements are deferred"}); the PR uses Refs, not Closes (#6332, #6495)`);
+    const outcomeDecl = parseOutcomeSection(iss.body), outcomeDark = outcomeDecl ? darkMerge({ modes, diagnostics: diagnosticsOnly(files) }) : { dark: false }; // #6739
+    const closing = closePlan(effective, { title: iss.title, labels: iss.labels, review, issueText, liveBlocks, outcomeCheck: outcomeDecl, dark: outcomeDark.dark, wouldBlock: Boolean(shadowWould) && shadowWould !== "conforms" });
+    if (closing.held) T.decisions.push(`Issue kept open as partial (${closing.held === "would-block" ? "the enforced gate would block" : closing.held === "dark-merge" ? "the change is dark (flag off or under 100% rollout, or diagnostics only), so the declared outcome is not claimed" : closing.held === "outcome-purpose" ? "an acceptance/benchmark/outcome issue with a deferred outcome requirement" : "more than a third of the binding requirements are deferred"}); the PR uses Refs, not Closes (#6332, #6495)`);
     // #6497: code reading a flag/backend that production config defaults to disabled ships dead: the epic's post-deploy journey proves it live
     let pdEpic = null;
     const pdDeps = scanProdDisabled({ tracked: String(await git(["ls-files"]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean), changed: files.filter((f) => !/\.(?:test|spec)\.|(?:^|\/)(?:tests?|__tests__)\//.test(f)), read: (f) => readFileSync(join(wt, f), "utf8") });
@@ -5459,18 +5461,21 @@ export async function runCore(o) {
     }
     const partial = closing.reason === "partial";
     const pendingKept = keepOpen; // a still-unfiled follow-up already kept it open
+    const outcomeWait = Boolean(outcomeDecl) && closing.reason === "completed" && !keepOpen; // #6739: a declared outcome check closes the PR's part only
+    if (outcomeWait) keepOpen = true;
     if (closing.checklist || closing.liveBlocked || closing.transferred || closing.held) keepOpen = true; // #5339: a transferred e2e/manual requirement is not met; // #5240: an unmet acceptance checkbox is not closed as completed; #5285: nor a default-on change with live acceptance deferred
     if (closing.liveBlocked) { // #5285: post what blocks the close
       try { await post("FORGE:TRACKED", `## Left open: live acceptance deferred on a default-on change\nMerged by PR #${pr}, but the rollout is live and these requirements still need live verification:\n${closing.blocks.map((b) => `- ${b.id} (flag ${b.flag})`).join("\n")}\n\nKeep the flag default-off until they are verified, or verify them and close.${closing.tracked.length ? ` Tracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the trajectory decision records it too */ }
     }
     // #5152: a merged change is `completed` even when partial: the remainder is tracked (FORGE:TRACKED), not dropped
     if (!keepOpen && !(await closeBlockers("completed", pr)).length) await closeMergedIssue({ gh: ghw, repo, issue, label: false, outcome: { git: io.git, def: lane, cwd } }); // #5505: not while another own PR is open
+    if (outcomeWait && !(await closeBlockers("completed", pr)).length) await bindDeclared({ gh: ghw, repo, issue, decl: outcomeDecl, pr }); // #6739: workflow:awaiting-outcome; sweepDue evaluates it
     if (closing.transferred) { // #5339: record what is transferred, not met
       try { await post("FORGE:TRACKED", `## Left open: transferred, not met\nMerged by PR #${pr}, but these end-to-end/manual requirements were not run in the lane:\n${(closing.transfer ?? closing.open).map((r) => `- ${r.id}: ${r.transferred ? `transferred to epic #${r.transferred} (post-deploy journey)` : "no epic to take it"}`).join("\n")}${closing.tracked.length ? `\n\nTracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the PR body carries them too */ }
     } else if (closing.liveBlocked) { /* #5285: posted above */ } else if (closing.checklist) { // #5240: partial: left open; the unticked criteria, tracked follow-ups and any inert rollout are the record
       try { await post("FORGE:TRACKED", `## Left open: partial\nMerged by PR #${pr}, but these acceptance criteria are not met by it:\n${closing.unticked.map((u) => `- [ ] ${u}`).join("\n")}${closing.tracked.length ? `\n\nTracked in ${closing.tracked.join(", ")}.` : ""}${inert.length ? `\n\nInert in production: the change takes effect only behind ${inert.map((m) => `\`${m.flag}\` (mode: ${m.mode})`).join(", ")}; the production outcome is not claimed.` : ""}`); } catch { /* the PR body and FORGE:STATE carry them */ }
     } else if (closing.held && !pendingKept) { // #6332: left open as partial; the unmet rows are the record
-      try { await post("FORGE:TRACKED", `## Left open: partial\nMerged by PR #${pr}, but the issue stays open: ${closing.held === "would-block" ? "the conformance gate would have blocked this change" : "more than a third of its binding requirements are deferred"}.\n${closing.open.map((r) => `- ${r.id}: ${String(r.quote ?? "").slice(0, 160)}`).join("\n")}${closing.tracked.length ? `\n\nTracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the PR body and FORGE:STATE carry them */ }
+      try { await post("FORGE:TRACKED", `## Left open: partial\nMerged by PR #${pr}, but the issue stays open: ${closing.held === "would-block" ? "the conformance gate would have blocked this change" : closing.held === "dark-merge" ? "the merge is dark (flag off or under 100% rollout, or diagnostics only); recorded partial, the declared outcome is not claimed" : "more than a third of its binding requirements are deferred"}.\n${closing.open.map((r) => `- ${r.id}: ${String(r.quote ?? "").slice(0, 160)}`).join("\n")}${closing.tracked.length ? `\n\nTracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the PR body and FORGE:STATE carry them */ }
     } else if (keepOpen) { // #5159: the issue is not closed while a follow-up is pending, so the note must not say it is
       if (partial || closing.tracked.length) try { await post("FORGE:TRACKED", `## Left open: follow-up pending\nMerged by PR #${pr}; the issue stays open until the pending follow-up is filed (FORGE:FOLLOWUP_PENDING).${partial ? " The investigation's stated question is not answered in this change." : ""}${closing.tracked.length ? ` Already tracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the PR body links them too */ }
     } else if (partial) {

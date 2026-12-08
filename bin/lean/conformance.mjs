@@ -1752,7 +1752,7 @@ export const isInvestigation = (title) => /^\s*investigate[(:]/i.test(String(tit
  * post-deploy requirement, or a deliver requirement whose review row is not implemented, closes "partial" instead; `open`
  * holds those requirements (the open question, carried forward). A null review (reviewer skipped) judges dispositions only.
  */
-export function closePlan(contract, { title = null, labels = [], review = null, issueText = null, liveBlocks = [], wouldBlock = false } = {}) {
+export function closePlan(contract, { title = null, labels = [], review = null, issueText = null, liveBlocks = [], wouldBlock = false, outcomeCheck = null, dark = false } = {}) {
   const reqs = contract.requirements ?? [];
   const tracked = [...new Set(reqs.filter((r) => TRACKED.includes(r.disposition)).map((r) => r.tracked).filter(Boolean))];
   // #5339: an e2e/manual requirement that was not run in the lane is transferred to the epic, not met: the issue stays partial
@@ -1762,6 +1762,8 @@ export function closePlan(contract, { title = null, labels = [], review = null, 
     const live = reqs.filter((r) => liveBlocks.some((b) => b.id === r.id));
     return { reason: "partial", tracked, liveBlocked: true, blocks: liveBlocks, open: live, ...(transferred.length ? { transferred: true, transfer: transferred } : {}) };
   }
+  // #6739: a dark or diagnostics-only merge cannot settle an issue that declares an outcome check: recorded partial
+  if (outcomeCheck && dark) return { reason: "partial", tracked, held: "dark-merge", open: reqs.filter((r) => r.disposition === "deliver") };
   // #6495: an outcome-purpose issue (title or labels mark acceptance, benchmark, outcome) never auto-closes with a deferred outcome AC: it goes to the epic
   const outcome = outcomeRows(contract, { title, labels }).filter((r) => !transferred.includes(r));
   if (outcome.length) return { reason: "partial", tracked, held: "outcome-purpose", transferred: true, transfer: [...transferred, ...outcome], open: [...transferred, ...outcome] };
