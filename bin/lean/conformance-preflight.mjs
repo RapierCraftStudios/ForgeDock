@@ -12,6 +12,7 @@
 import { applyAmendments, unverifiedRequirements, inLaneDeferral, isTestPath, isOutOfBand, wantsE2e, e2eVerified, prodOnlyE2e } from "./conformance.mjs";
 import { OUTCOME_CODES } from "../engine/outcome-codes.mjs";
 import { CONFORMANCE_MATRIX_EMPTY } from "./selfreview.mjs";
+import { fakeOnlyRuntimeRows } from "./realinfra.mjs";
 
 /** Preflight-only code: the engine records REQUIREMENT_UNVERIFIED as an event, not a failure code. */
 export const CONFORMANCE_UNVERIFIED = "conformance.unverified";
@@ -87,5 +88,6 @@ function e2eRowFindings(contract, result, e2e) {
       out.push({ code: OUTCOME_CODES.CONFORMANCE_E2E_UNVERIFIED, kind: "e2e_row", detail: `${r.id} is a [type:e2e]/[type:manual] criterion deferred without a run; run the real path, or mark ${r.id} post-deploy`, section: "validate" });
     }
   }
+  for (const x of fakeOnlyRuntimeRows(contract, result.requirements, e2e?.faked ?? [], e2e?.sandboxes ?? [])) out.push({ code: OUTCOME_CODES.CONFORMANCE_E2E_UNVERIFIED, kind: "runtime_fake_only", detail: x.detail, section: "validate" }); // #6494
   return out;
 }
