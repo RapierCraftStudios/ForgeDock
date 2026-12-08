@@ -6510,7 +6510,7 @@ describe("large diffs never reach argv (#4129)", () => {
 
   it("review of a branch whose diff is over 256 KiB completes, with every CLI argv element under the bound", async () => {
     const { runCliBackend } = await import("../runner.mjs");
-    const diff = bigDiff(8, 40 * 1024);
+    const diff = bigDiff(8, Math.ceil(REVIEW_DIFF_MAX_BYTES / 8) + 8 * 1024);
     assert.ok(Buffer.byteLength(diff) > 256 * 1024);
     const w = world();
     const g = w.io.git;
@@ -6533,7 +6533,7 @@ describe("large diffs never reach argv (#4129)", () => {
     assert.equal(spawned.length, 1);
     for (const a of spawned[0].args) assert.ok(Buffer.byteLength(String(a)) <= ARGV_SAFE, `argv element of ${Buffer.byteLength(String(a))} bytes`);
     const prompt = reviewers(w)[0][4];
-    assert.ok(Buffer.byteLength(prompt) < 160 * 1024, `bounded prompt (${Buffer.byteLength(prompt)} bytes)`);
+    assert.ok(Buffer.byteLength(prompt) < REVIEW_DIFF_MAX_BYTES + 64 * 1024, `bounded prompt (${Buffer.byteLength(prompt)} bytes)`);
     assert.match(prompt, /<stat>[\s\S]*8 files changed/);
     assert.match(prompt, /<omitted_files>[\s\S]*corpus\/f7\.txt/);
     assert.match(prompt, /Read them in your worktree/);
