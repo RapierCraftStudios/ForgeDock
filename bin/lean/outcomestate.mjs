@@ -97,9 +97,9 @@ const trustedRecs = (comments) => (comments ?? []).filter((c) => isTrustedIssueC
  * `workflow:awaiting-outcome` and a FORGE:OUTCOME pending record carries the command, target, window and the prior attempts (the
  * PRs and observed numbers of earlier missed rounds). Best effort; returns the record or null.
  */
-export async function bindDeclared({ gh, repo, issue, decl, pr = null, now = () => Date.now() }) {
+export async function bindDeclared({ gh, repo, issue, decl, pr = null, authorTrusted = false, now = () => Date.now() }) {
   try {
-    if (!decl?.run) return null;
+    if (!decl?.run || authorTrusted !== true) return null; // #6756: the run command is issue text; only a trusted author's section may become a runnable record
     const iss = JSON.parse(String(await gh(["issue", "view", String(issue), "-R", repo, "--json", "comments"])));
     const recs = trustedRecs(iss.comments);
     if (recs.length && recs[recs.length - 1].state === "pending") return null; // already awaiting
