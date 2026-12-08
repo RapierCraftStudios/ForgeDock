@@ -52,18 +52,20 @@ export const KIND_SECTION = Object.freeze({
   "conformance.scope_creep": "deliverables",
   "conformance.preserve_violated": "preserve",
   "conformance.regression": "validate",
+  "conformance.e2e_unverified": "validate",
   [CONFORMANCE_MATRIX_EMPTY]: "requirements",
   "review.incomplete": "reviewer",
 });
 export const sectionOfKind = (code) => KIND_SECTION[code] ?? "other";
 
 /** R5: kinds the builder's own `forgedock conformance check` raises in-session, so a reviewer finding of that kind was builder-catchable. */
-export const BUILDER_CATCHABLE = Object.freeze(new Set(["conformance.omission", "conformance.unimplemented", "conformance.untracked_deferral", "conformance.unjustified_deferral", "conformance.scope_creep", "conformance.preserve_violated", CONFORMANCE_MATRIX_EMPTY]));
+export const BUILDER_CATCHABLE = Object.freeze(new Set(["conformance.omission", "conformance.unimplemented", "conformance.untracked_deferral", "conformance.unjustified_deferral", "conformance.scope_creep", "conformance.preserve_violated", "conformance.e2e_unverified", CONFORMANCE_MATRIX_EMPTY]));
 export const isBuilderCatchable = (code) => BUILDER_CATCHABLE.has(code);
 
 /** Builder pitfall per recurring finding kind (the three that are 80% of first-round findings). */
 export const FINDING_PITFALLS = Object.freeze({
   "conformance.omission": "Map every issue requirement to the diff line that delivers it; omission is the top finding.",
+  "conformance.unimplemented": "Report implemented only with evidence citing a file:line that exists in your tree, and run the test linked to the requirement green.",
   "conformance.scope_creep": "Edit only contract-listed files (tests aside); amend a needed extra file in first.",
   "conformance.preserve_violated": "Re-check each preserve path is unchanged; an edited one needs a covering deliverable.",
 });
@@ -134,6 +136,6 @@ export function firstReviewRecord({ rounds = [], firstReply = null, labels = [],
 
 /** The failures a builder's own red `forgedock check` record holds (the review section), as resume failures; [] when none. */
 export function selfCheckFailures(record) {
-  const matrix = (Array.isArray(record?.conformance) ? record.conformance : []).filter((f) => f?.code === CONFORMANCE_MATRIX_EMPTY && f?.detail); // an empty requirement row is as red as a review finding
+  const matrix = (Array.isArray(record?.conformance) ? record.conformance : []).filter((f) => (f?.code === CONFORMANCE_MATRIX_EMPTY || f?.code === "conformance.e2e_unverified") && f?.detail); // an empty requirement row is as red as a review finding
   return [...(Array.isArray(record?.review) ? record.review : []), ...matrix].filter((f) => f?.code && f?.detail).map((f) => ({ code: f.code, detail: String(f.detail) }));
 }

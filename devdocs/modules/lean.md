@@ -227,7 +227,7 @@ through `io` (`lean/effects.mjs` `makeLeanIo`) so `runCore` is unit-testable.
    succeeds; a failed write moves only that test's rows to `remaining`, so earlier tests' written fixes stay applied and committed.
    #5480: a `files` group counts a test only when its literals sit next to path context (an `.mjs`/`.js` suffix, `readdir`, `import(` or the
    directory's name within two lines); a line asserting `.has(x)` of an imported Set never does. `verifyApplied` runs each edited test
-   (`node --test <file>`) and restores a red or unrunnable one, leaving its rows to the narrow session, so no red edit is committed.
+   (`node --test <file>`) and restores a red one, leaving its rows to the narrow session, so no red edit is committed. #6660: the runner is per language (`enumeratingTestCommand`: `node --test` for js, `python -m pytest -q` for py); a test with no known runner (ts/tsx) keeps its edit, the detector re-run after the commit is its check (before, every non-js registry edit was restored and fell to a builder round).
    forge.yaml `lean.enumerating.mechanical: false` (parsed by `readVerify` into `enumeratingMechanical`) skips the mechanical step.
    What is left goes to one narrow session per stage: the enumerating round also carries the pending duplicate-export and
    English-copy findings (`mergeNarrowTasks`; their gates re-check). The session runs profile `narrow` (no lane text,
@@ -1302,8 +1302,8 @@ any error prints `efficiency: n/a (...)` without failing the batch.
 The last line (#4410) is `tools: calls/turn p50 X, re-reads (>=3x same path)/merge Y`. For each merged lane with
 `PHASE_ATTEMPT_USAGE.tools`, it takes the implement calls / implement tool turns and prints the median across lanes,
 plus re-read paths per such lane (`tool_calls_per_turn_p50`, `rereads_per_merge`, per-issue
-`implement_tool_calls_per_turn` / `implement_rereads`). Logs without tool data give `n/a`. #5347: with 3 or more
-sampled lanes (`tool_calls_per_turn_n`) and p50 below `CALLS_PER_TURN_ALERT` (1.5) an `ALERT:` line follows.
+`implement_tool_calls_per_turn` / `implement_rereads`). Logs without tool data give `n/a`. #6673: calls/turn is
+informational only (no target, no `ALERT:`); judge turns/merge by size class with `stats --efficiency --compare`.
 `forgedock stats --efficiency` prints the same lines per batch and over trailing
 windows (`docs/STATS.md`). Cost: 0 LLM calls.
 
@@ -3899,6 +3899,8 @@ Two siblings of one epic (same scope, same `**Parent**`) were built and merged 1
 `forgedock stats --export-dataset <path> [--repo R] [--since DATE]` (`bin/stats/dataset.mjs`) writes one JSONL row per RUN_START slice of the local run logs. The prediction point is `CONTRACT_FROZEN`: feature columns read only `INPUT_SNAPSHOT`, `BUILDER_PREROUTE`, `CONTEXT_PACK` and the frozen event itself; a run with no frozen contract has null features. `CONTRACT_FROZEN` now also carries `named_files` (additive, both sites in `lean.mjs`). `DECISION_LOG` records (builder_tier is logged after the freeze) are exported in a separate `decisions` column as the action taken, not as features; the context estimate is the `CONTEXT_PACK` size because `CONTEXT_PREDICT` is logged after the freeze. Labels use the whole run; `labels_complete:false` (first_pass and rework fields null) when attempts carry no trigger. Rows are sorted and key-ordered so the output diffs cleanly. Pinned by `bin/stats/dataset.test.mjs`.
 
 ## Entry 2026-12-03 — Real-infra evidence gate, shadow (#6494)
+
+#6659: `preflightFindings` also judges the reviewer's `e2e_row` rule in-session (a deliver `[type:e2e]`/`[type:manual]` row whose `validated_by` is not a real e2e check, or a deferred one, via `e2eVerified`), `forgedock check` passes the repo's e2e config, and `conformance.e2e_unverified` is builder-catchable in `stats --first-review`; `runtime_fake_only` (#6494) is judged too from the faked validate paths `forgedock check` computes; `decide()` stays authoritative.
 
 `bin/lean/realinfra.mjs` classifies deliverable paths (migration, ORM model, queue/worker, route) by script. `realInfraAdvisories` reports when such deliverables have no validate row with a sandbox `env` (#5450); `lean.mjs` calls `realInfraAdvisories` at freeze and logs it as a decision and never blocks freeze. `decide` emits `conformance.e2e_unverified` kind `runtime_fake_only` for a deliver row with a runtime verb whose cited validates all run fake/mock tests (`fakedPaths`) and none a sandbox; it follows the conformance mode (shadow by default). No LLM calls, so the cost delta is zero. Shadow exit: 2027-01-15, then enforce via `engine.conformance_kinds` or remove the gate (NORTHSTAR #8).
 Freeze also appends the mandatory V-row itself (`addRealInfraRow`): it reruns the first validate command on the first configured sandbox (`env`); with no sandbox configured only the advisory is logged. Freeze is never blocked.

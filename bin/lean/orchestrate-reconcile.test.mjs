@@ -4,7 +4,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { orchestrate } from "./orchestrate.mjs";
-import { readmitDue, backoffMs, humanCode, environmentalDetail, closesManually, needsDecisionDigest, diffSelection, parseSelected, selectArgs, DEFER_CAP_MS, HELD_COOLDOWN_MS } from "./reconcile.mjs";
+import { freezeKind, operatorCommands, readmitDue, backoffMs, humanCode, environmentalDetail, closesManually, needsDecisionDigest, diffSelection, parseSelected, selectArgs, DEFER_CAP_MS, HELD_COOLDOWN_MS } from "./reconcile.mjs";
 import { decideAutoReset } from "./clear-breaker.mjs";
 import { coverage } from "./batch.mjs";
 
@@ -168,5 +168,29 @@ describe("--status coverage (R12, R16)", () => {
   it("a match nobody will run is unscheduled", () => {
     const c = coverage({ state: { pending: [], results: { 8: { outcome: "needs-human", detail: "tests failed" } } }, open: [{ number: 8 }, { number: 9 }] });
     assert.deepEqual(c.unscheduled, [8, 9]);
+  });
+});
+
+describe("#6676 selector joins and freezes are not operator commands", () => {
+  it("selector join is logged apart from operator add", async () => {
+    let polls = 0;
+    const ac = new AbortController();
+    const list = async () => { if (++polls >= 4) ac.abort(); return [{ number: 1 }, { number: 2 }]; };
+    const r = await harness({ issues: [], reconcile: { everyMs: 5000, list }, extra: { signal: ac.signal, getAdded: () => [3] } });
+    const rowsOf = (o) => r.updates.filter((u) => u.outcome === o && u.issue == null);
+    assert.ok(rowsOf("selector-joined").some((u) => u.by === "selector" && /#1/.test(u.detail) && /#2/.test(u.detail)));
+    assert.ok(rowsOf("added").every((u) => u.by === "operator" && !/#1|#2/.test(u.detail)));
+    assert.equal(operatorCommands(r.updates), 1);
+  });
+  it("operatorCommands excludes selector and children joins, freezes and hold alerts", () => {
+    const rows = [{ outcome: "added", by: "operator", issue: null }, { outcome: "added", by: "selector", issue: null }, { outcome: "selector-joined", issue: null }, { outcome: "added", by: "children", issue: null },
+      { outcome: "pause", freeze: "staging-red", issue: null }, { outcome: "unpause", issue: null }, { outcome: "hold", freeze: "release", issue: null }, { outcome: "hold", issue: null }, { outcome: "hold-alert", issue: null }, { outcome: "release", issue: null }];
+    assert.equal(operatorCommands(rows), 3);
+  });
+  it("freezeKind classes staging-red and release freezes, not other reasons", () => {
+    assert.equal(freezeKind("staging red, waiting for fix"), "staging-red");
+    assert.equal(freezeKind("release snapshot"), "release");
+    assert.equal(freezeKind("reviewing issue 12"), null);
+    assert.equal(freezeKind(undefined), null);
   });
 });

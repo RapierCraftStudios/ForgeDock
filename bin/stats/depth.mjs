@@ -18,7 +18,7 @@ import { firstPassOf } from "../lean/fixround.mjs";
 import { DEFAULT_MIN_N } from "./aggregate.mjs";
 import { cacheDir } from "./cache.mjs";
 import { cites, isFix, reverts, sameHunks } from "./conformance-outcomes.mjs";
-import { sameRepo, WEEK_MS } from "./efficiency.mjs";
+import { sameRepo, WEEK_MS, upgradeCodesOf } from "./efficiency.mjs";
 
 export const VERDICTS = Object.freeze(["eligible", "ambiguous", "ineligible"]);
 export const PROMOTION = Object.freeze({ costRatio: 1.2, wallOverModel: 1.3 });
@@ -56,12 +56,12 @@ export function depthRows(events, { repo = null, sinceMs = null, issue = null } 
   const close = () => { if (cur?.elig && cur.term) out.push(finish(cur)); cur = null; };
   for (const e of Array.isArray(events) ? events : []) {
     if (!e || typeof e !== "object") continue;
-    if (e.event === "RUN_START") { close(); cur = { start: e, elig: null, term: null, shape: "full", attempts: [], findings: 0, conf: 0, pr: null }; continue; }
+    if (e.event === "RUN_START") { close(); cur = { start: e, elig: null, term: null, shape: "full", upgradeCodes: [], attempts: [], findings: 0, conf: 0, pr: null }; continue; }
     if (!cur) continue;
     if (e.event === "LIGHT_ELIGIBILITY") cur.elig = e;
     else if (e.event === "FASTFORWARD_ELIGIBILITY") cur.ff = e; // #5426
     else if (e.event === "LIGHT_DONE") cur.shape = "light";
-    else if (e.event === "LIGHT_UPGRADE") cur.shape = "upgraded";
+    else if (e.event === "LIGHT_UPGRADE") { cur.shape = "upgraded"; cur.upgradeCodes.push(...upgradeCodesOf(e)); } // #6663
     else if (e.event === "PHASE_ATTEMPT_USAGE") cur.attempts.push(e);
     else if (e.event === "CONFORMANCE") {
       cur.findings += Array.isArray(e.failures) ? e.failures.length : 0;
@@ -75,6 +75,7 @@ export function depthRows(events, { repo = null, sinceMs = null, issue = null } 
     const impl = s.attempts.filter((a) => a.phase === "implement");
     const t = s.term;
     return { issue: Number.isSafeInteger(s.start.issue) ? s.start.issue : issue, repo: s.start.repo ?? null, startTs: s.start.ts ?? null, endTs: t.ts ?? null,
+      upgradeCodes: s.upgradeCodes,
       verdict: String(s.elig.verdict ?? "unknown"), mode: s.elig.mode ?? null, reasons: codesOf(s.elig.reasons), signals: codesOf(s.elig.signals),
       ff: s.ff ? { verdict: String(s.ff.verdict ?? "unknown"), eligible: s.ff.eligible === true, shadow: s.ff.shadow === true } : null,
       shape: s.shape, outcome: t.reason ?? null, merged: t.reason === "merged", needsHuman: t.reason === "needs-human",
@@ -246,9 +247,12 @@ export function depthReport({ rows = [], defects = new Map(), minN = DEFAULT_MIN
   }
   const byCode = {};
   for (const code of [...new Set(rows.flatMap((x) => [...x.reasons, ...x.signals]))].sort()) byCode[code] = depthCell(rows.filter((x) => x.reasons.includes(code) || x.signals.includes(code)), defects);
+  const upgradeReasons = {}; // #6663: why light lanes fell back to the full lane, per reason code
+  for (const x of rows) for (const c of x.upgradeCodes ?? []) upgradeReasons[c] = (upgradeReasons[c] ?? 0) + 1;
+  const verdictShare = Object.fromEntries(Object.entries(byVerdict).map(([k, c]) => [k, r(per(c.n, rows.length))]));
   const prom = promotion(rows, defects, minN);
   const unresolved = rows.filter((x) => x.merged && defects.get(x.issue)?.defect === null).length;
-  return { lanes: rows.length, min_n: minN, defects_source: defectsSource, defects_unresolved: unresolved, by_verdict: byVerdict, by_code: byCode, promotion: prom, recommendation: recommendation(rows, defects, prom), fast_forward: fastForwardReport(rows, defects) };
+  return { lanes: rows.length, min_n: minN, defects_source: defectsSource, defects_unresolved: unresolved, by_verdict: byVerdict, verdict_share: verdictShare, upgrade_reasons: upgradeReasons, by_code: byCode, promotion: prom, recommendation: recommendation(rows, defects, prom), fast_forward: fastForwardReport(rows, defects) };
 }
 
 const pct = (x) => (x == null ? "n/a" : `${Math.round(x * 100)}%`);
@@ -262,6 +266,9 @@ export function renderDepth(rep, { repo = null, since = null } = {}) {
   const out = [`lane depth${repo ? ` ${repo}` : ""}${since ? ` since ${since}` : ""}: ${rep.lanes} lane(s) with a light-eligibility verdict; defect signals: ${rep.defects_source}${rep.defects_unresolved ? `, ${rep.defects_unresolved} unresolved (n/a: same-hunks needs a local clone of the repo)` : ""}`];
   out.push("by verdict:");
   for (const [v, c] of Object.entries(rep.by_verdict)) out.push(cellLine(v, c));
+  if (rep.verdict_share && rep.lanes) out.push(`verdict share: ${Object.entries(rep.verdict_share).map(([k, x]) => `${k} ${pct(x)}`).join(", ")}`); // #6663
+  const ur = Object.entries(rep.upgrade_reasons ?? {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (ur.length) out.push(`light upgrade reasons: ${ur.map(([k, n]) => `${k} ${n}`).join(", ")}`);
   out.push("by reason/signal:");
   const codes = Object.entries(rep.by_code);
   if (!codes.length) out.push("  n/a");

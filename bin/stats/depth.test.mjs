@@ -13,12 +13,12 @@ const iso = (ms) => new Date(ms).toISOString();
 
 /** One synthetic RUN_START..RUN_TERMINAL slice. */
 function slice({ issue = 1, repo = "o/r", at = T0, verdict = "eligible", reasons = [], signals = ["repro"], shape = "full", reason = "merged",
-  cost = 1, wall = 30 * MIN, model = 25 * MIN, size = "S", pr = 100 + issue, rework = false, conformance = [], verifier = 0, elig = true, ff = null } = {}) {
+  cost = 1, wall = 30 * MIN, model = 25 * MIN, size = "S", pr = 100 + issue, rework = false, conformance = [], verifier = 0, elig = true, ff = null, upCodes = null } = {}) {
   const ev = [{ event: "RUN_START", issue, repo, ts: iso(at) }];
   if (elig) ev.push({ event: "LIGHT_ELIGIBILITY", mode: "shadow", verdict, light: false, reasons: reasons.map((code) => ({ code, detail: "" })), signals: signals.map((code) => ({ code, detail: "" })) });
   if (ff) ev.push({ event: "FASTFORWARD_ELIGIBILITY", mode: "on", verdict: ff.eligible ? "eligible" : "ineligible", light: ff.eligible && !ff.shadow, reasons: [], signals: [], ...ff });
   if (shape === "light") ev.push({ event: "LIGHT_DONE" });
-  if (shape === "upgraded") ev.push({ event: "LIGHT_UPGRADE", reasons: [] });
+  if (shape === "upgraded") ev.push({ event: "LIGHT_UPGRADE", reasons: (upCodes ?? []).map((code) => ({ code, detail: "" })) });
   ev.push({ event: "PHASE_ATTEMPT_USAGE", phase: "implement", trigger: "build", cost_usd_delta: cost });
   if (rework) ev.push({ event: "PHASE_ATTEMPT_USAGE", phase: "implement", trigger: "review", cost_usd: 0 });
   for (const c of conformance) ev.push({ event: "CONFORMANCE", state: c.state, failures: c.failures });
@@ -175,4 +175,21 @@ test("#5426 fast-forward report: eligibility rate over lanes with an investigati
   assert.match(text, /fast-forwarded: n=2.*reverts 50% \(n=2\)/);
   assert.equal(depthReport({ rows: rowsOf({ issue: 9 }) }).fast_forward.lanes, 0);
   assert.ok(!/fast-forward \(#5426/.test(renderDepth(depthReport({ rows: rowsOf({ issue: 9 }) }))), "no line without data");
+});
+
+test("upgrade reason counts and verdict shares (#6663)", () => {
+  const rows = [
+    ...depthRows(slice({ issue: 1, shape: "upgraded", upCodes: ["repro_not_red", "scope_creep"] })),
+    ...depthRows(slice({ issue: 2, shape: "upgraded", upCodes: ["repro_not_red"] })),
+    ...depthRows(slice({ issue: 3, shape: "light" })),
+    ...depthRows(slice({ issue: 4, verdict: "ambiguous" })),
+  ];
+  const rep = depthReport({ rows });
+  assert.deepEqual(rep.upgrade_reasons, { repro_not_red: 2, scope_creep: 1 });
+  assert.equal(rep.verdict_share.eligible, 0.75);
+  assert.equal(rep.verdict_share.ambiguous, 0.25);
+  const text = renderDepth(rep);
+  assert.match(text, /light upgrade reasons: repro_not_red 2, scope_creep 1/);
+  assert.match(text, /verdict share: eligible 75%, ambiguous 25%/);
+  assert.doesNotMatch(renderDepth(depthReport({ rows: depthRows(slice({ issue: 5 })) })), /light upgrade reasons/);
 });

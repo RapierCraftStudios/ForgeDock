@@ -116,3 +116,39 @@ export function baseJob(o) {
 }
 
 export function globList(v) { return [].concat(v || []).filter((x) => typeof x === 'string'); }
+
+// #6644: a workflow setup step that installs a tool the job's later steps need. Only an allowlisted package manager in a safe
+// form (registry specs, no shell expansion, no pipe into a shell, no URL/path/VCS source) is extracted; anything else is
+// skipped with a reason and never run. Returns { eco, specs, line } or { skip }; null when `cmd` is not such an install.
+const SPEC = /^[A-Za-z0-9@][A-Za-z0-9._@+/-]*(?:\[[A-Za-z0-9,._-]+\])?(?:(?:==|~=|>=|<=|!=|<|>|=|@)[A-Za-z0-9._*+!-]+)?$/;
+const SETUP_FLAGS = {
+  pip: new Set(['--upgrade', '-U', '-q', '--quiet', '--no-cache-dir', '--disable-pip-version-check', '--user']),
+  npm: new Set(['--no-audit', '--no-fund', '--silent', '--no-save', '--save-dev', '-D', '-g', '--global']),
+  cargo: new Set(['--locked', '--force', '-f', '--quiet', '-q']),
+  go: new Set([]),
+};
+export function parseSetupInstall(cmd) {
+  const line = String(cmd || '').trim();
+  const m = /^(pip3?|python3?\s+-m\s+pip|npm|cargo|go)\s+(install|i)(?=\s|$)/.exec(line);
+  if (!m || (m[1] === 'cargo' && !/^cargo\s+install/.test(line)) || (m[1] === 'go' && m[2] !== 'install')) return null;
+  const eco = m[1].startsWith('pip') || m[1].startsWith('python') ? 'pip' : m[1];
+  const skip = (why) => ({ skip: why, line: line.split('\n')[0].slice(0, 200) });
+  // an npm --prefix/--dir value is discarded (the store picks the target), so `"$RUNNER_TEMP/tools"` there is not an expansion we run
+  const scrubbed = eco === 'npm' ? line.replace(/\s--(?:prefix|dir)(?:=|\s+)(?:"[^"\n]*"|'[^'\n]*'|\S+)/g, ' --prefix X') : line;
+  if (/[$`|&;<>()\\\n]|\$\{|\bsh\b/.test(scrubbed)) return skip('shell expansion, pipe or redirect');
+  const toks = shellSplit(scrubbed);
+  if (!toks) return skip('unparseable');
+  const rest = toks.slice(toks.findIndex((t) => t === 'install' || t === 'i') + 1);
+  const specs = [];
+  for (let i = 0; i < rest.length; i++) {
+    const t = rest[i];
+    if (eco === 'npm' && (t === '--prefix' || t === '--dir')) { i++; continue; } // the target is the cache store's, never the job's
+    if (eco === 'npm' && /^--prefix=/.test(t)) continue;
+    if (t.startsWith('-')) { if (!SETUP_FLAGS[eco].has(t)) return skip(`flag not allowed: ${t}`); continue; }
+    if (!SPEC.test(t) || /^(git|http|https|file|ssh)[+:]/.test(t) || t.includes('..')) return skip(`not a registry spec: ${t.slice(0, 60)}`);
+    if (eco === 'go' && !/@[A-Za-z0-9._-]+$/.test(t)) return skip('go install needs a pinned @version');
+    specs.push(t);
+  }
+  if (!specs.length) return skip('no package specs (project install or requirements file)');
+  return { eco, specs, line: `${eco} install ${specs.join(' ')}` };
+}
