@@ -6,7 +6,7 @@
 import { routeProbes } from "./probes.mjs";
 
 export const VerifyRunnerVERIFY_MARKER = "FORGE:VERIFY";
-export const ENV_UNRUNNABLE = "env.unrunnable"; // same label as precheck.mjs (#6693)
+import { ENV_UNRUNNABLE } from "./precheck.mjs"; // same label (#6693)
 export const VERDICTS = Object.freeze(["pass", "fail", "no_delta", "inconclusive"]);
 export const DEFAULT_BUDGET = Object.freeze({ probes: 15, turns: 12, seconds: 600, rounds: 1 });
 export const REGRESSION_MAX = 3; // previously passing probes re-run (head only) with a re-verify

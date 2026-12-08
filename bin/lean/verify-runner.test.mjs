@@ -4,7 +4,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { prepareEnv, runVerify, verifyStage, verdictFor, parseBudget, parseObservation, consolidatedReport, reverifySet, renderVerify, testerRunPrompt, DEFAULT_BUDGET, ENV_UNRUNNABLE } from "./verify-runner.mjs";
+import { prepareEnv, runVerify, verifyStage, verdictFor, parseBudget, parseObservation, consolidatedReport, reverifySet, renderVerify, testerRunPrompt, DEFAULT_BUDGET } from "./verify-runner.mjs";
+import { ENV_UNRUNNABLE } from "./precheck.mjs";
 import { parseVerify } from "./verify.mjs";
 
 const fx = JSON.parse(readFileSync(join(import.meta.dirname, "fixtures", "probes", "node-cli.json"), "utf8"));
