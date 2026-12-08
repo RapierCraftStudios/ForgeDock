@@ -1274,10 +1274,10 @@ test("#6574 reserved-lane and outside load above the threshold still throttles, 
 test("#6758 a drained lane that wrote its own run.interrupted result is reported as sandbox.capacity; a plain SIGTERM stays run.interrupted", async () => {
   const { agent, docker } = resFixture();
   for (let i = 0; i < 6; i++) await agent.launch({ spec: prio(`b${i}`, "borrow"), cpus: 2, mem_gb: 4 });
-  await agent.launch({ spec: prio("r1", "reserved", { reservation: "marcode" }), cpus: 4, mem_gb: 8 });
+  await agent.launch({ spec: prio("r1", "reserved", { reservation: "marcode" }), cpus: 8, mem_gb: 16 });
   const sbs = Object.values(agent.store.data.sandboxes);
   const drained = sbs.filter((s) => s.drained), plain = sbs.find((s) => !s.drained && s.id.startsWith("b"));
-  assert.ok(drained.length && plain);
+  assert.ok(drained.length >= 4 && plain, `need >=4 drains in a row, got ${drained.length}`);
   const interrupted = JSON.stringify({ terminalReason: "deferred", code: "run.interrupted", detail: "interrupted by SIGTERM" });
   for (const s of [...drained, plain]) { mkdirSync(join(s.dir, "result"), { recursive: true }); writeFileSync(join(s.dir, "result", "1.json"), interrupted); }
   const get = (url) => new Promise((resolve) => agent.handle({ method: "GET", url, headers: { authorization: "Bearer agent-token" }, socket: {} }, { writeHead(st) { this.s = st; }, setHeader() {}, end(b) { resolve({ s: this.s, b: JSON.parse(b) }); } }));
