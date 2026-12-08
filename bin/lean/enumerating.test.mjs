@@ -131,3 +131,17 @@ describe("#6566 enumerating precision", () => {
     assert.deepEqual(syms(out), ["auth-signup"]);
   });
 });
+
+describe("cached non-member exclusions (#6656)", () => {
+  it("skips a symbol matching an excluded entry, reports it, and still flags a different shape", async () => {
+    const d = repo({ "src/reg.js": "export const alphaHandler = 1;\nexport const betaHandler = 2;\nexport const gammaHandler = 3;\n", "tests/reg.test.js": "const L = ['alphaHandler', 'betaHandler', 'gammaHandler'];\n" });
+    sh(d, "checkout", "-q", "-b", "lane");
+    put(d, { "src/reg.js": "export const alphaHandler = 1;\nexport const betaHandler = 2;\nexport const gammaHandler = 3;\nexport const deltaHandler = 4;\nexport const epsilonRunner = 5;\n" });
+    sh(d, "add", "-A"); sh(d, "commit", "-qm", "lane");
+    const excluded = [{ v: 1, group: "src/reg.js", kind: "exports", symbol: "oldHandler", pattern: { styles: ["camel"], tail: "handler" }, rule: "camel" }];
+    const audit = {};
+    const out = await missingEntries({ git: gitIn(d), cwd: d, base: "main", excluded, audit });
+    assert.deepEqual(out.map((m) => m.symbol), ["epsilonRunner"]);
+    assert.deepEqual(audit.skipped.map((s) => s.symbol), ["deltaHandler"]);
+  });
+});

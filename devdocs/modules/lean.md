@@ -220,6 +220,9 @@ through `io` (`lean/effects.mjs` `makeLeanIo`) so `runCore` is unit-testable.
    (`mechfix.mjs` `applyEnumerating` writes the missing entry into the test's string list, `renameDuplicates` renames an
    export only its declaring file mentions to `<App><Name>`; the detector's `others`, which declare the name themselves, do not
    block the rename and are left untouched, any other mentioning file does), commit it (`MECHANICAL_FIX` event) and re-run the detector.
+   #6675: R6's session-count criterion ("narrow sessions per merged lane down 50%", unrecomputable ~0.6 baseline) is retired as a gate;
+   the spend share (met: narrow 0.6-1.1%) gates it, since mechfix makes sessions cheaper, not rarer. `forgedock stats --efficiency` now reports
+   `narrow_sessions_per_merge` (merged lanes, by trigger) beside the stored baseline `NARROW_SESSIONS_BASELINE` = 0.31 (`efficiency.mjs`).
    #5405: `applyEnumerating` collects each test's applied rows per test and adds them to `applied` only after that test's write
    succeeds; a failed write moves only that test's rows to `remaining`, so earlier tests' written fixes stay applied and committed.
    #5480: a `files` group counts a test only when its literals sit next to path context (an `.mjs`/`.js` suffix, `readdir`, `import(` or the
@@ -653,6 +656,11 @@ through `io` (`lean/effects.mjs` `makeLeanIo`) so `runCore` is unit-testable.
    number, and the directory must hold a series on the base — a `_journal.json` /
    `meta/_journal.json`, or ≥2 distinct numbers of the file's width filling at least
    half of their range (sparse issue-numbered docs are not a series).
+
+   #6656 non-member exclusions (`bin/lean/nonmembers.mjs`): a flagged symbol the builder justifies in result.json `not_members` is recorded as a
+   `FORGE:NONMEMBER` issue annotation (repo, group, kind, symbol pattern, run, rule signature); no target-repo file changes. `~/.forge/nonmembers/<repo>.json`
+   is a cache rebuilt from those comments. The detector skips later symbols matching a group's entry (same naming style and last word) and logs
+   `NONMEMBER_SKIPPED`; an entry lapses (`NONMEMBER_EXPIRED`) when the group's member-style rule changes or a test lists the symbol by hand.
 
 #6196: `env.capability_docker` is a validate that needs a Docker daemon or image the sandbox lacks. Signatures (`ENV_SIGNATURES` in conformance.mjs, tool "Docker daemon"): `Cannot connect to the Docker daemon`, `no ... image present locally`, `Unable to find image ... locally` followed by a pull failure, `Could not find a valid Docker environment` (testcontainers); `docker: command not found` is a missing `docker` command. A validate environment failure whose tool is docker ends needs-human `env.capability_docker` (recoverable, engine-owned, mechanical budget; no builder resume, never `conformance.unimplemented`). Recovery: the orchestrator re-places the lane on the host, which has Docker, like `env.capability_remote`; a repeat is held by signature (`REPEAT_ENV_CODES`). When host fallback is off the orchestrator records a FORGE:DECISION deferring the Docker-dependent validate to CI. The dind sidecar is operator-owned pool config (`bin/pool/router.mjs` `repoCfg(spec).docker`), not lane-requested; `forgedock init` proposes `docker: true` (commented) when tests or compose files reference docker, testcontainers or postgres images (`detectDocker`). A real assertion failure that mentions docker stays a conformance failure (`ASSERTION_RE`).
 
@@ -1294,8 +1302,8 @@ any error prints `efficiency: n/a (...)` without failing the batch.
 The last line (#4410) is `tools: calls/turn p50 X, re-reads (>=3x same path)/merge Y`. For each merged lane with
 `PHASE_ATTEMPT_USAGE.tools`, it takes the implement calls / implement tool turns and prints the median across lanes,
 plus re-read paths per such lane (`tool_calls_per_turn_p50`, `rereads_per_merge`, per-issue
-`implement_tool_calls_per_turn` / `implement_rereads`). Logs without tool data give `n/a`. #5347: with 3 or more
-sampled lanes (`tool_calls_per_turn_n`) and p50 below `CALLS_PER_TURN_ALERT` (1.5) an `ALERT:` line follows.
+`implement_tool_calls_per_turn` / `implement_rereads`). Logs without tool data give `n/a`. #6673: calls/turn is
+informational only (no target, no `ALERT:`); judge turns/merge by size class with `stats --efficiency --compare`.
 `forgedock stats --efficiency` prints the same lines per batch and over trailing
 windows (`docs/STATS.md`). Cost: 0 LLM calls.
 
@@ -3892,6 +3900,8 @@ Two siblings of one epic (same scope, same `**Parent**`) were built and merged 1
 
 ## Entry 2026-12-03 — Real-infra evidence gate, shadow (#6494)
 
+#6659: `preflightFindings` also judges the reviewer's `e2e_row` rule in-session (a deliver `[type:e2e]`/`[type:manual]` row whose `validated_by` is not a real e2e check, or a deferred one, via `e2eVerified`), `forgedock check` passes the repo's e2e config, and `conformance.e2e_unverified` is builder-catchable in `stats --first-review`; `runtime_fake_only` (#6494) is judged too from the faked validate paths `forgedock check` computes; `decide()` stays authoritative.
+
 `bin/lean/realinfra.mjs` classifies deliverable paths (migration, ORM model, queue/worker, route) by script. `realInfraAdvisories` reports when such deliverables have no validate row with a sandbox `env` (#5450); `lean.mjs` calls `realInfraAdvisories` at freeze and logs it as a decision and never blocks freeze. `decide` emits `conformance.e2e_unverified` kind `runtime_fake_only` for a deliver row with a runtime verb whose cited validates all run fake/mock tests (`fakedPaths`) and none a sandbox; it follows the conformance mode (shadow by default). No LLM calls, so the cost delta is zero. Shadow exit: 2027-01-15, then enforce via `engine.conformance_kinds` or remove the gate (NORTHSTAR #8).
 Freeze also appends the mandatory V-row itself (`addRealInfraRow`): it reruns the first validate command on the first configured sandbox (`env`); with no sandbox configured only the advisory is logged. Freeze is never blocked.
 
@@ -3918,3 +3928,7 @@ builder round (trigger `enum_literals`), then an anomaly; it never blocks. Off w
 
 `staging-red-hold.mjs` `stagingRedHold({gh, repo, label, prBody, prLabels})` reads `gh issue list --label <label> --state open --limit 1`: an open issue holds; the PR label `fixes-staging-red` or `#<tracker>` in its body exempts (`exempt`); a gh error returns `{held:false, warning}` (fail open); a null label is off (no gh call). `lane.mjs` `readBranches` returns `stagingRedLabel` from `branches.staging_red_label` (absent/`false` = null, `true` = `staging-red`, string = itself; `parseForgeYaml` drops a bare empty value). Two call sites: the `lean.mjs` merge gate (after `releaseMergeHold`; lanes whose base is `branches.staging`; 30 s poll, `ci-pending` after `ciMaxMinutes` so a rerun resumes; decision `merge.staging_red` and event `MERGE_HELD_STAGING_RED` carry the tracker URL) and the `orchestrate.mjs` admission hold (`stagingRedHold` dep `{staging, check}` wired in `engine-cli.mjs`; polled at most once a minute; held issues show the URL in `heldDetail` and a `staging.red` row; the tracker's own fix issues and issues referencing it are exempt). The tracker is never closed by the engine. `--hold`/`--pause` and `baseRedHold` are unchanged. Tests: `staging-red-hold.test.mjs`, `orchestrate-stagingred.test.mjs`, `lean.test.mjs` "#6525", `lane.test.mjs` "#6525".
 - #6565: a CI-derived precheck job that fails with an un-run setup step behind it is an environment gap, not the builder's. `scripts/ci-local/run.mjs` prints an additive `CI_LOCAL_SETUP_GAP: <job> | <step> | <command>` line for a failed job that has noop install steps (python/ruby/php installs, an install with `node_modules` present) when its tail is empty or shows a missing module/command; `ciPrecheckOutcome` turns rc 1 plus that line (and no other failure evidence, `setupGapOnly`) into `unrunnable` with reason `env.setup_step: <step>`. A CI row that still fails is run once on the merge base (`ciBaseRed` in `lean.mjs`, its one-job plan minus the `repo` pin); red there too (no env signature) it is recorded as `CI_PRECHECK_BASE_RED` and spends no fix round. `precheckFailurePrompt` forbids committing environmental-failure notes.
+
+## Entry 2026-12-08 — Spike amendment for epic #6646 (#6664)
+
+#6652 invalidated its design: its contract linked `activation.test.mjs` only to R5-R7, leaving R1, R2, R3 and R9 with no linked test deliverable, and amendments cannot relink. Replacement decision: #6652's contract lists `activation.test.mjs` as the test deliverable for R1, R2, R3 and R9 as well as R5-R7. Dispositions for the held child (`replan.mjs` `forge-replan-dispositions`; values `unchanged`, `re-scoped`, `dropped`): #6653 (R4, `postdeploy-check.mjs` only) is `unchanged`. `replan.mjs` is not changed.

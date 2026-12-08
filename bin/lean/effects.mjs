@@ -24,6 +24,7 @@ import { schedDir } from "./sched.mjs";
 import { gatherContextFacts } from "./context.mjs";
 import { makePitfallStore } from "./pitfalls.mjs";
 import { enumeratingTests, missingEntries } from "./enumerating.mjs";
+import { loadNonMembers, writeCache } from "./nonmembers.mjs"; // #6656
 import { resolveBaseConflicts } from "./conflictres.mjs";
 import { seqNumber, sequenceCollisions, snapshotLane, verifyRenumber, renumberLane, resolveSequenceConflicts, generatorProblems, journalOrderProblems } from "./sequence.mjs";
 import { duplicateExports } from "./postmerge.mjs";
@@ -753,7 +754,9 @@ export function makeLeanIo({ repo, subagentModel = readSubagentModel() }) {
     },
     /** #4322: tests enumerating the members of the given paths, and new members those tests miss (bin/lean/enumerating.mjs); [] on failure. */
     enumeratingTests: ({ cwd, paths = [] }) => enumeratingTests({ git: (a) => run("git")(a, { cwd }), cwd, paths }),
-    enumeratingMissing: ({ cwd, base }) => missingEntries({ git: (a) => run("git")(a, { cwd }), cwd, base }),
+    enumeratingMissing: ({ cwd, base, excluded, audit }) => missingEntries({ git: (a) => run("git")(a, { cwd }), cwd, base, excluded, audit }),
+    /** #6656: per-repo non-member exclusions, a cache rebuilt from FORGE:NONMEMBER issue comments (bin/lean/nonmembers.mjs). */
+    nonMembers: { load: (repo) => loadNonMembers({ repo, gh: run("gh") }), save: async (repo, entries) => { try { writeCache(repo, entries); } catch { /* cache only */ } } },
     /** #4322: sequence-numbered files the lane shares with the base (bin/lean/sequence.mjs); snapshot before, verify after a renumber. */
     // #5340: also against the default branch(es) in `extraBases`, which a milestone lane would otherwise not see
     sequenceCheck: async ({ cwd, base, extraBases = [], versioned }) => {

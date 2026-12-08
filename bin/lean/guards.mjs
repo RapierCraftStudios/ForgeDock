@@ -123,12 +123,41 @@ export async function guardIssue({ gh, git, repo, issue, pr = null, post = null,
   return { posted: true, guard: built.guard };
 }
 
-/** Guards read from a repo's issue comments (the register of record). */
-export async function collectGuards({ gh, repo, limit = 500 }) {
-  const rows = json(await gh(["issue", "list", "-R", repo, "--state", "all", "--search", `${GUARD_MARKER} in:comments`, "--limit", String(limit), "--json", "number,comments"]), []);
-  const guards = [];
-  for (const r of rows) for (const c of r.comments ?? []) { const g = hasMarker(c?.body) && isTrustedIssueComment(c) ? parseGuard(c.body) : null; if (g) { guards.push(g); break; } }
-  return guards;
+/** The first trusted FORGE:GUARD comment of an issue row, parsed; else null. */
+const guardOf = (r) => { for (const c of r?.comments ?? []) { const g = hasMarker(c?.body) && isTrustedIssueComment(c) ? parseGuard(c.body) : null; if (g) return g; } return null; };
+const strictJson = (s) => JSON.parse(String(s));
+
+/**
+ * Guards read from a repo's issue comments (the register of record). #6684: paged (`pageSize` issues per call, newest first, the
+ * next page continues from the oldest `createdAt` seen) so no single call drags 500 issues' comments; stops on a short page or no new issue.
+ * #6685: when a page fails or its JSON is cut off, fall back to listing issue numbers and reading each issue's comments on its own.
+ */
+export async function collectGuards({ gh, repo, limit = 500, pageSize = 50 }) {
+  const search = (q, n) => ["--state", "all", "--search", q, "--limit", String(n)];
+  try {
+    const guards = [], seen = new Set();
+    let before = null;
+    while (seen.size < limit) {
+      const q = `${GUARD_MARKER} in:comments${before ? ` created:<=${before}` : ""}`;
+      const rows = strictJson(await gh(["issue", "list", "-R", repo, ...search(q, Math.min(pageSize, limit - seen.size)), "--json", "number,createdAt,comments"]));
+      if (!Array.isArray(rows)) throw new Error("not a list");
+      const fresh = rows.filter((r) => !seen.has(r.number));
+      for (const r of fresh) { seen.add(r.number); const g = guardOf(r); if (g) guards.push(g); }
+      const oldest = rows.map((r) => r.createdAt).filter(Boolean).sort()[0];
+      if (rows.length < pageSize || !fresh.length || !oldest) break;
+      before = oldest;
+    }
+    return guards;
+  } catch { /* fall through to the per-issue crawl */ }
+  const numbers = strictJson(await gh(["issue", "list", "-R", repo, ...search(`${GUARD_MARKER} in:comments`, limit), "--json", "number"])).map((r) => r.number);
+  const read = async (n) => {
+    for (let i = 0; i < 2; i++) { try { return guardOf(strictJson(await gh(["issue", "view", String(n), "-R", repo, "--json", "number,comments"]))); } catch { /* retry once, then skip */ } }
+    return null;
+  };
+  const out = new Array(numbers.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(4, numbers.length) }, async () => { while (next < numbers.length) { const i = next++; out[i] = await read(numbers[i]); } }));
+  return out.filter(Boolean);
 }
 
 /** Rewrite the local cache from the guards found on GitHub. */
