@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// bin/lean siblings (#6716): rollup-runner is not enumerated here.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { MECHANICAL_KINDS, FIX_PROMPT_MAX, citesFileLine, freshFix, issueSummary, capText, TRIGGERS, REWORK_TRIGGERS, firstPassOf, formatFirstPassSummary, sessionCostDelta, NARROW_PROMPT_MAX, NARROW_BASELINE_TOKENS, mergeNarrowTasks } from "./fixround.mjs";
