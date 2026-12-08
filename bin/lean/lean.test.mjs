@@ -7574,7 +7574,7 @@ describe("local-mode CI fix rounds at merge and declared pre-PR check commands (
 
   it("#6693 unrunnable: rc 1 on the real run (collection fine) still reaches the builder", async () => {
     const w = world(); let rc = 1;
-    w.io.runCommand = async (a) => (/--collect-only/.test(a.command) ? { rc: 0, output: "" } : { rc, output: "1 failed" });
+    w.io.runCommand = async (a) => (/--collect-only|basered-/.test(a.command + " " + (a.cwd ?? "")) ? { rc: 0, output: "" } : { rc, output: "1 failed" });
     const inner = w.io.runner;
     w.io.runner = async (c) => { const res = await inner(c); if (/declared check commands failed/.test(c.prompt)) rc = 0; return res; };
     const r = await run(w, { precheck: { commands: ["python -m pytest -q tests/test_a.py"] }, verify: { maxRounds: 3 } });
@@ -7584,7 +7584,7 @@ describe("local-mode CI fix rounds at merge and declared pre-PR check commands (
 
   it("#6693 identical failing output twice spends no further builder round", async () => {
     const w = world();
-    w.io.runCommand = async () => ({ rc: 1, output: "FAILED test_a in 0.1s" });
+    w.io.runCommand = async ({ cwd }) => (/basered-/.test(cwd ?? "") ? { rc: 0, output: "" } : { rc: 1, output: "FAILED test_a in 0.1s" });
     const r = await run(w, { precheck: { commands: ["make lint"] }, verify: { maxRounds: 5 } });
     assert.equal(r.terminalReason, "merged");
     assert.equal(builders(w).filter((b) => /declared check commands failed/.test(b[4])).length, 1, "the repeat is not sent to the builder");
