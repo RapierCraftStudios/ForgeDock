@@ -146,3 +146,5 @@ describe("#5348 narrow fix profile: prompt budget", () => {
     assert.equal(mergeNarrowTasks(null), "");
   });
 });
+
+// #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.

@@ -649,3 +649,5 @@ describe("#5340 sibling-aware context", () => {
     assert.ok(at("sibling approach") < at("overlap approach"), t);
   });
 });
+
+// #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.

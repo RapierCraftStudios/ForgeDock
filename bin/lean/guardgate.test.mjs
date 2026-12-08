@@ -391,3 +391,5 @@ test("loadGuards stays within its rebuild budget when the register crawl is slow
   assert.ok(Date.now() - t0 < 1500, "returned within the budget, not after the crawl");
   assert.equal(nodeFs.existsSync(join(root, "o_slow.json")), false);
 });
+
+// #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.

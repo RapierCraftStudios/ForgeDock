@@ -1,0 +1,10 @@
+{
+  "requirements": [
+    { "id": "R1", "disposition": "deliver", "quote": "GET /health returns 200 with {\"status\":\"ok\"}" },
+    { "id": "R2", "disposition": "deliver", "quote": "Median /orders latency stays under 200 ms over a real week" }
+  ],
+  "probes": [
+    { "requirement": "R1", "action": "python -m pytest tests/test_health.py::test_health", "inputs": { "method": "GET", "path": "/health" }, "expected": "status 200 and body {\"status\":\"ok\"}", "tier": "in_process" },
+    { "requirement": "R2", "action": "query the p50 of http_request_duration_seconds{route=\"/orders\"}", "inputs": { "window": "7d" }, "expected": "p50 < 0.2", "tier": "measurement" }
+  ]
+}

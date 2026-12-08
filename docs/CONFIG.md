@@ -1707,6 +1707,7 @@ verify:
   duplicate_exports: false      # optional; turn off the same-app duplicate-export check (default true)
   settle: condition             # optional; fixed (default) | shadow | condition: wait for unreported gate checks
   cancel_superseded: own        # optional; off (default) | own | all: cancel runs of the head a push replaced
+  probes: off                   # optional (#6713); off (default) | shadow | enforce. An independent tester session writes one acceptance probe per deliver requirement after the contract freezes (.forge-lean/probes.json, FORGE:PROBES). shadow: written and posted only; enforce: the builder gets the in-lane probes read-only and a lane that edits probes.json is stopped. `measurement` probes are post-release checks, never probed in-lane. Separate from `mode`.
 
 lean:
   enumerating:

@@ -2375,3 +2375,5 @@ describe("#6562 judgement rules stay after the skeleton fills", () => {
     assert.match(validateContract(c, issue, { testPlan: true }).problems.join("\n"), /proof restates a deliverable/);
   });
 });
+
+// #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.

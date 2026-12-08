@@ -258,3 +258,5 @@ test("Python: a configured typescript.lint or python.lint never replaces ruff", 
   assert.equal(configuredLint(r, "main"), null);
   assert.equal(byKind(scopedChecks({ repo: r, base: "main" })).lint.command, "uv run ruff check pkg/alpha.py");
 });
+
+// #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.
