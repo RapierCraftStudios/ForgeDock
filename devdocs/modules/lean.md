@@ -1294,8 +1294,8 @@ any error prints `efficiency: n/a (...)` without failing the batch.
 The last line (#4410) is `tools: calls/turn p50 X, re-reads (>=3x same path)/merge Y`. For each merged lane with
 `PHASE_ATTEMPT_USAGE.tools`, it takes the implement calls / implement tool turns and prints the median across lanes,
 plus re-read paths per such lane (`tool_calls_per_turn_p50`, `rereads_per_merge`, per-issue
-`implement_tool_calls_per_turn` / `implement_rereads`). Logs without tool data give `n/a`. #5347: with 3 or more
-sampled lanes (`tool_calls_per_turn_n`) and p50 below `CALLS_PER_TURN_ALERT` (1.5) an `ALERT:` line follows.
+`implement_tool_calls_per_turn` / `implement_rereads`). Logs without tool data give `n/a`. #6673: calls/turn is
+informational only (no target, no `ALERT:`); judge turns/merge by size class with `stats --efficiency --compare`.
 `forgedock stats --efficiency` prints the same lines per batch and over trailing
 windows (`docs/STATS.md`). Cost: 0 LLM calls.
 
