@@ -123,12 +123,30 @@ export async function guardIssue({ gh, git, repo, issue, pr = null, post = null,
   return { posted: true, guard: built.guard };
 }
 
-/** Guards read from a repo's issue comments (the register of record). */
+/** The first trusted FORGE:GUARD comment of an issue row, parsed; else null. */
+const guardOf = (r) => { for (const c of r?.comments ?? []) { const g = hasMarker(c?.body) && isTrustedIssueComment(c) ? parseGuard(c.body) : null; if (g) return g; } return null; };
+const strictJson = (s) => JSON.parse(String(s));
+
+/**
+ * Guards read from a repo's issue comments (the register of record). One bulk call; when it fails or its JSON is cut off
+ * (a large comment payload), fall back to listing issue numbers and reading each issue's comments on its own.
+ */
 export async function collectGuards({ gh, repo, limit = 500 }) {
-  const rows = json(await gh(["issue", "list", "-R", repo, "--state", "all", "--search", `${GUARD_MARKER} in:comments`, "--limit", String(limit), "--json", "number,comments"]), []);
-  const guards = [];
-  for (const r of rows) for (const c of r.comments ?? []) { const g = hasMarker(c?.body) && isTrustedIssueComment(c) ? parseGuard(c.body) : null; if (g) { guards.push(g); break; } }
-  return guards;
+  const search = ["--state", "all", "--search", `${GUARD_MARKER} in:comments`, "--limit", String(limit)];
+  try {
+    const rows = strictJson(await gh(["issue", "list", "-R", repo, ...search, "--json", "number,comments"]));
+    if (!Array.isArray(rows)) throw new Error("not a list");
+    return rows.map(guardOf).filter(Boolean);
+  } catch { /* fall through to the per-issue crawl */ }
+  const numbers = strictJson(await gh(["issue", "list", "-R", repo, ...search, "--json", "number"])).map((r) => r.number);
+  const read = async (n) => {
+    for (let i = 0; i < 2; i++) { try { return guardOf(strictJson(await gh(["issue", "view", String(n), "-R", repo, "--json", "number,comments"]))); } catch { /* retry once, then skip */ } }
+    return null;
+  };
+  const out = new Array(numbers.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(4, numbers.length) }, async () => { while (next < numbers.length) { const i = next++; out[i] = await read(numbers[i]); } }));
+  return out.filter(Boolean);
 }
 
 /** Rewrite the local cache from the guards found on GitHub. */
