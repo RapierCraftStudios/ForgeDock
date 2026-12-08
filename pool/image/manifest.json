@@ -3,7 +3,7 @@
     { "name": "git", "binary": "git", "kind": "apt", "package": "git" },
     { "name": "curl", "binary": "curl", "kind": "apt", "package": "curl" },
     { "name": "jq", "binary": "jq", "kind": "apt", "package": "jq" },
-    { "name": "shellcheck", "binary": "shellcheck", "kind": "apt", "package": "shellcheck" },
+    { "name": "shellcheck", "binary": "shellcheck", "kind": "download", "marker": "koalaman/shellcheck", "version": "0.11.0", "sha256": "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198" },
     { "name": "xvfb", "binary": "xvfb-run", "kind": "apt", "package": "xvfb" },
     { "name": "postgresql-client", "binary": "psql", "kind": "apt", "package": "postgresql-client" },
     { "name": "redis-tools", "binary": "redis-cli", "kind": "apt", "package": "redis-tools" },

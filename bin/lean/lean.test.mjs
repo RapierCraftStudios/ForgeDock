@@ -62,6 +62,10 @@ if (process.platform === "win32") {
 }
 
 const WT = "/wt/lean-7";
+// #6694: the hand-off matrix resolves result.json evidence (src/foo.js:3) in the real tree at /wt/lean-7: give it the file when the host lacks it
+let madeFoo = false;
+before(() => { const f = join(WT, "src", "foo.js"); if (!existsSync(f)) { mkdirSync(join(WT, "src"), { recursive: true }); writeFileSync(f, "1\n2\n3\n4\n5\n"); madeFoo = true; } });
+after(async () => { if (madeFoo) (await import("node:fs")).rmSync(join(WT, "src"), { recursive: true, force: true }); });
 /** Windows: `path.join` yields backslashes; the fake fs keys are POSIX paths. */
 const posix = (p) => String(p).replace(/\\/g, "/");
 const fp = posix; // #5753 alias
@@ -7395,7 +7399,7 @@ describe("local-mode CI fix rounds at merge and declared pre-PR check commands (
   it("pre-PR: declared commands run in the lane worktree; a failing one goes back to the builder before PR_OPENED", async () => {
     const w = world(); const ran = [];
     let rc = 1;
-    w.io.runCommand = async ({ command, cwd, timeoutMs }) => { ran.push([command, cwd, timeoutMs]); w.seq.push(`check:${rc}`); const r = { rc, output: "check-test-tmp-cleanup: mkdtempSync in test/foo.test.js" }; return r; };
+    w.io.runCommand = async ({ command, cwd, timeoutMs }) => { if (/basered-/.test(cwd ?? "")) return { rc: 0, output: "" }; ran.push([command, cwd, timeoutMs]); w.seq.push(`check:${rc}`); const r = { rc, output: "check-test-tmp-cleanup: mkdtempSync in test/foo.test.js" }; return r; };
     const inner = w.io.runner;
     w.io.runner = async (c) => { if (/declared check commands failed/.test(c.prompt)) rc = 0; return inner(c); };
     const dir = tmpDir("core-");
@@ -7492,6 +7496,16 @@ describe("local-mode CI fix rounds at merge and declared pre-PR check commands (
     assert.equal(builders(w).length, 2, "no builder fix round spent on a base failure");
   });
 
+  it("#6694 base-red non-guard check defers base.red with no builder round", async () => {
+    const w = world(); const git = w.io.git;
+    w.io.runCommand = async () => ({ rc: 1, output: "assertion failed at app/routers/listing_feeds.py" });
+    w.io.git = async (a, o) => (a[0] === "log" && a.includes("--format=%H%x1f%s%x1f%b") ? `${"a".repeat(40)}\x1ffeat: feeds (#39805)\x1f` : git(a, o));
+    const r = await atIdleLoad(() => run(w, { precheck: { commands: ["make lint"] }, verify: { ...parseVerify({}), precheckBlock: true } }));
+    assert.equal(r.terminalReason, "deferred"); assert.equal(r.code, "base.red");
+    assert.equal(w.merges.length, 0);
+    assert.equal(builders(w).length, 2, "no builder fix round spent on a check that also fails on the base");
+  });
+
   it("#5913 a lane whose diff touches the failing guard's files and makes it pass on the lane tree is not deferred on base.red", async () => {
     const w = world({ changed: ["app/routers/listing_feeds.py", "test/foo.test.js"] }); let laneRuns = 0;
     w.io.runCommand = async ({ cwd }) => (/basered-/.test(cwd) ? { rc: 1, output: "bare 429 at app/routers/listing_feeds.py" } : ++laneRuns === 1 ? { rc: 1, output: "bare 429 at app/routers/listing_feeds.py" } : { rc: 0, output: "" });
@@ -7543,7 +7557,7 @@ describe("local-mode CI fix rounds at merge and declared pre-PR check commands (
 
   it("pre-PR: a fix round with no new commit is an anomaly and the lane continues to review (CI stays the gate)", async () => {
     const w = world();
-    w.io.runCommand = async () => ({ rc: 2, output: "lint failed" });
+    w.io.runCommand = async ({ cwd }) => ({ rc: /basered-/.test(cwd ?? "") ? 0 : 2, output: "lint failed" });
     const inner = w.io.runner;
     w.io.runner = async (c) => { const h = w.head; const res = await inner(c); if (/declared check commands failed/.test(c.prompt)) w.head = h; return res; };
     const r = await run(w, { precheck: { commands: ["make lint"] }, verify: { maxRounds: 3 } });
@@ -7564,7 +7578,7 @@ describe("local-mode CI fix rounds at merge and declared pre-PR check commands (
 
   it("#6693 unrunnable: rc 1 on the real run (collection fine) still reaches the builder", async () => {
     const w = world(); let rc = 1;
-    w.io.runCommand = async (a) => (/--collect-only/.test(a.command) ? { rc: 0, output: "" } : { rc, output: "1 failed" });
+    w.io.runCommand = async (a) => (/--collect-only|basered-/.test(a.command + " " + (a.cwd ?? "")) ? { rc: 0, output: "" } : { rc, output: "1 failed" });
     const inner = w.io.runner;
     w.io.runner = async (c) => { const res = await inner(c); if (/declared check commands failed/.test(c.prompt)) rc = 0; return res; };
     const r = await run(w, { precheck: { commands: ["python -m pytest -q tests/test_a.py"] }, verify: { maxRounds: 3 } });
@@ -7574,7 +7588,7 @@ describe("local-mode CI fix rounds at merge and declared pre-PR check commands (
 
   it("#6693 identical failing output twice spends no further builder round", async () => {
     const w = world();
-    w.io.runCommand = async () => ({ rc: 1, output: "FAILED test_a in 0.1s" });
+    w.io.runCommand = async ({ cwd }) => (/basered-/.test(cwd ?? "") ? { rc: 0, output: "" } : { rc: 1, output: "FAILED test_a in 0.1s" });
     const r = await run(w, { precheck: { commands: ["make lint"] }, verify: { maxRounds: 5 } });
     assert.equal(r.terminalReason, "merged");
     assert.equal(builders(w).filter((b) => /declared check commands failed/.test(b[4])).length, 1, "the repeat is not sent to the builder");
@@ -7630,7 +7644,7 @@ describe("#4364 in-session forgedock check: plan hand-off and self-check record"
     assert.equal(readLog(dir, 7).filter((e) => e.event === "SELF_CHECK_MISSING").length, 0);
     const w2 = world(); const dir2 = tmpDir("core-");
     seed(w2, { v: 1, fingerprint: "other-tree", ok: true });
-    let rc = 1; w2.io.runCommand = async () => ({ rc, output: "boom" });
+    let rc = 1; w2.io.runCommand = async ({ cwd }) => /basered-/.test(cwd ?? "") ? { rc: 0, output: "" } : ({ rc, output: "boom" });
     const inner = w2.io.runner; w2.io.runner = async (c) => { if (/declared check commands failed/.test(c.prompt)) rc = 0; return inner(c); };
     assert.equal((await run(w2, { dir: dir2, precheck: { commands: ["make lint"] } })).terminalReason, "merged");
     const log = readLog(dir2, 7);
@@ -8627,7 +8641,7 @@ describe("#4363 fresh fix sessions", () => {
   const FRESH = /no earlier session/;
   const prechecked = (o = {}) => {
     const w = world(o); let rc = 1;
-    w.io.runCommand = async () => ({ rc, output: rc ? `${"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n".repeat(4700)}lint: src/foo.js:3 unused var` /* many lines: one unbroken 300K line makes the output redaction quadratic and stalls the file */ : "" });
+    w.io.runCommand = async ({ cwd }) => ({ rc: /basered-/.test(cwd ?? "") ? 0 : rc, output: rc ? `${"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n".repeat(4700)}lint: src/foo.js:3 unused var` /* many lines: one unbroken 300K line makes the output redaction quadratic and stalls the file */ : "" });
     const inner = w.io.runner;
     w.io.runner = async (c) => { const res = await inner(c); if (/declared check commands failed/.test(c.prompt) && !o.freshNoCommit) rc = 0; return res; };
     return w;
@@ -8745,7 +8759,7 @@ describe("#4362 attempt triggers", () => {
 
   it("a precheck fix run tags every attempt (plan, build, precheck; review) and is not first pass; a clean run is", async () => {
     const w = world(); let rc = 1;
-    w.io.runCommand = async () => ({ rc, output: rc ? "lint: src/foo.js:3 unused var" : "" });
+    w.io.runCommand = async ({ cwd }) => ({ rc: /basered-/.test(cwd ?? "") ? 0 : rc, output: rc ? "lint: src/foo.js:3 unused var" : "" });
     const inner = w.io.runner;
     w.io.runner = async (c) => { const res = await inner(c); if (/declared check commands failed/.test(c.prompt)) rc = 0; return res; };
     const dir = tmpDir("core-");
@@ -9041,7 +9055,7 @@ describe("learned pitfalls (#4375)", () => {
   const packFacts = async (a) => (await import("./context.mjs")).gatherContextFacts({ ...a, io: {}, sources: ["pitfalls"] });
   const failingPrecheck = (w, passAfterFix = true) => {
     let rc = 1;
-    w.io.runCommand = async () => ({ rc, output: rc ? "> eslint .\nsrc/foo.js:3:7  error  'tmp' is assigned a value but never used  no-unused-vars" : "" });
+    w.io.runCommand = async ({ cwd }) => ({ rc: /basered-/.test(cwd ?? "") ? 0 : rc, output: rc ? "> eslint .\nsrc/foo.js:3:7  error  'tmp' is assigned a value but never used  no-unused-vars" : "" });
     const inner = w.io.runner;
     w.io.runner = async (c) => { const res = await inner(c); if (passAfterFix && /declared check commands failed/.test(c.prompt)) rc = 0; return res; };
   };
@@ -9346,7 +9360,7 @@ describe("#4397 independent adversarial verifier", () => {
 describe("#4394 builder model routing", () => {
   const prechecked = () => { // the first precheck fails, the fix round makes it pass
     const w = world(); let rc = 1;
-    w.io.runCommand = async () => ({ rc, output: rc ? "lint: src/foo.js:3 unused var" : "" });
+    w.io.runCommand = async ({ cwd }) => ({ rc: /basered-/.test(cwd ?? "") ? 0 : rc, output: rc ? "lint: src/foo.js:3 unused var" : "" });
     const inner = w.io.runner;
     w.io.runner = async (c) => { const res = await inner(c); if (/declared check commands failed/.test(c.prompt)) rc = 0; return res; };
     return w;
@@ -10923,17 +10937,17 @@ describe("#5749 freeze-time runnability: host-only commands, recipes, check tail
     assert.equal(r.terminalReason, "merged"); assert.equal(n, 2);
     assert.equal(builders(w).filter((b) => /declared check commands failed/.test(b[4])).length, 0);
     const w2 = world(), dir2 = tmpDir("lean-6094-");
-    w2.io.runCommand = async () => ({ rc: 1, output: out });
+    w2.io.runCommand = async ({ cwd }) => /basered-/.test(cwd ?? "") ? { rc: 0, output: "" } : ({ rc: 1, output: out });
     const r2 = await atIdleLoad(() => run(w2, { dir: dir2, precheck: { commands: ["make test"] }, verify: { ...parseVerify({}), precheckBlock: true } }));
     assert.equal(r2.code, "ci.red"); assert.equal(readLog(dir2, 7).filter((e) => e.event === "PRECHECK_FLAKE_RERUN").length, 1, "exactly one rerun");
     const w3 = world(), dir3 = tmpDir("lean-6094b-"); // a failure in a test the diff touches is the lane's: no rerun
-    w3.io.runCommand = async () => ({ rc: 1, output: "not ok 1 - x\n  location: 'test/foo.test.js:4:1'" });
+    w3.io.runCommand = async ({ cwd }) => /basered-/.test(cwd ?? "") ? { rc: 0, output: "" } : ({ rc: 1, output: "not ok 1 - x\n  location: 'test/foo.test.js:4:1'" });
     await atIdleLoad(() => run(w3, { dir: dir3, precheck: { commands: ["make test"] }, verify: { ...parseVerify({}), precheckBlock: true } }));
     assert.equal(readLog(dir3, 7).filter((e) => e.event === "PRECHECK_FLAKE_RERUN").length, 0);
   });
   it("#5749 precheck_block detail carries the failing check tail", async () => {
     const w = world();
-    w.io.runCommand = async () => ({ rc: 1, output: `${"noise\n".repeat(60)}FAILED lane-check shellcheck scripts/x.sh` });
+    w.io.runCommand = async ({ cwd }) => /basered-/.test(cwd ?? "") ? { rc: 0, output: "" } : ({ rc: 1, output: `${"noise\n".repeat(60)}FAILED lane-check shellcheck scripts/x.sh` });
     const r = await atIdleLoad(() => run(w, { precheck: { commands: ["make lanecheck"] }, verify: { ...parseVerify({}), precheckBlock: true } }));
     assert.equal(r.code, "ci.red");
     assert.match((w.comments.find((c) => c.includes("FORGE:NEEDS_HUMAN")) ?? ""), /`make lanecheck`[\s\S]*FAILED lane-check shellcheck scripts\/x\.sh/);
@@ -10945,7 +10959,7 @@ describe("#6107 precheck parks carry the failing check; a ci.red recovery runs t
   const nhOf = (w) => w.comments.find((c) => c.includes("FORGE:NEEDS_HUMAN")) ?? "";
   it("the park names the failing check and carries only its last 40 lines, secrets redacted, and the run log has them too", async () => {
     const w = world(); const dir = tmpDir("lean-6107-");
-    w.io.runCommand = async () => ({ rc: 1, output: `EARLY-NOISE-MARKER\n${"noise\n".repeat(60)}API_TOKEN=hunter2hunter2\nAuthorization: Bearer abcdefghijklmnop\nFAILED lane-check shellcheck scripts/x.sh` });
+    w.io.runCommand = async ({ cwd }) => /basered-/.test(cwd ?? "") ? { rc: 0, output: "" } : ({ rc: 1, output: `EARLY-NOISE-MARKER\n${"noise\n".repeat(60)}API_TOKEN=hunter2hunter2\nAuthorization: Bearer abcdefghijklmnop\nFAILED lane-check shellcheck scripts/x.sh` });
     const r = await atIdleLoad(() => run(w, { dir, ...block }));
     assert.equal(r.code, "ci.red");
     const nh = nhOf(w);
@@ -10980,7 +10994,7 @@ describe("#6107 precheck parks carry the failing check; a ci.red recovery runs t
 
 describe("#6153 a failing precheck on a lane behind its base is rerun once on the merged tree", () => {
   const block = { precheck: { commands: ["make lanecheck"] }, verify: { ...parseVerify({}), precheckBlock: true } };
-  const track = (w, rcFor) => { const st = { merged: 0, checks: 0 }; const orig = w.io.git; w.io.git = async (a, ...rest) => { if (a[0] === "merge" && a[1] === "--no-edit") st.merged++; return orig(a, ...rest); }; w.io.runCommand = async () => { st.checks++; return rcFor(st); }; return st; };
+  const track = (w, rcFor) => { const st = { merged: 0, checks: 0 }; const orig = w.io.git; w.io.git = async (a, ...rest) => { if (a[0] === "merge" && a[1] === "--no-edit") st.merged++; return orig(a, ...rest); }; w.io.runCommand = async ({ cwd }) => { if (/basered-/.test(cwd ?? "")) return { rc: 0, output: "" }; st.checks++; return rcFor(st); }; return st; };
   it("a check the base fixed passes after the base-sync: no ci.red, no builder round", async () => {
     const w = world({ behind: 2 });
     const st = track(w, (s) => (s.merged ? { rc: 0, output: "" } : { rc: 1, output: "lane-checks exit 1 (old guard script)" }));
