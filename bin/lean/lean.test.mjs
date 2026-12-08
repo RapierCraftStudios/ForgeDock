@@ -6507,7 +6507,7 @@ describe("large diffs never reach argv (#4129)", () => {
 
   it("review of a branch whose diff is over 256 KiB completes, with every CLI argv element under the bound", async () => {
     const { runCliBackend } = await import("../runner.mjs");
-    const diff = bigDiff(8, 40 * 1024);
+    const diff = bigDiff(8, Math.ceil(REVIEW_DIFF_MAX_BYTES / 8) + 8 * 1024);
     assert.ok(Buffer.byteLength(diff) > 256 * 1024);
     const w = world();
     const g = w.io.git;
@@ -6530,7 +6530,7 @@ describe("large diffs never reach argv (#4129)", () => {
     assert.equal(spawned.length, 1);
     for (const a of spawned[0].args) assert.ok(Buffer.byteLength(String(a)) <= ARGV_SAFE, `argv element of ${Buffer.byteLength(String(a))} bytes`);
     const prompt = reviewers(w)[0][4];
-    assert.ok(Buffer.byteLength(prompt) < 160 * 1024, `bounded prompt (${Buffer.byteLength(prompt)} bytes)`);
+    assert.ok(Buffer.byteLength(prompt) < REVIEW_DIFF_MAX_BYTES + 64 * 1024, `bounded prompt (${Buffer.byteLength(prompt)} bytes)`);
     assert.match(prompt, /<stat>[\s\S]*8 files changed/);
     assert.match(prompt, /<omitted_files>[\s\S]*corpus\/f7\.txt/);
     assert.match(prompt, /Read them in your worktree/);
@@ -10836,7 +10836,7 @@ describe("#5821 api route eligibility at the reviewer and verifier call sites", 
 describe("#5821 api eligibility bounds at the reviewer and verifier call sites", () => {
   const rescue = "diff --git a/src/foo.js b/src/foo.js\n@@ -1,0 +5,1 @@\n+  if (looksThin(page)) return true; // rescue\n";
   const negTest = "diff --git a/test/foo.test.js b/test/foo.test.js\n@@ -1,0 +1,1 @@\n+  assert.equal(isBenign(cookieChallenge), false);\n";
-  const big = Array.from({ length: 8 }, (_, i) => `diff --git a/corpus/f${i}.txt b/corpus/f${i}.txt\n--- a/corpus/f${i}.txt\n+++ b/corpus/f${i}.txt\n@@ -0,0 +1 @@\n+${"golden - ".repeat(4700)}\n`).join("");
+  const big = Array.from({ length: 8 }, (_, i) => `diff --git a/corpus/f${i}.txt b/corpus/f${i}.txt\n--- a/corpus/f${i}.txt\n+++ b/corpus/f${i}.txt\n@@ -0,0 +1 @@\n+${"golden - ".repeat(Math.ceil(REVIEW_DIFF_MAX_BYTES / 8 / 9) + 500)}\n`).join("");
   const spy = (w) => { const seen = [], orig = w.io.runner; w.io.runner = async (c) => { seen.push({ role: c.role, apiEligible: c.apiEligible ?? false }); return orig(c); }; return seen; };
   it("an oversize diff keeps the reviewer and the verifier on the CLI", async () => {
     assert.ok(Buffer.byteLength(big) > REVIEW_DIFF_MAX_BYTES);

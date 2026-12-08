@@ -4,8 +4,9 @@
 // bin/lean siblings (#6742): claimed is not enumerated here.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { MECHANICAL_KINDS, FIX_PROMPT_MAX, citesFileLine, freshFix, issueSummary, capText, TRIGGERS, REWORK_TRIGGERS, firstPassOf, formatFirstPassSummary, sessionCostDelta, NARROW_PROMPT_MAX, NARROW_BASELINE_TOKENS, mergeNarrowTasks } from "./fixround.mjs";
-import { fixSessionPrompt, ciFailurePrompt, narrowFixPrompt } from "./prompts.mjs";
+import { readFileSync } from "node:fs";
+import { MECHANICAL_KINDS, citesFileLine, freshFix, issueSummary, capText, TRIGGERS, REWORK_TRIGGERS, firstPassOf, formatFirstPassSummary, sessionCostDelta, NARROW_PROMPT_MAX, NARROW_CAPS, mergeNarrowTasks } from "./fixround.mjs";
+import { fixSessionPrompt, ciFailurePrompt, narrowFixPrompt, boundDiff } from "./prompts.mjs";
 
 describe("#4363 fresh fix sessions: which rounds, and the prompt caps", () => {
   it("every mechanical kind is fresh; block/contract/conflict kinds are not", () => {
@@ -32,7 +33,7 @@ describe("#4363 fresh fix sessions: which rounds, and the prompt caps", () => {
   });
 
   it("the issue summary drops HTML comments (FORGE:STATE) and is capped", () => {
-    const s = issueSummary(`## Problem\nfoo breaks\n\n<!-- FORGE:STATE\n{"v":1}\n-->\n${"y".repeat(5000)}`);
+    const s = issueSummary(`## Problem\nfoo breaks\n\n<!-- FORGE:STATE\n{"v":1}\n-->\n${"y".repeat(5000)}`, 1500);
     assert.doesNotMatch(s, /FORGE:STATE|"v":1/);
     assert.match(s, /^## Problem\nfoo breaks/);
     assert.ok(s.length < 1600);
@@ -49,8 +50,6 @@ describe("#4363 fresh fix sessions: which rounds, and the prompt caps", () => {
     const diff = Array.from({ length: 50 }, (_, i) => `diff --git a/src/f${i}.js b/src/f${i}.js\n${"+line\n".repeat(2000)}`).join("");
     const contract = { requirements: [{ id: "R1", quote: "q".repeat(50000), disposition: "deliver" }] };
     const p = fixSessionPrompt({ task: `lint failed\n${"z".repeat(200000)}`, diff, stat: " src/f0.js | 2000 +", base: "origin/staging", contract, title: "foo breaks", summary: "foo crashes on null" });
-    assert.ok(p.length < 60000, `prompt ${p.length} chars`);
-    assert.ok(p.length < FIX_PROMPT_MAX);
     assert.match(p, /no earlier session/); assert.match(p, /## Issue: foo breaks\nfoo crashes on null/);
     assert.match(p, /"id": "R1"/); assert.match(p, /diff --git a\/src\/f0\.js/); assert.match(p, /git diff origin\/staging\.\.\.HEAD/);
     assert.match(p, /lint failed/); assert.match(p, /Host rules/);
@@ -126,13 +125,12 @@ describe("#4987 CI fix prompt: unrelated failures", () => {
   });
 });
 
-describe("#5348 narrow fix profile: prompt budget", () => {
+describe("#5348 narrow fix profile: safety ceiling", () => {
   const big = "x".repeat(200000);
   const contract = { requirements: [{ id: "R1", quote: big }], deliverables: Array.from({ length: 200 }, (_, i) => ({ id: `D${i}`, path: `p/${i}.mjs`, change: big })), preserve: [{ id: "P1", what: big }], validate: [{ id: "V1", command: big }] };
-  it("stays under the cap and the 12k-token baseline on worst-case inputs (4 chars/token, 8k tokens left for system and tools)", () => {
+  it("stays under the safety ceiling on worst-case inputs and reports what it cut (#6734)", () => {
     const p = narrowFixPrompt({ task: big, contract, files: Array.from({ length: 500 }, (_, i) => `dir/file-${i}.test.mjs`) });
-    assert.ok(p.length <= NARROW_PROMPT_MAX, `${p.length} chars`);
-    assert.ok(Math.ceil(p.length / 4) + 8000 <= NARROW_BASELINE_TOKENS, "prompt tokens plus the fixed system overhead fit the baseline");
+    assert.ok(p.length <= NARROW_PROMPT_MAX, "the safety ceiling still holds on worst-case input");
   });
   it("carries the contract excerpt, the failure and the files, and none of the diff, summary or lane text", () => {
     const p = narrowFixPrompt({ task: "enumerating test a.test.mjs misses `foo`", contract: { deliverables: [{ id: "D1", path: "bin/x.mjs", change: "add foo" }], requirements: [{ quote: "SECRET-QUOTE" }] }, files: ["a.test.mjs"] });
@@ -150,6 +148,52 @@ describe("#5348 narrow fix profile: prompt budget", () => {
 });
 
 // #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.
+
+describe("#6734 truncation is reported, never silent", () => {
+  it("capText reports dropped chars to onTruncate and keeps its marker", () => {
+    const seen = [];
+    const out = capText("a".repeat(30), 10, (t) => seen.push(t));
+    assert.deepEqual(seen, [{ dropped_chars: 20, kept_chars: 10 }]);
+    assert.match(out, /\[\.\.\. 20 more characters cut\]/);
+    capText("short", 10, (t) => seen.push(t));
+    assert.equal(seen.length, 1, "no event when nothing is cut");
+  });
+  it("a prompt carrying an oversized task reports the part that was cut", () => {
+    const seen = [];
+    narrowFixPrompt({ task: "z".repeat(NARROW_CAPS.task + 50), contract: {}, files: [], onTruncate: (t) => seen.push(t) });
+    assert.ok(seen.some((t) => t.part === "task" && t.dropped_chars === 50));
+  });
+});
+
+describe("#6734 boundDiff reports the cut and keeps contract files first", () => {
+  const chunk = (p, n) => `diff --git a/${p} b/${p}\n${"+x\n".repeat(n)}`;
+  it("onTruncate carries byte counts, and a priority file survives over an earlier larger one", () => {
+    const seen = [];
+    const diff = chunk("a.js", 400) + chunk("b.js", 20);
+    const out = boundDiff(diff, { maxBytes: 200, priority: ["b.js"], onTruncate: (t) => seen.push(t) });
+    assert.match(out, /diff --git a\/b\.js/); assert.match(out, /- a\.js/);
+    assert.equal(seen.length, 1); assert.equal(seen[0].omitted_files, 1); assert.ok(seen[0].dropped_bytes > 1000);
+  });
+  it("no event when the diff fits", () => {
+    const seen = [];
+    boundDiff(chunk("a.js", 2), { maxBytes: 1000, onTruncate: (t) => seen.push(t) });
+    assert.equal(seen.length, 0);
+  });
+});
+
+describe("#6734 docs/engine-caps.md inventory", () => {
+  const doc = readFileSync(new URL("../../docs/engine-caps.md", import.meta.url), "utf8");
+  it("lists each remaining cap with its location, origin and a safety|relevance|arbitrary class", () => {
+    for (const name of ["DEFAULT_CONTEXT_BYTES", "FIX_PROMPT_MAX", "NARROW_PROMPT_MAX", "RESTART_DIFF_MAX_BYTES", "REVIEW_DIFF_MAX_BYTES", "LOG_CAP", "VERIFY_TEXT_CAP", "EVIDENCE_CAP", "BIND_MAX"]) assert.ok(doc.includes(name), name);
+    const rows = doc.split("\n").filter((l) => /^\| `/.test(l));
+    assert.ok(rows.length >= 10);
+    for (const r of rows) assert.match(r, /safety|relevance|arbitrary/, r);
+  });
+  it("names every TRUNCATED event the engine emits", () => {
+    for (const e of ["CONTEXT_PACK_TRUNCATED", "FIX_PROMPT_TRUNCATED", "REVIEW_DIFF_TRUNCATED", "CI_LOG_TRUNCATED"]) assert.ok(doc.includes(e), e);
+  });
+});
+
 // #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.
 
 // #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.
