@@ -2357,3 +2357,5 @@ describe("runner claim (#6526)", () => {
     assert.equal(b.store.runnerForeign()?.pid, process.ppid);
   });
 });
+
+// #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.
