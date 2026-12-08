@@ -66,17 +66,20 @@ function parseLog(text) {
 
 export const LANE_SHAPES = Object.freeze(["light", "upgraded", "full"]);
 
+/** #6663: the reason codes of a LIGHT_UPGRADE event: `codes`, else the codes of `reasons` (events from before `codes`). */
+export const upgradeCodesOf = (e) => (Array.isArray(e?.codes) ? e.codes : Array.isArray(e?.reasons) ? e.reasons.map((x) => x?.code) : []).filter((c) => typeof c === "string" && c);
+
 /** Every RUN_START..RUN_TERMINAL slice of one run log (all of them, not only the last). `shape` (#4452): light (LIGHT_DONE), upgraded (LIGHT_UPGRADE) or full. */
 export function issueSlices(events) {
   const out = [];
   let cur = null;
   for (const e of Array.isArray(events) ? events : []) {
     if (!e || typeof e !== "object") continue;
-    if (e.event === "RUN_START") { cur = { startTs: e.ts ?? null, repo: e.repo ?? null, terminal: null, shape: "full", conformance: null, blockActions: [], attempts: [] }; out.push(cur); continue; }
+    if (e.event === "RUN_START") { cur = { startTs: e.ts ?? null, repo: e.repo ?? null, terminal: null, shape: "full", conformance: null, blockActions: [], upgradeCodes: [], attempts: [] }; out.push(cur); continue; }
     if (!cur) continue;
     if (e.event === "LIGHT_DONE") cur.shape = "light";
     else if (e.event === "CONFORMANCE" && typeof e.state === "string") cur.conformance = e.state; // #4491: the slice's last verdict
-    else if (e.event === "LIGHT_UPGRADE") cur.shape = "upgraded";
+    else if (e.event === "LIGHT_UPGRADE") { cur.shape = "upgraded"; cur.upgradeCodes.push(...upgradeCodesOf(e)); } // #6663: why the light lane gave up
     else if (e.event === "BLOCK_ESCALATION" && typeof e.action === "string") cur.blockActions.push(e.action); // #6425
     if (e.event === "PHASE_ATTEMPT_USAGE") {
       cur.attempts.push({ phase: e.phase ?? "other", trigger: e.trigger ?? null, restart_of: e.restart_of ?? null, model: e.model ?? null,
@@ -175,7 +178,9 @@ export function efficiencyMetrics({ entries = [], logs = new Map(), issues = nul
   const profiles = {};
   for (const { row, settleAt } of entries) for (const s of inScope(row, settleAt)) for (const a of s.attempts) if (a.baseline != null) (profiles[a.profile ?? "unknown"] ??= []).push(a.baseline);
   const baselineByProfile = Object.fromEntries(Object.entries(profiles).map(([k, xs]) => [k, { sessions: xs.length, median: median(xs) }]));
-  const lanes = { ...shapes, upgrade_rate: r(per(shapes.upgraded.n, shapes.light.n + shapes.upgraded.n)) };
+  const upgradeReasons = {}; // #6663: LIGHT_UPGRADE reason codes over the scoped lanes
+  for (const { row, settleAt } of entries) for (const s of inScope(row, settleAt)) for (const c of s.upgradeCodes ?? []) upgradeReasons[c] = (upgradeReasons[c] ?? 0) + 1;
+  const lanes = { ...shapes, upgrade_rate: r(per(shapes.upgraded.n, shapes.light.n + shapes.upgraded.n)), upgrade_reasons: Object.fromEntries(Object.entries(upgradeReasons).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) };
   for (const { row, settleAt } of entries) {
     if (row?.outcome !== "merged") continue;
     const slices = inScope(row, settleAt);
@@ -424,6 +429,7 @@ export function formatEfficiencyLines(m, label = "") {
   const ln = m.lanes; // #4452
   lines.push(ln ? `lanes: ${LANE_SHAPES.map((k) => `${k} ${ln[k]?.n ?? 0} (${usd(ln[k]?.cost_usd ?? 0)})`).join(", ")}; upgrade rate ${ln.upgrade_rate == null ? "n/a"
     : `${Math.round(ln.upgrade_rate * 100)}% (${ln.upgraded?.n ?? 0}/${(ln.light?.n ?? 0) + (ln.upgraded?.n ?? 0)})`}` : "lanes: n/a");
+  if (ln && Object.keys(ln.upgrade_reasons ?? {}).length) lines.push(`upgrade reasons: ${Object.entries(ln.upgrade_reasons).map(([k, n]) => `${k} ${n}`).join(", ")}`); // #6663
   lines.push(rates(m)); // #4491
   const bp = Object.entries(m.baseline_by_profile ?? {}); // #5348
   lines.push(`baseline tokens by profile: ${bp.length ? bp.map(([k, g]) => `${k} n=${g.sessions} median ${int(g.median)}`).join("; ") : "n/a"}`);

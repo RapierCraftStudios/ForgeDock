@@ -9,7 +9,7 @@ import { tmpDir } from "../tests/_tmp.mjs";
 import { TRIGGERS } from "../lean/fixround.mjs";
 import {
   TRIGGER_CAUSE, RETRY_CAUSES, WEEK_MS, codeCause, issueSlices, sliceRetries, issueQuality, acceptanceOf, efficiencyMetrics,
-  COMPARE_KEYS, batchEfficiency, windowEfficiency, formatEfficiencyLines, parseWindows, compareEfficiency, formatCompareLines,
+  COMPARE_KEYS, upgradeCodesOf, batchEfficiency, windowEfficiency, formatEfficiencyLines, parseWindows, compareEfficiency, formatCompareLines,
 } from "./efficiency.mjs";
 import { comparePivot, parseArgs, runStats } from "./index.mjs";
 import { runLogPath } from "../engine/runlog.mjs";
@@ -165,7 +165,14 @@ describe("#4452 light/full split and upgrade rate", () => {
       upgraded: { n: 2, cost_usd: 0.9 },
       full: { n: 1, cost_usd: 1 }, // 0.6 + 0.4 delta, not 1.2
       upgrade_rate: 0.5,
+      upgrade_reasons: { diff_lines: 1 }, // #6663: issue 5 has a LIGHT_UPGRADE without reasons
     });
+  });
+  it("counts LIGHT_UPGRADE reason codes (#6663): `codes`, else `reasons`; a malformed entry is ignored", () => {
+    assert.deepEqual(upgradeCodesOf({ codes: ["repro_not_red", "scope_creep"], reasons: [{ code: "x" }] }), ["repro_not_red", "scope_creep"]);
+    assert.deepEqual(upgradeCodesOf({ reasons: [{ code: "diff_lines" }, null, { code: "" }, {}] }), ["diff_lines"]);
+    assert.deepEqual(upgradeCodesOf({}), []);
+    assert.deepEqual(issueSlices([start("2026-10-22T10:00:00Z"), { event: "LIGHT_UPGRADE", codes: ["repro_not_red"] }, term("failed", "x")])[0].upgradeCodes, ["repro_not_red"]);
     assert.deepEqual(m.per_issue.map((x) => [x.issue, x.shape]), [[1, "light"], [2, "upgraded"], [3, "full"]]);
   });
   it("the batch report prints the split and the upgrade rate", () => {
