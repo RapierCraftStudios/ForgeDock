@@ -16,7 +16,8 @@ function world(body, { comments = [], existingMiss = [] } = {}) {
   w.io = {
     gh: async (a) => {
       w.gh.push(a);
-      if (a[0] === "issue" && a[1] === "list" && a.includes("open")) return JSON.stringify([{ number: 7, body: w.body, author, authorAssociation: "CONTRIBUTOR", comments }]);
+      if (a[0] === "api") return w.assoc ?? "7\tCONTRIBUTOR";
+      if (a[0] === "issue" && a[1] === "list" && a.includes("open")) return JSON.stringify([{ number: 7, body: w.body, author, comments }]);
       if (a[0] === "issue" && a[1] === "list") return JSON.stringify(existingMiss);
       if (a[0] === "issue" && a[1] === "edit") w.body = a[a.indexOf("--body") + 1];
       if (a[0] === "issue" && a[1] === "create") return "https://github.com/o/r/issues/99\n";
@@ -92,7 +93,7 @@ describe("rollup runner (#6716)", () => {
     assert.deepEqual(w.spawned, []);
     const stranger = withDef(world(rollupBody([item("R1", "[check:good]")])));
     const g = stranger.io.gh;
-    stranger.io.gh = async (a) => (a[0] === "issue" && a[1] === "list" && a.includes("open") ? JSON.stringify([{ number: 7, body: stranger.body, author: { login: "rando" }, authorAssociation: "NONE", comments: [] }]) : g(a));
+    stranger.io.gh = async (a) => (a[0] === "issue" && a[1] === "list" && a.includes("open") ? JSON.stringify([{ number: 7, body: stranger.body, author: { login: "rando" }, comments: [] }]) : a[0] === "api" ? "7\tNONE" : g(a));
     assert.deepEqual(await stranger.run(), []);
   });
 

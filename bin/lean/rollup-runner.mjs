@@ -12,6 +12,7 @@
 import { resolveDefaultBranch, readProbeConfig, OUTPUT_TAIL } from "./probe.mjs";
 import { checksAt, itemStates, runNamedChecks, tickItemAt, CHECKS_FILE } from "./postdeploy-check.mjs";
 import { isTrustedIssueComment } from "./prefilter.mjs";
+import { listAssociations } from "./gh-assoc.mjs";
 import { stampBody } from "./origin-stamp.mjs";
 
 export const ROLLUP_RUN_MARKER = "FORGE:ROLLUP_RUN";
@@ -22,8 +23,9 @@ const day = (ms) => new Date(ms).toISOString().slice(0, 10);
 
 /** The open trusted rollup issues of the repo, lowest number first. */
 async function listRollups({ repo, io }) {
-  const found = JSON.parse(String(await io.gh(["issue", "list", "-R", repo, "--state", "open", "--search", '"FORGE:POSTDEPLOY_ROLLUP" in:body', "--limit", "50", "--json", "number,body,author,authorAssociation,comments"])));
-  return (Array.isArray(found) ? found : []).filter((i) => /<!--\s*FORGE:POSTDEPLOY_ROLLUP:/.test(String(i?.body ?? "")) && isTrustedIssueComment(i)).sort((a, b) => a.number - b.number);
+  const found = JSON.parse(String(await io.gh(["issue", "list", "-R", repo, "--state", "open", "--search", '"FORGE:POSTDEPLOY_ROLLUP" in:body', "--limit", "50", "--json", "number,body,author,comments"])));
+  const assoc = await listAssociations(io.gh, repo); // #4859: authorAssociation comes from REST, not gh --json
+  return (Array.isArray(found) ? found : []).map((i) => ({ ...i, authorAssociation: assoc.get(i?.number) })).filter((i) => /<!--\s*FORGE:POSTDEPLOY_ROLLUP:/.test(String(i?.body ?? "")) && isTrustedIssueComment(i)).sort((a, b) => a.number - b.number);
 }
 
 /** An existing miss issue (any state) of this rollup and check, so reruns never file a second one. */
