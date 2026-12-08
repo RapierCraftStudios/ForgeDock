@@ -1708,6 +1708,8 @@ verify:
   settle: condition             # optional; fixed (default) | shadow | condition: wait for unreported gate checks
   cancel_superseded: own        # optional; off (default) | own | all: cancel runs of the head a push replaced
   probes: off                   # optional (#6713); off (default) | shadow | enforce. An independent tester session writes one acceptance probe per deliver requirement after the contract freezes (.forge-lean/probes.json, FORGE:PROBES). shadow: written and posted only; enforce: the builder gets the in-lane probes read-only and a lane that edits probes.json is stopped. `measurement` probes are post-release checks, never probed in-lane. Separate from `mode`.
+  test_policy: off              # optional (#6715); off (default) | shadow | enforce. Lane tests must be area tests: a new test file whose name carries an issue number (`test_x_6715.py`, `x.6715.test.mjs`) is a violation, and an added or modified test file that passes on base (run in a base worktree) is a violation naming the file. shadow records the violations; enforce fails the gate. Earned V2 probes (verdict `pass`, durable) are frozen into the existing area test file, never a new per-issue file.
+  test_policy_patterns: ['(?<![A-Za-z0-9])\d{3,}(?![A-Za-z0-9])']  # optional; regex sources matched against test file base names (default: a standalone 3+ digit number, optionally after issue/gh/pr)
 
 lean:
   enumerating:

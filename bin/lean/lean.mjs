@@ -14,6 +14,7 @@ import { siblingDedupeMode, siblingDuplicates, mergedDuplicate, supersededCommen
 import { resolveFindingLabel } from "./findinglabel.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { evaluateTestPolicy, failsOnBase, issueNamedTests } from "./testpolicy.mjs"; // #6715
 import { runProbes, parseProbesMode, probesBuildBlock, probesEdited, PROBES_FILE } from "./probes.mjs"; // #6713
 import { join, dirname, basename, delimiter } from "node:path";
 import { isAbsPath } from "./winspawn.mjs";
@@ -106,7 +107,7 @@ import { designGate, designGateNote, designFailures, specRouteRows, bindingNote,
 import { parseCoupled, coupledFailures } from "./coupled.mjs";
 import { analyzeRelaxations, relaxationFailures } from "./relaxation.mjs";
 import { startSpeculative } from "./overlap.mjs";
-import { loadGuards, selectGuards, runGuards, supersededIds, supersessionComment, weakGuardNotes } from "./guardgate.mjs";
+import { commandFor, loadGuards, selectGuards, runGuards, supersededIds, supersessionComment, weakGuardNotes } from "./guardgate.mjs";
 import { buildMergeLedger } from "../stats/quality-ledger.mjs";
 import { PREFLIGHT_LOG_FILE, PRECHECK_SELFCHECK_EVENT, parsePreflightEvents, preflightSummary, precheckSummary, precheckCleanOnTree, failureIds } from "./preflight-log.mjs";
 import { roundSignature, futileRound } from "./futile-round.mjs";
@@ -4466,6 +4467,24 @@ export async function runCore(o) {
       const depFail = depInstallFailures({ results: depResults, changedFiles: files });
       for (const l of depFail.logged) if (!T.decisions.includes(l)) T.decisions.push(l);
       pc.failures.push(...depFail.block);
+      if (vcfg.testPolicy) { // #6715: verify.test_policy: naming and fails-on-base for the tests this lane added or changed
+        try {
+          const names = (t) => String(t ?? "").split("\n").map((x) => x.trim()).filter(Boolean);
+          const added = names(await git(["diff", "--name-only", "--diff-filter=A", `${base}...HEAD`]).catch(() => "")).filter(isTestPath);
+          const tests = [...new Set([...added, ...names(await git(["diff", "--name-only", "--diff-filter=M", `${base}...HEAD`]).catch(() => "")).filter(isTestPath)])];
+          const cmds = new Map(tests.map((t) => [t, commandFor(t, effective, vcfg.guardCommand)]).filter(([, c]) => c));
+          let baseResult = { passing: [] };
+          if (issueNamedTests(added, vcfg.testPolicyPatterns).length === 0 && cmds.size && io.runCommand) {
+            const seed = tests.filter((t) => cmds.has(t)).map((path) => ({ path, content: readFileSync(join(wt, path), "utf8") }));
+            const rows = await runOnBase({ commands: [...cmds.values()], seed, git, runCommand: io.runCommand, mergeBase: base, cwd: wt, env: laneEnv(), timeoutMs: vcfg.precheckTimeoutSeconds * 1000 });
+            baseResult = await failsOnBase({ tests: [...cmds.keys()], runBase: async (t) => rows.find((r) => r.command === cmds.get(t)) });
+          }
+          const pol = evaluateTestPolicy({ mode: vcfg.testPolicy, added, changedTests: tests, patterns: vcfg.testPolicyPatterns, baseResult });
+          ev({ event: "test_policy", mode: vcfg.testPolicy, violations: pol.violations.map((v) => `${v.kind}:${v.path}`) });
+          if (pol.violations.length) T.decisions.push(`Test policy (${vcfg.testPolicy}): ${pol.violations.map((v) => v.detail).join("; ")}`);
+          if (pol.block) pc.failures.push(...pol.violations.map((v) => ({ code: OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED, kind: "test_policy", detail: v.detail })));
+        } catch (e) { T.anomalies.push(`Test policy skipped: ${String(e?.message ?? e).split("\n")[0].slice(0, 160)}`); }
+      }
       // #5447: a test that could not run gets one provisioning pass (dependencies, pytest) and a fresh gate before the lane is given up
       const unrun = pc.failures.filter((f) => ["validate_env", "repro_env", "dep_install"].includes(f.kind));
       const wantsPytest = unrun.some((f) => /pytest/.test(`${f.tool ?? ""} ${f.detail}`));
