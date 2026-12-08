@@ -20,6 +20,7 @@ import { hostname as osHostname, tmpdir as osTmpdir } from "node:os";
 import { appendEvent } from "../engine/runlog.mjs";
 import { testAdequacyRows, testAdequacyFailures, testAdequacyTelemetry, adequacyCounts, regressionRan } from "./testadequacy.mjs";
 import { preflightFindings } from "./conformance-preflight.mjs";
+import { prefillMatrix } from "./matrix-prefill.mjs";
 import { readSelfReview, compareSelfReview, firstReviewRecord, selfCheckFailures, CONFORMANCE_MATRIX_EMPTY } from "./selfreview.mjs";
 import { codeForTerminalReason, parkedLabel, OUTCOME_CODES, ENV_VALIDATE_TIMEOUT, ENV_VALIDATE_PLACEMENT, ENV_ENGINE_OWNED_CODES } from "../engine/outcome-codes.mjs";
 import { ciPollDelayMs, ENGINE_VERSION, DEFAULT_MAX_SESSION_LIMIT_PAUSES, DEFAULT_SESSION_LIMIT_WAIT_MS, parseLeaseHolder, sanitizeLeaseHost } from "../engine.mjs";
@@ -3331,10 +3332,18 @@ export async function runCore(o) {
           }
         }
       }
+      let prefilledRows = [];
+      if (result?.status === "fixed" && sessionId && !isSplit && !adoptPr && frozen && !result.amendments?.length) { // #6692: the engine fills file:line and test cells it can derive before any matrix round
+        try {
+          const pre = prefillMatrix({ contract: frozen, result, diff: String(await git(["diff", "-U0", `${base}...HEAD`])) });
+          if (pre.filled.length) { await io.fs.write(`${wt}/${RESULT_FILE}`, JSON.stringify(pre.result, null, 1)); result = pre.result; prefilledRows = pre.filled; ev({ event: "HANDOFF_MATRIX_PREFILLED", by: "engine", rows: pre.filled, unresolved: pre.unresolved }); }
+        } catch (e) { ev({ event: "HANDOFF_MATRIX_PREFILLED", by: "engine", error: String(e?.message ?? e).slice(0, 300) }); }
+      }
       let matrixResumed = false;
       if (result?.status === "fixed" && sessionId && !result.amendments?.length) { // #5345: a red self-check on the final tree is fixed before any reviewer runs
         let rec = null; try { rec = JSON.parse(await io.fs.read(`${wt}/${SELF_CHECK_FILE}`)); } catch { /* none recorded */ }
         const red = (await selfCheckNow()) === "red" ? selfCheckFailures(rec) : [];
+        if (prefilledRows.length) for (let k = red.length - 1; k >= 0; k--) if (red[k].code === CONFORMANCE_MATRIX_EMPTY && prefilledRows.includes(String(red[k].detail).split(":")[0])) red.splice(k, 1); // #6692: a row the engine just closed is not red
         if (red.length) ev({ event: "SELF_CHECK_RED", codes: red.map((f) => f.code) });
         if (red.some((f) => f.code === CONFORMANCE_MATRIX_EMPTY)) matrixResumed = true;
         if (red.some((f) => f.code === CONFORMANCE_MATRIX_EMPTY)) ev({ event: "HANDOFF_MATRIX_EMPTY", rows: red.filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY).map((f) => String(f.detail).split(":")[0]) }); // R2: handoff refused until every requirement row is closed
