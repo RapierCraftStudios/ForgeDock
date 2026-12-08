@@ -130,7 +130,7 @@ import { decideClear, decideAutoReset } from "./clear-breaker.mjs";
 import { createQueueClock } from "./queuecause.mjs";
 import { isHeld } from "./hold.mjs";
 import { engineFiledReason, isHostCapabilityCode, DEFAULT_ENGINE_FILED_CAP } from "./engine-filed.mjs";
-import { RECONCILE_MS, BREAKER_COOLDOWN_MS, diffSelection, readmitDue, needsDecisionDigest, environmentalDetail, closesManually } from "./reconcile.mjs";
+import { RECONCILE_MS, BREAKER_COOLDOWN_MS, freezeKind, diffSelection, readmitDue, needsDecisionDigest, environmentalDetail, closesManually } from "./reconcile.mjs";
 import { parseDependsOn } from "../engine/phases.mjs";
 import { detectNeeds } from "./execution.mjs"; // #6302
 import { classifyNeedsHuman, recoveryCodeOf, recoveryClassOf, OUTCOME_CODES, ENV_VALIDATE_PLACEMENT, ENV_VALIDATE_TIMEOUT, MECHANICAL_CODES } from "../engine/outcome-codes.mjs";
@@ -1793,8 +1793,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     const kids = await drainChildren();
     await reconcileTick();
     if (!getAdded && !selFresh.length) return kids;
-    let got = [];
-    try { got = [...(getAdded?.() ?? []), ...selFresh.splice(0)]; } catch { got = []; }
+    let got = [], viaSel = new Set(); // #6676: selector joins are logged apart from an operator --add
+    try { const sel = selFresh.splice(0); viaSel = new Set(sel); got = [...(getAdded?.() ?? []), ...sel]; } catch { got = []; }
     const fresh = [...new Set((Array.isArray(got) ? got : []).filter((n) => Number.isSafeInteger(n) && n > 0 && !set.has(n)))];
     if (!fresh.length) return kids;
     // An edge an operator wrote into a pending issue after the batch started (it waits on an added issue) holds too.
@@ -1805,9 +1805,16 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     await addIssues(fresh);
     blockedReadAt = -Infinity; await refreshBlocked(); // #6299: a joining issue (env issue, --add) is checked against the blocked label now, not after the cached read
     save();
-    const list = fresh.map((n) => `#${n}`).join(", ");
-    decided({ issue: null, what: `added ${list} to the batch (forgedock orchestrate --add)`, why: "operator request", alternative: "start a second batch" });
-    update({ issue: null, outcome: "added", detail: list });
+    const fmtL = (ns) => ns.map((n) => `#${n}`).join(", ");
+    const opAdds = fresh.filter((n) => !viaSel.has(n)), selAdds = fresh.filter((n) => viaSel.has(n));
+    if (opAdds.length) {
+      decided({ issue: null, what: `added ${fmtL(opAdds)} to the batch (forgedock orchestrate --add)`, why: "operator request", alternative: "start a second batch" });
+      update({ issue: null, outcome: "added", detail: fmtL(opAdds), by: "operator" });
+    }
+    if (selAdds.length) {
+      decided({ issue: null, what: `selector joined ${fmtL(selAdds)} to the batch (--select ${select})`, why: "standing order: the selector matched them, no operator command", alternative: "add them by hand with forgedock orchestrate --add" });
+      update({ issue: null, outcome: "selector-joined", detail: fmtL(selAdds), by: "selector" });
+    }
     return fresh.length + kids;
   };
   // #4965: epic and late children (`orchestration.auto_add_children` epic|all): at most one `getChildren()` list call per poll window.
@@ -1843,7 +1850,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     for (const n of pending) if (!fresh.includes(n)) for (const d of edges(n)) if (fresh.includes(d)) created.push({ from: n, to: d });
     const detail = created.length ? `${list2}; edges ${edgeText(created)}` : list2;
     decided({ issue: null, what: `added ${list2} to the batch (orchestration.auto_add_children: ${autoChildren.mode})${created.length ? `; edges ${edgeText(created)}` : ""}`, why: "open children of a batch issue or epic", alternative: "add them by hand with forgedock orchestrate --add" });
-    update({ issue: null, outcome: "added", detail });
+    update({ issue: null, outcome: "added", detail, by: "children" });
     return fresh.length;
   };
   // #4550: `--requeue` entries (batch `requeue` file) not applied yet: a terminal issue and the dependents skipped behind it
@@ -1943,10 +1950,10 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     const next = got && typeof got === "object" ? got : null;
     if (next && !opPause) {
       decided({ issue: null, what: `batch ${pauseText(next)} (forgedock orchestrate --pause); running lanes continue`, why: "operator request", alternative: "cancel the batch" });
-      update({ issue: null, outcome: "pause", detail: pauseText(next) });
+      update({ issue: null, outcome: "pause", detail: pauseText(next), ...(freezeKind(next.reason) ? { freeze: freezeKind(next.reason) } : {}) }); // #6676: a freeze is a state, not a command
     } else if (!next && opPause) {
       decided({ issue: null, what: "batch unpaused (forgedock orchestrate --unpause); admission resumed", why: "operator request", alternative: "resume the batch" });
-      update({ issue: null, outcome: "unpause", detail: "admission resumed" });
+      update({ issue: null, outcome: "unpause", detail: "admission resumed", ...(freezeKind(opPause?.reason) ? { freeze: freezeKind(opPause.reason) } : {}) });
     }
     if (next && !opPause) markKept([...keptBoxes.keys()], true, "paused");
     else if (!next && opPause) markKept([...keptBoxes.keys()].filter((n) => !opHeld.has(n)), false, "paused");
@@ -1954,6 +1961,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     if (!next && opPause) markKept(pending.filter((n) => !keptBoxes.has(n) && !running.has(n) && !opHeld.has(n)), false, "paused");
     opPause = next;
   }
+  const holdReason = (n) => { try { return getHoldInfo?.()?.[n]?.reason; } catch { return null; } };
   // #4592: re-read the hold set; one decision and one row when it changes.
   const holdExpiring = (list) => { let info = null; try { info = getHoldInfo?.() ?? null; } catch { info = null; } return !!expireHolds && list.some((n) => Number.isFinite(Date.parse(info?.[n]?.expiresAt))); }; // #5469
   // #5632: a function declaration (hoisted): finish/recovery callbacks of a resumed batch can call it before this line runs
@@ -1987,7 +1995,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     for (const n of held) if (running.has(n)) update({ issue: n, outcome: "hold", detail: `#${n} held after launch: lane still running` }); // #5526
     if (held.length) {
       decided({ issue: null, what: `held ${fmt(held)} (forgedock orchestrate --hold)`, why: "operator request", alternative: "cancel the batch" });
-      update({ issue: null, outcome: "hold", detail: fmt(held) });
+      update({ issue: null, outcome: "hold", detail: fmt(held), ...(freezeKind(holdReason(held[0])) ? { freeze: freezeKind(holdReason(held[0])) } : {}) });
     }
     if (freed.length) {
       decided({ issue: null, what: `released ${fmt(freed)} (forgedock orchestrate --release)`, why: "operator request", alternative: "resume the batch" });
