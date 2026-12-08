@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync, readdirSync, statSync, existsSync, rmSync } from "node:fs";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { join, dirname } from "node:path";
-import { sparsePlan, sparsePatterns, addLaneWorktree } from "./worktree.mjs";
+import { sparsePlan, sparsePatterns, addLaneWorktree, materializeExcluded } from "./worktree.mjs";
 
 const MiB = 1024 * 1024;
 const gitSync = (args, cwd) => execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * MiB, stdio: ["ignore", "pipe", "pipe"] });
@@ -166,5 +166,21 @@ describe("sparse pattern file path on Windows (#5825)", () => {
     assert.deepEqual(calls, ["ls-tree", "worktree"]);
     const bad = async () => { throw Object.assign(new Error("spawn git EACCES"), { code: "EACCES", syscall: "spawn git" }); };
     await assert.rejects(addLaneWorktree(bad, null, { cwd: "/r", wt: "/r/wt", addArgs: ["worktree", "add", "/r/wt", "main"], ref: "main" }), (e) => e.deferCode === "sandbox.repo_missing");
+  });
+});
+
+describe("sparse worktree materialization for checks (#6694)", () => {
+  it("#6694 check reading a large tracked file passes after materialization in a sparse worktree", async () => {
+    const { dir, r, wt } = repo({ "package.json": "{}\n", "scripts/check.sh": "test -f web/public/openapi.json\n", "web/public/openapi.json": blob(2 * MiB), "src/a.js": "1\n" });
+    try {
+      await addLaneWorktree(git, write, { cwd: r, wt, addArgs: ["worktree", "add", "-B", "feat/issue-1-lean", wt, "main"], ref: "main", maxBlobBytes: MiB });
+      const check = () => { try { execFileSync("bash", ["scripts/check.sh"], { cwd: wt, stdio: "ignore" }); return 0; } catch (e) { return e.status; } };
+      assert.notEqual(check(), 0, "the sparse tree lacks the file the check reads");
+      assert.deepEqual(await materializeExcluded(git, { wt, texts: ["bash scripts/check.sh"] }), [], "the command text alone names no excluded file");
+      assert.deepEqual(await materializeExcluded(git, { wt, texts: ["bash scripts/check.sh", "test -f web/public/openapi.json"] }), ["web/public/openapi.json"]);
+      assert.equal(check(), 0);
+      assert.equal(gitSync(["status", "--porcelain"], wt), "");
+      assert.deepEqual(await materializeExcluded(git, { wt, texts: ["web/public/openapi.json"] }), [], "nothing left to add");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
