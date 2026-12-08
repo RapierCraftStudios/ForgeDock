@@ -11349,7 +11349,7 @@ describe("hand-off refused on an empty requirement row (R1, R2)", () => {
     assert.equal(r.terminalReason, "needs-human"); assert.equal(r.code, OUTCOME_CODES.CONFORMANCE_OMISSION);
     assert.match(builders(gone)[2][4], /not found in the tree/);
   });
-  it("R3 (#6737): ci.yml carries no /wt fixture step", () => {
+  it("hand-off R3 (#6737): ci.yml carries no /wt fixture step", () => {
     const yml = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
     assert.doesNotMatch(yml, /install -d.* \/wt/);
   });
