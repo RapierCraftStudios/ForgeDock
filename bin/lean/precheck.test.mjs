@@ -6,7 +6,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { formatFirstPassSummary } from "./fixround.mjs";
-import { runChecks, retryTimeoutMs, runWithTimeoutRetry, formatPrecheckSummary, planPrecheck, selfCheck, selfCheckState, formatCheckTable, worktreeFingerprint, quietFailure, splitPrecheckResults, timedOutDetail } from "./precheck.mjs";
+import { runChecks, retryTimeoutMs, runWithTimeoutRetry, formatPrecheckSummary, planPrecheck, selfCheck, selfCheckState, formatCheckTable, worktreeFingerprint, quietFailure, splitPrecheckResults, isUnrunnableCheck, failureSignature, timedOutDetail } from "./precheck.mjs";
 import { execFileSync } from "node:child_process";
 import { readPrecheckBudget } from "../engine-cli.mjs";
 import { orchestrate } from "./orchestrate.mjs";
@@ -325,10 +325,33 @@ describe("#5332 timed-out checks are not failing checks", () => {
     const r = [{ command: "a", rc: 0 }, { command: "b", rc: 124 }, { command: "c", rc: 1 }];
     const { failed, timedOut } = splitPrecheckResults(r);
     assert.deepEqual(failed.map((x) => x.command), ["c"]); assert.deepEqual(timedOut.map((x) => x.command), ["b"]);
-    assert.deepEqual(splitPrecheckResults(undefined), { failed: [], timedOut: [] });
+    assert.deepEqual(splitPrecheckResults(undefined), { failed: [], timedOut: [], unrunnable: [] });
   });
   it("timedOutDetail names the command and its limit", () => {
     assert.equal(timedOutDetail([{ command: "make t", rc: 124, output: "x\n(timed out after 900s)" }], 300000), "`make t` (timed out after 900 s, exit 124)");
     assert.equal(timedOutDetail([{ command: "make t", rc: 124, output: "" }], 300000), "`make t` (timed out after 300 s, exit 124)");
+  });
+});
+
+describe("#6693 unrunnable checks are environment, not a builder failure", () => {
+  const PY = "python -m pytest -q tests/test_a.py", NODE = "node --test test/a.test.mjs";
+  it("unrunnable: pytest rc 4 and rc 5 are env, rc 1 reaches the builder, rc 124 stays host load", () => {
+    const r = splitPrecheckResults([{ command: PY, rc: 4, output: "ERROR: usage" }, { command: PY, rc: 5, output: "no tests ran" }, { command: PY, rc: 1, output: "1 failed" }, { command: PY, rc: 124, output: "" }, { command: PY, rc: 0, output: "" }]);
+    assert.deepEqual(r.unrunnable.map((x) => x.rc), [4, 5]);
+    assert.deepEqual(r.failed.map((x) => x.rc), [1]);
+    assert.deepEqual(r.timedOut.map((x) => x.rc), [124]);
+  });
+  it("unrunnable: node --test and jest/vitest no-test or missing-package output is env; a real failure or a missing relative module is not", () => {
+    assert.equal(isUnrunnableCheck({ command: NODE, rc: 1, output: "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'yaml' imported from /wt/a.test.mjs" }), true);
+    assert.equal(isUnrunnableCheck({ command: "npx jest x", rc: 1, output: "No tests found, exiting with code 1" }), true);
+    assert.equal(isUnrunnableCheck({ command: "npx vitest run x", rc: 1, output: "No test files found, exiting with code 1" }), true);
+    assert.equal(isUnrunnableCheck({ command: NODE, rc: 1, output: "not ok 1 - adds\n  AssertionError: 1 !== 2" }), false);
+    assert.equal(isUnrunnableCheck({ command: NODE, rc: 1, output: "Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/wt/lib/new.mjs' imported from /wt/a.test.mjs" }), false);
+    assert.equal(isUnrunnableCheck({ command: "make lint", rc: 4, output: "" }), false, "rc 4 is only pytest's usage code");
+    assert.equal(isUnrunnableCheck({ command: PY, rc: 0, output: "No tests found" }), false);
+  });
+  it("failureSignature ignores timings, counts and paths but not the failure text", () => {
+    assert.equal(failureSignature("FAILED /a/b/t.py::x in 0.12s (3 failed)"), failureSignature("FAILED /c/d/t.py::x in 1.80s (4 failed)"));
+    assert.notEqual(failureSignature("FAILED t.py::x"), failureSignature("FAILED t.py::y"));
   });
 });
