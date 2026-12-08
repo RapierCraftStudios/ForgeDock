@@ -206,6 +206,7 @@ Nothing else.
 
 - matching open issues join under the same DAG, priority and lane rules as `--add`; closed or moved ones leave.
 - an issue stays scheduled until it is closed, merged, or blocked by a human code (credentials, spend, customer, promotion, product decision). Re-admission needs no operator command: `deferred` retries with exponential backoff (cap 2 h); `held` / `engine-error` re-admit on an agent or lane-image version change or after a 6 h cooldown; a conformance failure gets one more attempt after the base moves, then is listed in a single "needs decision" digest; the engine's `env.*` issue joins the order and its closure re-admits the waiters.
+- the log tells the origins apart: a selector join is a `selector-joined` row (`by: selector`), a manual `--add` an `added` row (`by: operator`). `pause` / `unpause` / `hold` rows whose reason names a freeze (staging red, release snapshot) carry `freeze`; `operatorCommands` (reconcile.mjs) counts neither.
 - the breaker resets itself after a cooldown when the failures were environmental (VM restart, mirror, network) and the pool is healthy, with a FORGE:DECISION.
 - a merge into a staging lane branch closes the issue (and notes it on the post-deploy rollup when `FORGE_POSTDEPLOY_ROLLUP=<issue>` is set).
 
