@@ -20,7 +20,27 @@ import { LOG_CAP } from "./verify.mjs";
  */
 export function splitPrecheckResults(results) {
   const list = Array.isArray(results) ? results : [];
-  return { failed: list.filter((r) => r.rc !== 0 && r.rc !== TIMEOUT_RC), timedOut: list.filter((r) => r.rc === TIMEOUT_RC) };
+  const unrunnable = list.filter((r) => isUnrunnableCheck(r));
+  return { failed: list.filter((r) => r.rc !== 0 && r.rc !== TIMEOUT_RC && !unrunnable.includes(r)), timedOut: list.filter((r) => r.rc === TIMEOUT_RC), unrunnable };
+}
+
+/** #6693: label of a check the environment cannot run (event and anomaly code; the lane continues, CI stays the gate). */
+export const ENV_UNRUNNABLE = "env.unrunnable";
+const PYTEST_CMD = /\bpy\.?test\b/;
+// a runner that found nothing to run or cannot load a dependency before any test starts; a missing relative module is the builder's, so only bare packages count
+const UNRUNNABLE_OUTPUT = /No tests found, exiting|No test files found|Error \[ERR_MODULE_NOT_FOUND\]: Cannot find package '[^'./][^']*' imported from|ImportError while loading conftest|ERROR: file or directory not found/;
+
+/** #6693: pytest rc 4 (usage/conftest error) or 5 (nothing collected), or a runner's no-tests / missing-package output on a non-zero exit: environment, never a builder failure. rc 1 (a real failure) and 124 are not. */
+export function isUnrunnableCheck({ command, rc, output } = {}) {
+  if (!Number.isInteger(rc) || rc === 0 || rc === TIMEOUT_RC) return false;
+  if ((rc === 4 || rc === 5) && PYTEST_CMD.test(String(command ?? ""))) return true;
+  return UNRUNNABLE_OUTPUT.test(String(output ?? ""));
+}
+
+/** #6693: stable digest of a failing check's output with timings, counts, paths and hashes masked, to tell an identical repeat from a changed failure. */
+export function checkFailureSignature(output) {
+  const norm = String(output ?? "").replace(/\/(?:[\w.@-]+\/)+/g, "/").replace(/\b[0-9a-f]{7,40}\b/g, "H").replace(/\d+(?:\.\d+)?/g, "N").replace(/\s+/g, " ").trim();
+  return createHash("sha256").update(norm).digest("hex").slice(0, 16);
 }
 
 /** #5332: names each timed-out command and its limit (the `(timed out after Ns)` the run reported, i.e. the retry's, else `limitMs`). */
