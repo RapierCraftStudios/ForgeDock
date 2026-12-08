@@ -390,8 +390,6 @@ const int = (x) => (num(x) == null ? "n/a" : String(Math.round(x)));
 const g1 = (g) => `n=${g.n} ${usd(g.usd_per_merge)}/merge turns/merge ${f(g.turns_per_merge, 1)} context/turn ${int(g.context_per_turn)}`;
 
 /** The report lines of one scope (the batch report prints them unlabelled). */
-/** #5347: a median of tool calls per turn under this means builders are back to one call per turn. */
-export const CALLS_PER_TURN_ALERT = 1.5;
 
 export function formatEfficiencyLines(m, label = "") {
   const lines = [`efficiency${label ? ` (${label})` : ""}: merged ${m.merged}, ${usd(m.usd_per_merge)}/merge (implement ${usd(m.implement_usd)}, review ${usd(m.review_usd)}), turns/merge ${f(m.turns_per_merge, 1)}, context/turn ${int(m.context_per_turn)}`];
@@ -412,7 +410,6 @@ export function formatEfficiencyLines(m, label = "") {
     : "acceptance (7d after promotion): n/a");
   if (a) lines.push(`unprobed merged issues (no acceptance probe declared): ${a.unprobed_issues?.length ? a.unprobed_issues.map((n) => `#${n}`).join(", ") : "none"}`); // #4908
   lines.push(`tools: calls/turn p50 ${f(m.tool_calls_per_turn_p50)}, re-reads (>=3x same path)/merge ${f(m.rereads_per_merge)}`); // #4410
-  if (num(m.tool_calls_per_turn_p50) != null && m.tool_calls_per_turn_p50 < CALLS_PER_TURN_ALERT && (m.tool_calls_per_turn_n ?? 0) >= 3) lines.push(`ALERT: calls/turn p50 ${f(m.tool_calls_per_turn_p50)} is below ${CALLS_PER_TURN_ALERT}: builders are not batching independent reads (#5347)`);
   const ln = m.lanes; // #4452
   lines.push(ln ? `lanes: ${LANE_SHAPES.map((k) => `${k} ${ln[k]?.n ?? 0} (${usd(ln[k]?.cost_usd ?? 0)})`).join(", ")}; upgrade rate ${ln.upgrade_rate == null ? "n/a"
     : `${Math.round(ln.upgrade_rate * 100)}% (${ln.upgraded?.n ?? 0}/${(ln.light?.n ?? 0) + (ln.upgraded?.n ?? 0)})`}` : "lanes: n/a");
