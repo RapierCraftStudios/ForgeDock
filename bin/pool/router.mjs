@@ -18,7 +18,7 @@ import { cmpVersion, versionOf, upgradeGate } from "./version.mjs";
  * What the router ships to pool agents (self-update and bootstrap). Every module the agent can load statically from
  * bin/pool/agent.mjs must live under these paths; bin/tests/pool-agent-bundle.test.mjs enforces it.
  */
-export const AGENT_BUNDLE_PATHS = Object.freeze(["package.json", "bin/pool", "bin/lean/concurrency.mjs", "bin/lean/depcache.mjs", "bin/lean/ledger.mjs", "bin/engine/sandbox-end.mjs", "bin/engine/outcome-codes.mjs", "bin/lean/engine-skew.mjs", "pool"]); // engine-skew.mjs: imported by pool/cli.mjs (#6537; it has no static imports); sandbox-end.mjs+outcome-codes.mjs: end-reason typing in pool/agent.mjs (#6538; outcome-codes has no imports); depcache.mjs+ledger.mjs: pool/project-layer.mjs (#6038); concurrency.mjs: thresholds imported by pool/lane-target.mjs (#6061); it has no imports
+export const AGENT_BUNDLE_PATHS = Object.freeze(["package.json", "bin/pool", "bin/lean/concurrency.mjs", "bin/lean/depcache.mjs", "bin/lean/ledger.mjs", "bin/engine/sandbox-end.mjs", "bin/engine/outcome-codes.mjs", "bin/lean/engine-skew.mjs", "scripts/ci-local", "pool"]); // scripts/ci-local: imported by bin/pool/project-layer.mjs (setup-installs.mjs and its plan/adapters closure); // engine-skew.mjs: imported by pool/cli.mjs (#6537; it has no static imports); sandbox-end.mjs+outcome-codes.mjs: end-reason typing in pool/agent.mjs (#6538; outcome-codes has no imports); depcache.mjs+ledger.mjs: pool/project-layer.mjs (#6038); concurrency.mjs: thresholds imported by pool/lane-target.mjs (#6061); it has no imports
 
 const run = promisify(execFile);
 

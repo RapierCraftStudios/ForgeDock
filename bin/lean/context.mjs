@@ -30,7 +30,7 @@ export { noComments };
 /** #4444: `ab` is the experiment mode: each issue gets a stable arm, `on` or `shadow` (contextArm). */
 export const CONTEXT_MODES = Object.freeze(["shadow", "on", "off", "ab"]);
 export const CONTEXT_SOURCES = Object.freeze(["graph", "attempts", "pitfalls", "ledger", "facts"]);
-export const DEFAULT_CONTEXT_BYTES = 6144;
+export const DEFAULT_CONTEXT_BYTES = 65536; // was 6144 (~1.5k tokens): history was dropped to fit an arbitrary cap; now a safety ceiling only
 export const DEFAULT_LEDGER_DAYS = 30;
 /** #4375: a pitfall not seen in this many lanes of the repo ages out (forge.yaml engine.context_pack_pitfall_lanes). */
 export const DEFAULT_PITFALL_LANES = 50;
@@ -75,13 +75,13 @@ export function parseContextPackConfig({ mode, sources, bytes, days, pitfallLane
   const list = Array.isArray(sources) ? sources : typeof sources === "string" && sources.trim() ? sources.split(/[\s,]+/) : null;
   const picked = list ? CONTEXT_SOURCES.filter((s) => list.map((x) => String(x).trim().toLowerCase()).includes(s)) : [...CONTEXT_SOURCES];
   const pos = (v, d) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.floor(n) : d; };
-  return { mode: CONTEXT_MODES.includes(m) ? m : "shadow", sources: picked, budgetBytes: pos(bytes, DEFAULT_CONTEXT_BYTES), days: pos(days, DEFAULT_LEDGER_DAYS), pitfallLanes: pos(pitfallLanes, DEFAULT_PITFALL_LANES) };
+  return { mode: CONTEXT_MODES.includes(m) ? m : "on", sources: picked, budgetBytes: pos(bytes, DEFAULT_CONTEXT_BYTES), days: pos(days, DEFAULT_LEDGER_DAYS), pitfallLanes: pos(pitfallLanes, DEFAULT_PITFALL_LANES) };
 }
 
 /**
  * #5340: the mode of a lane once its milestone and parent are known. An explicit forge.yaml engine.context_pack (any valid
  * mode, `ab` included) always wins; unset, a lane with a milestone or a parent epic gets `on` so it sees its siblings,
- * and every other lane keeps the shadow default. `cfg` is parseContextPackConfig's result (after any ab arm).
+ * and every other lane gets the default (on since 2026-12-08: history reaches the prompt). `cfg` is parseContextPackConfig's result (after any ab arm).
  */
 export function resolveContextMode(raw, cfg, { milestone = null, parent = null } = {}) {
   const explicit = CONTEXT_MODES.includes(String(raw?.mode ?? "").trim().toLowerCase());

@@ -120,3 +120,5 @@ describe("docker ownership labels (#4181)", () => {
 
 // #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.
 // #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.
+
+// #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.

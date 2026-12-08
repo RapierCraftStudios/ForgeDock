@@ -13,15 +13,16 @@ import { issuePrMarker, supersedeOlderPrs, openPrBlockingClose } from "./orphan-
 import { siblingDedupeMode, siblingDuplicates, mergedDuplicate, supersededComment } from "./sibling-dup.mjs"; // #6337
 import { resolveFindingLabel } from "./findinglabel.mjs";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, mkdirSync } from "node:fs";
 import { evaluateTestPolicy, failsOnBase, issueNamedTests } from "./testpolicy.mjs"; // #6715
 import { runProbes, parseProbesMode, probesBuildBlock, probesEdited, PROBES_FILE } from "./probes.mjs"; // #6713
+import { prepareEnv, verifyStage, parseBudget, TESTER_RUN_SYSTEM } from "./verify-runner.mjs"; // #6714
 import { join, dirname, basename, delimiter } from "node:path";
 import { isAbsPath } from "./winspawn.mjs";
 import { hostname as osHostname, tmpdir as osTmpdir } from "node:os";
 import { appendEvent } from "../engine/runlog.mjs";
 import { testAdequacyRows, testAdequacyFailures, testAdequacyTelemetry, adequacyCounts, regressionRan } from "./testadequacy.mjs";
-import { preflightFindings } from "./conformance-preflight.mjs";
+import { preflightFindings, evidenceFiles } from "./conformance-preflight.mjs";
 import { prefillMatrix } from "./matrix-prefill.mjs";
 import { readSelfReview, compareSelfReview, firstReviewRecord, selfCheckFailures, CONFORMANCE_MATRIX_EMPTY } from "./selfreview.mjs";
 import { codeForTerminalReason, parkedLabel, OUTCOME_CODES, ENV_VALIDATE_TIMEOUT, ENV_VALIDATE_PLACEMENT, ENV_ENGINE_OWNED_CODES } from "../engine/outcome-codes.mjs";
@@ -384,7 +385,7 @@ const defaultCredExec = (args) => {
  * @param {string[]} [o.relayCaps]   capabilities the dispatching host relays to this sandbox (#4778, env CS_RELAY_CAPS): no env.capability_remote end before building for them
  * @param {object} [o.placement]     {where: local|remote, reason, mode}: the dispatcher's lane placement (#4256), kept in FORGE:STATE
  * @param {object} [o.explore]       {mode: on|off, model}: forge.yaml lean.explore / lean.explore_model (#4391, default off): the explorer subagent
- * @param {object} [o.contextPack]   {mode: shadow|on|off, sources, bytes, days}: forge.yaml engine.context_pack* (#4275, default shadow)
+ * @param {object} [o.contextPack]   {mode: shadow|on|off, sources, bytes, days}: forge.yaml engine.context_pack* (#4275, default on)
  * @param {object} [o.recover]       {code, attempt, final}: a batch recovery lane (#4267) for a mechanical needs-human; removes the label,
  *                                   posts FORGE:DECISION and resumes the open PR on the rerun path with a recovery note. `final`
  *                                   (default true) is false when the runner may launch another attempt: the lane then never relabels (#4302)
@@ -3349,6 +3350,27 @@ export async function runCore(o) {
           }
         }
       }
+      let matrixReplaced = false; // #6714: verify.probes enforce: FORGE:VERIFY stands in for the hand-off matrix refusal below
+      const vMode = parseProbesMode(o.verify?.probes);
+      if (result?.status === "fixed" && sessionId && !isSplit && !adoptPr && probesState?.probes && vMode !== "off" && io.runCommand) { // #6714: tester probes base and head; only `fail` costs a round
+        const tmp = runTmp ?? process.env.TMPDIR ?? "/tmp", baseDir = `${tmp}/verify-base-${issue}`, scratch = `${tmp}/verify-scratch-${issue}`;
+        try {
+          mkdirSync(scratch, { recursive: true });
+          const prepared = await prepareEnv({ git, baseRef: base, baseDir, prepareDeps: io.deps?.prepare ? (d) => io.deps.prepare({ wt: d, repoKey: depcacheNamespace({ repo, fallback: repoKey(cwd) }), env: toolchain?.env ?? undefined }) : null });
+          const vs = await verifyStage({ mode: vMode, probes: probesState.probes, requirements: frozen?.requirements ?? [], budget: parseBudget(o.verify?.budget), env: { ...prepared, headDir: wt }, scratch, now,
+            tester: async ({ prompt }) => (await callRunner({ role: "tester", issue, cwd: scratch, model: reviewerModel, resume: null, system: TESTER_RUN_SYSTEM, prompt }))?.text,
+            post: (m, b) => post(m, b), ev,
+            diffFor: () => git(["diff", `${base}...HEAD`, "--", ".", `:!${LEAN_DIR}`]).then(String).catch(() => ""),
+            builderRound: async (report) => { // kind verify resumes the builder with the report; TRIGGERS has no verify entry
+              await fixRound("verify", `${report}`, [], "conformance", report);
+              result = (await readResult()) ?? result;
+            } });
+          matrixReplaced = vs.replaced;
+          if (vs.env && !vs.env.ok) T.anomalies.push(`Acceptance probes could not run: ${vs.env.code} (base environment did not come up); no builder round`);
+          else if (vs.results.length) T.decisions.push(`Acceptance probes (${vMode}): ${vs.results.map((r) => `${r.requirement}=${r.verdict}`).join(", ")}${vs.rounds ? `; ${vs.rounds} builder round(s)` : ""}`);
+        } catch (e) { ev({ event: "VERIFY_FAILED", error: String(e?.message ?? e).slice(0, 200) }); }
+        finally { await git(["worktree", "remove", "--force", baseDir]).catch(() => {}); }
+      }
       let prefilledRows = [];
       if (result?.status === "fixed" && sessionId && !isSplit && !adoptPr && frozen && !result.amendments?.length) { // #6692: the engine fills file:line and test cells it can derive before any matrix round
         try {
@@ -3367,14 +3389,15 @@ export async function runCore(o) {
         if (red.length) await fixRound("conformance", conformanceResumePrompt(red, vcfg.mode, lane), red, "conformance", failureLog(red));
         if (red.length) result = (await readResult()) ?? result;
       }
-      if (result?.status === "fixed" && sessionId && !isSplit && !adoptPr && frozen) { // R2 (#4149): the implement-done hand-off is refused while any requirement -> file:line -> test row is empty
-        const empty = () => preflightFindings({ contract: frozen, result, readFile: (f) => readFileSync(join(wt, f), "utf8") }).filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY && f.kind !== "requirement_no_status"); // a row with no status at all keeps its own targeted resume and park (#6058) in the conformance check below
-        let rows = empty();
+      if (result?.status === "fixed" && sessionId && !isSplit && !adoptPr && frozen && !matrixReplaced) { // R2 (#4149): the implement-done hand-off is refused while any requirement -> file:line -> test row is empty
+        const evTexts = new Map(); const loadEvidence = async () => { evTexts.clear(); for (const f of evidenceFiles(result)) { try { evTexts.set(f, String(await io.fs.read(`${wt}/${f}`))); } catch { /* unreadable: unresolved */ } } }; // #6737: evidence is read through io.fs, not the host filesystem
+        const empty = () => preflightFindings({ contract: frozen, result, readFile: (f) => { if (!evTexts.has(f)) throw new Error("ENOENT"); return evTexts.get(f); } }).filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY && f.kind !== "requirement_no_status"); // a row with no status at all keeps its own targeted resume and park (#6058) in the conformance check below
+        await loadEvidence(); let rows = empty();
         if (rows.length && !matrixResumed) { // not already resumed by the self-check round above: resume once
           ev({ event: "HANDOFF_MATRIX_EMPTY", rows: rows.map((f) => String(f.detail).split(":")[0]), resumed: true });
           await fixRound("conformance", conformanceResumePrompt(rows, vcfg.mode, lane), rows, "conformance", failureLog(rows));
           result = (await readResult()) ?? result;
-          rows = result?.status === "fixed" ? empty() : [];
+          if (result?.status === "fixed") await loadEvidence(); rows = result?.status === "fixed" ? empty() : [];
         }
         if (rows.length) return await needsHuman(`The builder reported done with ${rows.length} empty requirement row(s) after a resume; the engine refuses the hand-off.\n\n${rows.map((f) => `- ${f.detail}`).join("\n")}`, OUTCOME_CODES.CONFORMANCE_OMISSION);
       }

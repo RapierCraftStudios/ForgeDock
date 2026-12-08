@@ -205,6 +205,7 @@ export const dispatchOwner = (root, repo, issue, exceptId, opts = {}) => {
   return (live.find((o) => o.running) ?? live.find((o) => o.id < exceptId))?.id ?? null;
 };
 
+const humanReason = (row, labels) => labels.find((l) => humanCode(null, [l])) ? `label ${labels.find((l) => humanCode(null, [l]))}` : String(row?.detail ?? "needs a human decision").slice(0, 120);
 /**
  * #5978: coverage of a selector batch: every open issue the selector matches is exactly one of running, queued, backing-off (a
  * deferral or re-admission wait), waiting on deps, human-blocked (the only reason to stay unscheduled), or `unscheduled`
@@ -231,7 +232,6 @@ export function coverage({ state, open, now = Date.now() }) {
   return out;
 }
 /** #6633: why a human-blocked issue is blocked: its label, else the row's detail. */
-const humanReason = (row, labels) => labels.find((l) => humanCode(null, [l])) ? `label ${labels.find((l) => humanCode(null, [l]))}` : String(row?.detail ?? "needs a human decision").slice(0, 120);
 
 /** Handle on one batch directory. */
 export function openBatch(root, id) {
