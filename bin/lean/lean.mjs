@@ -14,6 +14,7 @@ import { siblingDedupeMode, siblingDuplicates, mergedDuplicate, supersededCommen
 import { resolveFindingLabel } from "./findinglabel.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { runProbes, parseProbesMode, probesBuildBlock, probesEdited, PROBES_FILE } from "./probes.mjs"; // #6713
 import { join, dirname, basename, delimiter } from "node:path";
 import { isAbsPath } from "./winspawn.mjs";
 import { hostname as osHostname, tmpdir as osTmpdir } from "node:os";
@@ -1207,6 +1208,12 @@ export async function runCore(o) {
     if (deletionRefusal && !args.includes("--delete")) throw Object.assign(new Error(deletionRefusal), { engineCode: OUTCOME_CODES.ENGINE_ERROR }); // #5819
     await assertConfined(`git ${args.join(" ").slice(0, 80)}`); // #5825
     if (!args.includes("--delete")) await suspensionGuard("push"); // #6008
+    if (probesState?.probes && !args.includes("--delete")) { // #6713: probes.json is read-only for the lane
+      const cur = (() => { try { return readFileSync(join(wt, PROBES_FILE), "utf8"); } catch { return null; } })();
+      const changed = String(await git(["diff", "--name-only", `${base}...HEAD`]).catch(() => "")).split("\n").filter(Boolean);
+      const bad = probesEdited({ hash: probesState.hash, current: cur, changed });
+      if (bad.length) { ev({ event: "PROBES_EDITED", problems: bad, enforced: parseProbesMode(o.verify?.probes) === "enforce" }); if (parseProbesMode(o.verify?.probes) === "enforce") throw Object.assign(new Error(`The lane edited its read-only acceptance probes: ${bad.join("; ")}`), { engineCode: OUTCOME_CODES.ENGINE_ERROR }); }
+    }
     if (!args.includes("--delete")) { await untrackToolState({ git, base, ev, keep: await keepPaths() });
       await reconcileLaneBranch();
       try { await signOffUnpushed(); }
@@ -1315,7 +1322,9 @@ export async function runCore(o) {
   let carriedPasses = []; // #5331: validate ids that passed on the resume head (resume digest); carried into the builder result while HEAD is unchanged
   let resumeNote = ""; // #4400: the resume digest of the last run (resume.mjs), "" on a first run or with context_pack off
   let uiOn = false; // #5330: the lane changes user-visible frontend (issue text, then contract deliverables): the design-system and visual self-check rules join its prompts
-  const implementRestart = () => builderImplementPrompt(vcfg.mode, tcOpts()) + seqBuildNote + hotspotBuildRule(hotFacts) + enumeratingBuildRule(enumList) + invariantsBuildRule(vcfg.invariants) + exploreBuildRule(exploreCfg) + uiBuildRule(uiOn, designConfig) + CONTINUE_NOTE.replace("BASE", lane) + resumeNote;
+  let probesState = null; // #6713: the frozen acceptance probes (verify.probes shadow|enforce)
+  const probesBlock = () => (probesState && parseProbesMode(o.verify?.probes) === "enforce" ? probesBuildBlock(probesState.probes) : "");
+  const implementRestart = () => builderImplementPrompt(vcfg.mode, tcOpts()) + probesBlock() + seqBuildNote + hotspotBuildRule(hotFacts) + enumeratingBuildRule(enumList) + invariantsBuildRule(vcfg.invariants) + exploreBuildRule(exploreCfg) + uiBuildRule(uiOn, designConfig) + CONTINUE_NOTE.replace("BASE", lane) + resumeNote;
   /** #5334: records a builder session that ended without its result line (kill, signal) as one attempt; `at` = its start. */
   const killedAttempt = (n, e, opts, at) => attempt("implement", n, { killed: true, usage: e.usage ?? null, turns: e.turns ?? null, tools: toolStats(e.toolUses), costUsd: null, durationMs: now() - at, model: opts.model ?? laneModel() ?? null }, opts.mode, opts.trigger, opts.restartOf);
   async function flushInflight() {
@@ -3074,6 +3083,13 @@ export async function runCore(o) {
         ev({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: deferredN, named_files: namedPaths(iss.body ?? "").length });
         await emit({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: deferredN, named_files: namedPaths(iss.body ?? "").length });
         T.decisions.push(`Contract frozen (${hash}): ${frozen.requirements.length} requirement(s), ${deferredN} deferred pending review`);
+        if (parseProbesMode(o.verify?.probes) !== "off") { // #6713: independent tester: issue body + frozen requirements + repo map only; a failure never stops the lane
+          try {
+            const repoMap = String(await git(["ls-files"]).catch(() => "")).split("\n").slice(0, 400).join("\n");
+            probesState = await runProbes({ mode: o.verify.probes, wt, issueBody: iss?.body ?? "", requirements: frozen.requirements, repoMap, call: (a) => callRunner({ ...a, issue, cwd: wt, model: reviewerModel }), post: (m, b) => post(m, b), ev });
+            if (probesState?.probes) T.decisions.push(`Probes ${probesState.hash}: ${probesState.inLane.length} in-lane, ${probesState.postRelease.length} post-release (verify.probes: ${o.verify.probes})`);
+          } catch (e) { ev({ event: "PROBES_FAILED", error: String(e?.message ?? e).slice(0, 200) }); }
+        }
         { // #6563: requirement count is a size signal: a large frozen contract in disjoint path clusters is split before implement
           const child = /^\*\*Parent\*\*:\s*#\d+/m.test(iss?.body ?? "") || (iss?.comments ?? []).some((c) => String(c?.body ?? c).trimStart().startsWith("<!-- FORGE:DECOMPOSED"));
           const dd = child ? null : decomposeDecision(frozen, { maxRequirements, maxSubissues: MAX_SUBISSUES });
@@ -3254,7 +3270,7 @@ export async function runCore(o) {
       if (!ctxPack && packP) ctxPack = await packP.catch(() => null); // #5434: a pack that missed the plan wait still reaches the build
       const openPaths = (frozen?.deliverables ?? []).map((d) => d?.path); // #5347: facts for the build's opening batch
       const openMap = io.runCommand ? await readTestMapAtRef(git, base).catch(() => null) : null;
-      const implementPrompt = builderImplementPrompt(vcfg.mode, tcOpts()) + seqBuildNote + buildOpeningNote({ paths: openPaths, tests: selectCommands(openMap, openPaths), packFiles: ctxCfg.mode === "on" ? ctxPack?.files : [] }) + hotspotBuildRule(hotFacts) + enumeratingBuildRule(enumList) + invariantsBuildRule(vcfg.invariants) + exploreBuildRule(exploreCfg) + uiBuildRule(uiOn = uiOn || uiChanged(dgFiles).length > 0, designConfig) + designGateNote(designRoute) + generatorNote(surfaceClaim?.generated) + (planned ? "" : (fromCheckpoint ? CONTINUE_NOTE : RERUN_NOTE).replace("BASE", lane)) + (salvagedRef ? SALVAGE_NOTE.replaceAll("REF", salvagedRef) : "") + recoverNote() + (planned ? bindNote : resumeNote + decisionsNote);
+      const implementPrompt = builderImplementPrompt(vcfg.mode, tcOpts()) + probesBlock() + seqBuildNote + buildOpeningNote({ paths: openPaths, tests: selectCommands(openMap, openPaths), packFiles: ctxCfg.mode === "on" ? ctxPack?.files : [] }) + hotspotBuildRule(hotFacts) + enumeratingBuildRule(enumList) + invariantsBuildRule(vcfg.invariants) + exploreBuildRule(exploreCfg) + uiBuildRule(uiOn = uiOn || uiChanged(dgFiles).length > 0, designConfig) + designGateNote(designRoute) + generatorNote(surfaceClaim?.generated) + (planned ? "" : (fromCheckpoint ? CONTINUE_NOTE : RERUN_NOTE).replace("BASE", lane)) + (salvagedRef ? SALVAGE_NOTE.replaceAll("REF", salvagedRef) : "") + recoverNote() + (planned ? bindNote : resumeNote + decisionsNote);
       liveKeys = ["implementation"];
       { const f = await gateBuild(toolFiles()); if (f) return f; } // #5434, #5804: resumed or frozen lanes skip the plan
       stage = "implement"; phaseLedger.enter("implement");
