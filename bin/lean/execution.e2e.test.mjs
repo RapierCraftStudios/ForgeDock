@@ -3,6 +3,7 @@
 // Container sandbox end to end (#4253): a real `docker run` of a stub lane. Skipped unless docker answers and the image
 // (FORGEDOCK_E2E_IMAGE, default node:22.23.0-bookworm-slim) is already local; it never pulls.
 // bin/lean siblings (#6716): rollup-runner is not enumerated here.
+// bin/lean siblings (#6742): claimed is not enumerated here.
 import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
