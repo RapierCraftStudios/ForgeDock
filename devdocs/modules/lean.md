@@ -3892,6 +3892,8 @@ Two siblings of one epic (same scope, same `**Parent**`) were built and merged 1
 
 ## Entry 2026-12-03 — Real-infra evidence gate, shadow (#6494)
 
+#6659: `preflightFindings` also judges the reviewer's `e2e_row` rule in-session (a deliver `[type:e2e]`/`[type:manual]` row whose `validated_by` is not a real e2e check, or a deferred one, via `e2eVerified`), `forgedock check` passes the repo's e2e config, and `conformance.e2e_unverified` is builder-catchable in `stats --first-review`; `decide()` stays authoritative.
+
 `bin/lean/realinfra.mjs` classifies deliverable paths (migration, ORM model, queue/worker, route) by script. `realInfraAdvisories` reports when such deliverables have no validate row with a sandbox `env` (#5450); `lean.mjs` calls `realInfraAdvisories` at freeze and logs it as a decision and never blocks freeze. `decide` emits `conformance.e2e_unverified` kind `runtime_fake_only` for a deliver row with a runtime verb whose cited validates all run fake/mock tests (`fakedPaths`) and none a sandbox; it follows the conformance mode (shadow by default). No LLM calls, so the cost delta is zero. Shadow exit: 2027-01-15, then enforce via `engine.conformance_kinds` or remove the gate (NORTHSTAR #8).
 Freeze also appends the mandatory V-row itself (`addRealInfraRow`): it reruns the first validate command on the first configured sandbox (`env`); with no sandbox configured only the advisory is logged. Freeze is never blocked.
 

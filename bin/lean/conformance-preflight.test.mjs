@@ -79,3 +79,25 @@ describe("requirement -> file:line -> test matrix (R1, R2)", () => {
     assert.deepEqual(selfCheckFailures(rec).map((f) => f.code), [CONFORMANCE_MATRIX_EMPTY]);
   });
 });
+
+describe("preflightFindings e2e_row (reviewer's e2e rule, in-session)", () => {
+  const e2eContract = (command) => contract({ requirements: [{ id: "R1", quote: "[type:e2e] the page renders the table", disposition: "deliver" }], validate: [{ id: "V1", command }] });
+  const result = { requirements: [{ id: "R1", status: "implemented", evidence: "src/p.js:3", validated_by: "V1" }] };
+  it("flags a unit-validated [type:e2e] row", () => {
+    const f = preflightFindings({ contract: e2eContract("node --test src/p.test.js"), result, validate: [{ id: "V1", rc: 0 }] });
+    assert.ok(f.some((x) => x.code === "conformance.e2e_unverified" && x.kind === "e2e_row" && x.detail.startsWith("R1 ")));
+  });
+  it("a playwright-validated row is clean", () => {
+    const f = preflightFindings({ contract: e2eContract("npx playwright test e2e/page.spec.ts"), result, validate: [{ id: "V1", rc: 0 }] });
+    assert.ok(!f.some((x) => x.kind === "e2e_row"));
+  });
+  it("flags a deferred [type:e2e] row", () => {
+    const c = e2eContract("node --test src/p.test.js");
+    c.requirements[0].disposition = "defer";
+    assert.ok(preflightFindings({ contract: c, result, validate: [{ id: "V1", rc: 0 }] }).some((x) => x.kind === "e2e_row"));
+  });
+  it("a contract without e2e rows, or no result yet, raises no e2e_row finding", () => {
+    assert.ok(!preflightFindings({ contract: contract(), result, validate: [{ id: "V1", rc: 0 }] }).some((x) => x.kind === "e2e_row"));
+    assert.ok(!preflightFindings({ contract: e2eContract("node --test src/p.test.js"), validate: [{ id: "V1", rc: 0 }] }).some((x) => x.kind === "e2e_row"));
+  });
+});
