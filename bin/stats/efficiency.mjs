@@ -390,7 +390,6 @@ const int = (x) => (num(x) == null ? "n/a" : String(Math.round(x)));
 const g1 = (g) => `n=${g.n} ${usd(g.usd_per_merge)}/merge turns/merge ${f(g.turns_per_merge, 1)} context/turn ${int(g.context_per_turn)}`;
 
 /** The report lines of one scope (the batch report prints them unlabelled). */
-
 export function formatEfficiencyLines(m, label = "") {
   const lines = [`efficiency${label ? ` (${label})` : ""}: merged ${m.merged}, ${usd(m.usd_per_merge)}/merge (implement ${usd(m.implement_usd)}, review ${usd(m.review_usd)}), turns/merge ${f(m.turns_per_merge, 1)}, context/turn ${int(m.context_per_turn)}`];
   const sizes = Object.entries(m.by_size ?? {});
