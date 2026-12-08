@@ -11,18 +11,16 @@ import { noComments } from "./render.mjs";
 /** Fix-round kinds whose failures are mechanical: always a fresh session. */
 export const MECHANICAL_KINDS = Object.freeze(["precheck", "ci", "docs", "structure", "enumerating", "sequence", "post_merge", "duplicate"]);
 
-/** The fresh prompt stays under this many characters; the per-part caps leave room for the fixed text. */
-export const FIX_PROMPT_MAX = 60000;
-export const FIX_CAPS = Object.freeze({ task: 20000, diff: 24000, contract: 8000, summary: 1500 });
+/** #6734: safety ceilings (characters) against a runaway prompt, never a token-saving budget: relevant text is kept whole below them and a cut is reported (onTruncate). */
+export const FIX_PROMPT_MAX = 600000;
+export const FIX_CAPS = Object.freeze({ task: 200000, diff: 240000, contract: 80000, summary: 40000 });
 
 /**
  * #5348: the narrow profile (enumerating and duplicate-export fixes): contract excerpt, failing check output and the named
- * files only. A session starts under NARROW_BASELINE_TOKENS; the prompt gets a quarter of that (NARROW_PROMPT_MAX chars at
- * ~4 chars/token), the rest is the fixed system prompt and tool schemas. The budget test pins the cap.
+ * files only. It is narrow by content (no diff, summary or lane text), not by size: the caps are safety ceilings (#6734).
  */
-export const NARROW_BASELINE_TOKENS = 12000;
-export const NARROW_PROMPT_MAX = 12000;
-export const NARROW_CAPS = Object.freeze({ task: 6000, contract: 2500, files: 1200 });
+export const NARROW_PROMPT_MAX = 300000;
+export const NARROW_CAPS = Object.freeze({ task: 150000, contract: 40000, files: 20000 });
 
 /** One task for every pending narrow fix of a stage: [{title, text}] -> sections, empty ones dropped. */
 export function mergeNarrowTasks(pending) {
@@ -56,9 +54,10 @@ export function freshFix(kind, failures = []) {
   return (kind === "conformance" || kind === "review") && citesFileLine(failures);
 }
 
-/** `s` cut to `max` characters with a marker naming what was dropped. */
-export function capText(s, max) {
+/** `s` cut to `max` characters with a marker naming what was dropped; `onTruncate({dropped_chars, kept_chars})` runs when it cuts (#6734). */
+export function capText(s, max, onTruncate = null) {
   const t = String(s ?? "");
+  if (t.length > max) onTruncate?.({ dropped_chars: t.length - max, kept_chars: max });
   return t.length <= max ? t : `${t.slice(0, max)}\n[... ${t.length - max} more characters cut]`;
 }
 

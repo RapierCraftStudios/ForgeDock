@@ -20,8 +20,8 @@ export const DEFAULT_PRECHECK_TIMEOUT_SECONDS = 300;
 /** Total budget of one round of pre-PR check commands (#4318, `verify.precheck_total_seconds`; 10 min since #4331, and
  * forge.yaml `lean.precheck.max_minutes` overrides it). The rest of the round is deferred to CI. */
 export const DEFAULT_PRECHECK_TOTAL_SECONDS = 600;
-/** Total characters of failed-job log handed to the builder. */
-export const LOG_CAP = 12000;
+/** Safety ceiling: total characters of failed-job log handed to the builder (#6734: raised from 12000; a cut is reported by capLogs). */
+export const LOG_CAP = 400000;
 /** No run or check for the head after this long means CI is unavailable (local fallback). */
 export const DEFAULT_GRACE_MS = 5 * 60000;
 const LEAN_PREFIX = ".forge-lean/";
@@ -121,10 +121,10 @@ export function skipsCi(files, skipPaths = DEFAULT_SKIP_PATHS) {
   return fs.every((f) => skipPaths.some((g) => matchesGlob(f, g)));
 }
 
-/** Tail each log so the total stays under `cap` characters. */
+/** Tail each log so the total stays under `cap` characters; a cut log carries `dropped_chars` (#6734). */
 export function capLogs(failures, cap = LOG_CAP) {
   const per = Math.max(500, Math.floor(cap / Math.max(1, failures.length)));
-  return failures.map((f) => { const l = String(f.log ?? ""); return { ...f, log: l.length > per ? `…${l.slice(-per)}` : l }; });
+  return failures.map((f) => { const l = String(f.log ?? ""); return l.length > per ? { ...f, log: `…${l.slice(-per)}`, dropped_chars: l.length - per } : { ...f, log: l }; });
 }
 const runIdOf = (url) => /\/actions\/runs\/(\d+)/.exec(String(url ?? ""))?.[1] ?? null;
 /**

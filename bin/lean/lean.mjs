@@ -459,6 +459,8 @@ export async function runCore(o) {
 
   let ciVerifies = 0, ciMergeFixRounds = 0; // #6203: counted off the run-log events for the MERGE_LEDGER record
   const ev = (e) => { if (e?.event !== "LANE_STAGE") stageRep?.touch(); if (e?.event === "CI_VERIFY") ciVerifies++; else if (e?.event === "CI_FIX_ROUND") { if (e.trigger === "merge") ciMergeFixRounds++; } return appendEvent(dir, issue, e, { repo }); }; // #4432: the run log is keyed by repo + issue
+  const fixTrunc = (t) => ev({ event: "FIX_PROMPT_TRUNCATED", ...t }); // #6734
+  const capLogsEv = (failures) => { const out = capLogs(failures); const d = out.reduce((a, f) => a + (f.dropped_chars ?? 0), 0); if (d) ev({ event: "CI_LOG_TRUNCATED", dropped_bytes: d, logs: out.filter((f) => f.dropped_chars).length }); return out; }; // #6734
   /** #5435: time one sandbox_start step (SANDBOX_STEP event + ledger sub-timing); the result and errors pass through. */
   const step = async (name, fn) => {
     const s0 = now();
@@ -2248,6 +2250,7 @@ export async function runCore(o) {
         const rec = { event: "CONTEXT_PACK", mode: ctxCfg.mode, ...ctxAb, lane_type: ctxLane, sources: p.sources, found: p.found, bytes: p.bytes, items: p.items, truncated: p.truncated,
           hash: p.hash, cached: r.cached, ...(p.recall ? { recall: p.recall.present ? "present" : "absent" } : {}), ...(r.errors?.length ? { errors: r.errors } : {}) };
         ev({ ...rec, pitfalls: inPack }); await emit(rec);
+        if (p.truncated) ev({ event: "CONTEXT_PACK_TRUNCATED", dropped_items: p.truncated, dropped_bytes: p.dropped_bytes ?? 0, budget_bytes: ctxCfg.budgetBytes }); // #6734
         const seen = trustedComments.some((c) => hasSection(c?.body, "FORGE:CONTEXT") && String(c.body).includes(`hash ${p.hash})`));
         if (p.items && !seen) { try { await post("FORGE:CONTEXT", renderContextRecord(p, { mode: ctxCfg.mode, laneType: ctxLane })); } catch { /* best effort */ } }
         T.decisions.push(`Context pack (${ctxCfg.mode}): ${p.items} item(s), ${p.bytes} bytes${p.truncated ? `, ${p.truncated} dropped` : ""}, ${ctxCfg.mode === "on" ? "given to the builder" : "recorded only"}`);
@@ -2306,7 +2309,7 @@ export async function runCore(o) {
           T.decisions.push(`Builder block rejected (${block.problem}); escalated from ${rt.model} to the top model in a fresh session`);
           const stat = String(await git(["diff", "--stat", `${base}...HEAD`, "--", ".", `:!${LEAN_DIR}`]).catch(() => ""));
           const task = blockEscalationTask(block.problem, stat);
-          const prompt = frozen ? fixSessionPrompt({ task, stat, base, contract: frozen, title: iss?.title ?? "", summary: issueSummary(iss?.body) }) : `${freshBase()}\n\n${task}`;
+          const prompt = frozen ? fixSessionPrompt({ task, stat, base, contract: frozen, title: iss?.title ?? "", summary: issueSummary(iss?.body), onTruncate: fixTrunc }) : `${freshBase()}\n\n${task}`;
           await builder(++attemptN, prompt, null, false, () => prompt, { model: null, mode: "fresh", keepSession: true, trigger: "block_escalation" });
         } else {
           T.decisions.push(`Builder block rejected (${block.problem}); resumed once`);
@@ -2682,13 +2685,13 @@ export async function runCore(o) {
      */
     function fixRound(...a) { stageRep?.note(fixReason(a[3], a[2])); return phaseLedger.during("fix", () => fixRoundRaw(...a)); } // #5649: fix rounds are their own ledger phase
     // #5728: a context-ceiling restart of a fix resume carries the failure list (no diff), not the full build prompt
-    const fixResumeRestart = (task) => () => fixSessionPrompt({ task, stat: "", base, contract: frozen, title: iss?.title ?? "", summary: issueSummary(iss?.body) });
+    const fixResumeRestart = (task) => () => fixSessionPrompt({ task, stat: "", base, contract: frozen, title: iss?.title ?? "", summary: issueSummary(iss?.body), onTruncate: fixTrunc });
     async function fixRoundRaw(kind, task, failures, trigger, failureText = "", narrow = null) { // #5348: `narrow` {files} = the minimal profile (no diff, no lane text)
       await notePitfall(trigger, failureText); await escalateOn(trigger); // #4375: learned once the same gate passes; #4394
       if (!freshFix(kind, failures)) return await builder(++attemptN, task, sessionId ?? null, false, fixResumeRestart(task), { mode: "resume", trigger });
       const before = String(await git(["rev-parse", "HEAD"])).trim();
       const ex = [".", `:!${LEAN_DIR}`], diff = narrow ? "" : String(await git(["diff", `${base}...HEAD`, "--", ...ex]).catch(() => "")), stat = narrow ? "" : String(await git(["diff", "--stat", `${base}...HEAD`, "--", ...ex]).catch(() => ""));
-      const prompt = narrow ? narrowFixPrompt({ task, contract: frozen, files: narrow.files }) : fixSessionPrompt({ task, diff, stat, base, contract: frozen, title: iss?.title ?? "", summary: issueSummary(iss?.body) });
+      const prompt = narrow ? narrowFixPrompt({ task, contract: frozen, files: narrow.files, onTruncate: fixTrunc }) : fixSessionPrompt({ task, diff, stat, base, contract: frozen, title: iss?.title ?? "", summary: issueSummary(iss?.body), onTruncate: fixTrunc });
       const r = await builder(++attemptN, prompt, null, false, () => prompt, { model: escalated ? null : fixModel ?? reviewerModel, mode: "fresh", keepSession: true, ...(narrow ? { profile: "narrow" } : {}), trigger });
       if (!sessionId || String(await git(["rev-parse", "HEAD"])).trim() !== before) return r;
       T.decisions.push(`Fresh ${kind} fix session made no commit; builder session resumed once`);
@@ -2908,7 +2911,7 @@ export async function runCore(o) {
           readResult, checkpoint: () => checkpoint("light build"), changedFiles, reproOf, numstat: () => git(["diff", "--numstat", `${base}...HEAD`]),
           runTests: async (cmds) => (io.runCommand ? runLightTests({ commands: mergeChecks(vcfg.invariants ?? [], cmds).commands, parallelism: Number(verifyParallelism()) || 1, now, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, acquire: () => heavyAcquire("precheck"), // #4451: host-capped
             run: ({ command, timeoutMs, workers }) => { const env = laneEnv(); return io.runCommand({ command, cwd: wt, timeoutMs, env: env.FORGE_HOST_PARALLELISM ? { ...env, FORGE_HOST_PARALLELISM: String(workers) } : env }); } }) : null),
-          fixTests: (failed) => builder(++attemptN, precheckFailurePrompt(capLogs(failed.map((f) => ({ ...f, log: f.output }))).map((f) => ({ command: f.command, rc: f.rc, output: f.log })), vcfg.mode), sessionId, false, undefined, { mode: "resume", trigger: "precheck" }),
+          fixTests: (failed) => builder(++attemptN, precheckFailurePrompt(capLogsEv(failed.map((f) => ({ ...f, log: f.output }))).map((f) => ({ command: f.command, rc: f.rc, output: f.log })), vcfg.mode), sessionId, false, undefined, { mode: "resume", trigger: "precheck" }),
           apiShape: () => (io.apiShape ? io.apiShape({ cwd: wt, base }).catch(() => null) : null) });
         stage = "plan"; liveKeys = ["investigation"]; result = (await readResult()) ?? result;
         if (!lr.upgrade) {
@@ -3342,7 +3345,7 @@ export async function runCore(o) {
             ev({ event: PRECHECK_SELFCHECK_EVENT, by: "engine", ok: pc.ok === true, builder_ran: Boolean(precheckSum?.precheck_preflight_ran), ran: (pc.ran ?? []).slice(0, 40), failing_commands: failing.map((f) => f.command).slice(0, 20), ...(pc.fingerprint ? { fingerprint: pc.fingerprint } : {}) });
             if (pc.ok !== true && failing.length) {
               T.decisions.push(`The builder reported done without a clean \`forgedock check precheck\`; the engine ran it (${failing.length} failing command(s)) and resumed the builder once with the exact output`);
-              await fixRound("precheck", `${precheckFailurePrompt(capLogs(failing.map((f) => ({ ...f, log: f.output }))).map((f) => ({ command: f.command, rc: f.rc, output: f.log ?? f.output })), vcfg.mode)}\n\nThe engine ran \`forgedock check precheck\` on your final tree because you did not run it clean; the output above is exact. Run it again yourself until it passes.`, [], "precheck", failing.map((f) => `${f.command}\n${f.output ?? ""}`).join("\n"));
+              await fixRound("precheck", `${precheckFailurePrompt(capLogsEv(failing.map((f) => ({ ...f, log: f.output }))).map((f) => ({ command: f.command, rc: f.rc, output: f.log ?? f.output })), vcfg.mode)}\n\nThe engine ran \`forgedock check precheck\` on your final tree because you did not run it clean; the output above is exact. Run it again yourself until it passes.`, [], "precheck", failing.map((f) => `${f.command}\n${f.output ?? ""}`).join("\n"));
               result = (await readResult()) ?? result;
             }
           }
@@ -3614,7 +3617,7 @@ export async function runCore(o) {
         if (round >= vcfg.maxRounds || !sessionId) { if (vcfg.precheckBlock || guardFailing(failed)) return await needsHuman(`Declared check command(s) still failing before the PR (verify.precheck_block); nothing merged: ${names}${failTail(failed)}`, OUTCOME_CODES.CI_RED); T.anomalies.push(`Declared check command(s) still failing before the PR: ${names}`); break; }
         T.decisions.push(`Declared check command(s) failed: ${names}; builder resumed (round ${round + 1}/${vcfg.maxRounds})`);
         const before = String(await git(["rev-parse", "HEAD"])).trim();
-        const capped = capLogs(failed.map((f) => ({ ...f, log: f.output }))).map((f) => ({ command: f.command, rc: f.rc, output: f.log }));
+        const capped = capLogsEv(failed.map((f) => ({ ...f, log: f.output }))).map((f) => ({ command: f.command, rc: f.rc, output: f.log }));
         // #4390: the builder sees each failure quiet (tail, failing ids, full-log path); the pitfall text stays the capped tail
         const quiet = await Promise.all(failed.map(async (f, i) => {
           const rel = `${CHECK_LOG_DIR}/precheck-${round + 1}-${i + 1}.log`;
@@ -3884,7 +3887,7 @@ export async function runCore(o) {
         if (round >= vcfg.maxRounds || !sessionId) { T.anomalies.push(`Post-merge check(s) still fail after merging ${base} (${trigger}): ${names}`); break; }
         T.decisions.push(`Post-merge check(s) failed after merging ${base} (${trigger}): ${names}; builder resumed before the push (round ${round + 1}/${vcfg.maxRounds})`);
         const before = String(await git(["rev-parse", "HEAD"])).trim();
-        const capped = capLogs(failed.map((f) => ({ ...f, log: f.output }))).map((f) => ({ command: f.command, rc: f.rc, output: f.log }));
+        const capped = capLogsEv(failed.map((f) => ({ ...f, log: f.output }))).map((f) => ({ command: f.command, rc: f.rc, output: f.log }));
         await fixRound("post_merge", postMergeFailurePrompt(capped, vcfg.mode), [], "post_merge", capped.map((f) => `${f.command}\n${f.output ?? ""}`).join("\n"));
         result = (await readResult()) ?? result;
         fixed = true;
@@ -4138,7 +4141,7 @@ export async function runCore(o) {
       // #5339: validate-command paths that fake the real path (mocks, fakes, stubs): they cannot verify an e2e/manual requirement
       const cmdPaths = [...new Set((effective.validate ?? []).flatMap((v) => String(v.command ?? "").split(/\s+/)).map((t) => t.replace(/^["']+|["']+$/g, "")).filter((t) => listed.has(t)))];
       const ctx = { contract: effective, changedFiles: files, issueText, pathExists: (x) => listed.has(x), repoFiles: listed, ignore: IGNORE, e2e: { faked: fakedPaths(cmdPaths, (x) => readFileSync(join(wt, x), "utf8")), checks: vcfg.e2e?.checks ?? [], sandboxes: Object.keys(vcfg.sandboxes ?? {}), isSpec: (x) => e2eSpecs([x], vcfg.e2e).length > 0 } };
-      const prompt = reviewerPrompt({ reproFlag: reproQ, issue: iss, comments: trustedComments, contract: effective, result, files, diff, stat, base, structure: structureLine, ignore: IGNORE, domains, relaxations, investigationVerdict: investigationVerdict(await io.fs.read(`${wt}/.forge-lean/investigation.md`).catch(() => null)) });
+      const prompt = reviewerPrompt({ onTruncate: (t) => ev({ event: "REVIEW_DIFF_TRUNCATED", ...t }), reproFlag: reproQ, issue: iss, comments: trustedComments, contract: effective, result, files, diff, stat, base, structure: structureLine, ignore: IGNORE, domains, relaxations, investigationVerdict: investigationVerdict(await io.fs.read(`${wt}/.forge-lean/investigation.md`).catch(() => null)) });
       return { ctx, prompt };
     }
     // #5821: API-eligible only with the whole diff embedded (no file reads needed) and no relaxed risk paths; the prompt carries a truncation note otherwise

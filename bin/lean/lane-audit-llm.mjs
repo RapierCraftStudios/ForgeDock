@@ -3,7 +3,7 @@
 import { DEFAULT_PREFILTER_MODEL } from "./prefilter.mjs";
 
 export const LLM_CLASSES = ["genuine", "pipeline", "spec", "env", "pool"];
-const EVIDENCE_CAP = 6000;
+const EVIDENCE_CAP = 100000; // safety ceiling (#6734: was 6000)
 const DEFAULT_MAX_MS = 120000;
 const CAPS = { signature: 60, owner: 80, action: 300, matcher: 200 };
 
@@ -15,7 +15,7 @@ const clean = (s, n) => String(s ?? "").replace(/[\u0000-\u0008\u000b-\u001f\u00
 const slug = (s) => clean(s, CAPS.signature).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 
 function prompt(b) {
-  const text = clean(b?.text, EVIDENCE_CAP * 2).slice(-EVIDENCE_CAP);
+  const text = clean(b?.text, Infinity).slice(-EVIDENCE_CAP);
   return `Terminal: reason=${clean(b?.reason, 60)} code=${clean(b?.code, 60)}\n\nEvidence (tail, sanitized):\n${text}`;
 }
 

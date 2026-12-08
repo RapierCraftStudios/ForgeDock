@@ -10829,7 +10829,7 @@ describe("#5821 api route eligibility at the reviewer and verifier call sites", 
 describe("#5821 api eligibility bounds at the reviewer and verifier call sites", () => {
   const rescue = "diff --git a/src/foo.js b/src/foo.js\n@@ -1,0 +5,1 @@\n+  if (looksThin(page)) return true; // rescue\n";
   const negTest = "diff --git a/test/foo.test.js b/test/foo.test.js\n@@ -1,0 +1,1 @@\n+  assert.equal(isBenign(cookieChallenge), false);\n";
-  const big = Array.from({ length: 8 }, (_, i) => `diff --git a/corpus/f${i}.txt b/corpus/f${i}.txt\n--- a/corpus/f${i}.txt\n+++ b/corpus/f${i}.txt\n@@ -0,0 +1 @@\n+${"golden - ".repeat(4700)}\n`).join("");
+  const big = Array.from({ length: 8 }, (_, i) => `diff --git a/corpus/f${i}.txt b/corpus/f${i}.txt\n--- a/corpus/f${i}.txt\n+++ b/corpus/f${i}.txt\n@@ -0,0 +1 @@\n+${"golden - ".repeat(Math.ceil(REVIEW_DIFF_MAX_BYTES / 8 / 9) + 500)}\n`).join("");
   const spy = (w) => { const seen = [], orig = w.io.runner; w.io.runner = async (c) => { seen.push({ role: c.role, apiEligible: c.apiEligible ?? false }); return orig(c); }; return seen; };
   it("an oversize diff keeps the reviewer and the verifier on the CLI", async () => {
     assert.ok(Buffer.byteLength(big) > REVIEW_DIFF_MAX_BYTES);
