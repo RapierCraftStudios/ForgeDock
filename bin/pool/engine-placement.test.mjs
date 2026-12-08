@@ -14,11 +14,12 @@ const spec = (id, extra = {}) => ({ id, issue: 1, batch: "b", repo: { slug: "o/x
 const TARGET = JSON.parse((await import("node:fs")).readFileSync("package.json", "utf8")).version; // the router's own target: this repo's package.json version (asserted below)
 
 // `old` has more free cpus, so capacity order alone would pick it.
-function fixture({ oldFree = true, newFree = true, oldExtra = {} } = {}) {
+function fixture({ oldFree = true, newFree = true, oldExtra = {}, newExtra = {} } = {}) {
   const posts = [];
   const caps = { old: { version: "1.66.0", cpus_free: 8, mem_free_gb: 16 }, new: { version: TARGET, cpus_free: newFree ? 2 : 0, mem_free_gb: newFree ? 16 : 0 } };
   if (!oldFree) caps.old = { version: "1.66.0", cpus_free: 0, mem_free_gb: 0 };
   Object.assign(caps.old, oldExtra);
+  Object.assign(caps.new, newExtra);
   const fetchFn = async (url, init) => {
     const u = new URL(url), h = u.hostname;
     if (u.pathname === "/capacity") return json(caps[h]);
@@ -204,5 +205,18 @@ test("upgrade_window: inside the window an idle stale agent is upgraded by the r
   const busy = fixture({ oldExtra: { active: 2 } });
   busy.router.store.data.agents.old.upgrade_window = { start: "00:00", end: "06:00" };
   await busy.router.status(); await new Promise((r) => setImmediate(r));
+  assert.ok(!busy.posts.includes("old/admin/update"), "a busy agent is left to drain");
+});
+
+test("#6573 engine_old outranks disk_low and idle old agent is auto-upgraded", async () => {
+  const { router, posts } = fixture({ oldExtra: { active: 0 }, newExtra: { host_disk_low: true } });
+  const r = await router.launch(spec("e1"));
+  await new Promise((x) => setImmediate(x));
+  assert.equal(r.status, 503);
+  assert.equal(r.body.code, "pool.engine_old");
+  assert.deepEqual(r.body.agents, [{ name: "old", version: "1.66.0" }]);
+  assert.equal(posts.filter((p) => p === "old/admin/update").length, 1);
+  const busy = fixture({ oldExtra: { active: 2 }, newExtra: { host_disk_low: true } });
+  await busy.router.launch(spec("e2")); await new Promise((x) => setImmediate(x));
   assert.ok(!busy.posts.includes("old/admin/update"), "a busy agent is left to drain");
 });
