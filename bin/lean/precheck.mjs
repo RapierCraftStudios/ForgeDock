@@ -38,7 +38,7 @@ export function isUnrunnableCheck({ command, rc, output } = {}) {
 }
 
 /** #6693: stable digest of a failing check's output with timings, counts, paths and hashes masked, to tell an identical repeat from a changed failure. */
-export function failureSignature(output) {
+export function checkFailureSignature(output) {
   const norm = String(output ?? "").replace(/\/(?:[\w.@-]+\/)+/g, "/").replace(/\b[0-9a-f]{7,40}\b/g, "H").replace(/\d+(?:\.\d+)?/g, "N").replace(/\s+/g, " ").trim();
   return createHash("sha256").update(norm).digest("hex").slice(0, 16);
 }

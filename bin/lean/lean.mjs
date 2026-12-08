@@ -62,7 +62,7 @@ import { readTestMap, readTestMapAtRef, selectCommands, mergeChecks, factsPath, 
 import { affectedCommands, collectProbe } from "./affected-tests.mjs";
 import { deriveCiPrecheck, ciPrecheckOutcome, parseCiPrecheckConfig } from "./ci-precheck.mjs";
 import { attestConfigSync, attestationDecision, attestStale, postAttestations } from "./ci-budget.mjs";
-import { runChecks, runWithTimeoutRetry, splitPrecheckResults, isUnrunnableCheck, failureSignature, ENV_UNRUNNABLE, timedOutDetail, planPrecheck, worktreeFingerprint, selfCheckState, quietFailure, checkFailureTail, CHECK_PLAN_FILE, SELF_CHECK_FILE, CHECK_LOG_DIR } from "./precheck.mjs";
+import { runChecks, runWithTimeoutRetry, splitPrecheckResults, isUnrunnableCheck, checkFailureSignature, ENV_UNRUNNABLE, timedOutDetail, planPrecheck, worktreeFingerprint, selfCheckState, quietFailure, checkFailureTail, CHECK_PLAN_FILE, SELF_CHECK_FILE, CHECK_LOG_DIR } from "./precheck.mjs";
 import { makeGhMeter, ghCallsEvent } from "./gh-budget.mjs";
 import { retrying, ghCacheRetry, refreshAuthOnce, runRefreshScript, GH_AUTH_RE, GH_AUTH_RETRY_SECONDS, PUSH_TRANSIENT_RE, PUSH_PERMANENT_RE, GH_TRANSIENT_RE, MERGE_TRANSIENT_RE, MERGE_CONFLICT_RE } from "./retry.mjs";
 import { renderInvestigation, renderImplementation, renderReview, renderPrBody, renderTrajectory, renderContract, renderAmendments, renderShadowReview, parseContractComment, parseAmendmentsComment, contractJson, capComment, sanitizeMd, MAX_COMMENT_CHARS, recoveryEvidence } from "./render.mjs";
@@ -3561,7 +3561,7 @@ export async function runCore(o) {
         checkCommandsFailing = true;
         { const red = await guardRed(failed, { bypass: vcfg.guardBypass === true }); if (red === "bypass") { checkCommandsFailing = false; break; } if (red) return red; } // #5239: a guard that also fails on the base defers the lane; #5992: unless the lane is clear of the guarded surface
         { // #6693: identical failing output to the previous round: another builder round (and tier escalation) cannot change it
-          const sigs = new Map(failed.map((f) => [f.command, failureSignature(f.output)]));
+          const sigs = new Map(failed.map((f) => [f.command, checkFailureSignature(f.output)]));
           const same = precheckSigs && failed.every((f) => precheckSigs.get(f.command) === sigs.get(f.command));
           precheckSigs = sigs;
           if (same) {

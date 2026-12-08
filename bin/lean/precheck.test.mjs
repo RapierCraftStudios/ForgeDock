@@ -6,7 +6,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { formatFirstPassSummary } from "./fixround.mjs";
-import { runChecks, retryTimeoutMs, runWithTimeoutRetry, formatPrecheckSummary, planPrecheck, selfCheck, selfCheckState, formatCheckTable, worktreeFingerprint, quietFailure, splitPrecheckResults, isUnrunnableCheck, failureSignature, timedOutDetail } from "./precheck.mjs";
+import { runChecks, retryTimeoutMs, runWithTimeoutRetry, formatPrecheckSummary, planPrecheck, selfCheck, selfCheckState, formatCheckTable, worktreeFingerprint, quietFailure, splitPrecheckResults, isUnrunnableCheck, checkFailureSignature, timedOutDetail } from "./precheck.mjs";
 import { execFileSync } from "node:child_process";
 import { readPrecheckBudget } from "../engine-cli.mjs";
 import { orchestrate } from "./orchestrate.mjs";
@@ -350,8 +350,8 @@ describe("#6693 unrunnable checks are environment, not a builder failure", () =>
     assert.equal(isUnrunnableCheck({ command: "make lint", rc: 4, output: "" }), false, "rc 4 is only pytest's usage code");
     assert.equal(isUnrunnableCheck({ command: PY, rc: 0, output: "No tests found" }), false);
   });
-  it("failureSignature ignores timings, counts and paths but not the failure text", () => {
-    assert.equal(failureSignature("FAILED /a/b/t.py::x in 0.12s (3 failed)"), failureSignature("FAILED /c/d/t.py::x in 1.80s (4 failed)"));
-    assert.notEqual(failureSignature("FAILED t.py::x"), failureSignature("FAILED t.py::y"));
+  it("checkFailureSignature ignores timings, counts and paths but not the failure text", () => {
+    assert.equal(checkFailureSignature("FAILED /a/b/t.py::x in 0.12s (3 failed)"), checkFailureSignature("FAILED /c/d/t.py::x in 1.80s (4 failed)"));
+    assert.notEqual(checkFailureSignature("FAILED t.py::x"), checkFailureSignature("FAILED t.py::y"));
   });
 });
