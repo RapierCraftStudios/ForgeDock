@@ -107,4 +107,11 @@ describe("re-plan loop (#5342)", () => {
   it("amendmentBody routes re-scoped user-visible children to /design before build (#5330)", () => {
     assert.match(amendmentBody({ inv, epic: 5, from: 7, children: [8] }), /user-visible[\s\S]*`\/design`[\s\S]*before build/);
   });
+
+  it("the #6664 amendment for epic #6646 carries a block that keeps held child #6653 unchanged", () => {
+    const body = amendmentBody({ inv: normaliseInvalidation({ decision: "contract D2 links only R5,R6,R7", why: "amendments cannot relink", epic: 6646 }, 6652), epic: 6646, from: 6652, children: [6653] });
+    const d = parseDispositions([body]);
+    assert.deepEqual(validateDispositions(d, [6653]), { ok: true, rows: [{ n: 6653, disposition: "unchanged" }] });
+    assert.equal(validateDispositions(d, [6653, 6654]).ok, false);
+  });
 });

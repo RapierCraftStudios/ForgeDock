@@ -28,7 +28,7 @@ import { join, dirname, resolve as resolvePath } from "node:path";
 import { holdResumePlan, holdTtlRefusal, runIssue, DEFAULT_MAX_ATTEMPTS, sanitizeLeaseHost, ENGINE_VERSION } from "./engine.mjs";
 import { sandboxBudgetKey } from "./lean/liveness.mjs";
 import { makeProjector } from "./engine/projector.mjs";
-import { decomposedSubissues, isDecomposedRecord, isTrustedActor, parseDependsOn } from "./engine/phases.mjs";
+import { decomposedSubissues, isDecomposedRecord, isTrustedActor, parseDependsOn, isTrackerLabels } from "./engine/phases.mjs";
 import { readLog, readLogFile, deriveState, runLogPath, migrateRunLogs, attachRunLog } from "./engine/runlog.mjs";
 import { assertOpenCodeNativeRuntime } from "./runner.mjs";
 import { parseForgeYaml } from "./forge-utils.mjs";
@@ -39,11 +39,13 @@ import { makeEventEmitter, probeSweepEvents, experimentEvent } from "./engine/ev
 import { readExperiment } from "./experiment.mjs";
 import { readBranches, resolveLane, isDefaultLane, makeLaneCache } from "./lean/lane.mjs";
 import { parseVerify } from "./lean/verify.mjs";
+import { e2eSpecs, fakedPaths } from "./lean/e2e.mjs";
 import { coerceVerify as coerceCiVerify, budgetReportLine, recordHostCheck } from "./lean/ci-budget.mjs";
 import { normalizeKindModes } from "./lean/conformance.mjs";
 import { parseEnforceDomains } from "./lean/review-trigger.mjs";
 import { viewIssue } from "./lean/gh-assoc.mjs";
 import { otherLaneOwner, clearLease } from "./lean/lanelock.mjs";
+import { makeClaimCheck, openClaimingPr, recordOverride } from "./lean/claimed.mjs"; // #6742
 import { parseExecution, placementNeeds, hostFallbackAllowed, detectNeeds } from "./lean/execution.mjs";
 import { openRotator, rotatorKind } from "./lean/rotator.mjs";
 import { relayPrefetchCommands } from "./lean/relay.mjs";
@@ -1106,13 +1108,16 @@ export function lastLocalRun(dir) {
  *                          more remain) starts its next cycle from investigate. Other
  *                          terminal reasons are not reopened.
  */
+/** --force <reason>: an explicit override (#6742 claims; batch requeue/add); null without a reason. */
+const forceOf = (argv) => { const v = flag(argv, "--force"); return v && !String(v).startsWith("--") ? v : null; };
 export async function runFromCli(argv, deps = {}) {
   const issue = parseInt(argv[0], 10);
-  if (!Number.isInteger(issue)) throw new Error("usage: forgedock run-issue <issue-number> [--lane <lane>] [--lane-override] [--path core|full] [--recover <code> [--recover-attempt n] [--recover-nonfinal]] [--plan] [--planned <hash>:<sha>] [--retry] [--wait-lease] [--local]");
+  if (!Number.isInteger(issue)) throw new Error("usage: forgedock run-issue <issue-number> [--lane <lane>] [--lane-override] [--path core|full] [--recover <code> [--recover-attempt n] [--recover-nonfinal]] [--plan] [--planned <hash>:<sha>] [--retry] [--wait-lease] [--force <reason>] [--local]");
   assertOpenCodeNativeRuntime({ operation: "forgedock run-issue" });
   const lane = flag(argv, "--lane");
   if (argv.includes("--lane") && (!lane || lane.startsWith("--"))) throw new Error("--lane requires a value: staging or milestone/<slug>");
   const laneOverride = argv.includes("--lane-override");
+  const forceClaim = forceOf(argv); // #6742: --force <reason> admits an issue an open PR from outside the pipeline already links
   const adopt = argv.includes("--adopt"); // #5469: take over an open PR the pipeline did not author (lean.mjs adoptPr)
   const repo = flag(argv, "--repo");
   const backend = flag(argv, "--backend");
@@ -1242,7 +1247,7 @@ export async function runFromCli(argv, deps = {}) {
     // #5991: on the batch's own host a lease of another batch that no longer owns the issue is taken over at once; a sandbox has no batch dir, so it is unknown there
     const liveBatches = env.FORGEDOCK_BATCH_ID ? await import("./lean/batch.mjs").then((bm) => { const root = bm.batchRoot(env); return (n) => (bm.listBatches(root).includes(env.FORGEDOCK_BATCH_ID) ? bm.batchesOwning(root, leanRepo, n, { exceptId: env.FORGEDOCK_BATCH_ID }).filter((b) => !b.cancelled).map((b) => b.id) : null); }).catch(() => null) : null;
     try {
-      lres = await runCore({ issue, repo: leanRepo, deferPostRun: true, ...(adopt ? { adopt: true } : {}), ...(lane ? { lane } : {}), laneOverride, branches: readBranches(), cwd: process.cwd(), dir, io: leanIo, path: enginePath, onProgress,
+      lres = await runCore({ issue, repo: leanRepo, deferPostRun: true, ...(adopt ? { adopt: true } : {}), ...(forceClaim ? { forceClaim } : {}), ...(lane ? { lane } : {}), laneOverride, branches: readBranches(), cwd: process.cwd(), dir, io: leanIo, path: enginePath, onProgress,
       ...(rotatorKind({ execution: readExecution(process.cwd()), env }) ? { accountRotator: rotatorKind({ execution: readExecution(process.cwd()), env }) } : {}), // #5094, #5205: detected
       onTeardown: (fn) => { teardown = fn; }, ...(env.FORGEDOCK_BATCH_ID ? { batchId: env.FORGEDOCK_BATCH_ID } : {}), ...(liveBatches ? { liveBatches } : {}), ...(placement ? { placement } : {}), ...(placement?.where === "remote" && !argv.includes("--no-prefilter") ? { prefilter: await makeLanePrefilter({ argv, repo: leanRepo, cwd: process.cwd(), io: leanIo, branches: readBranches(), northstar: readNorthstarConfig() }) } : {}), ...(recover ? { recover } : {}), ...(plan ? { plan: true } : {}), ...(planned ? { planned } : {}), ...(stackedOn ? { stackedOn } : {}), ...(stackedOn ? { stackedOn } : {}),
       emitTelemetry: deps.emitTelemetry ?? composeEmit(makeEmitTelemetry({ repo: leanRepo }), makeEventEmitter({ repo: leanRepo, config: readEvents() }).emit),
@@ -1505,7 +1510,7 @@ async function envBatch({ argv, root, print = (l) => console.log(l) }) {
   return { ok: true, batch: id };
 }
 
-const ORCH_USAGE = "usage: forgedock orchestrate <issue...> | --select <query> [--parallel K] [--lane L] [--lane-override] [--force <reason>] [--repo owner/repo] [--auto-children off|decomposed|epic|all] [--epic N] | --resume <id> [issue...] | --set-parallel <id> <K> | --set-max-remote <id> <N> | --set-placement <id> remote|hybrid|local | --clear-breaker <id> | --status <id> | --add <id> <issue...> | --requeue <id> <issue...> [--reason <text>] | --cancel <id> [--stop-remote] | --hold <id> --all [--for 2h] [--reason T] (sugar for --pause) | --hold <id> <issue...> [--for <4h|30m|1d>] [--reason <text>] | --pause <id> [--for <4h|30m|1d>] --reason <text> | --unpause <id> | --gc-orphans | --adopt <issue> [--repo owner/repo] [--lane L] | --release <id> <issue...> | --show-env <id> | --set-env <id> KEY=VAL | --unset-env <id> KEY";
+const ORCH_USAGE = "usage: forgedock orchestrate <issue...> | --select <query> [--parallel K] [--lane L] [--lane-override] [--force <reason>] [--repo owner/repo] [--auto-children off|decomposed|epic|all] [--epic N] | --resume <id> [issue...] | --set-parallel <id> <K> | --set-max-remote <id> <N> | --set-placement <id> remote|hybrid|local | --clear-breaker <id> | --status <id> | --add <id> <issue...> | --requeue <id> <issue...> [--reason <text>] | --cancel <id> [--stop-remote] | --hold <id> --all [--for 2h] [--reason T] (sugar for --pause) | --stop <id> <issue...> [--reason <text>] (hold + end the running lane, remote sandbox too) | --hold <id> <issue...> [--for <4h|30m|1d>] [--reason <text>] | --pause <id> [--for <4h|30m|1d>] --reason <text> | --unpause <id> | --gc-orphans | --adopt <issue> [--repo owner/repo] [--lane L] | --release <id> <issue...> | --show-env <id> | --set-env <id> KEY=VAL | --unset-env <id> KEY";
 const ORCH_VALUED = ["--parallel", "--lane", "--repo", "--model", "--prefilter-model", "--reason", "--force", "--auto-children", "--epic", "--for", "--ttl", "--select"];
 const issuesOf = (argv) => {
   const issues = [];
@@ -1549,9 +1554,10 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   const c = batchMod.coverage({ state: st, open });
   const n = (k) => c[k].length;
   print(`batch ${id} selector '${select}': ${open.length} matching open = ${n("running")} running + ${n("queued")} queued + ${n("backingOff")} backing-off + ${n("waitingDeps")} waiting on deps + ${n("humanBlocked")} human-blocked + ${n("unscheduled")} unscheduled`);
-  if (c.humanBlocked.length) print(`human-blocked: ${c.humanBlocked.map((x) => `#${x}`).join(", ")}`);
+  if (c.humanBlocked.length) print(`human-blocked: ${c.humanBlocked.map((x) => `#${x} (${c.reasons?.[x] ?? "needs a human"})`).join(", ")}; \`--requeue\` or \`--release\` lifts it`);
   stageLines();
   print(c.unscheduled.length ? `UNSCHEDULED (${c.unscheduled.length}): ${c.unscheduled.map((x) => `#${x}`).join(", ")}` : "unscheduled: 0 (healthy)");
+  for (const x of c.unscheduled) print(`  #${x}: ${c.reasons?.[x] ?? "unscheduled"}`);
   return { ok: true, batch: id, coverage: c, unscheduled: c.unscheduled, kept };
 }
 /** #5978: the runner's reconcile seam for a `--select` batch: the gh search, the agent/lane-image version, the base sha, close-on-lane-merge. */
@@ -1572,7 +1578,6 @@ async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
   };
 }
 /** #5471: the reason of `--force <reason>` (null when absent or valueless): lifts the cross-batch ownership skip. */
-const forceOf = (argv) => { const v = flag(argv, "--force"); return v && !String(v).startsWith("--") ? v : null; };
 /** #4469: the operands among `tokens` (`--add`/`--resume` extras): no flags, and no value of a valued flag (`--parallel 5` is not issue #5). */
 const operandsOf = (tokens) => {
   const out = [];
@@ -1592,7 +1597,7 @@ const parallelOf = (argv) => {
  * #4773: the `Blocked by` / `Depends on` edges the added issues imply: declaration lines of a trusted body whose target is still open
  * (a closed or unreadable target is a no-op, the scheduler skips it too). @returns {{from:number,to:number}[]}
  */
-async function addedEdges({ added, records, io, repo }) {
+async function addedEdges({ added, records, io, repo, deps = new Map() }) {
   const edges = [], seen = new Map();
   for (const n of added) {
     const rec = records.get(n);
@@ -1600,7 +1605,7 @@ async function addedEdges({ added, records, io, repo }) {
     for (const d of parseDependsOn(rec.body, n)) {
       if (!seen.has(d)) {
         let st = null;
-        try { st = JSON.parse(await io.gh(["issue", "view", String(d), ...(repo ? ["-R", repo] : []), "--json", "state"]))?.state ?? null; } catch { st = null; }
+        try { const j = JSON.parse(await io.gh(["issue", "view", String(d), ...(repo ? ["-R", repo] : []), "--json", "state,labels,body"])); st = isTrackerLabels(j?.labels) ? "TRACKER" : j?.state ?? null; deps.set(d, j?.body ?? ""); } catch { st = null; } // #6658: a tracker is no edge
         seen.set(d, st);
       }
       if (seen.get(d) === "OPEN") edges.push({ from: n, to: d });
@@ -1648,7 +1653,19 @@ async function addToBatch({ id, tokens, root, io, viaDaemon = null, requireHost 
     else if (st === "OPEN") open.push(n);
     else if (!skipped.some((x) => x.issue === n)) skipped.push({ issue: n, reason: st ? "closed" : "unreadable" });
   }
+  if (force && open.length) { // #6742: --force admits an issue an open foreign PR claims; the marker comment lets the runner (any process) admit it, and the note names the PR
+    for (const n of open) {
+      const c = await openClaimingPr({ gh: io.gh, repo, issue: n });
+      if (c && await recordOverride({ gh: io.gh, repo, issue: n, pr: c.pr, reason: force })) print(`forced: #${n} admitted although open PR #${c.pr} links it`);
+    }
+  }
   let res = { added: [], skipped: [], requeued: [] };
+  if (open.length) { // #6658: an edge set that closes a cycle is refused before anything is stored
+    const bodies = new Map(), planned = await addedEdges({ added: open, records, io, repo, deps: bodies }), g = new Map();
+    for (const e of planned) { g.set(e.from, [...(g.get(e.from) ?? []), e.to]); if (!g.has(e.to)) g.set(e.to, parseDependsOn(bodies.get(e.to) ?? "", e.to)); }
+    const cyc = [...(await import("./lean/orchestrate.mjs")).cyclicNodes([...g.keys()], (v) => g.get(v) ?? [])];
+    if (cyc.length) throw new Error(`batch ${id}: refused: the dependency edges form a cycle (${cyc.map((n) => `#${n}`).join(" -> ")} -> #${cyc[0]}); nothing was added`);
+  }
   if (open.length) {
     res = (viaDaemon ? await viaDaemon(open) : null) ?? b.addIssues(open);
     if (res.reopened === undefined && (res.added?.length || res.requeued?.length) && b.readReport()) b.clearReport(); // #4687/#5000: no daemon: the next --resume reruns it
@@ -1697,6 +1714,12 @@ function parseHoldFor(v) {
 function holdMeta(argv) {
   const forLabel = flag(argv, "--for") ?? flag(argv, "--ttl"), reason = flag(argv, "--reason");
   return { owner: process.env.FORGE_HOLD_OWNER || `${process.env.USER || process.env.USERNAME || "operator"}@${hostname()}`, ownerPid: process.ppid, ownerHost: hostname(), forMs: parseHoldFor(forLabel), forLabel, reason: reason && !reason.startsWith("--") ? reason : null };
+}
+
+/** #6658: `--stop <id> N...` is a hold whose reason tells the runner to end the running lane (remote sandbox included). */
+function stopMeta(argv) {
+  const m = holdMeta(argv);
+  return { ...m, reason: `stop lane (--stop)${m.reason ? `: ${m.reason}` : ""}` };
 }
 
 /** #5975: `--hold --all` pauses the batch without a `--reason`: the reason defaults to the flag that asked. */
@@ -1925,6 +1948,10 @@ async function orchestrateClient(argv, deps = {}) {
     const id = flag(argv, flagName), pv = (_o, meta) => viaPause(id, op, meta);
     return pauseBatch({ op, id, root: await batchRootOf(), viaDaemon: pv, meta: op === "pause" ? holdMetaAll(argv) : null });
   }
+  if (argv.includes("--stop")) {
+    const id = flag(argv, "--stop");
+    return holdBatch({ op: "hold", id, tokens: operandsOf(argv.slice(argv.indexOf("--stop") + 2)), root: await batchRootOf(), viaDaemon: holdVia(id), meta: stopMeta(argv) });
+  }
   for (const op of ["hold", "release"]) if (argv.includes(`--${op}`)) {
     const id = flag(argv, `--${op}`);
     const root = await batchRootOf(), io = deps.io ?? makeIo();
@@ -2053,6 +2080,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   for (const [flagName, op] of [["--pause", "pause"], ["--unpause", "unpause"], ["--hold", "pause"]]) if (argv.includes(flagName) && (flagName !== "--hold" || argv.includes("--all"))) { // #5975: `--hold <id> --all` is sugar for `--pause`
     return pauseBatch({ op, id: flag(argv, flagName), root, meta: op === "pause" ? holdMetaAll(argv) : null, print: (l) => sink.line(l) });
   }
+  if (argv.includes("--stop")) return holdBatch({ op: "hold", id: flag(argv, "--stop"), tokens: operandsOf(argv.slice(argv.indexOf("--stop") + 2)), root, meta: stopMeta(argv), print: (l) => sink.line(l) });
   for (const op of ["hold", "release"]) if (argv.includes(`--${op}`)) {
     const hid = flag(argv, `--${op}`);
     return holdBatch({ op, id: hid, tokens: operandsOf(argv.slice(argv.indexOf(`--${op}`) + 2)), root, meta: op === "hold" ? holdMeta(argv) : null, print: (l) => sink.line(l),
@@ -2634,6 +2662,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       relabelNeedsHuman: deps.relabelNeedsHuman ?? makeRelabelNeedsHuman({ gh: (a) => leanIo.gh(a), repo }),
       markRecovering: deps.markRecovering ?? makeMarkRecovering({ gh: (a) => leanIo.gh(a), repo }), // #5647
       // #4481: a requeued or resumed issue that was closed or whose lane PR merged meanwhile is not run again
+      ...(plan?.forced || deps.claimCheck === null ? {} : { claimCheck: deps.claimCheck ?? makeClaimCheck({ gh: (a) => leanIo.gh(a), repo }) }), // #6742: an open PR from outside the pipeline holds the issue (--force at start lifts it)
       dispatchCheck: deps.dispatchCheck !== undefined ? deps.dispatchCheck : makeDispatchCheck({ gh: (a) => leanIo.gh(a), reader, repo, batchId: batch.id, owner: plan?.forced ? null : (n) => batchMod.dispatchOwner(root, repo, n, batch.id) }),
       // #5204: the engine version is saved with the batch state, so a resume after an upgrade names it on each interrupted lane
       version: ENGINE_VERSION,
@@ -2989,6 +3018,7 @@ async function scheddDue() {
   await sweepDue({ repo, cwd: process.cwd(), io: leanIo, onResult: probeEventSink(repo) });
   await sweepParkedFollowups({ repo, io: leanIo }); // #4689: re-queue parked post-deploy follow-ups on the same pass
   await sweepOrphanPrFollowups({ repo, io: leanIo }); // #5505: close open PRs whose issue is closed
+  try { const rr = await import("./lean/rollup-runner.mjs"); await rr.sweepRollups({ repo, cwd: process.cwd(), io: leanIo, minIntervalMs: rr.DAILY_MS }); } catch { /* best effort (#6716): daily rollup measurement */ }
   try { const prem = await import("./lean/needs-human-premise.mjs"); await prem.sweepPremises({ repo, io: { gh: (a) => leanIo.gh(a), pkgVersion: prem.registryPkgVersion } }); } catch { /* best effort (#4725) */ } // clear needs-human whose recorded premise now holds
   try { // #4894: opt-in nightly live selftest (forge.yaml selftest.nightly_interval_hours); best effort
     const { nightlyDue, launchNightly } = await import("./lean/selftest-nightly.mjs");
@@ -3261,7 +3291,9 @@ export async function checkFromCli(argv, deps = {}) {
   const readResultFile = await readJson(".forge-lean/result.json");
   const { preflightFindings } = await import("./lean/conformance-preflight.mjs");
   const readFileSync2 = deps.readFileSync ?? ((f) => readFileSync(join(repo, f), "utf8"));
-  const conformance = preflightFindings({ contract, result: readResultFile, validate: r.validate, readFile: readFileSync2 });
+  const cmdPaths = [...new Set((contract.validate ?? []).flatMap((v) => String(v.command ?? "").split(/\s+/)).map((t) => t.replace(/^["']+|["']+$/g, "")).filter((t) => t && !t.startsWith("-")))];
+  const faked = fakedPaths(cmdPaths, (x) => readFileSync2(x)); // same inputs as the reviewer's decide(): unreadable paths are not faked
+  const conformance = preflightFindings({ contract, result: readResultFile, validate: r.validate, readFile: readFileSync2, e2e: { faked, checks: verify.e2e?.checks ?? [], sandboxes: Object.keys(verify.sandboxes ?? {}), isSpec: (x) => e2eSpecs([x], verify.e2e).length > 0 } });
   const engineOk = r.ok; // the record's ok stays the engine's own definition (post-hand-off check unchanged); the command's exit code adds the preflight
   if (conformance.length) { r.conformance = conformance; r.ok = false; }
   // #4390: each failure's full output goes to .forge-lean/logs/ (git-excluded); the table shows its tail, ids and the path
@@ -3346,7 +3378,8 @@ export async function precheckCheckFromCli(argv, deps = {}) {
     run: ({ command, timeoutMs, workers }) => runCommand({ command, cwd: repo, timeoutMs, env: pinned ? { FORGE_HOST_PARALLELISM: String(workers) } : null }) });
   // the engine's classification: an unrunnable or deferred derived job is left to CI; a timeout is host load; the rest that exited non-zero fail
   const skip = new Set(round.results.filter((x) => ciDerived.has(x.command) && ["unrunnable", "deferred"].includes(cip.ciPrecheckOutcome(x).status)).map((x) => x.command));
-  const failing = pre.splitPrecheckResults(round.results.filter((x) => !skip.has(x.command))).failed
+  const split = pre.splitPrecheckResults(round.results.filter((x) => !skip.has(x.command))); // #6693: unrunnable (rc 4/5, no-collect output) is environment, left to CI
+  const failing = split.failed
     .filter((x) => !ciDerived.has(x.command) || cip.ciPrecheckOutcome(x).status === "fail");
   const ran = round.results.map((x) => x.command);
   const mk = deps.mkdir ?? ((p) => fsp.mkdir(p, { recursive: true })), wf = deps.writeFile ?? ((p, t) => fsp.writeFile(p, t));
@@ -3366,7 +3399,7 @@ export async function precheckCheckFromCli(argv, deps = {}) {
     const rec = pl.preflightRecord(pl.PRECHECK_SELFCHECK_EVENT, { ok, failures: failing.map(() => ({ code: "check_failed" })), at, fingerprint, ran, failingCommands: failing.map((f) => f.command) });
     await (deps.appendFile ?? (async (p, t) => { await fsp.mkdir(dirname(p), { recursive: true }); await fsp.appendFile(p, t); }))(join(repo, pl.PREFLIGHT_LOG_FILE), `${JSON.stringify(rec)}\n`);
   } catch { /* observability only */ }
-  const summary = `precheck self-check: ${ok ? "PASS" : `FAIL (${failing.length} of ${ran.length} command(s))`}; ran ${ran.length}${round.deferred.length ? `, ${round.deferred.length} deferred to CI (budget)` : ""}${skip.size ? `, ${skip.size} CI job(s) unrunnable here, left to CI` : ""}`;
+  const summary = `precheck self-check: ${ok ? "PASS" : `FAIL (${failing.length} of ${ran.length} command(s))`}; ran ${ran.length}${round.deferred.length ? `, ${round.deferred.length} deferred to CI (budget)` : ""}${skip.size ? `, ${skip.size} CI job(s) unrunnable here, left to CI` : ""}${split.unrunnable.length ? `, ${split.unrunnable.length} env.unrunnable (left to CI)` : ""}`;
   const text = [...ran.map((c) => `${failing.some((f) => f.command === c) ? "FAIL" : "PASS"}  ${c}`), ...lines, summary].join("\n");
   out(o.json ? JSON.stringify({ ok, failing: failing.map((f) => ({ command: f.command, rc: f.rc, output: f.output })), ran, deferred: round.deferred, base, fingerprint }, null, 2) : text);
   return { ok, failing, ran, deferred: round.deferred, base, fingerprint, files, exitCode: ok ? 0 : 1 };
@@ -3723,6 +3756,10 @@ export async function probeFromCli(argv, deps = {}) {
     console.log(formatParkedSweepSummary(parkedRows) || "parked: nothing released");
     const orphanRows = await sweepOrphanPrFollowups({ repo, io: leanIo, dryRun: argv.includes("--dry-run") }); // #5505
     console.log((await import("./lean/orphan-pr.mjs")).formatOrphanSummary(orphanRows) || "orphan PRs: none");
+    try { // #6716: the post-release pass: due rollup items are measured, ticked, filed or marked stale
+      const rr = await import("./lean/rollup-runner.mjs");
+      console.log(`rollups: ${rr.formatRollupSummary(await rr.sweepRollups({ repo, cwd: process.cwd(), io: leanIo, dryRun: argv.includes("--dry-run"), ...(deps.spawn ? { spawn: deps.spawn } : {}) })) || "none"}`);
+    } catch (e) { console.log(`rollups: error (${String(e?.message ?? e).split("\n")[0]})`); }
     // #5704: the post-release pass: merged issues now in the live SHA are checked, then closed or reported
     let live = null;
     try { live = await runLiveReconcile({ repo, io: leanIo, dryRun: argv.includes("--dry-run"), spawn: deps.spawn }); } catch (e) { console.log(`live reconcile: error (${String(e?.message ?? e).split("\n")[0]})`); }

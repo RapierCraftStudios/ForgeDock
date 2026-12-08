@@ -1240,3 +1240,33 @@ test("pool status prints per-repo depcache bytes", () => {
   const lines = depcacheLines([{ name: "legion", cache_volumes: { "cs-cache-alterlab": { size_gb: 324, depcache_gb: { "rapiercraftstudios_alterlab": 322, other: 1.5 } } } }, { name: "bare", cache_volumes: { v: { size_gb: 1 } } }]);
   assert.deepEqual(lines, ["legion cs-cache-alterlab: depcache rapiercraftstudios_alterlab 322 GB, other 1.5 GB"]);
 });
+
+// #6574: the idle_only gate must not count the borrowed lanes' own CPU as owner load.
+test("#6574 idle host with borrowed lanes at full CPU is not drained", async () => {
+  // loadavg (1.6/core) is inflated by the lanes themselves; the instantaneous host busy (0.7/core) is just their 5.6 cores.
+  let h = { ok: true, load_per_core: 0.1, mem_available_gb: 20 };
+  const { agent, docker } = agentFixture({ idle_only: true, cores: 8, allow_cpus: 8, allow_mem_gb: 16, drain_grace_s: 0, live: () => h });
+  for (let i = 0; i < 5; i++) { assert.equal((await agent.launch({ spec: prio(`n${i}`, "borrow"), cpus: 1, mem_gb: 1 })).status, 201); }
+  h = { ok: true, load_per_core: 1.6, cpu_busy_per_core: 0.7, mem_available_gb: 20 };
+  docker.stats = async () => Object.fromEntries(docker.runs.map((a) => [a[a.indexOf("--name") + 1], { cpu: 1.12, mem_gb: 1 }]));
+  const updates = [];
+  docker.update = async (n, o) => { updates.push(o.cpuShares); };
+  await agent.reap(); await agent.reap();
+  assert.deepEqual(updates, [], "not throttled");
+  assert.equal(docker.kills.length, 0, "not drained");
+});
+
+test("#6574 reserved-lane and outside load above the threshold still throttles, then drains", async () => {
+  let h = { ok: true, load_per_core: 0.1, mem_available_gb: 20 };
+  const { agent, docker } = agentFixture({ idle_only: true, cores: 8, allow_cpus: 8, reservations: RES, drain_grace_s: 0, live: () => h });
+  assert.equal((await agent.launch({ spec: prio("r1", "reserved"), cpus: 2, mem_gb: 2 })).status, 201);
+  assert.equal((await agent.launch({ spec: prio("b1", "borrow"), cpus: 1, mem_gb: 1 })).status, 201);
+  h = { ok: true, load_per_core: 0.9, cpu_busy_per_core: 0.9, mem_available_gb: 20 };
+  docker.stats = async () => ({ "cs-r1": { cpu: 2, mem_gb: 1 }, "cs-b1": { cpu: 0.2, mem_gb: 1 } });
+  const updates = [];
+  docker.update = async (n, o) => { updates.push(o.cpuShares); };
+  await agent.reap();
+  assert.deepEqual(updates, [2], "throttled first");
+  await agent.reap();
+  assert.equal(docker.kills.filter(([, s]) => s === "TERM").length, 1, "then drained");
+});

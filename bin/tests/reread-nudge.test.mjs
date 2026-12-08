@@ -62,10 +62,10 @@ describe("#4456 re-read nudge hook", () => {
     const seen = [];
     const runCli = async (o) => { seen.push(o.extraArgs); return { text: "", usage: null, costUsd: 0, durationMs: 0, turns: 0, sessionId: "s" }; };
     const base = { role: "builder", issue: 1, cwd: process.cwd(), prompt: "p", system: "" };
-    await makeLeanRunner({ runCli })({ ...base });
-    await makeLeanRunner({ runCli })({ ...base, rereadNudge: true });
-    await makeLeanRunner({ runCli })({ ...base, rereadNudge: true, readOnly: true });
-    await makeLeanRunner({ runCli })({ ...base, rereadNudge: true, noTools: true });
+    await makeLeanRunner({ runCli, sandboxed: false })({ ...base });
+    await makeLeanRunner({ runCli, sandboxed: false })({ ...base, rereadNudge: true });
+    await makeLeanRunner({ runCli, sandboxed: false })({ ...base, rereadNudge: true, readOnly: true });
+    await makeLeanRunner({ runCli, sandboxed: false })({ ...base, rereadNudge: true, noTools: true });
     const settings = (flags) => { assert.equal(flags.filter((f) => f === "--settings").length, 1, "exactly one --settings (#4843)"); return JSON.parse(flags[flags.indexOf("--settings") + 1]); };
     const [plain, nudged, ro, none] = seen.map(settings);
     assert.equal(plain.hooks, undefined);

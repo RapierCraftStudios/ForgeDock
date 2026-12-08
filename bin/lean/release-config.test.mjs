@@ -193,6 +193,10 @@ describe("features.flag_policy (#5571)", () => {
     assert.match(check(OK + "features: {flag_policy: maybe}\n").join(), /flag_policy/);
   });
 
+  it("release.freeze_during_release_pr is a boolean and fix_label a string (#6634)", () => {
+    for (const v of ["true", "false"]) assert.deepEqual(check(OK + `release: {freeze_during_release_pr: ${v}, fix_label: release-fix}\n`), [], v);
+    assert.match(check(OK + "release: {freeze_during_release_pr: maybe}\n").join(), /freeze_during_release_pr/);
+  });
   it("release.hold_merges_during_release_ci is a boolean (#5709)", () => {
     for (const v of ["true", "false"]) assert.deepEqual(check(OK + `release: {hold_merges_during_release_ci: ${v}}\n`), [], v);
     assert.match(check(OK + "release: {hold_merges_during_release_ci: maybe}\n").join(), /hold_merges_during_release_ci/);

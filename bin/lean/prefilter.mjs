@@ -26,7 +26,7 @@ import { isTrustedComment } from "../engine/phases.mjs";
 import { APP_SLUG } from "../init-repo.mjs";
 import { probeResultOf, outcomeOf, outcomeMarker } from "./probe.mjs";
 export { outcomeOf, outcomeMarker };
-import { designGate } from "./design-gate.mjs"; // #6285
+import { designGate, inheritedApproval } from "./design-gate.mjs"; // #6285
 import { northstarAdmission } from "./northstar.mjs"; // #6368
 import { AWAITING_MEASUREMENT_LABEL, MONITORING_LABEL, OWNER_ASK_MARKER, itemCheckIds, measureFollowup } from "./postdeploy-check.mjs";
 
@@ -135,12 +135,13 @@ export function namedPaths(text) {
   return [...new Set([...s.matchAll(PATH_RE)].map((m) => m[1].replace(/^\.\//, "")).filter((p) => !p.startsWith("/") && !p.startsWith("../")))];
 }
 
+export const isTrustedIssueComment = (c) => Boolean(c) && (trusted(c) || bareLogin(loginOf(c)) === bareLogin(APP_SLUG));
 /**
  * #6285: the design gate evaluated at admission from the issue text alone (forge.yaml design.gate: blocking, design.routes):
  * the issue names a page entry under design.routes that is not on origin/<lane> and carries no FORGE:DESIGN_SPEC or
  * design.spec_label label. Returns { pages, reason } or null (off, advisory, a spec present, nothing named). Never throws.
  */
-export async function designAdmission({ iss, lane, cwd, io, cfg }) {
+export async function designAdmission({ iss, lane, cwd, io, cfg, repo }) {
   try {
     if (!cfg || cfg.gate !== "blocking") return null;
     const named = namedPaths(iss.body);
@@ -149,7 +150,8 @@ export async function designAdmission({ iss, lane, cwd, io, cfg }) {
     for (const p of named.slice(0, 40)) {
       try { await io.git(["cat-file", "-e", `origin/${lane}:${p}`], { cwd }); onBase.push(p); } catch { /* not on the base: a new page */ }
     }
-    const g = designGate({ files: named, cfg, comments: (iss.comments ?? []).filter(isTrustedIssueComment), labels: iss.labels, baseFiles: onBase });
+    const inh = await inheritedApproval({ iss, gh: io.gh, repo: repo, cfg, trusted: isTrustedIssueComment }); // #6596
+    const g = designGate({ files: named, cfg, comments: [...(iss.comments ?? []).filter(isTrustedIssueComment), ...inh.comments], labels: [...(iss.labels ?? []), ...inh.labels], baseFiles: onBase });
     return g.blocked ? { pages: g.pages, reason: g.reason } : null;
   } catch { return null; }
 }
@@ -227,6 +229,7 @@ export function postDeployOnly(body) {
 /** #4689: true when a checklist item is a `decision:` item (owner ask, never a lane). */
 export const hasDecisionItem = (body) => checkItems(body).some((t) => DECISION_ITEM_RE.test(t));
 const DUE_RE = /\bdue:(\d{4})-(\d{2})-(\d{2})\b/;
+const POST_DEPLOY_ITEM_RE = /^`[^`]*`\s+(?:\*\*known-flaw\*\*\s+)?[—-]+\s*post-deploy:(.*)$/;
 /** #4689: the latest `due:YYYY-MM-DD` of the post-deploy items (ms, UTC midnight), or null when none states one. */
 export function itemDueMs(body) {
   const ds = checkItems(body).map((t) => POST_DEPLOY_ITEM_RE.exec(t)?.[1]).filter((t) => t != null).map((t) => DUE_RE.exec(t)).filter(Boolean)
@@ -245,7 +248,6 @@ const SHA_RE = /^[0-9a-f]{7,40}$/i;
  * `authorAssociation`): what isTrustedComment trusts, or the ForgeDock App, which `gh issue view` reports as a bare
  * `rapiercraft-forgedock` CONTRIBUTOR with no type and no `[bot]` suffix (#4315).
  */
-export const isTrustedIssueComment = (c) => Boolean(c) && (trusted(c) || bareLogin(loginOf(c)) === bareLogin(APP_SLUG));
 /** Merge commits of the merged PRs that claim to fix #parent; else the `merged at <sha>` of its trusted FORGE:TRAJECTORY. */
 export async function parentMergeShas({ parent, repo, io }) {
   const shas = new Set();
@@ -280,7 +282,6 @@ export function parseMinAge(s) {
   return m ? Math.round(Number(m[1]) * UNIT_MS[(m[2] || "m").toLowerCase()]) : null;
 }
 const WINDOW_RE = /\b(\d+(?:\.\d+)?)\s*(h|hrs?|hours?|d|days?|w|wks?|weeks?)\b/gi;
-const POST_DEPLOY_ITEM_RE = /^`[^`]*`\s+(?:\*\*known-flaw\*\*\s+)?[—-]+\s*post-deploy:(.*)$/;
 /** Per post-deploy checklist item: the largest duration its why states (ms), or null when it states none. */
 export function itemWindowsMs(body) {
   return noComments(String(body ?? ""), " ").split("\n").map((l) => CHECK_RE.exec(l)?.[1]).filter((x) => x != null)
@@ -506,7 +507,7 @@ export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAU
       if (fr?.reason === "prod-failed") return { ...out, detail: `production failure recorded after the fix (${fr.why}): no already-fixed close; lane` };
     }
     // #6285: design gate at admission: an issue naming a new page under design.routes with no spec never dispatches a builder
-    const dg = await designAdmission({ iss, lane, cwd, io, cfg: designConfig });
+    const dg = await designAdmission({ iss, lane, cwd, io, cfg: designConfig, repo });
     if (dg) return { ...out, parked: true, kind: "design-spec-required", lane, pages: dg.pages, detail: dg.reason };
     const sig = await collectSignals({ iss, repo, lane, io, cwd, selfLogins });
     // #5152: `completed` for a delivered outcome (CI green again, ALREADY-FIXED); only an INVALID verdict is dropped scope

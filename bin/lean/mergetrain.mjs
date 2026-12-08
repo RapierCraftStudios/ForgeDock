@@ -9,6 +9,7 @@
 // FIFO halves, at most ceil(log2 N)+1 CI runs, then serial). All I/O goes through the injected `gh`; state is plain JSON (batch state.json `train`).
 
 import { closeMergedIssue } from "./lean.mjs";
+import { bindDeclared } from "./outcomestate.mjs"; // #6739
 import { shipGuard } from "./acceptance.mjs";
 
 const CONFLICT_RE = /not mergeable|merge conflict|conflict/i;
@@ -87,6 +88,7 @@ export function createMergeTrain({ gh, repo, now = () => Date.now(), saved = nul
   const postMerge = async (e) => {
     const rec = e.postMerge;
     for (const n of rec?.notes ?? []) { try { await gh(["issue", "comment", String(e.issue), "-R", repo, "--body", `<!-- ${n.marker} -->\n${n.body}`]); } catch { /* the lane result carries it too */ } }
+    if (rec?.outcome?.decl) await bindDeclared({ gh, repo, issue: e.issue, decl: rec.outcome.decl, pr: rec.outcome.pr ?? e.pr }); // #6739: awaiting-outcome, not closed
     if (rec?.keepOpen) { if (e.branch) { try { await gh(["api", "-X", "DELETE", `repos/${repo}/git/refs/heads/${e.branch}`]); } catch { /* already gone */ } } return; }
     await closeMergedIssue({ gh, repo, issue: e.issue, branch: e.branch }); // the lane's shared post-merge helper
   };

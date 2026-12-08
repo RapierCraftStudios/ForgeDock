@@ -12,6 +12,7 @@ import { readLedger, readActiveView as readActive } from "./release-ledger.mjs";
 import { parseForgeYaml } from "../forge-utils.mjs";
 import { VERBS, LANES } from "./release-control.mjs";
 import { priorityOf, classifyTheme, closure } from "./issuewatch-release.mjs";
+import { parkedText } from "./parked.mjs";
 
 export const STATUS_SCHEMA = "forgedock.release.status/v1";
 export const EXPLAIN_SCHEMA = "forgedock.release.explain/v1";
@@ -74,6 +75,7 @@ export async function collectStatus({ io, repo, id, config = {}, local, gateStat
     hold: active ? !!(active.holds?.[id] ?? active.holds?.["*"] ?? active.cancelled?.[id]) : "unknown",
     merge_hold: active ? (active.mergeHold ? { reason: active.mergeHold.reason ?? null, actor: active.mergeHold.actor ?? null, at: active.mergeHold.at ?? null } : null) : "unknown",
     merge_hold_release_ci: pr?.ci && !TERMINAL.includes(status) && pr.ci.pending > 0 ? { pr: pr.number, pending: pr.ci.pending } : null, // #5709: lanes hold merges into the integration branch while this runs
+    release_freeze: pr && !TERMINAL.includes(status) ? { pr: pr.number } : null, // #6635: lanes park at their merge step while this release PR is open
     intake: active?.intake ? (active.intake.paused ? "paused" : "open") : "unknown",
     cut_sha: unk(state.release?.snapshot),
     timing: state.timing ?? "unknown", // ci_green_min, review_min, fix_rounds, review_passes
@@ -125,6 +127,7 @@ export function renderReleaseStatus(s) {
   if (!s) return "no active release";
   const head = `${s.id}  ${s.repo}  status=${s.status}${s.next_step ? ` next=${s.next_step}` : ""}  source=${s.source}  hold=${s.hold === true ? "yes" : s.hold === false ? "no" : s.hold}${s.merge_hold && s.merge_hold !== "unknown" ? `  merge_hold=yes (${s.merge_hold.reason ?? "no reason"})` : s.merge_hold_release_ci ? `  merge_hold=release-ci (PR #${s.merge_hold_release_ci.pr}, ${s.merge_hold_release_ci.pending} pending)` : ""}  intake=${s.intake}`;
   const lines = [head];
+  if (s.release_freeze) lines.push(`  ${parkedText({ reason: "release-freeze" }, s.release_freeze.pr)}`);
   if (s.reason) lines.push(`  rejected: ${s.reason}`);
   if (s.steps.length) {
     lines.push(`  wave: ${s.wave}  lane: ${s.lane}`, `  lease: ${show(s.lease)}`, `  cut: ${s.cut_sha}`);
