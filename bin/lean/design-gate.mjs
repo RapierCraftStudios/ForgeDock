@@ -59,6 +59,30 @@ export function specApproved({ comments = [], labels = [], cfg = null } = {}) {
   return designSpecApproved(comments) || (labels ?? []).some((l) => (typeof l === "string" ? l : l?.name) === label);
 }
 
+/** #6596: the parent issue number of a decomposed child (`**Parent**: #N`, `Part of #N`, or a FORGE:DECOMPOSED comment's link), else null. */
+export function parentRefOf(iss) {
+  const m = /^\*\*Parent\*\*:\s*#(\d+)/m.exec(iss?.body ?? "") ?? /\bPart of #(\d+)/i.exec(iss?.body ?? "");
+  if (m) return Number(m[1]);
+  const d = (iss?.comments ?? []).map((c) => String(c?.body ?? c ?? "")).find((b) => b.trimStart().startsWith("<!-- FORGE:DECOMPOSED") && !b.trimStart().startsWith("<!-- FORGE:DECOMPOSED:REVOKED"));
+  return d ? Number(/(?:Part of|Parent:?|parent)\s+#(\d+)/.exec(d)?.[1]) || null : null;
+}
+/**
+ * #6596: the approval a child inherits from its parent: { comments, labels } carrying only the parent's approved FORGE:DESIGN_SPEC
+ * comments and its spec label; empty when there is no parent, it is unreadable or unapproved. `gh` is the raw gh runner, `trusted` filters comments.
+ */
+export async function inheritedApproval({ iss, gh, repo, cfg = null, trusted = () => true } = {}) {
+  const none = { comments: [], labels: [] };
+  const n = parentRef(iss);
+  if (!n || !cfg || typeof gh !== "function") return none;
+  try {
+    const p = JSON.parse(String(await gh(["issue", "view", String(n), "-R", repo, "--json", "labels,comments"])) || "{}");
+    const comments = (p.comments ?? []).filter(trusted).filter(isDesignSpecComment);
+    const labels = (p.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter((l) => l === cfg.specLabel);
+    return { comments, labels };
+  } catch { return none; }
+}
+const parentRef = parentRefOf;
+
 /** Lane-time routing: { route, blocked, pages, reason }. route when a predicted page matches design.routes and has no spec; blocked only with gate: blocking. */
 export function designGate({ files = [], cfg = null, comments = [], labels = [], baseFiles = null } = {}) {
   // #5648: a page already on the base is modified (the precheck judges rewrite vs copy from the diff), generated pages are exempt

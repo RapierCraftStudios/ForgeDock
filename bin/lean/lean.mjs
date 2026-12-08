@@ -99,7 +99,7 @@ import { recordGateVerdict } from "./gate-stats.mjs"; // #6208
 import { pageFailures, designSpecApproved, designLabelApproved, pageFiles, designOnlyFiles } from "./pagegate.mjs"; // #5428
 import { changedRoutes, captureVisualCheck, publishToRef, visualMarkdown } from "./page-capture.mjs"; // #5770
 import { uiBuildRule, uiIssue, uiChanged } from "./ui-quality.mjs"; // #5330
-import { designGate, designGateNote, designFailures, specRouteRows, bindingNote, specApproved as designSpecOk } from "./design-gate.mjs"; // #5330
+import { designGate, designGateNote, designFailures, specRouteRows, bindingNote, specApproved as designSpecOk, inheritedApproval, designFiles } from "./design-gate.mjs"; // #5330
 import { parseCoupled, coupledFailures } from "./coupled.mjs";
 import { analyzeRelaxations, relaxationFailures } from "./relaxation.mjs";
 import { startSpeculative } from "./overlap.mjs";
@@ -1584,6 +1584,22 @@ export async function runCore(o) {
     if (!open.length) return { kind: "untyped", problem: `its dependencies ${b.issues.map((n) => `#${n}`).join(", ")} are not open` };
     return { kind: "dependency", issues: open, blockers };
   }
+  /** #6596: the design approval a decomposed child inherits from its parent (resolved once). */
+  let parentApproval = null;
+  const inheritedDesign = () => (parentApproval ??= inheritedApproval({ iss, gh: ghc, repo, cfg: designConfig, trusted: isTrustedIssueComment }));
+  /** #6596: copy the parent's design approval to a filed child under design.routes and point it at the parent spec. */
+  async function inheritDesign(child, sub) {
+    if (!designConfig?.routes?.length) return;
+    const own = (iss?.comments ?? []).filter(isTrustedIssueComment);
+    const spec = own.filter((c) => /^<!-- FORGE:DESIGN_SPEC\b/.test(String(c?.body ?? "").trim()) && designSpecApproved([c])).slice(-1)[0];
+    if (!spec && !designLabelApproved(iss?.labels) && !designSpecApproved(own)) return;
+    const declared = sub.files ?? [];
+    if (declared.length && !designFiles(declared, designConfig).length) return;
+    try {
+      await ghw(["issue", "edit", String(child), "-R", repo, "--add-label", designConfig.specLabel]);
+      await ghw(["issue", "comment", String(child), "-R", repo, "--body", `Design approval inherited from parent #${issue}: its approved FORGE:DESIGN_SPEC covers this issue's pages${spec?.url ? ` (${spec.url})` : ` (see #${issue})`}; the \`${designConfig.specLabel}\` label was copied.`]);
+    } catch { /* best effort: the gate still follows the parent link */ }
+  }
   /** Files a split's sub-issues, posts FORGE:DECOMPOSED and ends the lane "decomposed" (the builder block of #4396 and the up-front decision of #6563). */
   async function fileSplit(b, s, refs) {
       const filed = [];
@@ -1595,6 +1611,7 @@ export async function runCore(o) {
           const n = Number(/\/issues\/(\d+)/.exec(out)?.[1]);
           if (!Number.isSafeInteger(n)) throw new Error(`cannot parse the sub-issue number from: ${out.slice(0, 200)}`);
           filed.push(n);
+          await inheritDesign(n, sub);
         }
       } catch (e) { return await finish("engine-error", `filing sub-issues failed after ${refs(filed) || "none"}: ${e?.message ?? e}`, { subissues: filed }); }
       const why = rationaleLine(b.rationale);
@@ -2948,7 +2965,7 @@ export async function runCore(o) {
           const early = (contract?.deliverables ?? []).map((d) => d?.path).filter(Boolean);
           if (designConfig && early.length) {
             const eBase = String(await git(["ls-tree", "--name-only", base, "--", ...early]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean);
-            const eRoute = designGate({ files: early, cfg: designConfig, comments: (iss?.comments ?? []).filter(isTrustedIssueComment), labels: iss?.labels, baseFiles: eBase });
+            const eInh = await inheritedDesign(), eRoute = designGate({ files: early, cfg: designConfig, comments: [...(iss?.comments ?? []).filter(isTrustedIssueComment), ...eInh.comments], labels: [...(iss?.labels ?? []), ...eInh.labels], baseFiles: eBase });
             if (eRoute.route && eRoute.blocked) {
               ev({ event: "DESIGN_ROUTED", pages: eRoute.pages, blocked: true, early: true });
               T.decisions.push(`Design gate: ${eRoute.reason} (design.gate: blocking, lane stopped at the plan)`);
@@ -3070,9 +3087,10 @@ export async function runCore(o) {
         return finish("planned", `contract ${hash} frozen; build starts once its dependencies merged`, { planned: { contractHash: hash, baseSha }, code: OUTCOME_CODES.COMPLETED }, OUTCOME_CODES.COMPLETED);
       }
       const dgFiles = (frozen?.deliverables ?? []).map((d) => d?.path).filter(Boolean);
-      const designComments = (iss?.comments ?? []).filter(isTrustedIssueComment);
+      const dgInh = designConfig ? await inheritedDesign() : { comments: [], labels: [] };
+      const designComments = [...(iss?.comments ?? []).filter(isTrustedIssueComment), ...dgInh.comments];
       const dgBase = dgFiles.length && designConfig ? String(await git(["ls-tree", "--name-only", base, "--", ...dgFiles]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean) : []; // #5648: deliverables already on the base are modified pages
-      const designRoute = designGate({ files: dgFiles, cfg: designConfig, comments: designComments, labels: iss?.labels, baseFiles: dgBase }); // #5330: opt-in (forge.yaml design.routes): a page without a FORGE:DESIGN_SPEC goes to /design
+      const designRoute = designGate({ files: dgFiles, cfg: designConfig, comments: designComments, labels: [...(iss?.labels ?? []), ...dgInh.labels], baseFiles: dgBase }); // #5330: opt-in (forge.yaml design.routes): a page without a FORGE:DESIGN_SPEC goes to /design
       if (designRoute.route) {
         ev({ event: "DESIGN_ROUTED", pages: designRoute.pages, blocked: designRoute.blocked });
         T.decisions.push(`Design gate: ${designRoute.reason}${designRoute.blocked ? " (design.gate: blocking, lane stopped)" : " (advisory)"}`);
@@ -4311,9 +4329,10 @@ export async function runCore(o) {
         if (pageVisual?.sha !== headSha || pageVisual.errors.length) pageVisual = { sha: headSha, ...(await captureVisualCheck({ cfg: pagesConfig, routes: pageRoutes, dir: capDir, run: runIn, read: (p) => { try { return readFileSync(p); } catch { return null; } }, publish: (fs_) => publishToRef({ run: runIn, dir: capDir, files: fs_, slug: repo, runId }) })) };
       }
       const bugFixIssue = (iss?.labels ?? []).some((l) => /^(?:type:)?bug$|^(?:priority:)?p[01]$/i.test(typeof l === "string" ? l : l?.name ?? "")); // #5729: a bug fix is not forced through design for attribute edits
-      const pageFail = pagesConfig ? await pageFailures({ cfg: pagesConfig, files, result, captures: pageVisual, exists: (p) => existsSync(join(wt, p)), added: addedNow, bugFix: bugFixIssue, remoteNoCapture: o.placement?.where === "remote" && !pagesConfig?.capture, diff: String(await git(["diff", "-U0", `${base}...HEAD`]).catch(() => "")), tracked: String(await git(["ls-files"]).catch(() => "")).split("\n").filter(Boolean), readFile: (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } }, designApproved: designLabelApproved(iss?.labels) || designSpecApproved((iss?.comments ?? []).filter(isTrustedIssueComment)), run: io.runCommand ? async ({ command }) => (await io.runCommand({ command, cwd: wt, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, env: laneEnv() }).then((x) => x?.r ?? x)) ?? { rc: 127 } : null }) : [];
+      const pInh = designConfig ? await inheritedDesign() : { comments: [], labels: [] }; // #6596
+      const pageFail = pagesConfig ? await pageFailures({ cfg: pagesConfig, files, result, captures: pageVisual, exists: (p) => existsSync(join(wt, p)), added: addedNow, bugFix: bugFixIssue, remoteNoCapture: o.placement?.where === "remote" && !pagesConfig?.capture, diff: String(await git(["diff", "-U0", `${base}...HEAD`]).catch(() => "")), tracked: String(await git(["ls-files"]).catch(() => "")).split("\n").filter(Boolean), readFile: (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } }, designApproved: designLabelApproved(iss?.labels) || pInh.labels.length > 0 || designSpecApproved([...(iss?.comments ?? []).filter(isTrustedIssueComment), ...pInh.comments]), run: io.runCommand ? async ({ command }) => (await io.runCommand({ command, cwd: wt, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, env: laneEnv() }).then((x) => x?.r ?? x)) ?? { rc: 127 } : null }) : [];
       // #5330: forge.yaml design.routes (opt-in, blocking only): a user-visible page needs an approved spec and passes the deterministic visual critique
-      const designFail = [...specRouteRows({ files, cfg: designConfig, comments: (iss?.comments ?? []).filter(isTrustedIssueComment), added: addedNow }), ...designFailures({ cfg: designConfig, files, added: addedNow, bugFix: bugFixIssue, covered: pagesConfig?.require?.includes("design") ? [...pageFiles(files, pagesConfig, { readFile: (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } } }), ...designOnlyFiles(files, pagesConfig)] : [], diff: String(await git(["diff", "-U0", `${base}...HEAD`]).catch(() => "")), specs: designSpecOk({ comments: (iss?.comments ?? []).filter(isTrustedIssueComment), labels: iss?.labels, cfg: designConfig }), readFile: (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } } })];
+      const designFail = [...specRouteRows({ files, cfg: designConfig, comments: (iss?.comments ?? []).filter(isTrustedIssueComment), added: addedNow }), ...designFailures({ cfg: designConfig, files, added: addedNow, bugFix: bugFixIssue, covered: pagesConfig?.require?.includes("design") ? [...pageFiles(files, pagesConfig, { readFile: (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } } }), ...designOnlyFiles(files, pagesConfig)] : [], diff: String(await git(["diff", "-U0", `${base}...HEAD`]).catch(() => "")), specs: designSpecOk({ comments: [...(iss?.comments ?? []).filter(isTrustedIssueComment), ...pInh.comments], labels: [...(iss?.labels ?? []), ...pInh.labels], cfg: designConfig }), readFile: (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } } })];
       // #5284: forge.yaml topology.prod_parity: declared production-only surfaces this diff touches need a check result or a justification
       const parityRules = parseProdParity(prodParity);
       if (pagesConfig) gateRec("page", pageFail?.length ? "block" : "pass"); // #6208

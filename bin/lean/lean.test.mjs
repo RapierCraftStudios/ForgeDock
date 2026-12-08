@@ -10390,6 +10390,37 @@ describe("design gate routing in the lane (#5330 R11, R13, R15)", () => {
     assert.ok(builders(w).length >= 2);
   });
 
+  it("#6596 decompose copies design approval to children under design.routes and posts a pointer", async () => {
+    const w = world({ changed: [], labels: [{ name: "design:approved" }], result: { status: "blocked", summary: "epic", block: { kind: "split-required", subissues: [
+      { title: "feeds", body: "do A", files: [PAGE] }, { title: "api", body: "do B", files: ["src/b"] }] } } });
+    const gh = w.io.gh;
+    w.created = [];
+    w.io.gh = async (a) => {
+      if (a[0] === "issue" && a[1] === "create") { w.created.push(a); return `https://github.com/o/r/issues/${200 + w.created.length}\n`; }
+      if (a[0] === "issue" && (a[1] === "edit" || a[1] === "comment") && a[2] !== "7") { (w.child ??= []).push(a.join(" ")); return ""; }
+      return gh(a);
+    };
+    const r = await run(w, { designConfig: dg("blocking") });
+    assert.equal(r.terminalReason, "decomposed");
+    assert.ok(w.child.some((c) => c.startsWith("issue edit 201") && c.includes("--add-label design:approved")), w.child.join("|"));
+    assert.ok(w.child.some((c) => c.startsWith("issue comment 201") && /inherited from parent #7/.test(c)));
+    assert.ok(!w.child.some((c) => /issue (edit|comment) 202/.test(c)), w.child.join("|") + " a child with no page under design.routes is not labelled");
+  });
+
+  it("#6596 decomposed child passes the design gate through its approved parent", async () => {
+    const mkChild = (parent) => {
+      const w = mk({ body: `build the page\n\n**Parent**: #5` });
+      const gh = w.io.gh;
+      w.io.gh = async (a) => (a[0] === "issue" && a[1] === "view" && a[2] === "5" ? JSON.stringify(parent) : gh(a));
+      return w;
+    };
+    const ok = mkChild({ labels: [{ name: "design:approved" }], comments: [] }), r = await run(ok, { designConfig: dg("blocking") });
+    assert.notEqual(r.code, OUTCOME_CODES.DESIGN_SPEC_REQUIRED);
+    assert.ok(builders(ok).length >= 2);
+    const bad = mkChild({ labels: [], comments: [] }), r2 = await run(bad, { designConfig: dg("blocking") });
+    assert.equal(r2.code, OUTCOME_CODES.DESIGN_SPEC_REQUIRED, "an unapproved parent keeps the gate");
+  });
+
   it("advisory: routed to /design in the implement prompt, never blocked", async () => {
     const w = mk(), r = await run(w, { designConfig: dg("advisory") });
     assert.notEqual(r.code, OUTCOME_CODES.DESIGN_SPEC_REQUIRED);

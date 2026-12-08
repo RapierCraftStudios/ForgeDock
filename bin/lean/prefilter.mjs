@@ -26,7 +26,7 @@ import { isTrustedComment } from "../engine/phases.mjs";
 import { APP_SLUG } from "../init-repo.mjs";
 import { probeResultOf, outcomeOf, outcomeMarker } from "./probe.mjs";
 export { outcomeOf, outcomeMarker };
-import { designGate } from "./design-gate.mjs"; // #6285
+import { designGate, inheritedApproval } from "./design-gate.mjs"; // #6285
 import { northstarAdmission } from "./northstar.mjs"; // #6368
 import { AWAITING_MEASUREMENT_LABEL, MONITORING_LABEL, OWNER_ASK_MARKER, itemCheckIds, measureFollowup } from "./postdeploy-check.mjs";
 
@@ -140,7 +140,7 @@ export function namedPaths(text) {
  * the issue names a page entry under design.routes that is not on origin/<lane> and carries no FORGE:DESIGN_SPEC or
  * design.spec_label label. Returns { pages, reason } or null (off, advisory, a spec present, nothing named). Never throws.
  */
-export async function designAdmission({ iss, lane, cwd, io, cfg }) {
+export async function designAdmission({ iss, lane, cwd, io, cfg, repo }) {
   try {
     if (!cfg || cfg.gate !== "blocking") return null;
     const named = namedPaths(iss.body);
@@ -149,7 +149,8 @@ export async function designAdmission({ iss, lane, cwd, io, cfg }) {
     for (const p of named.slice(0, 40)) {
       try { await io.git(["cat-file", "-e", `origin/${lane}:${p}`], { cwd }); onBase.push(p); } catch { /* not on the base: a new page */ }
     }
-    const g = designGate({ files: named, cfg, comments: (iss.comments ?? []).filter(isTrustedIssueComment), labels: iss.labels, baseFiles: onBase });
+    const inh = await inheritedApproval({ iss, gh: io.gh, repo: repo, cfg, trusted: isTrustedIssueComment }); // #6596
+    const g = designGate({ files: named, cfg, comments: [...(iss.comments ?? []).filter(isTrustedIssueComment), ...inh.comments], labels: [...(iss.labels ?? []), ...inh.labels], baseFiles: onBase });
     return g.blocked ? { pages: g.pages, reason: g.reason } : null;
   } catch { return null; }
 }
@@ -506,7 +507,7 @@ export async function prefilterIssue({ issue, repo, lane, cwd, io, model = DEFAU
       if (fr?.reason === "prod-failed") return { ...out, detail: `production failure recorded after the fix (${fr.why}): no already-fixed close; lane` };
     }
     // #6285: design gate at admission: an issue naming a new page under design.routes with no spec never dispatches a builder
-    const dg = await designAdmission({ iss, lane, cwd, io, cfg: designConfig });
+    const dg = await designAdmission({ iss, lane, cwd, io, cfg: designConfig, repo });
     if (dg) return { ...out, parked: true, kind: "design-spec-required", lane, pages: dg.pages, detail: dg.reason };
     const sig = await collectSignals({ iss, repo, lane, io, cwd, selfLogins });
     // #5152: `completed` for a delivered outcome (CI green again, ALREADY-FIXED); only an INVALID verdict is dropped scope
