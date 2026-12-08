@@ -221,7 +221,7 @@ ${HOST_RULES}${toolchainRule(toolchain)}${sparseRule(sparse)}${factsRule(facts)}
 ### Affected Files
 ### Sibling Sweep   (same defect class elsewhere)
 ### History   (introducing commit, prior fixes)
-### Recommendation
+### Recommendation   (state whether the issue's symptom is observable offline; if it isn't, define the outcome check or say why none exists)
 ### Related Issues
 ### Test plan   (bug issues: per deliver requirement, see the contract test_plan)
 ${LEAN_DIR}/classification.json{type,severity,exists_in,flag,exists_in_evidence:{cite,repro:{command,red_on_live,green_after}}}
