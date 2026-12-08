@@ -179,3 +179,20 @@ describe("overheadStats", () => {
     assert.equal(overheadStats({}, 100, 150).fixed_overhead_ms, 0);
   });
 });
+
+describe("#5349 R7 outcome ADR (#6674)", () => {
+  it("records the measured model share, the restated goal and the next targets", async () => {
+    const { readFileSync } = await import("node:fs");
+    const adr = readFileSync(new URL("../../devdocs/decisions/5349-wait-attribution.md", import.meta.url), "utf8");
+    const outcome = adr.slice(adr.indexOf("## Outcome (#6674)"));
+    assert.ok(outcome.length > 0);
+    assert.match(outcome, /32\.3%/);
+    assert.match(outcome, /37\.1%/);
+    assert.match(outcome, /50% model-share target is dropped/);
+    assert.match(outcome, /precheck/);
+    assert.match(outcome, /base-sync skip \(0\.7%\)/);
+  });
+  it("model_share stays a reported ratio, not a gate", () => {
+    assert.equal(overheadStats({}, 1000, 371).model_share, 0.371);
+  });
+});
