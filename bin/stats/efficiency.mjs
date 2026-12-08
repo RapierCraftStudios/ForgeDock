@@ -24,6 +24,8 @@ import { noComments } from "../lean/render.mjs";
 import { readLog, runLogPath } from "../engine/runlog.mjs";
 
 export const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+/** #6675: narrow (correction) sessions per merged lane, enumerating lanes 10-13 to 11-10; stored because the old ~0.6 figure was not recomputable. Spend share, not this count, gates #5348 R6. */
+export const NARROW_SESSIONS_BASELINE = 0.31;
 export const RETRY_CAUSES = Object.freeze(["env", "engine", "code", "review", "unknown"]);
 
 /** Builder (implement) attempt trigger -> retry cause; null = not a retry. Every fixround.mjs TRIGGERS entry is listed. */
@@ -183,7 +185,9 @@ export function efficiencyMetrics({ entries = [], logs = new Map(), issues = nul
     for (const s of slices.slice(0, -1)) retries[codeCause(s.terminal?.code)]++; // lane reruns
     const info = issues?.get(row.issue) ?? null;
     const term = [...slices].reverse().find((s) => s.terminal?.reason === "merged")?.terminal;
-    merged.push({ issue: row.issue, slices: slices.length, cost: sum(atts.map((a) => a.cost)), implCost: sum(impl.map((a) => a.cost)),
+    const narrow = {};
+    for (const a of atts) if (a.profile === "narrow") narrow[a.trigger ?? "unknown"] = (narrow[a.trigger ?? "unknown"] ?? 0) + 1;
+    merged.push({ narrow, issue: row.issue, slices: slices.length, cost: sum(atts.map((a) => a.cost)), implCost: sum(impl.map((a) => a.cost)),
       reviewCost: sum(atts.filter((a) => a.phase === "review").map((a) => a.cost)), implTurns: sum(impl.map((a) => a.turns)), ctxRestarts: impl.filter((a) => a.trigger === "context_restart").length, implCache: sum(impl.map((a) => a.cacheRead)),
       size: term?.size ?? laneSize({ labels: info?.labels ?? [] }) ?? "unknown", impl, retries, info, tools: laneTools(impl), shape: slices.at(-1)?.shape ?? null, implWall: laneWall(impl), phases: term?.phases ?? null });
   }
@@ -197,6 +201,9 @@ export function efficiencyMetrics({ entries = [], logs = new Map(), issues = nul
       g.merges.add(m.issue); g.attempts++; g.turns += a.turns ?? 0; g.cache += a.cacheRead ?? 0; g.cost += a.cost ?? 0;
     }
   }
+  const narrowByTrigger = {}; // #6675
+  for (const m of merged) for (const [t, k] of Object.entries(m.narrow)) narrowByTrigger[t] = (narrowByTrigger[t] ?? 0) + k;
+  const narrowTotal = sum(Object.values(narrowByTrigger));
   const retries = Object.fromEntries(RETRY_CAUSES.map((c) => [c, sum(merged.map((m) => m.retries[c]))]));
   // #4491: merge rate over the rows, conformance pass rate over rows whose lanes logged a verdict (each row's last one)
   const rows = entries.filter(({ row }) => Number.isSafeInteger(row?.issue));
@@ -240,7 +247,8 @@ export function efficiencyMetrics({ entries = [], logs = new Map(), issues = nul
     block_escalations: blockEscalations,
     no_action: { lanes: sum(Object.values(noAction).map((g) => g.n)), cost_usd: r(sum(Object.values(noAction).map((g) => g.cost_usd)), 1e6),
       by_kind: Object.fromEntries(Object.entries(noAction).map(([k, g]) => [k, { ...g, cost_usd: r(g.cost_usd, 1e6) }])) },
-    quality, acceptance, lanes, baseline_by_profile: baselineByProfile, wait: summarizeWaits(merged.map((m) => m.phases)), // #5349: non-model time by phase and cause
+    quality, acceptance, lanes, baseline_by_profile: baselineByProfile,
+    narrow_sessions_per_merge: { total: narrowTotal, per_merge: r(per(narrowTotal, merged.length), 100), by_trigger: narrowByTrigger, baseline: NARROW_SESSIONS_BASELINE }, wait: summarizeWaits(merged.map((m) => m.phases)), // #5349: non-model time by phase and cause
     tool_calls_per_turn_p50: median(withTools.map((m) => m.tools.per_turn)), tool_calls_per_turn_n: withTools.length, rereads_per_merge: withTools.length ? r(per(sum(withTools.map((m) => m.tools.rereads)), withTools.length), 100) : null,
     per_issue: merged.map((m) => ({ issue: m.issue, slices: m.slices, cost_usd: r(m.cost, 1e6), implement_usd: r(m.implCost, 1e6), implement_turns: m.implTurns, context_restarts: m.ctxRestarts,
       implement_cache_read: m.implCache, size: m.size, retries: m.retries, ...(m.shape ? { shape: m.shape } : {}), ...(m.info ? { quality: issueQuality(m.info.body).tag } : {}),
@@ -419,6 +427,8 @@ export function formatEfficiencyLines(m, label = "") {
   lines.push(rates(m)); // #4491
   const bp = Object.entries(m.baseline_by_profile ?? {}); // #5348
   lines.push(`baseline tokens by profile: ${bp.length ? bp.map(([k, g]) => `${k} n=${g.sessions} median ${int(g.median)}`).join("; ") : "n/a"}`);
+  const ns = m.narrow_sessions_per_merge; // #6675
+  lines.push(ns ? `narrow sessions per merged lane: ${f(ns.per_merge)} (${ns.total} over ${m.merged} merged; baseline ${ns.baseline}${Object.keys(ns.by_trigger).length ? `; ${Object.entries(ns.by_trigger).map(([k, n]) => `${k} ${n}`).join(", ")}` : ""})` : "narrow sessions per merged lane: n/a");
   lines.push(...waitLines(m.wait)); // #5349
   return lines;
 }
