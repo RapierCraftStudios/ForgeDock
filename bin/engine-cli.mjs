@@ -1108,6 +1108,8 @@ export function lastLocalRun(dir) {
  *                          more remain) starts its next cycle from investigate. Other
  *                          terminal reasons are not reopened.
  */
+/** --force <reason>: an explicit override (#6742 claims; batch requeue/add); null without a reason. */
+const forceOf = (argv) => { const v = flag(argv, "--force"); return v && !String(v).startsWith("--") ? v : null; };
 export async function runFromCli(argv, deps = {}) {
   const issue = parseInt(argv[0], 10);
   if (!Number.isInteger(issue)) throw new Error("usage: forgedock run-issue <issue-number> [--lane <lane>] [--lane-override] [--path core|full] [--recover <code> [--recover-attempt n] [--recover-nonfinal]] [--plan] [--planned <hash>:<sha>] [--retry] [--wait-lease] [--force <reason>] [--local]");
@@ -1576,7 +1578,6 @@ async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
   };
 }
 /** #5471: the reason of `--force <reason>` (null when absent or valueless): lifts the cross-batch ownership skip. */
-const forceOf = (argv) => { const v = flag(argv, "--force"); return v && !String(v).startsWith("--") ? v : null; };
 /** #4469: the operands among `tokens` (`--add`/`--resume` extras): no flags, and no value of a valued flag (`--parallel 5` is not issue #5). */
 const operandsOf = (tokens) => {
   const out = [];
