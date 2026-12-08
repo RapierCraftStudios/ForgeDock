@@ -47,7 +47,7 @@ The bar is **beat a plain agent on the same model, on every issue class**. Plain
 8. **Codebase-agnostic.** Fixes are generic (any repo, any language). Downstream repos are evidence, never special cases.
 9. **Open-core boundary.** This repo is AGPL. Never import, embed or copy code to or from `forgedock-platform`. They share only data contracts (HTTP, JSON, annotations, `forge.yaml`).
 
-## Where a fix belongs
+## Where a fix belongs (Pipeline Hardening Principles)
 
 When something slips through, fix it in the earliest layer that would have stopped it, then prove it on the bench:
 
