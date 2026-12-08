@@ -11349,6 +11349,10 @@ describe("hand-off refused on an empty requirement row (R1, R2)", () => {
     assert.equal(r.terminalReason, "needs-human"); assert.equal(r.code, OUTCOME_CODES.CONFORMANCE_OMISSION);
     assert.match(builders(gone)[2][4], /not found in the tree/);
   });
+  it("R3 (#6737): ci.yml carries no /wt fixture step", () => {
+    const yml = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
+    assert.doesNotMatch(yml, /install -d.* \/wt/);
+  });
   it("lean.mjs resumes the builder through the SELF_CHECK_RED path on a matrix finding", () => {
     const src = readFileSync(new URL("./lean.mjs", import.meta.url), "utf8");
     assert.match(src, /red = \(await selfCheckNow\(\)\) === "red" \? selfCheckFailures\(rec\)/);
