@@ -253,11 +253,11 @@ describe("ci-green reuses a green staging result for an identical tree (#6603)",
   });
   it("awaits a PR-only pending check on a reused tree", async () => {
     const spec = (bucket) => ({ name: "Spec marker", bucket, link: link(2) });
-    const req = ["build", "CodeQL", "Spec marker"];
+    const req = ["build", "CodeQL"];
     const s = reuseSeam({ required: req, headSnaps: [[named("build", "pass"), named("CodeQL", "pass"), spec("pending")], [named("build", "pass"), named("CodeQL", "pass"), spec("pending")], [named("build", "pass"), named("CodeQL", "pass"), spec("pass")]], stagingChecks: green });
     const r = await ciGreenWait(rctx(s), 7);
     assert.equal(r.ok, true); assert.equal(s.log.filter((x) => x === "sleep").length, 2);
-    const s2 = reuseSeam({ required: req, headSnaps: [[named("build", "pass"), named("CodeQL", "pass"), spec("fail")]], stagingChecks: green });
+    const s2 = reuseSeam({ required: [], headSnaps: [[named("build", "pass"), named("CodeQL", "pass"), spec("fail")]], stagingChecks: green });
     const r2 = await ciGreenWait(rctx(s2), 7, { noFix: true });
     assert.equal(r2.red, true); assert.deepEqual(r2.failing, ["Spec marker"]);
   });

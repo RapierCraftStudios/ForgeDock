@@ -202,6 +202,10 @@ async function waitGreen(ctx, pr, seam) {
       if (!rec.reuseNoted) { rec.reuseNoted = true; ctx.io.print?.(`release: ci-green: tree of ${String(head).slice(0, 7)} equals green staging ${String(rec.reusedFrom).slice(0, 7)}; awaiting only base-relative and PR-only checks (${required.join(", ") || "none"})`); ctx.save?.(); }
     }
     const st = ciState(checks, required);
+    if (rec.reusedFrom) { // a PR-only check that is still running is waited for even when it is not a required one (review's pre-dispatch blocks on it)
+      const pend = checks.filter((k) => k?.bucket === "pending" && !checks.some((o) => o.name === k.name && o.bucket === "pass")).map((k) => String(k.name));
+      st.pending = [...new Set([...st.pending, ...pend])]; st.green = st.green && !pend.length;
+    }
     if (st.green) {
       const flakes = [];
       for (const [check, ff] of Object.entries(rec.firstFail)) {
