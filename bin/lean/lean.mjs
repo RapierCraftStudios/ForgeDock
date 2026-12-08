@@ -13,7 +13,7 @@ import { issuePrMarker, supersedeOlderPrs, openPrBlockingClose } from "./orphan-
 import { siblingDedupeMode, siblingDuplicates, mergedDuplicate, supersededComment } from "./sibling-dup.mjs"; // #6337
 import { resolveFindingLabel } from "./findinglabel.mjs";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, dirname, basename, delimiter } from "node:path";
 import { isAbsPath } from "./winspawn.mjs";
 import { hostname as osHostname, tmpdir as osTmpdir } from "node:os";
@@ -116,7 +116,7 @@ import { pendingPitfall, pitfallRecord, foldPitfalls, selectPitfalls, failureLog
 import { unjustified } from "./enumerating.mjs";
 import { settleNonMembers } from "./nonmembers.mjs"; // #6656
 import { applyEnumerating, renameDuplicates, verifyApplied } from "./mechfix.mjs"; // #5348
-import { addLaneWorktree, DEFAULT_SPARSE_MAX_KB, isSpawnError, repoMissing } from "./worktree.mjs";
+import { addLaneWorktree, materializeExcluded, DEFAULT_SPARSE_MAX_KB, isSpawnError, repoMissing } from "./worktree.mjs";
 import { ceilingEnv, listedWorktree } from "./laneconfine.mjs";
 import { claimWarm, refillWarm, warmTreeCount, NO_HOOKS } from "./warmtree.mjs";
 import { ciSignal, cancelDecision, eventLog } from "./ci-watch.mjs";
@@ -3464,6 +3464,16 @@ export async function runCore(o) {
         return true;
       };
       { const unprepared = packageDirsMissingDeps(picked.commands, (rel) => existsSync(join(wt, rel))); if (unprepared.length) await reprovisionDeps(`no node_modules in ${unprepared.join(", ")}`); }
+      // #6694: a sparse tree leaves out tracked files >= sparseMaxKb; a check that reads one gets it fetched (the command, the script it runs, or the failure output names it)
+      const materializeFor = async (cmds, output = "") => {
+        if (!sparse) return false;
+        const texts = [...cmds, output];
+        for (const c of cmds) for (const tok of String(c).split(/\s+/)) { try { const f = join(wt, tok.replace(/^\.\//, "")); if (tok && existsSync(f) && statSync(f).isFile() && statSync(f).size < 262144) texts.push(readFileSync(f, "utf8")); } catch { /* unreadable: the command text alone */ } }
+        const added = await materializeExcluded(io.git, { wt, texts });
+        if (added.length) { ev({ event: "SPARSE_MATERIALIZED", paths: added.slice(0, 20) }); T.decisions.push(`Sparse worktree: ${added.length} left-out tracked file(s) the checks read were fetched: ${added.slice(0, 5).join(", ")}`); }
+        return added.length > 0;
+      };
+      await materializeFor(picked.commands);
       for (let round = 0; ; round++) {
         await renew();
         if (round) { ciCommands = await ciPrecheckPlan(round); picked = pickChecks(); }
@@ -3505,6 +3515,7 @@ export async function runCore(o) {
         const names = failed.map((f) => `\`${f.command}\` (exit ${f.rc})`).join(", ");
         // #5749/#6107: the park names each failing check and carries the last ~40 lines of its output, secrets redacted (run log too)
         const failTail = (fs) => { const rows = fs.map((f) => ({ name: ciDerived.get(f.command)?.name ?? null, command: f.command, rc: f.rc, tail: checkFailureTail(f, { name: ciDerived.get(f.command)?.name }) })); ev({ event: "PRECHECK_FAILED", round, checks: rows.map(({ name, command, rc, tail }) => ({ name, command, rc, tail })) }); return rows.map((r) => r.tail).join(""); };
+        if (await materializeFor(failed.map((f) => f.command), failed.map((f) => f.output ?? "").join("\n"))) { round--; continue; } // #6694: the failure read a left-out file: fetched, rerun with no round spent
         { // #6153: a failing check on a branch behind its base is rerun once on the merged tree before it is classified (the base may have fixed the guard script)
           const sy = await syncBaseForChecks(`after a failing check, before classifying it (the base may have fixed the check's script)`); if (sy.ended) return sy.ended;
           if (sy.merged) { picked = pickChecks(); round--; continue; }
@@ -3538,7 +3549,7 @@ export async function runCore(o) {
           }
         }
         checkCommandsFailing = true;
-        { const red = await guardRed(failed, { bypass: vcfg.guardBypass === true }); if (red === "bypass") { checkCommandsFailing = false; break; } if (red) return red; } // #5239: a guard that also fails on the base defers the lane; #5992: unless the lane is clear of the guarded surface
+        { const red = await guardRed(failed, { bypass: vcfg.guardBypass === true, all: true }); if (red === "bypass") { checkCommandsFailing = false; break; } if (red) return red; } // #5239: a guard that also fails on the base defers the lane; #5992: unless the lane is clear of the guarded surface
         if (round >= vcfg.maxRounds || !sessionId) { if (vcfg.precheckBlock || guardFailing(failed)) return await needsHuman(`Declared check command(s) still failing before the PR (verify.precheck_block); nothing merged: ${names}${failTail(failed)}`, OUTCOME_CODES.CI_RED); T.anomalies.push(`Declared check command(s) still failing before the PR: ${names}`); break; }
         T.decisions.push(`Declared check command(s) failed: ${names}; builder resumed (round ${round + 1}/${vcfg.maxRounds})`);
         const before = String(await git(["rev-parse", "HEAD"])).trim();
@@ -3847,8 +3858,8 @@ export async function runCore(o) {
     function guardOn() { return vcfg.guardBlock !== false && (vcfg.invariants ?? []).length > 0; }
     function guardFailing(failed) { return guardOn() && failed.some((f) => vcfg.invariants.includes(f.command)); }
     /** #5239: guard commands failing here are run once on the base; failing there too, the lane is deferred (base.red) and the introducing issue is told. null: the failure is the lane's. */
-    async function guardRed(failed, { bypass = false } = {}) {
-      const g = failed.filter((f) => guardFailing([f]));
+    async function guardRed(failed, { bypass = false, all = false } = {}) { // #6694: all = probe every failed check on the base, not only the guard set (precheck rounds)
+      const g = all ? failed.filter((f) => guardOn() || !(vcfg.invariants ?? []).includes(f.command)) : failed.filter((f) => guardFailing([f]));
       if (!g.length || isSplit || !io.runCommand) return null;
       const baseRuns = await heavyStep("precheck", () => runOnBase({ commands: g.map((f) => f.command), git, runCommand: io.runCommand, mergeBase: base, cwd: wt, env: laneEnv(), timeoutMs: vcfg.precheckTimeoutSeconds * 1000 }));
       const { baseRed: red, env: envRed } = classifyBaseRed({ failed: g, baseRuns });
