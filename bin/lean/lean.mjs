@@ -402,6 +402,7 @@ export async function closeMergedIssue({ gh, repo, issue, label = true, branch =
 }
 
 export async function runCore(o) {
+  let probesState = null; // #6713: the frozen acceptance probes (verify.probes shadow|enforce)
   const armed = applyArmOverrides(o, o.issue); o = armed.options; // #5206: the arm's overrides shape the lane before any config is parsed
   o = { ...o, io: resolvingIo(o.io, { exists: existsSync, checksCli: CHECKS_CLI, forgedockCli: FORGEDOCK_CLI }) }; // #5727: every executed command names this install's forgedock entry points
   const ghMeter = makeGhMeter(), ghBudgetAtStart = o.io?.ghBudget?.stats?.() ?? null; // GH_CALLS: this lane's gh calls by kind (requested) next to what reached GitHub
@@ -1322,7 +1323,6 @@ export async function runCore(o) {
   let carriedPasses = []; // #5331: validate ids that passed on the resume head (resume digest); carried into the builder result while HEAD is unchanged
   let resumeNote = ""; // #4400: the resume digest of the last run (resume.mjs), "" on a first run or with context_pack off
   let uiOn = false; // #5330: the lane changes user-visible frontend (issue text, then contract deliverables): the design-system and visual self-check rules join its prompts
-  let probesState = null; // #6713: the frozen acceptance probes (verify.probes shadow|enforce)
   const probesBlock = () => (probesState && parseProbesMode(o.verify?.probes) === "enforce" ? probesBuildBlock(probesState.probes) : "");
   const implementRestart = () => builderImplementPrompt(vcfg.mode, tcOpts()) + probesBlock() + seqBuildNote + hotspotBuildRule(hotFacts) + enumeratingBuildRule(enumList) + invariantsBuildRule(vcfg.invariants) + exploreBuildRule(exploreCfg) + uiBuildRule(uiOn, designConfig) + CONTINUE_NOTE.replace("BASE", lane) + resumeNote;
   /** #5334: records a builder session that ended without its result line (kill, signal) as one attempt; `at` = its start. */
