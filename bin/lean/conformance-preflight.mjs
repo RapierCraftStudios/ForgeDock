@@ -21,6 +21,13 @@ const SECTION = { [CONFORMANCE_UNVERIFIED]: "validate", [CONFORMANCE_UNJUSTIFIED
 const FILE_LINE_RE = /[\w@.-]+(?:\/[\w@.*-]+)*\.\w+:\d+/;
 const FILE_LINE_CAPTURE_RE = /([\w@.-]+(?:\/[\w@.*-]+)*\.\w+):(\d+)/g;
 
+/** #6737: the distinct files cited as file:line in the result.json requirement evidence, for a caller that prefetches them through io.fs. */
+export function evidenceFiles(result) {
+  const files = new Set();
+  for (const r of Array.isArray(result?.requirements) ? result.requirements : []) for (const m of String(r?.evidence ?? "").matchAll(FILE_LINE_CAPTURE_RE)) files.add(m[1]);
+  return [...files];
+}
+
 /** #6672: file:line citations of an evidence string that do not resolve (file unreadable or empty, or line past its end). */
 function unresolvedCitations(evidence, readFile) {
   const bad = [];

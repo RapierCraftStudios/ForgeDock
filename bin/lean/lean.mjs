@@ -14,6 +14,7 @@ import { siblingDedupeMode, siblingDuplicates, mergedDuplicate, supersededCommen
 import { resolveFindingLabel } from "./findinglabel.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync, mkdirSync } from "node:fs";
+import { evaluateTestPolicy, failsOnBase, issueNamedTests } from "./testpolicy.mjs"; // #6715
 import { runProbes, parseProbesMode, probesBuildBlock, probesEdited, PROBES_FILE } from "./probes.mjs"; // #6713
 import { prepareEnv, verifyStage, parseBudget, TESTER_RUN_SYSTEM } from "./verify-runner.mjs"; // #6714
 import { join, dirname, basename, delimiter } from "node:path";
@@ -21,15 +22,16 @@ import { isAbsPath } from "./winspawn.mjs";
 import { hostname as osHostname, tmpdir as osTmpdir } from "node:os";
 import { appendEvent } from "../engine/runlog.mjs";
 import { testAdequacyRows, testAdequacyFailures, testAdequacyTelemetry, adequacyCounts, regressionRan } from "./testadequacy.mjs";
-import { preflightFindings } from "./conformance-preflight.mjs";
+import { preflightFindings, evidenceFiles } from "./conformance-preflight.mjs";
 import { prefillMatrix } from "./matrix-prefill.mjs";
 import { readSelfReview, compareSelfReview, firstReviewRecord, selfCheckFailures, CONFORMANCE_MATRIX_EMPTY } from "./selfreview.mjs";
 import { codeForTerminalReason, parkedLabel, OUTCOME_CODES, ENV_VALIDATE_TIMEOUT, ENV_VALIDATE_PLACEMENT, ENV_ENGINE_OWNED_CODES } from "../engine/outcome-codes.mjs";
 import { ciPollDelayMs, ENGINE_VERSION, DEFAULT_MAX_SESSION_LIMIT_PAUSES, DEFAULT_SESSION_LIMIT_WAIT_MS, parseLeaseHolder, sanitizeLeaseHost } from "../engine.mjs";
-import { openDependency, laneMergedPrs, dependencyOnLane, isTrustedComment, decomposedSubissues, isDecomposedRecord, reopenRevokedDecomposition } from "../engine/phases.mjs";
+import { isTrustedActor, openDependency, laneMergedPrs, dependencyOnLane, isTrustedComment, decomposedSubissues, isDecomposedRecord, reopenRevokedDecomposition } from "../engine/phases.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { buildInputSnapshot } from "./input-snapshot.mjs"; // #6420
 import { otherLaneOwner } from "./lanelock.mjs";
+import { openClaimingPr, overridden, CLAIM_CODE } from "./claimed.mjs"; // #6742
 import { stampText, checkStamp } from "./stagestamp.mjs";
 import { acquireBranchLock, waitPidsExit } from "./branchlock.mjs";
 import { parseRecurrenceConfig } from "./recurrence.mjs"; // #5751: hot-area locks only; recurrence design routing was cut (#6083)
@@ -107,7 +109,7 @@ import { designGate, designGateNote, designFailures, specRouteRows, bindingNote,
 import { parseCoupled, coupledFailures } from "./coupled.mjs";
 import { analyzeRelaxations, relaxationFailures } from "./relaxation.mjs";
 import { startSpeculative } from "./overlap.mjs";
-import { loadGuards, selectGuards, runGuards, supersededIds, supersessionComment, weakGuardNotes } from "./guardgate.mjs";
+import { commandFor, loadGuards, selectGuards, runGuards, supersededIds, supersessionComment, weakGuardNotes } from "./guardgate.mjs";
 import { buildMergeLedger } from "../stats/quality-ledger.mjs";
 import { PREFLIGHT_LOG_FILE, PRECHECK_SELFCHECK_EVENT, parsePreflightEvents, preflightSummary, precheckSummary, precheckCleanOnTree, failureIds } from "./preflight-log.mjs";
 import { roundSignature, futileRound } from "./futile-round.mjs";
@@ -169,7 +171,9 @@ import { planStale, stackedBaseBlock, validStackedOn, cascadeDecision, invalidat
 import { runLightStep, runLightTests, lightBuildPrompt, upgradeNote, renderLiteReceipt } from "./lightlane.mjs";
 
 import { stampBody } from "./origin-stamp.mjs";
-import { bindOutcome } from "./outcomestate.mjs"; // #6654
+import { bindOutcome, bindDeclared } from "./outcomestate.mjs"; // #6654
+import { issueAssociation } from "./gh-assoc.mjs"; // #6756
+import { parseOutcomeSection, darkMerge, diagnosticsOnly } from "./outcomecheck.mjs"; // #6739
 import { keptMarkerSatisfied, mergeLiveMarker } from "./suspend-marker.mjs"; // #6400
 /**
  * #4267: what a recovery lane does per code. Codebase-agnostic: the repo's own checks and logs only. Keys stay in step
@@ -2836,6 +2840,14 @@ export async function runCore(o) {
           return await finish(v.outcome, v.detail, v.outcome === "deferred" ? { code: v.code, retryInSeconds: v.retryInSeconds } : {}, v.code ?? null);
         }
       }
+      if (!o.batchId && !recover && !resumed && !adoptPr) { // #6742: an open PR from outside the pipeline that links the issue holds it (a batch lane was already checked by its runner); fail-open
+        let claim = null; try { claim = await openClaimingPr({ gh: ghc, repo, issue }); } catch { claim = null; }
+        if (claim && o.forceClaim) T.decisions.push(`FORGE:DECISION: forced past open PR #${claim.pr}, which already links #${issue} (${o.forceClaim})`);
+        else if (claim && !(await overridden({ gh: ghc, repo, issue, pr: claim.pr }))) {
+          T.decisions.push(`${CLAIM_CODE}: open PR #${claim.pr} links #${issue}; not admitted`);
+          return await finish("deferred", `${CLAIM_CODE}: open PR #${claim.pr} (not from the pipeline) already links #${issue}; rerun when it closes, or --force "<reason>"`, { code: CLAIM_CODE, retryInSeconds: 600, claimed: { open_pr: claim.pr } }, CLAIM_CODE);
+        }
+      }
       { // #6206: the admit probe: base health, login, contract dry-run and the failure fingerprint, before any builder or plan session (zero builder spend, no LLM)
         const stop = await admitProbe(frozen);
         if (stop) return stop;
@@ -3389,13 +3401,14 @@ export async function runCore(o) {
         if (red.length) result = (await readResult()) ?? result;
       }
       if (result?.status === "fixed" && sessionId && !isSplit && !adoptPr && frozen && !matrixReplaced) { // R2 (#4149): the implement-done hand-off is refused while any requirement -> file:line -> test row is empty
-        const empty = () => preflightFindings({ contract: frozen, result, readFile: (f) => readFileSync(join(wt, f), "utf8") }).filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY && f.kind !== "requirement_no_status"); // a row with no status at all keeps its own targeted resume and park (#6058) in the conformance check below
-        let rows = empty();
+        const evTexts = new Map(); const loadEvidence = async () => { evTexts.clear(); for (const f of evidenceFiles(result)) { try { evTexts.set(f, String(await io.fs.read(`${wt}/${f}`))); } catch { /* unreadable: unresolved */ } } }; // #6737: evidence is read through io.fs, not the host filesystem
+        const empty = () => preflightFindings({ contract: frozen, result, readFile: (f) => { if (!evTexts.has(f)) throw new Error("ENOENT"); return evTexts.get(f); } }).filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY && f.kind !== "requirement_no_status"); // a row with no status at all keeps its own targeted resume and park (#6058) in the conformance check below
+        await loadEvidence(); let rows = empty();
         if (rows.length && !matrixResumed) { // not already resumed by the self-check round above: resume once
           ev({ event: "HANDOFF_MATRIX_EMPTY", rows: rows.map((f) => String(f.detail).split(":")[0]), resumed: true });
           await fixRound("conformance", conformanceResumePrompt(rows, vcfg.mode, lane), rows, "conformance", failureLog(rows));
           result = (await readResult()) ?? result;
-          rows = result?.status === "fixed" ? empty() : [];
+          if (result?.status === "fixed") await loadEvidence(); rows = result?.status === "fixed" ? empty() : [];
         }
         if (rows.length) return await needsHuman(`The builder reported done with ${rows.length} empty requirement row(s) after a resume; the engine refuses the hand-off.\n\n${rows.map((f) => `- ${f.detail}`).join("\n")}`, OUTCOME_CODES.CONFORMANCE_OMISSION);
       }
@@ -3621,7 +3634,14 @@ export async function runCore(o) {
           }
         }
         checkCommandsFailing = true;
-        { const red = await guardRed(failed, { bypass: vcfg.guardBypass === true, all: true }); if (red === "bypass") { checkCommandsFailing = false; break; } if (red) return red; } // #5239: a guard that also fails on the base defers the lane; #5992: unless the lane is clear of the guarded surface
+        { const pre = []; const red = await guardRed(failed, { bypass: vcfg.guardBypass === true, all: true, onPreexisting: (p) => pre.push(...p) }); if (red === "bypass") { checkCommandsFailing = false; break; } if (red) return red;
+          if (pre.length) { // #6694: pre-existing red (fails on the base too, not a guard): dropped from this lane's failures, no builder round, no deferral
+            T.decisions.push(`Declared check(s) ${pre.map((f) => `\`${f.command}\``).join(", ")} also fail on ${base} and are not in the guard set: pre-existing, not this lane's; no fix round spent`);
+            ev({ event: "PRECHECK_BASE_PREEXISTING", round, commands: pre.map((f) => f.command) });
+            failed = failed.filter((f) => !pre.includes(f));
+            if (!failed.length) { checkCommandsFailing = false; break; }
+          }
+        } // #5239: a guard that also fails on the base defers the lane; #5992: unless the lane is clear of the guarded surface
         { // #6693: identical failing output to the previous round: another builder round (and tier escalation) cannot change it
           const sigs = new Map(failed.map((f) => [f.command, checkFailureSignature(f.output)]));
           const same = precheckSigs && failed.every((f) => precheckSigs.get(f.command) === sigs.get(f.command));
@@ -3941,7 +3961,7 @@ export async function runCore(o) {
     function guardOn() { return vcfg.guardBlock !== false && (vcfg.invariants ?? []).length > 0; }
     function guardFailing(failed) { return guardOn() && failed.some((f) => vcfg.invariants.includes(f.command)); }
     /** #5239: guard commands failing here are run once on the base; failing there too, the lane is deferred (base.red) and the introducing issue is told. null: the failure is the lane's. */
-    async function guardRed(failed, { bypass = false, all = false } = {}) { // #6694: all = probe every failed check on the base, not only the guard set (precheck rounds)
+    async function guardRed(failed, { bypass = false, all = false, onPreexisting = null } = {}) { // #6694: all = probe every failed check on the base, not only the guard set (precheck rounds)
       const g = all ? failed.filter((f) => guardOn() || !(vcfg.invariants ?? []).includes(f.command)) : failed.filter((f) => guardFailing([f]));
       if (!g.length || isSplit || !io.runCommand) return null;
       const baseRuns = await heavyStep("precheck", () => runOnBase({ commands: g.map((f) => f.command), git, runCommand: io.runCommand, mergeBase: base, cwd: wt, env: laneEnv(), timeoutMs: vcfg.precheckTimeoutSeconds * 1000 }));
@@ -3958,6 +3978,10 @@ export async function runCore(o) {
         if (ok.length) { T.decisions.push(`env.base_probe: guard command(s) ${ok.map((f) => `\`${f.command}\``).join(", ")} pass on the bare ${base} tip at the host; the sandbox base failure is environment, no issue filed`); baseRed = baseRed.filter((f) => !ok.includes(f)); }
       }
       if (!baseRed.length) return null;
+      if (all && !vcfg.precheckBlock) { // a non-guard check that is red on the base too is pre-existing: not the lane's to fix, and (checks non-blocking) no reason to defer it; the guard set, or verify.precheck_block, still defers (#5239, #6694 R1)
+        const pre = baseRed.filter((f) => !guardFailing([f]));
+        if (pre.length) { onPreexisting?.(pre); baseRed = baseRed.filter((f) => !pre.includes(f)); if (!baseRed.length) return null; }
+      }
       // #5913: a lane whose own diff touches the failing guard's files may be the base fix; deferring it behind the red it repairs is circular. Skip the deferral only when the guard re-run on the lane tree passes.
       const changedNow = String(await git(["diff", "--name-only", `${base}...HEAD`]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean);
       if (diffTouchesGuard({ changed: changedNow, failed: baseRed })) {
@@ -4488,6 +4512,24 @@ export async function runCore(o) {
       const depFail = depInstallFailures({ results: depResults, changedFiles: files });
       for (const l of depFail.logged) if (!T.decisions.includes(l)) T.decisions.push(l);
       pc.failures.push(...depFail.block);
+      if (vcfg.testPolicy) { // #6715: verify.test_policy: naming and fails-on-base for the tests this lane added or changed
+        try {
+          const names = (t) => String(t ?? "").split("\n").map((x) => x.trim()).filter(Boolean);
+          const added = names(await git(["diff", "--name-only", "--diff-filter=A", `${base}...HEAD`]).catch(() => "")).filter(isTestPath);
+          const tests = [...new Set([...added, ...names(await git(["diff", "--name-only", "--diff-filter=M", `${base}...HEAD`]).catch(() => "")).filter(isTestPath)])];
+          const cmds = new Map(tests.map((t) => [t, commandFor(t, effective, vcfg.guardCommand)]).filter(([, c]) => c));
+          let baseResult = { passing: [] };
+          if (issueNamedTests(added, vcfg.testPolicyPatterns).length === 0 && cmds.size && io.runCommand) {
+            const seed = tests.filter((t) => cmds.has(t)).map((path) => ({ path, content: readFileSync(join(wt, path), "utf8") }));
+            const rows = await runOnBase({ commands: [...cmds.values()], seed, git, runCommand: io.runCommand, mergeBase: base, cwd: wt, env: laneEnv(), timeoutMs: vcfg.precheckTimeoutSeconds * 1000 });
+            baseResult = await failsOnBase({ tests: [...cmds.keys()], runBase: async (t) => rows.find((r) => r.command === cmds.get(t)) });
+          }
+          const pol = evaluateTestPolicy({ mode: vcfg.testPolicy, added, changedTests: tests, patterns: vcfg.testPolicyPatterns, baseResult });
+          ev({ event: "test_policy", mode: vcfg.testPolicy, violations: pol.violations.map((v) => `${v.kind}:${v.path}`) });
+          if (pol.violations.length) T.decisions.push(`Test policy (${vcfg.testPolicy}): ${pol.violations.map((v) => v.detail).join("; ")}`);
+          if (pol.block) pc.failures.push(...pol.violations.map((v) => ({ code: OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED, kind: "test_policy", detail: v.detail })));
+        } catch (e) { T.anomalies.push(`Test policy skipped: ${String(e?.message ?? e).split("\n")[0].slice(0, 160)}`); }
+      }
       // #5447: a test that could not run gets one provisioning pass (dependencies, pytest) and a fresh gate before the lane is given up
       const unrun = pc.failures.filter((f) => ["validate_env", "repro_env", "dep_install"].includes(f.kind));
       const wantsPytest = unrun.some((f) => /pytest/.test(`${f.tool ?? ""} ${f.detail}`));
@@ -4778,8 +4820,13 @@ export async function runCore(o) {
     const modes = rcfg ? rolloutModes(rcfg, files, (f) => readFileSync(join(wt, f), "utf8")) : [];
     const inert = modes.filter((m) => !m.live);
     const liveBlocks = liveDeferralBlocks(effective, modes); // #5285
-    const closing = closePlan(effective, { title: iss.title, labels: iss.labels, review, issueText, liveBlocks, wouldBlock: Boolean(shadowWould) && shadowWould !== "conforms" });
-    if (closing.held) T.decisions.push(`Issue kept open as partial (${closing.held === "would-block" ? "the enforced gate would block" : closing.held === "outcome-purpose" ? "an acceptance/benchmark/outcome issue with a deferred outcome requirement" : "more than a third of the binding requirements are deferred"}); the PR uses Refs, not Closes (#6332, #6495)`);
+    // #6756: the declared check is a shell command from the issue body: parse it only for a trusted author (fail closed)
+    const declAuthorTrusted = isTrustedActor({ association: await issueAssociation(ghc, repo, issue), type: iss.author?.is_bot ? "Bot" : "User", login: iss.author?.login });
+    const rawDecl = parseOutcomeSection(iss.body);
+    if (rawDecl && !declAuthorTrusted) T.decisions.push("Declared ## Outcome check ignored: the issue author is not a trusted actor (#6756)");
+    const outcomeDecl = declAuthorTrusted ? rawDecl : null, outcomeDark = outcomeDecl ? darkMerge({ modes, diagnostics: diagnosticsOnly(files) }) : { dark: false }; // #6739
+    const closing = closePlan(effective, { title: iss.title, labels: iss.labels, review, issueText, liveBlocks, outcomeCheck: outcomeDecl, dark: outcomeDark.dark, wouldBlock: Boolean(shadowWould) && shadowWould !== "conforms" });
+    if (closing.held) T.decisions.push(`Issue kept open as partial (${closing.held === "would-block" ? "the enforced gate would block" : closing.held === "dark-merge" ? "the change is dark (flag off or under 100% rollout, or diagnostics only), so the declared outcome is not claimed" : closing.held === "outcome-purpose" ? "an acceptance/benchmark/outcome issue with a deferred outcome requirement" : "more than a third of the binding requirements are deferred"}); the PR uses Refs, not Closes (#6332, #6495)`);
     // #6497: code reading a flag/backend that production config defaults to disabled ships dead: the epic's post-deploy journey proves it live
     let pdEpic = null;
     const pdDeps = scanProdDisabled({ tracked: String(await git(["ls-files"]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean), changed: files.filter((f) => !/\.(?:test|spec)\.|(?:^|\/)(?:tests?|__tests__)\//.test(f)), read: (f) => readFileSync(join(wt, f), "utf8") });
@@ -5179,13 +5226,15 @@ export async function runCore(o) {
     async function trainPlain() { return !isSplit; }
     function postMergeRecord() {
       const pend = pendingRecord(), notes = [];
-      const keepOpen = Boolean(closing.checklist || closing.liveBlocked || closing.transferred || pend.length);
+      const outcomeWait = Boolean(outcomeDecl) && closing.reason === "completed" && !pend.length; // #6739: the train closes the PR's part only
+      const keepOpen = Boolean(closing.checklist || closing.liveBlocked || closing.transferred || pend.length || closing.held === "dark-merge" || outcomeWait);
+      if (closing.held === "dark-merge") notes.push({ marker: "FORGE:TRACKED", body: `## Left open: partial\nMerged by PR #${pr}, but the merge is dark (flag off or under 100% rollout, or diagnostics only); recorded partial, the declared outcome is not claimed.` });
       if (pend.length) notes.push({ marker: "FORGE:FOLLOWUP_PENDING", body: renderPendingFollowups(pend, pr) });
       if (closing.checklist) notes.push({ marker: "FORGE:TRACKED", body: `## Left open: partial\nMerged by PR #${pr}, but these acceptance criteria are not met by it:\n${(closing.unticked ?? []).map((u) => `- [ ] ${u}`).join("\n")}${closing.tracked?.length ? `\n\nTracked in ${closing.tracked.join(", ")}.` : ""}` });
       if (closing.transferred) notes.push({ marker: "FORGE:TRACKED", body: `## Left open: transferred, not met\nMerged by PR #${pr}, but these end-to-end/manual requirements were not run in the lane:\n${(closing.transfer ?? closing.open ?? []).map((r) => `- ${r.id}`).join("\n")}` });
       if (closing.liveBlocked) notes.push({ marker: "FORGE:TRACKED", body: `## Left open: live acceptance deferred on a default-on change\nMerged by PR #${pr}, but these requirements still need live verification:\n${(closing.blocks ?? []).map((b) => `- ${b.id} (flag ${b.flag})`).join("\n")}` });
       if (!keepOpen && closing.tracked?.length) notes.push({ marker: "FORGE:TRACKED", body: `## Remaining work tracked\nClosed as completed by PR #${pr}. The contracted deferred and post-deploy requirements are tracked in ${closing.tracked.join(", ")}.` });
-      return { keepOpen, notes, ...(pend.length ? { pendingFollowups: pend } : {}), ...(seqLease ? { sequence: true } : {}) };
+      return { keepOpen, notes, ...(outcomeWait ? { outcome: { decl: outcomeDecl, pr, authorTrusted: declAuthorTrusted } } : {}), ...(pend.length ? { pendingFollowups: pend } : {}), ...(seqLease ? { sequence: true } : {}) };
     }
     async function trainHandover(why, conflicting = false) {
       if (!conflicting && e2eHead !== localHead) { const g = await e2eGate(); if (g?.done) return g.done; if (g?.again) return { again: true }; } // the e2e gate runs at the head in the lane; its merge-time record is replayed by the train
@@ -5481,18 +5530,21 @@ export async function runCore(o) {
     }
     const partial = closing.reason === "partial";
     const pendingKept = keepOpen; // a still-unfiled follow-up already kept it open
+    const outcomeWait = Boolean(outcomeDecl) && closing.reason === "completed" && !keepOpen; // #6739: a declared outcome check closes the PR's part only
+    if (outcomeWait) keepOpen = true;
     if (closing.checklist || closing.liveBlocked || closing.transferred || closing.held) keepOpen = true; // #5339: a transferred e2e/manual requirement is not met; // #5240: an unmet acceptance checkbox is not closed as completed; #5285: nor a default-on change with live acceptance deferred
     if (closing.liveBlocked) { // #5285: post what blocks the close
       try { await post("FORGE:TRACKED", `## Left open: live acceptance deferred on a default-on change\nMerged by PR #${pr}, but the rollout is live and these requirements still need live verification:\n${closing.blocks.map((b) => `- ${b.id} (flag ${b.flag})`).join("\n")}\n\nKeep the flag default-off until they are verified, or verify them and close.${closing.tracked.length ? ` Tracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the trajectory decision records it too */ }
     }
     // #5152: a merged change is `completed` even when partial: the remainder is tracked (FORGE:TRACKED), not dropped
     if (!keepOpen && !(await closeBlockers("completed", pr)).length) await closeMergedIssue({ gh: ghw, repo, issue, label: false, outcome: { git: io.git, def: lane, cwd } }); // #5505: not while another own PR is open
+    if (outcomeWait && !(await closeBlockers("completed", pr)).length) await bindDeclared({ gh: ghw, repo, issue, decl: outcomeDecl, pr, authorTrusted: declAuthorTrusted }); // #6739: workflow:awaiting-outcome; sweepDue evaluates it
     if (closing.transferred) { // #5339: record what is transferred, not met
       try { await post("FORGE:TRACKED", `## Left open: transferred, not met\nMerged by PR #${pr}, but these end-to-end/manual requirements were not run in the lane:\n${(closing.transfer ?? closing.open).map((r) => `- ${r.id}: ${r.transferred ? `transferred to epic #${r.transferred} (post-deploy journey)` : "no epic to take it"}`).join("\n")}${closing.tracked.length ? `\n\nTracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the PR body carries them too */ }
     } else if (closing.liveBlocked) { /* #5285: posted above */ } else if (closing.checklist) { // #5240: partial: left open; the unticked criteria, tracked follow-ups and any inert rollout are the record
       try { await post("FORGE:TRACKED", `## Left open: partial\nMerged by PR #${pr}, but these acceptance criteria are not met by it:\n${closing.unticked.map((u) => `- [ ] ${u}`).join("\n")}${closing.tracked.length ? `\n\nTracked in ${closing.tracked.join(", ")}.` : ""}${inert.length ? `\n\nInert in production: the change takes effect only behind ${inert.map((m) => `\`${m.flag}\` (mode: ${m.mode})`).join(", ")}; the production outcome is not claimed.` : ""}`); } catch { /* the PR body and FORGE:STATE carry them */ }
     } else if (closing.held && !pendingKept) { // #6332: left open as partial; the unmet rows are the record
-      try { await post("FORGE:TRACKED", `## Left open: partial\nMerged by PR #${pr}, but the issue stays open: ${closing.held === "would-block" ? "the conformance gate would have blocked this change" : "more than a third of its binding requirements are deferred"}.\n${closing.open.map((r) => `- ${r.id}: ${String(r.quote ?? "").slice(0, 160)}`).join("\n")}${closing.tracked.length ? `\n\nTracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the PR body and FORGE:STATE carry them */ }
+      try { await post("FORGE:TRACKED", `## Left open: partial\nMerged by PR #${pr}, but the issue stays open: ${closing.held === "would-block" ? "the conformance gate would have blocked this change" : closing.held === "dark-merge" ? "the merge is dark (flag off or under 100% rollout, or diagnostics only); recorded partial, the declared outcome is not claimed" : "more than a third of its binding requirements are deferred"}.\n${closing.open.map((r) => `- ${r.id}: ${String(r.quote ?? "").slice(0, 160)}`).join("\n")}${closing.tracked.length ? `\n\nTracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the PR body and FORGE:STATE carry them */ }
     } else if (keepOpen) { // #5159: the issue is not closed while a follow-up is pending, so the note must not say it is
       if (partial || closing.tracked.length) try { await post("FORGE:TRACKED", `## Left open: follow-up pending\nMerged by PR #${pr}; the issue stays open until the pending follow-up is filed (FORGE:FOLLOWUP_PENDING).${partial ? " The investigation's stated question is not answered in this change." : ""}${closing.tracked.length ? ` Already tracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the PR body links them too */ }
     } else if (partial) {

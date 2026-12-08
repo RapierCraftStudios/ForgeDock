@@ -68,7 +68,7 @@ export function consolidatedReport(results) {
 
 /** The FORGE:VERIFY annotation body: verdicts with truncated evidence; no_delta is flagged for the reviewer. */
 export function renderVerify({ results, mode, env }) {
-  const rows = results.map((r) => `| ${r.requirement} | ${r.verdict}${r.verdict === "no_delta" ? " (passes on base too: reviewer, check)" : ""} | ${cut(r.head?.ran ?? r.action, 120).replace(/\|/g, "\\|")} | ${cut(r.head?.observed ?? "", 160).replace(/[|\n]/g, " ")} |`);
+  const rows = results.map((r) => `| ${r.requirement} | ${r.verdict}${r.verdict === "no_delta" ? " (passes on base too: reviewer, check)" : ""} | ${cut(r.head?.ran ?? r.action, 120).replace(/\\/g, "\\\\").replace(/\|/g, "\\|")} | ${cut(r.head?.observed ?? "", 160).replace(/[|\n]/g, " ")} |`);
   const ev = results.filter((r) => r.head).map((r) => `#### ${r.requirement}\nhead: \`${cut(r.head.ran, 200)}\`\n\n\`\`\`\n${cut(r.head.output)}\n\`\`\`\n${r.base ? `base:\n\n\`\`\`\n${cut(r.base.output)}\n\`\`\`\n` : ""}`);
   return `<!-- ${VerifyRunnerVERIFY_MARKER} ${mode} -->\n## Acceptance verification (${mode})\n\n${env && env.ok === false ? `Environment: ${env.code}\n\n` : ""}| Requirement | Verdict | Ran | Observed |\n|---|---|---|---|\n${rows.join("\n")}\n\n${ev.join("\n")}`;
 }

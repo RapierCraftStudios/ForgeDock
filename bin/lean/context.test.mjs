@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // bin/lean siblings (#6716): rollup-runner is not enumerated here.
+// bin/lean siblings (#6742): claimed is not enumerated here.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path"; // #5751: the cache path uses the host separator
@@ -652,5 +653,6 @@ describe("#5340 sibling-aware context", () => {
 });
 
 // #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.
+// #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.
 
 // #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.
