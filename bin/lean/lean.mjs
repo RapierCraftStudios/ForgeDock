@@ -165,6 +165,7 @@ import { planStale, stackedBaseBlock, validStackedOn, cascadeDecision, invalidat
 import { runLightStep, runLightTests, lightBuildPrompt, upgradeNote, renderLiteReceipt } from "./lightlane.mjs";
 
 import { stampBody } from "./origin-stamp.mjs";
+import { bindOutcome } from "./outcomestate.mjs"; // #6654
 import { keptMarkerSatisfied, mergeLiveMarker } from "./suspend-marker.mjs"; // #6400
 /**
  * #4267: what a recovery lane does per code. Codebase-agnostic: the repo's own checks and logs only. Keys stay in step
@@ -385,7 +386,7 @@ const defaultCredExec = (args) => {
  *                                   (default true) is false when the runner may launch another attempt: the lane then never relabels (#4302)
  */
 /** #5836: the post-merge steps shared by the lane and the merge train: close the issue as completed, then (label) `workflow:merged` and (branch) delete the lane branch on origin. All best effort. */
-export async function closeMergedIssue({ gh, repo, issue, label = true, branch = null }) {
+export async function closeMergedIssue({ gh, repo, issue, label = true, branch = null, outcome = null }) {
   const acc = await closeGuard({ io: { gh }, repo, issue }); // #6493: an epic of a gated milestone stays open until its journeys pass
   if (!acc.ok) return { closed: false, reasons: acc.reasons };
   try { await gh(["issue", "close", String(issue), "-R", repo, "--reason", "completed"]); } catch { /* the issue stays open for the sweep */ }
@@ -393,6 +394,7 @@ export async function closeMergedIssue({ gh, repo, issue, label = true, branch =
     await clearPipelineLabels({ gh, repo, issue });
     try { await gh(["issue", "edit", String(issue), "-R", repo, "--add-label", "workflow:merged"]); } catch { /* best effort */ }
   }
+  if (outcome) await bindOutcome({ gh, repo, issue, ...outcome }); // #6654: outcome:pending when the issue names a baseline check; best effort
   if (branch) { try { await gh(["api", "-X", "DELETE", `repos/${repo}/git/refs/heads/${branch}`]); } catch { /* already gone */ } }
 }
 
@@ -5385,7 +5387,7 @@ export async function runCore(o) {
       try { await post("FORGE:TRACKED", `## Left open: live acceptance deferred on a default-on change\nMerged by PR #${pr}, but the rollout is live and these requirements still need live verification:\n${closing.blocks.map((b) => `- ${b.id} (flag ${b.flag})`).join("\n")}\n\nKeep the flag default-off until they are verified, or verify them and close.${closing.tracked.length ? ` Tracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the trajectory decision records it too */ }
     }
     // #5152: a merged change is `completed` even when partial: the remainder is tracked (FORGE:TRACKED), not dropped
-    if (!keepOpen && !(await closeBlockers("completed", pr)).length) await closeMergedIssue({ gh: ghw, repo, issue, label: false }); // #5505: not while another own PR is open
+    if (!keepOpen && !(await closeBlockers("completed", pr)).length) await closeMergedIssue({ gh: ghw, repo, issue, label: false, outcome: { git: io.git, def: lane, cwd } }); // #5505: not while another own PR is open
     if (closing.transferred) { // #5339: record what is transferred, not met
       try { await post("FORGE:TRACKED", `## Left open: transferred, not met\nMerged by PR #${pr}, but these end-to-end/manual requirements were not run in the lane:\n${(closing.transfer ?? closing.open).map((r) => `- ${r.id}: ${r.transferred ? `transferred to epic #${r.transferred} (post-deploy journey)` : "no epic to take it"}`).join("\n")}${closing.tracked.length ? `\n\nTracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the PR body carries them too */ }
     } else if (closing.liveBlocked) { /* #5285: posted above */ } else if (closing.checklist) { // #5240: partial: left open; the unticked criteria, tracked follow-ups and any inert rollout are the record
