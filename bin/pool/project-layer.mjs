@@ -12,6 +12,7 @@ import { join, posix } from "node:path";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { detect, pyHint, depCommands } from "../lean/depcache.mjs";
+import { scanRepoSetupInstalls, setupInstallArgv, setupProvidedEnv } from "../../scripts/ci-local/setup-installs.mjs";
 import { isLaneToolsTagOf, buildErrorTail } from "./lane-tools.mjs";
 
 const JS = new Set(["pnpm", "npm", "yarn"]);
@@ -49,7 +50,7 @@ function pythonHint(fs, wt) {
 }
 
 /** {ecosystems, lockfiles, node, python, files, hash} for a worktree; hash is null when there is nothing to install. */
-export function deriveProjectDeps(worktree, fs = nodeFs) {
+export function deriveProjectDeps(worktree, fs = nodeFs, { scan = scanRepoSetupInstalls } = {}) {
   const found = detect(fs, worktree).filter((d) => !d.skip);
   const lockfiles = found.map((d) => ({ eco: d.eco, dir: d.dir ?? ".", path: d.dir ? `${d.dir}/${d.lock}` : d.lock, ...(d.berry ? { berry: true } : {}) }));
   const files = {};
@@ -64,11 +65,15 @@ export function deriveProjectDeps(worktree, fs = nodeFs) {
   const ecosystems = [...new Set(lockfiles.map((d) => d.eco))].sort();
   const node = lockfiles.some((d) => JS.has(d.eco)) ? nodeHint(fs, worktree) : null;
   const python = lockfiles.some((d) => !JS.has(d.eco)) ? pythonHint(fs, worktree) : null;
-  if (!lockfiles.length) return { ecosystems, lockfiles, node, python, files, hash: null };
+  // #6644: the packages the repo's CI workflows install in setup steps join the layer, keyed by the hash of the extracted install lines
+  let setup = { installs: [], hash: "" };
+  try { const s = scan({ repo: worktree }); if (s.installs.length) setup = { installs: s.installs, hash: s.hash }; } catch { /* no CI definitions */ }
+  if (!lockfiles.length && !setup.installs.length) return { ecosystems, lockfiles, node, python, files, hash: null };
   const h = createHash("sha256").update(`v1\0${node ?? ""}\0${python ?? ""}\0${process.arch}\0`);
+  if (setup.hash) h.update(`setup\0${setup.hash}\0`); // absent for a repo with no setup installs: its existing layer tags are unchanged
   for (const d of lockfiles) h.update(`${d.eco}\0${d.path}\0${d.berry ? 1 : 0}\0`);
   for (const k of Object.keys(files).sort()) h.update(`${k}\0${files[k]}\0`);
-  return { ecosystems, lockfiles, node, python, files, hash: h.digest("hex") };
+  return { ecosystems, lockfiles, node, python, files, setup, hash: h.digest("hex") };
 }
 
 /** Per-project image tag: base plus 12 hex of the deps hash; separate from the lane_tools `-t` tag. */
@@ -96,6 +101,14 @@ export function projectLayerDockerfile(baseImage, deps) {
     out.push(`COPY ctx/${d.dir === "." ? "" : d.dir} ${target}/`, `WORKDIR ${target}`);
     for (const [cmd, args] of cmds) out.push(`RUN ${[cmd, ...args].map(q).join(" ")}`);
   }
+  if (deps.setup?.installs?.length) { // #6644: outside every worktree; ci-local reads the manifest through FORGE_CI_LOCAL_SETUP_PROVIDED
+    const d = `${PROJECT_LAYER_ROOT}/setup`;
+    for (const i of deps.setup.installs) {
+      const [cmd, args, extra] = setupInstallArgv(i, d);
+      out.push(`RUN ${Object.entries(extra).map(([k, v]) => `${k}=${q(v)} `).join("")}${[cmd, ...args].map(q).join(" ")}`);
+    }
+    out.push(`COPY setup-manifest.json ${d}/manifest.json`, `ENV FORGE_CI_LOCAL_SETUP_PROVIDED=${d}/manifest.json`);
+  }
   return [...out, "WORKDIR /", ""].join("\n");
 }
 
@@ -112,6 +125,7 @@ async function buildLayer({ tag, baseImage, deps, docker, buildTimeoutMs }) {
       writeFileSync(p, text);
     }
     for (const d of deps.lockfiles) mkdirSync(join(dir, "ctx", d.dir === "." ? "" : d.dir), { recursive: true });
+    if (deps.setup?.installs?.length) writeFileSync(join(dir, "setup-manifest.json"), JSON.stringify({ hash: deps.setup.hash, lines: deps.setup.installs.map((i) => i.line), env: setupProvidedEnv(`${PROJECT_LAYER_ROOT}/setup`, { all: true }) }));
     writeFileSync(join(dir, "Dockerfile"), projectLayerDockerfile(baseImage, deps));
     const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`build timed out after ${buildTimeoutMs}ms`)), buildTimeoutMs); });
     await Promise.race([docker.build(dir, tag, {}), timeout]);
@@ -126,7 +140,7 @@ async function buildLayer({ tag, baseImage, deps, docker, buildTimeoutMs }) {
  * {image: baseImage, building: true}; a build that failed in the last PROJECT_BUILD_RETRY_MS returns {image: baseImage, failed}.
  */
 export async function projectLayerImageNow({ deps, baseImage, docker, buildTimeoutMs = 45 * 60000, now = Date.now }) {
-  if (!deps?.hash || !deps.lockfiles?.length) return { image: baseImage };
+  if (!deps?.hash || (!deps.lockfiles?.length && !deps.setup?.installs?.length)) return { image: baseImage };
   const tag = projectLayerTag(baseImage, deps.hash);
   try { if (await docker.hasImage?.(tag)) return { image: tag }; } catch { return { image: baseImage }; }
   const f = FAILED.get(tag);
