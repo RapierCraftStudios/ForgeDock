@@ -768,6 +768,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
       rec.state = "exited";
       rec.finishedAt = now();
       rec.error = String(e.stderr || e.message).slice(0, 500);
+      { const c = classifySandboxEnd({ error: rec.error }); rec.endReason = c.code ? c : { ...c, reason: `launch failed: ${rec.error.slice(0, 200)}` }; } // #6662: a launch failure carries a reason too
       log.error?.(`launch ${spec.id} failed: ${rec.error}`);
     } finally {
       rmSync(envFile, { force: true }); // secrets live only in the container's env

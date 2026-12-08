@@ -388,13 +388,11 @@ describe("#4491 before/after compare", () => {
   });
 });
 
-describe("#5347 calls/turn alert", () => {
+describe("#6673 calls/turn is informational", () => {
   const lines = (p50, n) => formatEfficiencyLines({ ...efficiencyMetrics({}), tool_calls_per_turn_p50: p50, tool_calls_per_turn_n: n });
-  it("fires below the threshold with enough samples; silent above it, with few samples or no data", () => {
-    assert.ok(lines(1.03, 5).some((l) => /^ALERT: calls\/turn p50 1\.03/.test(l)));
-    assert.ok(!lines(2.1, 5).some((l) => l.startsWith("ALERT")));
-    assert.ok(!lines(1.03, 1).some((l) => l.startsWith("ALERT")));
-    assert.ok(!lines(null, 0).some((l) => l.startsWith("ALERT")));
+  it("prints the calls/turn figure but never an ALERT line, whatever the p50 or sample count", () => {
+    for (const [p50, n] of [[1.03, 5], [2.1, 5], [1.03, 1], [null, 0]]) assert.ok(!lines(p50, n).some((l) => l.startsWith("ALERT")));
+    assert.ok(lines(1.03, 5).some((l) => /^tools: calls\/turn p50 1\.03/.test(l)));
   });
 });
 

@@ -73,3 +73,33 @@ describe("wait: an ending without a result", () => {
     assert.equal(r.terminalReason, "engine-error");
   });
 });
+
+describe("#6662: endings that carried no reason", () => {
+  const gone = () => httpTransport({ endpoint: "http://r", fetchFn: async () => ({ ok: false, status: 404, headers: new Headers(), text: async () => "{}" }) });
+  it("gone router: a 404 sandbox is deferred as sandbox.agent_restart with a recorded reason", async () => {
+    const tr = gone();
+    assert.equal(await tr.status("s1"), "gone");
+    assert.match(tr.endReason("s1"), /missing on its pool agent/);
+    const r = await tr.result("s1");
+    assert.deepEqual([r.terminalReason, r.code], ["deferred", "sandbox.agent_restart"]);
+  });
+  it("a 404 result for a sandbox never seen gone stays null", async () => {
+    assert.equal(await gone().result("s2"), null);
+  });
+  it("an exited sandbox with no end reason names its agent in the engine-error detail", async () => {
+    const prov = { name: "fake", idFor: (n) => `fake-${n}`, start: async ({ issue }) => ({ provider: "fake", id: `fake-${issue}`, issue, agent: "mrdubey" }), status: async () => "exited", fetchResult: async () => null, teardown: async () => true };
+    const r = await providerLanes({ provider: prov, laneArgs: () => [], ledgerFor: () => null, pollMs: 1, sleep: async () => {} }).runOne(7, "staging");
+    assert.equal(r.terminalReason, "engine-error");
+    assert.match(r.detail, /no end reason reported by agent mrdubey/);
+  });
+  it("a pool-agent launch failure with ENOSPC exposes a typed end reason", async () => {
+    const { createAgent } = await import("../pool/agent.mjs");
+    const { tmpDir } = await import("../tests/_tmp.mjs");
+    const docker = { async run() { throw Object.assign(new Error("x"), { stderr: "write /work: no space left on device" }); }, async inspect() { return null; }, async remove() {}, async listLabelled() { return []; }, async listVolumes() { return []; }, async removeVolume() {}, async wipe() {}, async removeWorkDir() {}, async pruneWorkDirs() {} };
+    const quiet = { info() {}, warn() {}, error() {} };
+    const agent = createAgent({ name: "a1", listen: { host: "127.0.0.1", port: 7711 }, router_url: "http://router:7710", state_dir: tmpDir("cs-end-"), allow_cpus: 32, allow_mem_gb: 64, lease_ttl_s: 600, token: "t" }, { docker, now: () => 1_000_000, log: quiet, live: () => ({ ok: true }), hostDisk: () => ({ gb: 500, path: "/x" }) });
+    const spec = { id: "e1", issue: 1, batch: "b1", repo: { slug: "o/r", url: "https://github.com/o/r.git", ref: "staging" }, command: ["x"], result_file: "/result/1.json" };
+    await agent.launch({ spec, cpus: 1, mem_gb: 1 });
+    assert.equal(agent.store.data.sandboxes.e1.endReason.code, "sandbox.disk_full");
+  });
+});

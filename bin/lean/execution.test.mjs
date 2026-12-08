@@ -293,7 +293,7 @@ describe("providerLanes: sandbox ledger and teardown on every exit path (#4253)"
     assert.equal(r.terminalReason, "engine-error");
     assert.equal(r.agent, "legion");
     assert.equal(r.lostWithoutResult, true);
-    assert.match(r.detail, /^sandbox fake-7 exited without a result$/, "detail text unchanged");
+    assert.match(r.detail, /^sandbox fake-7 exited without a result \(no end reason reported by agent legion\)$/);
     const lim = await lost("x\n[lane] deferred: usage limit hit; resets at 3:20pm (UTC)\n");
     assert.equal(lim.terminalReason, "deferred");
     assert.equal(lim.code, "rate_limited");

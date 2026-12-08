@@ -24,3 +24,11 @@ Every agent self-update rebuilt `forgedock-lane:<version>` from `pool/image/Dock
 - The package must be public so hosts pull anonymously. A new ghcr.io package starts private: set visibility to public once (org Packages, `forgedock-lane`, Package settings). The publish job warns when an anonymous pull fails; until then hosts build locally.
 - Only the version tag is pulled; the `r-<recipe>` tag is for audit and manual seeding (`docker pull`, then `docker tag`).
 - The agent bundle closure is unchanged: `lane-image.mjs` lives in `bin/pool`.
+
+## Workflow setup installs (#6644)
+A replayed CI job whose workflow installs a tool in a setup step (`pip install`, `npm install --prefix`, `cargo install`, `go install`) could not run in the lane; #6565 only classified it `env.setup_step`.
+- `scripts/ci-local/setup-installs.mjs` scans the planner's jobs (every CI adapter, no model call) and extracts installs through `parseSetupInstall` (`adapters/common.mjs`): allowlisted managers, registry specs only; shell expansion, pipes, URL/VCS/path sources and unknown flags are skipped and listed, never run. The set is keyed by a hash of the extracted install lines.
+- `depcache.prepareSetup` installs the set into `<depcache root>/<repo>/setup/setup-<hash>` (outside the worktree, #5819) and writes a manifest `{hash, lines, env}`; `prepare` appends that row only when the workflows install something. A failure leaves `setup-<hash>.failed.json` and a `failed` row (`eco: null`, so it is logged, never a blocking dependency failure).
+- `project-layer.mjs` adds the set to the layer hash and Dockerfile (`/opt/project-deps/setup`, `ENV FORGE_CI_LOCAL_SETUP_PROVIDED`); repos without setup installs keep their existing layer tag.
+- `ci-local run` finds the manifest (that env var, else the depcache entry for its plan's hash), skips each provided setup step, prepends the provided PATH/PYTHONPATH/NODE_PATH, and prints `CI_LOCAL_SETUP_PROVIDED: <job> | <step> | <install>`. Without a manifest the #6565 gap line is unchanged; with a recorded pre-install failure it gains `[pre-install failed: ...]` and `ciPrecheckOutcome` keeps `env.setup_step`, naming it.
+- `FORGE_DEPCACHE=0` disables pre-install and provision. The `unrunnable` rate on a batch (<5%) is measured after deploy.

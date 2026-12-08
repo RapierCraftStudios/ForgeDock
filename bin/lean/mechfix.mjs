@@ -84,8 +84,17 @@ export function applyEnumerating({ missing = [], cwd, fsx = fs } = {}) {
   return { applied, remaining, originals };
 }
 
+const shq = (t) => (/^[\w./@-]+$/.test(t) ? t : `'${t.replace(/'/g, "'\\''")}'`);
+
+/** #6660: the command that runs one edited enumerating test, or null when no runner is known for its language (ts/tsx registries). */
+export function enumeratingTestCommand(path) {
+  if (/\.[cm]?js$/.test(path)) return `node --test ${shq(path)}`;
+  if (/\.py$/.test(path)) return `python -m pytest -q ${shq(path)}`;
+  return null;
+}
+
 /**
- * #5480: run each test file applyEnumerating edited (`runTest(path)` -> true when green); a red one gets its original text
+ * #5480: run each test file applyEnumerating edited (`runTest(path)` -> true when green, null when no runner exists for it: #6660 keeps that edit, the detector re-run is its check); a red one gets its original text
  * back and its rows move to `remaining`, so the engine never commits an edit that fails a test.
  * @returns {Promise<{applied: object[], remaining: object[]}>}
  */
@@ -94,10 +103,10 @@ export async function verifyApplied({ result, cwd, runTest, fsx = fs } = {}) {
   for (const [test, before] of result?.originals ?? []) {
     const rows = (result.applied ?? []).filter((m) => m.test === test);
     let green = false;
-    try { green = (await runTest(test)) === true; } catch { green = false; }
+    try { const g = await runTest(test); green = g === true || g === null; } catch { green = false; }
     if (green) { applied.push(...rows); continue; }
     try { fsx.writeFileSync(join(cwd, test), before); } catch { /* the detector re-run still sees the file */ }
-    remaining.push(...rows);
+    remaining.push(...rows.map((m) => ({ ...m, reason: `edited test ${test} failed its run; original restored` })));
   }
   return { applied, remaining };
 }

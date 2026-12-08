@@ -1123,7 +1123,7 @@ export function interfaceDecisionFailures(contract, result, changedFiles) {
 const tagText = (q) => String(q ?? "").replace(/`[^`\n]*`/g, (span, at, all) => (/[^\s.,;:)]/.test(all.slice(at + span.length).replace(/`[^`\n]*\[type:[^`\n]*`/g, "")) ? "" : span));
 /** #6115: a base run that failed with a real (non-timeout, non-missing-runner, non-env) signature. */
 const baseRunRed = (b) => !!b && Number.isInteger(b.rc) && b.rc !== 0 && b.rc !== 124 && b.rc !== 127 && !toolGapFailures([b]).length && !/ModuleNotFoundError|ImportError/.test(String(b.output ?? ""));
-const wantsE2e = (r) => /\[type:(?:e2e|manual)\]/i.test(tagText(r?.quote));
+export const wantsE2e = (r) => /\[type:(?:e2e|manual)\]/i.test(tagText(r?.quote));
 /**
  * Deterministic checks before any reviewer tokens are spent: unauthorized files, failed or missing validation,
  * requirements not implemented, deferrals without a tracking issue, and unexempted hotspot growth. Returns {ok, failures[], superseded[]}; each failure carries a

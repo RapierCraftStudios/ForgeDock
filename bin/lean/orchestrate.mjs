@@ -131,7 +131,7 @@ import { createQueueClock } from "./queuecause.mjs";
 import { isHeld } from "./hold.mjs";
 import { engineFiledReason, isHostCapabilityCode, DEFAULT_ENGINE_FILED_CAP } from "./engine-filed.mjs";
 import { RECONCILE_MS, BREAKER_COOLDOWN_MS, freezeKind, diffSelection, readmitDue, needsDecisionDigest, environmentalDetail, closesManually } from "./reconcile.mjs";
-import { parseDependsOn } from "../engine/phases.mjs";
+import { parseDependsOn, isTrackerLabels } from "../engine/phases.mjs";
 import { detectNeeds } from "./execution.mjs"; // #6302
 import { classifyNeedsHuman, recoveryCodeOf, recoveryClassOf, OUTCOME_CODES, ENV_VALIDATE_PLACEMENT, ENV_VALIDATE_TIMEOUT, MECHANICAL_CODES } from "../engine/outcome-codes.mjs";
 import { detectGateDeadlock, formatGateDeadlock } from "./gatewatch.mjs";
@@ -699,7 +699,11 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     let extra = [];
     try { extra = typeof logicalDeps === "function" ? (logicalDeps(n) ?? []).filter((d) => Number.isSafeInteger(d) && d > 0 && d !== n) : []; } catch { extra = []; }
     if (typeof trusted === "function") { let ok = false; try { ok = (await trusted(n)) === true; } catch { ok = false; } if (!ok) return extra; }
-    return [...new Set([...parseDeps(body, n), ...extra])];
+    const all = [...new Set([...parseDeps(body, n), ...extra])];
+    if (typeof issueLabels !== "function") return all;
+    const keep = []; // #6658: a `tracking` / `epic` target is never a dependency edge
+    for (const d of all) { let names = []; try { names = (await issueLabels(d)) ?? []; } catch { names = []; } if (!isTrackerLabels(names)) keep.push(d); }
+    return keep;
   };
   // #5112: a dependency that ended `decomposed` (sub-issues joined, mode not off) is its sub-issues, to a fixpoint; used on every edge write.
   const throughDecomposed = (ds) => {
@@ -1993,6 +1997,12 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     markKept(held.filter((n) => keptBoxes.has(n)), true, "held");
     markKept(freed.filter((n) => keptBoxes.has(n) && !opPause), false, "held");
     for (const n of held) if (running.has(n)) update({ issue: n, outcome: "hold", detail: `#${n} held after launch: lane still running` }); // #5526
+    // #6658: `--stop` holds with a "stop lane" reason: the running lane (a remote sandbox too) is stopped, not left to run
+    let stopInfo = null; try { stopInfo = held.some((n) => running.has(n)) ? getHoldInfo?.() ?? null : null; } catch { stopInfo = null; }
+    for (const n of held) if (running.has(n) && String(stopInfo?.[n]?.reason ?? "").startsWith("stop lane") && stopLane) {
+      decided({ issue: n, what: `stopping the running lane of #${n} (forgedock orchestrate --stop)`, why: "operator request", alternative: "let the lane finish" });
+      try { Promise.resolve(stopLane(n, runRecs.get(n))).catch(() => {}); } catch { /* best effort */ }
+    }
     if (held.length) {
       decided({ issue: null, what: `held ${fmt(held)} (forgedock orchestrate --hold)`, why: "operator request", alternative: "cancel the batch" });
       update({ issue: null, outcome: "hold", detail: fmt(held), ...(freezeKind(holdReason(held[0])) ? { freeze: freezeKind(holdReason(held[0])) } : {}) });

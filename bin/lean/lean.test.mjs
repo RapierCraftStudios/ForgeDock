@@ -7552,6 +7552,48 @@ describe("local-mode CI fix rounds at merge and declared pre-PR check commands (
     assert.match(traj(w)[0], /builder made no new commit for them/);
   });
 
+  it("#6693 unrunnable: pytest rc 4 on every run costs no builder round and the lane continues", async () => {
+    const w = world(); const ran = [];
+    w.io.runCommand = async (a) => { ran.push(a.command); return /pytest/.test(a.command) ? { rc: 4, output: "ERROR: usage: conftest import failed" } : { rc: 0, output: "" }; };
+    const r = await run(w, { precheck: { commands: ["python -m pytest -q tests/test_a.py"] }, verify: { maxRounds: 3 } });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(builders(w).filter((b) => /declared check commands failed/.test(b[4])).length, 0, "no builder round");
+    assert.ok(ran.some((c) => /--collect-only/.test(c)), "probed first");
+    assert.match(traj(w)[0], /env\.unrunnable/);
+  });
+
+  it("#6693 unrunnable: rc 1 on the real run (collection fine) still reaches the builder", async () => {
+    const w = world(); let rc = 1;
+    w.io.runCommand = async (a) => (/--collect-only/.test(a.command) ? { rc: 0, output: "" } : { rc, output: "1 failed" });
+    const inner = w.io.runner;
+    w.io.runner = async (c) => { const res = await inner(c); if (/declared check commands failed/.test(c.prompt)) rc = 0; return res; };
+    const r = await run(w, { precheck: { commands: ["python -m pytest -q tests/test_a.py"] }, verify: { maxRounds: 3 } });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(builders(w).filter((b) => /declared check commands failed/.test(b[4])).length, 1, "one builder round");
+  });
+
+  it("#6693 identical failing output twice spends no further builder round", async () => {
+    const w = world();
+    w.io.runCommand = async () => ({ rc: 1, output: "FAILED test_a in 0.1s" });
+    const r = await run(w, { precheck: { commands: ["make lint"] }, verify: { maxRounds: 5 } });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(builders(w).filter((b) => /declared check commands failed/.test(b[4])).length, 1, "the repeat is not sent to the builder");
+    assert.match(traj(w)[0], /identical to the previous round/);
+  });
+
+  it("#6693 deps prepared once before the first precheck when a pytest check is picked; none for a non-python check", async () => {
+    const w = world(); let prep = 0; const order = [];
+    w.io.deps = { prepare: async () => { prep++; order.push("prepare"); return []; } };
+    w.io.runCommand = async (a) => { order.push(a.command); return { rc: 0, output: "" }; };
+    await run(w, { precheck: { commands: ["python -m pytest -q tests/test_a.py"] } });
+    assert.ok(order.indexOf("prepare") < order.findIndex((c) => /pytest/.test(c)), "prepared before the probe");
+    const w2 = world(); let prep2 = 0;
+    w2.io.deps = { prepare: async () => { prep2++; return []; } };
+    w2.io.runCommand = async () => ({ rc: 0, output: "" });
+    await run(w2, { precheck: { commands: ["make lint"] } });
+    assert.equal(prep - prep2, 1, "exactly one more prepare than a non-python check lane (the install gate runs one in both)");
+  });
+
   it("#4318/#4331 pre-PR: a round has a total budget; a command gets what is left, the rest are deferred to CI, not a failure", async () => {
     const w = world(); const ran = [];
     w.io.runCommand = async ({ command, timeoutMs }) => { ran.push([command, timeoutMs]); w.clock += 60000; return { rc: 0, output: "" }; };

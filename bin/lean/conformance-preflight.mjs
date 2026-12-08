@@ -9,9 +9,10 @@
  * (REQUIREMENT_UNVERIFIED, in-lane deferral) to the builder's own view. Pure: no I/O.
  */
 
-import { applyAmendments, unverifiedRequirements, inLaneDeferral, isTestPath } from "./conformance.mjs";
+import { applyAmendments, unverifiedRequirements, inLaneDeferral, isTestPath, isOutOfBand, wantsE2e, e2eVerified, prodOnlyE2e } from "./conformance.mjs";
 import { OUTCOME_CODES } from "../engine/outcome-codes.mjs";
 import { CONFORMANCE_MATRIX_EMPTY } from "./selfreview.mjs";
+import { fakeOnlyRuntimeRows } from "./realinfra.mjs";
 
 /** Preflight-only code: the engine records REQUIREMENT_UNVERIFIED as an event, not a failure code. */
 export const CONFORMANCE_UNVERIFIED = "conformance.unverified";
@@ -56,9 +57,10 @@ export function requirementMatrix(contract, result, readFile = null) {
  * The findings the engine's report-only checks would name for the current tree.
  * `validate`: the check's validate rows ({id, rc} ran, or {id, status} not run: "ci" = left to CI, which the engine accepts as
  * covering them; "deferred-to-ci" = not run, no evidence). Evidence is read as the engine reads it: a green rerun, else CI.
+ * `e2e` (optional {checks, isSpec, sandboxes, faked}): the repo's e2e config, as the reviewer's decide() gets it.
  * @returns {{code: string, kind: string, detail: string, section: string}[]}
  */
-export function preflightFindings({ contract: frozen, result = null, validate = [], readFile = null } = {}) {
+export function preflightFindings({ contract: frozen, result = null, validate = [], readFile = null, e2e = null } = {}) {
   if (!frozen || typeof frozen !== "object") return [];
   const contract = Array.isArray(result?.amendments) && result.amendments.length ? applyAmendments(frozen, result.amendments).contract : frozen;
   const rows = Array.isArray(validate) ? validate : [];
@@ -73,11 +75,32 @@ export function preflightFindings({ contract: frozen, result = null, validate = 
   for (const r of contract.requirements ?? []) {
     if (inLaneDeferral(r)) out.push({ code: CONFORMANCE_UNJUSTIFIED_DEFERRAL, kind: "unjustified_deferral", detail: `${r.id} is in-lane engineering work (bucket ${r.bucket ?? "none"}) contracted as ${r.disposition}: deliver it (amend-requirement to deliver); only post-deploy, owner and external items may be deferred`, section: SECTION[CONFORMANCE_UNJUSTIFIED_DEFERRAL] });
   }
+  if (Array.isArray(result?.requirements)) out.push(...e2eRowFindings(contract, result, e2e)); // the reviewer's e2e_row rule, judged in-session
   if (Array.isArray(result?.requirements)) { // the builder reported done: every deliver row must be closed in-session (#4149)
     const matrix = requirementMatrix(contract, result, readFile);
     // a row the builder reported deferred is the deferral gate's (tracked or untracked), not an empty matrix row
     const deferred = new Set(result.requirements.filter((x) => x?.status === "deferred").map((x) => x.id));
     for (const m of matrix.filter((x) => x.empty.length && !deferred.has(x.id))) out.push({ code: CONFORMANCE_MATRIX_EMPTY, kind: m.missing ? "requirement_no_status" : "matrix_empty", ...(m.missing ? { reqId: m.id, quote: m.quote } : {}), detail: `${m.id}: requirement -> file:line -> test row is missing ${m.empty.join(" and ")} (matrix: ${matrix.map((x) => `${x.id}=${x.evidence || "-"}=>${x.test || "-"}`).join("; ")}); fill ${m.id}'s status row in result.json`, section: SECTION[CONFORMANCE_MATRIX_EMPTY] });
   }
+  return out;
+}
+
+/**
+ * The reviewer's `e2e_row` rule (decide() in conformance.mjs) for the builder's own result rows: a deliver [type:e2e]/[type:manual]
+ * requirement must cite (validated_by) a real e2e validate; a deferred one is not met. Production-only rows are precheck's e2e_placement.
+ */
+function e2eRowFindings(contract, result, e2e) {
+  const reported = new Map(result.requirements.map((x) => [x?.id, x]));
+  const out = [];
+  for (const r of contract.requirements ?? []) {
+    if (!wantsE2e(r)) continue;
+    const row = reported.get(r.id);
+    if (r.disposition === "deliver" && row && !isOutOfBand(r) && !prodOnlyE2e(r.quote) && !e2eVerified(row, contract, e2e)) {
+      out.push({ code: OUTCOME_CODES.CONFORMANCE_E2E_UNVERIFIED, kind: "e2e_row", detail: `${r.id} is a [type:e2e]/[type:manual] criterion but ${row.validated_by || "its validated_by"} is not a real end-to-end check (the repo's e2e set, Playwright/browser/live stack); run one and cite it in validated_by, or mark ${r.id} post-deploy`, section: "validate" });
+    } else if (r.disposition === "defer" && r.e2e_tracked !== true) {
+      out.push({ code: OUTCOME_CODES.CONFORMANCE_E2E_UNVERIFIED, kind: "e2e_row", detail: `${r.id} is a [type:e2e]/[type:manual] criterion deferred without a run; run the real path, or mark ${r.id} post-deploy`, section: "validate" });
+    }
+  }
+  for (const x of fakeOnlyRuntimeRows(contract, result.requirements, e2e?.faked ?? [], e2e?.sandboxes ?? [])) out.push({ code: OUTCOME_CODES.CONFORMANCE_E2E_UNVERIFIED, kind: "runtime_fake_only", detail: x.detail, section: "validate" }); // #6494
   return out;
 }
