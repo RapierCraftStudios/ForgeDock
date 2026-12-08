@@ -45,6 +45,7 @@ import { normalizeKindModes } from "./lean/conformance.mjs";
 import { parseEnforceDomains } from "./lean/review-trigger.mjs";
 import { viewIssue } from "./lean/gh-assoc.mjs";
 import { otherLaneOwner, clearLease } from "./lean/lanelock.mjs";
+import { makeClaimCheck, openClaimingPr, recordOverride } from "./lean/claimed.mjs"; // #6742
 import { parseExecution, placementNeeds, hostFallbackAllowed, detectNeeds } from "./lean/execution.mjs";
 import { openRotator, rotatorKind } from "./lean/rotator.mjs";
 import { relayPrefetchCommands } from "./lean/relay.mjs";
@@ -1107,13 +1108,16 @@ export function lastLocalRun(dir) {
  *                          more remain) starts its next cycle from investigate. Other
  *                          terminal reasons are not reopened.
  */
+/** --force <reason>: an explicit override (#6742 claims; batch requeue/add); null without a reason. */
+const forceOf = (argv) => { const v = flag(argv, "--force"); return v && !String(v).startsWith("--") ? v : null; };
 export async function runFromCli(argv, deps = {}) {
   const issue = parseInt(argv[0], 10);
-  if (!Number.isInteger(issue)) throw new Error("usage: forgedock run-issue <issue-number> [--lane <lane>] [--lane-override] [--path core|full] [--recover <code> [--recover-attempt n] [--recover-nonfinal]] [--plan] [--planned <hash>:<sha>] [--retry] [--wait-lease] [--local]");
+  if (!Number.isInteger(issue)) throw new Error("usage: forgedock run-issue <issue-number> [--lane <lane>] [--lane-override] [--path core|full] [--recover <code> [--recover-attempt n] [--recover-nonfinal]] [--plan] [--planned <hash>:<sha>] [--retry] [--wait-lease] [--force <reason>] [--local]");
   assertOpenCodeNativeRuntime({ operation: "forgedock run-issue" });
   const lane = flag(argv, "--lane");
   if (argv.includes("--lane") && (!lane || lane.startsWith("--"))) throw new Error("--lane requires a value: staging or milestone/<slug>");
   const laneOverride = argv.includes("--lane-override");
+  const forceClaim = forceOf(argv); // #6742: --force <reason> admits an issue an open PR from outside the pipeline already links
   const adopt = argv.includes("--adopt"); // #5469: take over an open PR the pipeline did not author (lean.mjs adoptPr)
   const repo = flag(argv, "--repo");
   const backend = flag(argv, "--backend");
@@ -1243,7 +1247,7 @@ export async function runFromCli(argv, deps = {}) {
     // #5991: on the batch's own host a lease of another batch that no longer owns the issue is taken over at once; a sandbox has no batch dir, so it is unknown there
     const liveBatches = env.FORGEDOCK_BATCH_ID ? await import("./lean/batch.mjs").then((bm) => { const root = bm.batchRoot(env); return (n) => (bm.listBatches(root).includes(env.FORGEDOCK_BATCH_ID) ? bm.batchesOwning(root, leanRepo, n, { exceptId: env.FORGEDOCK_BATCH_ID }).filter((b) => !b.cancelled).map((b) => b.id) : null); }).catch(() => null) : null;
     try {
-      lres = await runCore({ issue, repo: leanRepo, deferPostRun: true, ...(adopt ? { adopt: true } : {}), ...(lane ? { lane } : {}), laneOverride, branches: readBranches(), cwd: process.cwd(), dir, io: leanIo, path: enginePath, onProgress,
+      lres = await runCore({ issue, repo: leanRepo, deferPostRun: true, ...(adopt ? { adopt: true } : {}), ...(forceClaim ? { forceClaim } : {}), ...(lane ? { lane } : {}), laneOverride, branches: readBranches(), cwd: process.cwd(), dir, io: leanIo, path: enginePath, onProgress,
       ...(rotatorKind({ execution: readExecution(process.cwd()), env }) ? { accountRotator: rotatorKind({ execution: readExecution(process.cwd()), env }) } : {}), // #5094, #5205: detected
       onTeardown: (fn) => { teardown = fn; }, ...(env.FORGEDOCK_BATCH_ID ? { batchId: env.FORGEDOCK_BATCH_ID } : {}), ...(liveBatches ? { liveBatches } : {}), ...(placement ? { placement } : {}), ...(placement?.where === "remote" && !argv.includes("--no-prefilter") ? { prefilter: await makeLanePrefilter({ argv, repo: leanRepo, cwd: process.cwd(), io: leanIo, branches: readBranches(), northstar: readNorthstarConfig() }) } : {}), ...(recover ? { recover } : {}), ...(plan ? { plan: true } : {}), ...(planned ? { planned } : {}), ...(stackedOn ? { stackedOn } : {}), ...(stackedOn ? { stackedOn } : {}),
       emitTelemetry: deps.emitTelemetry ?? composeEmit(makeEmitTelemetry({ repo: leanRepo }), makeEventEmitter({ repo: leanRepo, config: readEvents() }).emit),
@@ -1574,7 +1578,6 @@ async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
   };
 }
 /** #5471: the reason of `--force <reason>` (null when absent or valueless): lifts the cross-batch ownership skip. */
-const forceOf = (argv) => { const v = flag(argv, "--force"); return v && !String(v).startsWith("--") ? v : null; };
 /** #4469: the operands among `tokens` (`--add`/`--resume` extras): no flags, and no value of a valued flag (`--parallel 5` is not issue #5). */
 const operandsOf = (tokens) => {
   const out = [];
@@ -1649,6 +1652,12 @@ async function addToBatch({ id, tokens, root, io, viaDaemon = null, requireHost 
     if (owner) { if (!skipped.some((x) => x.issue === n)) skipped.push({ issue: n, reason: `owned by ${owner}` }); }
     else if (st === "OPEN") open.push(n);
     else if (!skipped.some((x) => x.issue === n)) skipped.push({ issue: n, reason: st ? "closed" : "unreadable" });
+  }
+  if (force && open.length) { // #6742: --force admits an issue an open foreign PR claims; the marker comment lets the runner (any process) admit it, and the note names the PR
+    for (const n of open) {
+      const c = await openClaimingPr({ gh: io.gh, repo, issue: n });
+      if (c && await recordOverride({ gh: io.gh, repo, issue: n, pr: c.pr, reason: force })) print(`forced: #${n} admitted although open PR #${c.pr} links it`);
+    }
   }
   let res = { added: [], skipped: [], requeued: [] };
   if (open.length) { // #6658: an edge set that closes a cycle is refused before anything is stored
@@ -2653,6 +2662,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       relabelNeedsHuman: deps.relabelNeedsHuman ?? makeRelabelNeedsHuman({ gh: (a) => leanIo.gh(a), repo }),
       markRecovering: deps.markRecovering ?? makeMarkRecovering({ gh: (a) => leanIo.gh(a), repo }), // #5647
       // #4481: a requeued or resumed issue that was closed or whose lane PR merged meanwhile is not run again
+      ...(plan?.forced || deps.claimCheck === null ? {} : { claimCheck: deps.claimCheck ?? makeClaimCheck({ gh: (a) => leanIo.gh(a), repo }) }), // #6742: an open PR from outside the pipeline holds the issue (--force at start lifts it)
       dispatchCheck: deps.dispatchCheck !== undefined ? deps.dispatchCheck : makeDispatchCheck({ gh: (a) => leanIo.gh(a), reader, repo, batchId: batch.id, owner: plan?.forced ? null : (n) => batchMod.dispatchOwner(root, repo, n, batch.id) }),
       // #5204: the engine version is saved with the batch state, so a resume after an upgrade names it on each interrupted lane
       version: ENGINE_VERSION,

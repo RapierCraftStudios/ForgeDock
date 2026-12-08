@@ -62,10 +62,6 @@ if (process.platform === "win32") {
 }
 
 const WT = "/wt/lean-7";
-// #6694: the hand-off matrix resolves result.json evidence (src/foo.js:3) in the real tree at /wt/lean-7: give it the file when the host lacks it
-let madeFoo = false;
-before(() => { const f = join(WT, "src", "foo.js"); if (!existsSync(f)) { mkdirSync(join(WT, "src"), { recursive: true }); writeFileSync(f, "1\n2\n3\n4\n5\n"); madeFoo = true; } });
-after(async () => { if (madeFoo) (await import("node:fs")).rmSync(join(WT, "src"), { recursive: true, force: true }); });
 /** Windows: `path.join` yields backslashes; the fake fs keys are POSIX paths. */
 const posix = (p) => String(p).replace(/\\/g, "/");
 const fp = posix; // #5753 alias
@@ -112,7 +108,8 @@ function statusLogical(w, body) {
 }
 function world(o = {}) {
   const w = {
-    comments: [], rawComments: [], statusPatches: [], statusSections: {}, labels: [], closed: [], edits: [], prs: [], merges: [], calls: [], telemetry: [], files: {}, head: "aaaa1111aaaa1111", followups: [], prEdits: [], patches: [],
+    comments: [], rawComments: [], statusPatches: [], statusSections: {}, labels: [], closed: [], edits: [], prs: [], merges: [], calls: [], telemetry: [], files: { [`${WT}/src/foo.js`]: "1\n2\n3\n4\n5\n" }, // #6737: the hand-off matrix evidence the builder cites, in the fake fs
+    head: "aaaa1111aaaa1111", followups: [], prEdits: [], patches: [],
     contract: o.contract ?? CONTRACT, issueComments: o.issueComments, issueStates: o.issueStates,
     changed: o.changed ?? ["src/foo.js", "test/foo.test.js"], reviews: [...(o.reviews ?? [])], waits: [...(o.waits ?? [])], clock: 0,
     result: o.result ?? { status: "fixed", summary: "fixed foo", evidence: [], tests: ["test/foo.test.js"] },
@@ -3530,7 +3527,7 @@ describe("comment templates", () => {
   it("plan and implement prompts carry the stage templates and the contract schema within budget", () => {
     const plan = builderPlanPrompt(7), impl = builderImplementPrompt();
     for (const h of ["### What Was Claimed", "### What We Found", "### Root Cause", "### Affected Files", "### Sibling Sweep", "### History", "### Recommendation", "### Related Issues", "### Test plan",
-      "investigation.md", "contract.json", "PLANNING ONLY", '"requirements"', '"deliverables"', '"preserve"', '"validate"', "verbatim", "defer", "post-deploy"]) assert.ok(plan.includes(h), h);
+      "observable offline", "investigation.md", "contract.json", "PLANNING ONLY", '"requirements"', '"deliverables"', '"preserve"', '"validate"', "verbatim", "defer", "post-deploy"]) assert.ok(plan.includes(h), h);
     for (const h of ["### Approach", "### Changes", "### Acceptance Criteria Status", "### Verification", "### Notes", "implementation.md", "result.json",
       "add-deliverable", "add-requirement", '"validation"', "Never report a deliver requirement"]) assert.ok(impl.includes(h), h);
   });
@@ -7497,6 +7494,16 @@ describe("local-mode CI fix rounds at merge and declared pre-PR check commands (
     assert.equal(builders(w).length, 2, "no builder fix round spent on a check that also fails on the base");
   });
 
+  it("#6694 non-blocking checks: a non-guard check red on the base too is pre-existing — no builder round, no deferral, the lane merges", async () => {
+    const w = world(); const git = w.io.git; const dir = tmpDir("core-6694-");
+    w.io.runCommand = async () => ({ rc: 1, output: "assertion failed at app/routers/listing_feeds.py" });
+    w.io.git = async (a, o) => (a[0] === "log" && a.includes("--format=%H%x1f%s%x1f%b") ? `${"a".repeat(40)}\x1ffeat: feeds (#39805)\x1f` : git(a, o));
+    const r = await atIdleLoad(() => run(w, { dir, precheck: { commands: ["make lint"] } }));
+    assert.notEqual(r.code, "base.red"); assert.equal(r.terminalReason, "merged");
+    assert.equal(builders(w).length, 2, "no builder fix round spent on a check that also fails on the base");
+    assert.ok(readLog(dir, 7).some((e) => e.event === "PRECHECK_BASE_PREEXISTING"));
+  });
+
   it("#5913 a lane whose diff touches the failing guard's files and makes it pass on the lane tree is not deferred on base.red", async () => {
     const w = world({ changed: ["app/routers/listing_feeds.py", "test/foo.test.js"] }); let laneRuns = 0;
     w.io.runCommand = async ({ cwd }) => (/basered-/.test(cwd) ? { rc: 1, output: "bare 429 at app/routers/listing_feeds.py" } : ++laneRuns === 1 ? { rc: 1, output: "bare 429 at app/routers/listing_feeds.py" } : { rc: 0, output: "" });
@@ -8835,7 +8842,7 @@ describe("#4362 attempt triggers", () => {
   it("#5346: a lane whose start is at 60% of the ceiling is narrowed before the build; named files alone over the ceiling run uncapped", async () => {
     const big = (bytes, ceil) => {
       const w = world({ dirty: true }); const seen = []; const orig = w.io.runner;
-      w.files[`${WT}/src/foo.js`] = "x".repeat(bytes);
+      w.files[`${WT}/src/foo.js`] = "x\n".repeat(bytes / 2); // multi-line, so the src/foo.js:3 evidence citation resolves (#6737)
       w.io.runner = async (c) => { if (c.role === "builder") seen.push({ contextMax: c.contextMax ?? 0, prompt: c.prompt }); return orig(c); };
       return { w, seen, go: () => run(w, { dir: tmpDir("core-pred-"), contextCeilingTokens: ceil }) };
     };
@@ -11340,6 +11347,21 @@ describe("hand-off refused on an empty requirement row (R1, R2)", () => {
   it("a resume that fills the row lets the hand-off through", async () => {
     const w = world({ claims: [{ id: "R1", status: "implemented", evidence: "" }], resumeClaims: [{ id: "R1", status: "implemented", evidence: "src/foo.js:3" }], reviews: [conf({})] });
     assert.equal((await run(w)).terminalReason, "merged");
+  });
+  it("hand-off matrix reads evidence through io.fs", async () => {
+    const cited = (w) => w.io.fs.read(`${WT}/src/foo.js`);
+    const ok = world({ claims: [{ id: "R1", status: "implemented", evidence: "src/foo.js:3" }], reviews: [conf({})] });
+    assert.ok(await cited(ok), "the fake fs holds the cited file");
+    assert.equal((await run(ok)).terminalReason, "merged");
+    const gone = world({ claims: [{ id: "R1", status: "implemented", evidence: "src/foo.js:3" }], reviews: [conf({})] });
+    delete gone.files[`${WT}/src/foo.js`]; // absent from io.fs: unresolved, whatever the host holds at /wt
+    const r = await run(gone);
+    assert.equal(r.terminalReason, "needs-human"); assert.equal(r.code, OUTCOME_CODES.CONFORMANCE_OMISSION);
+    assert.match(builders(gone)[2][4], /not found in the tree/);
+  });
+  it("hand-off R3 (#6737): ci.yml carries no /wt fixture step", () => {
+    const yml = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
+    assert.doesNotMatch(yml, /install -d.* \/wt/);
   });
   it("lean.mjs resumes the builder through the SELF_CHECK_RED path on a matrix finding", () => {
     const src = readFileSync(new URL("./lean.mjs", import.meta.url), "utf8");

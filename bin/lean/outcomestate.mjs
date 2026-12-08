@@ -13,10 +13,12 @@ import { CHECKS_FILE, itemCheckIds, runNamedChecks } from "./postdeploy-check.mj
 import { rawChecksAt } from "./outcomeevidence.mjs";
 import { parseMinAge, isTrustedIssueComment } from "./prefilter.mjs";
 import { stampBody } from "./origin-stamp.mjs";
+import { verdict } from "./outcomecheck.mjs";
 
 export const OUTCOME_MARKER = "FORGE:OUTCOME";
 export const OUTCOME_MISS_MARKER = "FORGE:OUTCOME_MISS";
 export const OUTCOME_LABELS = Object.freeze({ pending: "outcome:pending", met: "outcome:met", missed: "outcome:missed" });
+export const AWAITING_OUTCOME_LABEL = "workflow:awaiting-outcome"; // #6739
 export const DEFAULT_WINDOW_MS = 7 * 24 * 3600e3;
 const BETTER = ["higher", "lower"];
 const numOf = (v) => (typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN);
@@ -87,11 +89,57 @@ async function findMiss(io, repo, issue, check) {
   return hit ? String(hit.number) : null;
 }
 
+
+const trustedRecs = (comments) => (comments ?? []).filter((c) => isTrustedIssueComment(c)).map((c) => outcomeRecord(c?.body)).filter(Boolean);
+
+/**
+ * #6739: at merge, bind an issue's own `## Outcome` check (`decl` from outcomecheck.parseOutcomeSection): the issue stays open under
+ * `workflow:awaiting-outcome` and a FORGE:OUTCOME pending record carries the command, target, window and the prior attempts (the
+ * PRs and observed numbers of earlier missed rounds). Best effort; returns the record or null.
+ */
+export async function bindDeclared({ gh, repo, issue, decl, pr = null, authorTrusted = false, now = () => Date.now() }) {
+  try {
+    if (!decl?.run || authorTrusted !== true) return null; // #6756: the run command is issue text; only a trusted author's section may become a runnable record
+    const iss = JSON.parse(String(await gh(["issue", "view", String(issue), "-R", repo, "--json", "comments"])));
+    const recs = trustedRecs(iss.comments);
+    if (recs.length && recs[recs.length - 1].state === "pending") return null; // already awaiting
+    const attempts = [...(recs.filter((r) => r.declared).pop()?.attempts ?? []), ...(recs.length && recs[recs.length - 1].declared && recs[recs.length - 1].state === "missed" ? [{ pr: recs[recs.length - 1].pr ?? null, observed: recs[recs.length - 1].observed }] : [])];
+    const rec = { check: "declared", declared: true, run: decl.run, threshold: decl.threshold, window_ms: decl.windowMs, pr, attempts, at: new Date(now()).toISOString() };
+    await gh(["issue", "comment", String(issue), "-R", repo, "--body", `${record("pending", rec)}\nMerged${pr ? ` by PR #${pr}` : ""}: the PR's part only. Awaiting the declared outcome (\`${decl.run}\` ${decl.threshold.op} ${decl.threshold.value}) after its window.`]);
+    try { await gh(["issue", "edit", String(issue), "-R", repo, "--add-label", AWAITING_OUTCOME_LABEL]); } catch { /* the record shows it */ }
+    return rec;
+  } catch { return null; }
+}
+
+/** A declared-check issue (open, awaiting): outcome-met (closed completed) | outcome-missed (back in the lane queue) | outcome-pending | outcome-unknown. */
+async function evaluateDeclared({ issue, repo, io, now, dryRun, config, env, spawn, cwd, bound, row }) {
+  const boundAt = Date.parse(bound.at), windowMs = Number(bound.window_ms) || DEFAULT_WINDOW_MS;
+  const expired = Number.isFinite(boundAt) && now - boundAt >= windowMs;
+  if (!expired) return row("outcome-pending", "declared window still open", { check: "declared" });
+  if (dryRun) return row("dry-run", "dry run: not run");
+  const [r] = await runNamedChecks({ ids: ["declared"], checks: { declared: { run: String(bound.run).trim(), pass: { kind: "exit" }, timeoutS: null } }, cwd, config, env, spawn });
+  const observed = r?.result === "pass" ? observedOf(r.output) : null;
+  const state = verdict({ observed, threshold: bound.threshold });
+  if (!state) return row("outcome-unknown", "no data from the declared check after its window", { check: "declared" });
+  const t = `${bound.threshold.op} ${bound.threshold.value}`;
+  const prior = (bound.attempts ?? []).map((a) => `- ${a.pr ? `PR #${a.pr}` : "earlier attempt"}: observed ${a.observed ?? "n/a"}`);
+  const attempts = [...prior, `- ${bound.pr ? `PR #${bound.pr}` : "latest attempt"}: observed ${observed}`];
+  const numbers = { check: "declared", declared: true, run: bound.run, threshold: bound.threshold, observed, pr: bound.pr ?? null, attempts: state === "missed" ? (bound.attempts ?? []) : undefined, window: { from: bound.at, ms: windowMs }, at: new Date(now).toISOString() };
+  const text = state === "met" ? `Outcome met: observed ${observed} (target ${t}). Closing as completed.` : `Outcome missed: observed ${observed} (target ${t}). Back in the lane queue. Prior attempts:\n${attempts.join("\n")}`;
+  await io.gh(["issue", "comment", String(issue), "-R", repo, "--body", `${record(state, numbers)}\n${text}`]);
+  try { await io.gh(["issue", "edit", String(issue), "-R", repo, "--remove-label", AWAITING_OUTCOME_LABEL]); } catch { /* already clear */ }
+  if (state === "met") await io.gh(["issue", "close", String(issue), "-R", repo, "--reason", "completed"]);
+  await setLabel({ gh: io.gh, repo, issue, state, remove: ["pending"] });
+  return row(`outcome-${state}`, `declared: observed ${observed} vs ${t}`, { check: "declared" });
+}
+
 /** One closed `outcome:pending` issue: skipped | not-bound | outcome-met | outcome-missed | outcome-pending | outcome-unknown | dry-run. */
 export async function evaluateOne({ issue, repo, def, cwd, io, now, dryRun, config, env, spawn }) {
   const row = (outcome, detail = "", extra = {}) => ({ issue, outcome, detail, ...extra });
   const iss = JSON.parse(String(await io.gh(["issue", "view", String(issue), "-R", repo, "--json", "number,body,state,labels,comments"])));
   const recs = (iss.comments ?? []).filter((c) => isTrustedIssueComment(c)).map((c) => outcomeRecord(c?.body)).filter(Boolean);
+  const last = recs[recs.length - 1];
+  if (last?.declared) return last.state === "pending" ? evaluateDeclared({ issue, repo, io, now, dryRun, config, env, spawn, cwd, bound: last, row }) : row("skipped", "already evaluated"); // #6739
   const bound = recs.find((r) => r.state === "pending");
   if (!bound) return row("not-bound", "no FORGE:OUTCOME pending record");
   if (recs.some((r) => r.state === "met" || r.state === "missed")) return row("skipped", "already evaluated");
@@ -125,7 +173,8 @@ export async function evaluateOne({ issue, repo, def, cwd, io, now, dryRun, conf
 export async function pendingOutcomes({ repo, io }) {
   try {
     const found = JSON.parse(String(await io.gh(["issue", "list", "-R", repo, "--state", "closed", "--label", OUTCOME_LABELS.pending, "--limit", "100", "--json", "number"])));
-    return (Array.isArray(found) ? found : []).map((i) => i.number).filter(Number.isInteger);
+    const open = JSON.parse(String(await io.gh(["issue", "list", "-R", repo, "--state", "open", "--label", AWAITING_OUTCOME_LABEL, "--limit", "100", "--json", "number"]))); // #6739
+    return [...new Set([...(Array.isArray(found) ? found : []), ...(Array.isArray(open) ? open : [])].map((i) => i.number).filter(Number.isInteger))];
   } catch { return []; }
 }
 

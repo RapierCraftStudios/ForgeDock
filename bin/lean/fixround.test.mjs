@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // bin/lean siblings (#6716): rollup-runner is not enumerated here.
+// bin/lean siblings (#6742): claimed is not enumerated here.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -192,3 +193,7 @@ describe("#6734 docs/engine-caps.md inventory", () => {
     for (const e of ["CONTEXT_PACK_TRUNCATED", "FIX_PROMPT_TRUNCATED", "REVIEW_DIFF_TRUNCATED", "CI_LOG_TRUNCATED"]) assert.ok(doc.includes(e), e);
   });
 });
+
+// #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.
+
+// #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.
