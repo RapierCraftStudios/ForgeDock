@@ -19,7 +19,7 @@ export const HELD_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 export const BREAKER_COOLDOWN_MS = 15 * 60 * 1000;
 
 /** gh args listing the open issues `select` matches (a GitHub search query: `no:milestone`, `milestone:X`, `label:Y`). */
-export const selectArgs = (repo, select) => ["issue", "list", "-R", repo, "--state", "open", "--search", String(select), "--limit", "500", "--json", "number,labels,milestone,title,body"];
+export const selectArgs = (repo, select) => ["issue", "list", "-R", repo, "--state", "open", "--search", String(select), "--limit", "500", "--json", "number,labels,milestone,title,body,state"];
 
 /** Open issue numbers (and labels) from the `gh issue list --json` output; null when it cannot be read (nobody leaves on a failed read). */
 export function parseSelected(text, { skipLabels } = {}) {
@@ -27,7 +27,7 @@ export function parseSelected(text, { skipLabels } = {}) {
   try { v = JSON.parse(text); } catch { return null; }
   if (!Array.isArray(v)) return null;
   // #6299 / #6278: a selector never matches an engine-filed issue (env issue, host-task tracker, external prerequisite): by label, FORGE:ENVSIG / FORGE:WAITERS marker or env title.
-  return v.filter((x) => Number.isSafeInteger(x?.number) && x.number > 0 && !isEngineFiled(x, skipLabels) && !isHeld(x)).map((x) => ({ number: x.number, labels: (x.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean) }));
+  return v.filter((x) => Number.isSafeInteger(x?.number) && x.number > 0 && !/^closed$/i.test(String(x.state ?? "")) && !isEngineFiled(x, skipLabels) && !isHeld(x)).map((x) => ({ number: x.number, labels: (x.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean) }));
 }
 
 /**
