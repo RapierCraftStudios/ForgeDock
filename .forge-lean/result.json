@@ -1,0 +1,104 @@
+{
+  "status": "fixed",
+  "summary": "non-member decisions recorded as FORGE:NONMEMBER annotations, cache rebuilt from them, detector skips and audits matches",
+  "requirements": [
+    {
+      "id": "R1",
+      "status": "implemented",
+      "evidence": "bin/lean/nonmembers.mjs:38"
+    },
+    {
+      "id": "R2",
+      "status": "implemented",
+      "evidence": "bin/lean/nonmembers.mjs:92"
+    },
+    {
+      "id": "R3",
+      "status": "implemented",
+      "evidence": "bin/lean/nonmembers.mjs:80"
+    },
+    {
+      "id": "R4",
+      "status": "implemented",
+      "evidence": "bin/lean/nonmembers.mjs:31"
+    },
+    {
+      "id": "R5",
+      "status": "implemented",
+      "evidence": "bin/lean/enumerating.mjs:241"
+    },
+    {
+      "id": "R6",
+      "status": "implemented",
+      "evidence": "bin/lean/enumerating.mjs:234"
+    },
+    {
+      "id": "R7",
+      "status": "implemented",
+      "evidence": "bin/lean/nonmembers.mjs:26"
+    },
+    {
+      "id": "R8",
+      "status": "implemented",
+      "evidence": "bin/lean/nonmembers.test.mjs:16"
+    },
+    {
+      "id": "R9",
+      "status": "implemented",
+      "evidence": "bin/lean/lean.test.mjs:8215"
+    }
+  ],
+  "validation": [
+    {
+      "id": "V1",
+      "command": "node --test bin/lean/nonmembers.test.mjs bin/lean/enumerating.test.mjs",
+      "exit": 0
+    },
+    {
+      "id": "V2",
+      "command": "node --test --test-name-pattern='enumerating|non-member|6656' bin/lean/lean.test.mjs",
+      "exit": 0
+    },
+    {
+      "id": "V3",
+      "command": "node --test batch checks conformance guardgate ledger",
+      "exit": 0
+    },
+    {
+      "id": "G1",
+      "command": "node --test guards mechfix",
+      "exit": 0
+    }
+  ],
+  "tests": [
+    {
+      "command": "node --test bin/lean/nonmembers.test.mjs",
+      "result": "pass",
+      "fails_without_fix": true
+    }
+  ],
+  "self_review": [
+    {
+      "question": "1",
+      "answer": "yes",
+      "evidence": "all R1-R9 mapped in implementation.md"
+    },
+    {
+      "question": "2",
+      "answer": "yes",
+      "evidence": "V1-V3, G1 and precheck green"
+    },
+    {
+      "question": "3",
+      "answer": "yes",
+      "evidence": "deliverable paths only, git show --stat"
+    },
+    {
+      "question": "4",
+      "answer": "yes",
+      "evidence": "only deliverables and tests changed"
+    }
+  ],
+  "amendments": [],
+  "notes": "Renamed nonmembers renderDecision to renderNonMember."
+}

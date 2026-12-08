@@ -47,7 +47,7 @@ export function buildDecisions({ repo, issue, run, raw, notMembers, groups = {} 
   return out;
 }
 
-export const renderDecision = (d) => `<!-- ${NONMEMBER_MARKER} ${JSON.stringify(d).replace(/</g, "\\u003c").replace(/>/g, "\\u003e")} -->`;
+export const renderNonMember = (d) => `<!-- ${NONMEMBER_MARKER} ${JSON.stringify(d).replace(/</g, "\\u003c").replace(/>/g, "\\u003e")} -->`;
 export function parseDecision(body) {
   const m = RE.exec(String(body ?? ""));
   if (!m) return null;
@@ -93,7 +93,7 @@ export async function settleNonMembers({ repo, issue, run, seen, notMembers, aud
   try {
     const decisions = buildDecisions({ repo, issue, run, raw: seen, notMembers, groups: audit?.groups });
     const fresh = decisions.filter((d) => !(cache ?? []).some((e) => keyOf(e) === keyOf(d)));
-    for (const d of fresh) { await post?.(NONMEMBER_MARKER, renderDecision(d)); ev?.({ event: "NONMEMBER_RECORDED", group: d.group, kind: d.kind, symbol: d.symbol, run }); }
+    for (const d of fresh) { await post?.(NONMEMBER_MARKER, renderNonMember(d)); ev?.({ event: "NONMEMBER_RECORDED", group: d.group, kind: d.kind, symbol: d.symbol, run }); }
     if (fresh.length) await save?.(repo, [...(cache ?? []), ...fresh]);
     const sk = [...new Map((audit?.skipped ?? []).map((x) => [`${x.module}\0${x.symbol}`, x])).values()];
     if (sk.length) ev?.({ event: "NONMEMBER_SKIPPED", count: sk.length, skipped: sk.slice(0, 20) });

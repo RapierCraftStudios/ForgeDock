@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync, rmSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { missingEntries, unjustified } from "./enumerating.mjs";
-import { buildDecisions, collectDecisions, loadNonMembers, matchEntry, parseDecision, renderDecision, settleNonMembers, writeCache, readCache, cachePath, ruleSig } from "./nonmembers.mjs";
+import { buildDecisions, collectDecisions, loadNonMembers, matchEntry, parseDecision, renderNonMember, settleNonMembers, writeCache, readCache, cachePath, ruleSig } from "./nonmembers.mjs";
 
 const sh = (cwd, ...a) => execFileSync("git", a, { cwd, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
 const put = (root, files) => { for (const [p, t] of Object.entries(files)) { mkdirSync(dirname(join(root, p)), { recursive: true }); writeFileSync(join(root, p), t); } };
@@ -92,12 +92,12 @@ describe("non-member exclusion cache (#6656)", () => {
 
   it("round-trips a decision and ignores untrusted or malformed comments", async () => {
     const d = { v: 1, repo: "o/r", issue: 3, run: "r", group: "g", kind: "exports", symbol: "xHandler", pattern: { styles: ["camel"], tail: "handler" }, rule: "camel" };
-    assert.deepEqual(parseDecision(`<!-- FORGE:NONMEMBER -->\n${renderDecision(d)}`), d);
+    assert.deepEqual(parseDecision(`<!-- FORGE:NONMEMBER -->\n${renderNonMember(d)}`), d);
     assert.equal(parseDecision("<!-- FORGE:NONMEMBER {nope} -->"), null);
     assert.equal(parseDecision("plain"), null);
-    const got = await collectDecisions({ gh: fakeGh([{ body: renderDecision(d), authorAssociation: "NONE", author: { login: "mallory" } }, { body: renderDecision(d), authorAssociation: "OWNER" }]), repo: "o/r" });
+    const got = await collectDecisions({ gh: fakeGh([{ body: renderNonMember(d), authorAssociation: "NONE", author: { login: "mallory" } }, { body: renderNonMember(d), authorAssociation: "OWNER" }]), repo: "o/r" });
     assert.equal(got.length, 1);
-    const none = await collectDecisions({ gh: fakeGh([{ body: renderDecision(d), authorAssociation: "NONE", author: { login: "mallory" } }]), repo: "o/r" });
+    const none = await collectDecisions({ gh: fakeGh([{ body: renderNonMember(d), authorAssociation: "NONE", author: { login: "mallory" } }]), repo: "o/r" });
     assert.deepEqual(none, []);
   });
 
