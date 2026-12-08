@@ -28,7 +28,7 @@ import { join, dirname, resolve as resolvePath } from "node:path";
 import { holdResumePlan, holdTtlRefusal, runIssue, DEFAULT_MAX_ATTEMPTS, sanitizeLeaseHost, ENGINE_VERSION } from "./engine.mjs";
 import { sandboxBudgetKey } from "./lean/liveness.mjs";
 import { makeProjector } from "./engine/projector.mjs";
-import { decomposedSubissues, isDecomposedRecord, isTrustedActor, parseDependsOn } from "./engine/phases.mjs";
+import { decomposedSubissues, isDecomposedRecord, isTrustedActor, parseDependsOn, isTrackerLabels } from "./engine/phases.mjs";
 import { readLog, readLogFile, deriveState, runLogPath, migrateRunLogs, attachRunLog } from "./engine/runlog.mjs";
 import { assertOpenCodeNativeRuntime } from "./runner.mjs";
 import { parseForgeYaml } from "./forge-utils.mjs";
@@ -1506,7 +1506,7 @@ async function envBatch({ argv, root, print = (l) => console.log(l) }) {
   return { ok: true, batch: id };
 }
 
-const ORCH_USAGE = "usage: forgedock orchestrate <issue...> | --select <query> [--parallel K] [--lane L] [--lane-override] [--force <reason>] [--repo owner/repo] [--auto-children off|decomposed|epic|all] [--epic N] | --resume <id> [issue...] | --set-parallel <id> <K> | --set-max-remote <id> <N> | --set-placement <id> remote|hybrid|local | --clear-breaker <id> | --status <id> | --add <id> <issue...> | --requeue <id> <issue...> [--reason <text>] | --cancel <id> [--stop-remote] | --hold <id> --all [--for 2h] [--reason T] (sugar for --pause) | --hold <id> <issue...> [--for <4h|30m|1d>] [--reason <text>] | --pause <id> [--for <4h|30m|1d>] --reason <text> | --unpause <id> | --gc-orphans | --adopt <issue> [--repo owner/repo] [--lane L] | --release <id> <issue...> | --show-env <id> | --set-env <id> KEY=VAL | --unset-env <id> KEY";
+const ORCH_USAGE = "usage: forgedock orchestrate <issue...> | --select <query> [--parallel K] [--lane L] [--lane-override] [--force <reason>] [--repo owner/repo] [--auto-children off|decomposed|epic|all] [--epic N] | --resume <id> [issue...] | --set-parallel <id> <K> | --set-max-remote <id> <N> | --set-placement <id> remote|hybrid|local | --clear-breaker <id> | --status <id> | --add <id> <issue...> | --requeue <id> <issue...> [--reason <text>] | --cancel <id> [--stop-remote] | --hold <id> --all [--for 2h] [--reason T] (sugar for --pause) | --stop <id> <issue...> [--reason <text>] (hold + end the running lane, remote sandbox too) | --hold <id> <issue...> [--for <4h|30m|1d>] [--reason <text>] | --pause <id> [--for <4h|30m|1d>] --reason <text> | --unpause <id> | --gc-orphans | --adopt <issue> [--repo owner/repo] [--lane L] | --release <id> <issue...> | --show-env <id> | --set-env <id> KEY=VAL | --unset-env <id> KEY";
 const ORCH_VALUED = ["--parallel", "--lane", "--repo", "--model", "--prefilter-model", "--reason", "--force", "--auto-children", "--epic", "--for", "--ttl", "--select"];
 const issuesOf = (argv) => {
   const issues = [];
@@ -1594,7 +1594,7 @@ const parallelOf = (argv) => {
  * #4773: the `Blocked by` / `Depends on` edges the added issues imply: declaration lines of a trusted body whose target is still open
  * (a closed or unreadable target is a no-op, the scheduler skips it too). @returns {{from:number,to:number}[]}
  */
-async function addedEdges({ added, records, io, repo }) {
+async function addedEdges({ added, records, io, repo, deps = new Map() }) {
   const edges = [], seen = new Map();
   for (const n of added) {
     const rec = records.get(n);
@@ -1602,7 +1602,7 @@ async function addedEdges({ added, records, io, repo }) {
     for (const d of parseDependsOn(rec.body, n)) {
       if (!seen.has(d)) {
         let st = null;
-        try { st = JSON.parse(await io.gh(["issue", "view", String(d), ...(repo ? ["-R", repo] : []), "--json", "state"]))?.state ?? null; } catch { st = null; }
+        try { const j = JSON.parse(await io.gh(["issue", "view", String(d), ...(repo ? ["-R", repo] : []), "--json", "state,labels,body"])); st = isTrackerLabels(j?.labels) ? "TRACKER" : j?.state ?? null; deps.set(d, j?.body ?? ""); } catch { st = null; } // #6658: a tracker is no edge
         seen.set(d, st);
       }
       if (seen.get(d) === "OPEN") edges.push({ from: n, to: d });
@@ -1651,6 +1651,12 @@ async function addToBatch({ id, tokens, root, io, viaDaemon = null, requireHost 
     else if (!skipped.some((x) => x.issue === n)) skipped.push({ issue: n, reason: st ? "closed" : "unreadable" });
   }
   let res = { added: [], skipped: [], requeued: [] };
+  if (open.length) { // #6658: an edge set that closes a cycle is refused before anything is stored
+    const bodies = new Map(), planned = await addedEdges({ added: open, records, io, repo, deps: bodies }), g = new Map();
+    for (const e of planned) { g.set(e.from, [...(g.get(e.from) ?? []), e.to]); if (!g.has(e.to)) g.set(e.to, parseDependsOn(bodies.get(e.to) ?? "", e.to)); }
+    const cyc = [...(await import("./lean/orchestrate.mjs")).cyclicNodes([...g.keys()], (v) => g.get(v) ?? [])];
+    if (cyc.length) throw new Error(`batch ${id}: refused: the dependency edges form a cycle (${cyc.map((n) => `#${n}`).join(" -> ")} -> #${cyc[0]}); nothing was added`);
+  }
   if (open.length) {
     res = (viaDaemon ? await viaDaemon(open) : null) ?? b.addIssues(open);
     if (res.reopened === undefined && (res.added?.length || res.requeued?.length) && b.readReport()) b.clearReport(); // #4687/#5000: no daemon: the next --resume reruns it
@@ -1699,6 +1705,12 @@ function parseHoldFor(v) {
 function holdMeta(argv) {
   const forLabel = flag(argv, "--for") ?? flag(argv, "--ttl"), reason = flag(argv, "--reason");
   return { owner: process.env.FORGE_HOLD_OWNER || `${process.env.USER || process.env.USERNAME || "operator"}@${hostname()}`, ownerPid: process.ppid, ownerHost: hostname(), forMs: parseHoldFor(forLabel), forLabel, reason: reason && !reason.startsWith("--") ? reason : null };
+}
+
+/** #6658: `--stop <id> N...` is a hold whose reason tells the runner to end the running lane (remote sandbox included). */
+function stopMeta(argv) {
+  const m = holdMeta(argv);
+  return { ...m, reason: `stop lane (--stop)${m.reason ? `: ${m.reason}` : ""}` };
 }
 
 /** #5975: `--hold --all` pauses the batch without a `--reason`: the reason defaults to the flag that asked. */
@@ -1927,6 +1939,10 @@ async function orchestrateClient(argv, deps = {}) {
     const id = flag(argv, flagName), pv = (_o, meta) => viaPause(id, op, meta);
     return pauseBatch({ op, id, root: await batchRootOf(), viaDaemon: pv, meta: op === "pause" ? holdMetaAll(argv) : null });
   }
+  if (argv.includes("--stop")) {
+    const id = flag(argv, "--stop");
+    return holdBatch({ op: "hold", id, tokens: operandsOf(argv.slice(argv.indexOf("--stop") + 2)), root: await batchRootOf(), viaDaemon: holdVia(id), meta: stopMeta(argv) });
+  }
   for (const op of ["hold", "release"]) if (argv.includes(`--${op}`)) {
     const id = flag(argv, `--${op}`);
     const root = await batchRootOf(), io = deps.io ?? makeIo();
@@ -2055,6 +2071,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   for (const [flagName, op] of [["--pause", "pause"], ["--unpause", "unpause"], ["--hold", "pause"]]) if (argv.includes(flagName) && (flagName !== "--hold" || argv.includes("--all"))) { // #5975: `--hold <id> --all` is sugar for `--pause`
     return pauseBatch({ op, id: flag(argv, flagName), root, meta: op === "pause" ? holdMetaAll(argv) : null, print: (l) => sink.line(l) });
   }
+  if (argv.includes("--stop")) return holdBatch({ op: "hold", id: flag(argv, "--stop"), tokens: operandsOf(argv.slice(argv.indexOf("--stop") + 2)), root, meta: stopMeta(argv), print: (l) => sink.line(l) });
   for (const op of ["hold", "release"]) if (argv.includes(`--${op}`)) {
     const hid = flag(argv, `--${op}`);
     return holdBatch({ op, id: hid, tokens: operandsOf(argv.slice(argv.indexOf(`--${op}`) + 2)), root, meta: op === "hold" ? holdMeta(argv) : null, print: (l) => sink.line(l),
