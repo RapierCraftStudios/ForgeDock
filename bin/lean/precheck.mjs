@@ -14,6 +14,7 @@ import { loadavg, cpus } from "node:os";
 import { scopeChecks, selectCommands, mergeChecks } from "./testmap.mjs";
 import { LOG_CAP } from "./verify.mjs";
 
+const TIMEOUT_RC = 124;
 /**
  * #5332: a check that hit its own timeout even after the one longer retry (rc 124) is host load, not a failing check.
  * `failed` are the real failures (builder-visible, ci.red); `timedOut` are left to CI or end a recoverable timeout code.
@@ -58,7 +59,6 @@ export const SELF_CHECK_FILE = ".forge-lean/self-check.json";
 export const CHECK_LOG_DIR = ".forge-lean/logs";
 
 /** rc of a command killed by its timeout (effects.mjs runCheckCommand). */
-const TIMEOUT_RC = 124;
 
 /** Ceiling of a load-scaled retry timeout. */
 const MAX_RETRY_MS = 3600000;

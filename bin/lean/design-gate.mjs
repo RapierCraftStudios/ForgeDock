@@ -66,6 +66,9 @@ export function parentRefOf(iss) {
   const d = (iss?.comments ?? []).map((c) => String(c?.body ?? c ?? "")).find((b) => b.trimStart().startsWith("<!-- FORGE:DECOMPOSED") && !b.trimStart().startsWith("<!-- FORGE:DECOMPOSED:REVOKED"));
   return d ? Number(/(?:Part of|Parent:?|parent)\s+#(\d+)/.exec(d)?.[1]) || null : null;
 }
+const parentRef = parentRefOf;
+const asText = (c) => String(c?.body ?? "").trim();
+export const isDesignSpecComment = (c) => /^<!-- FORGE:DESIGN_SPEC\b/.test(asText(c)) && designSpecApproved([c]);
 /**
  * #6596: the approval a child inherits from its parent: { comments, labels } carrying only the parent's approved FORGE:DESIGN_SPEC
  * comments and its spec label; empty when there is no parent, it is unreadable or unapproved. `gh` is the raw gh runner, `trusted` filters comments.
@@ -81,7 +84,6 @@ export async function inheritedApproval({ iss, gh, repo, cfg = null, trusted = (
     return { comments, labels };
   } catch { return none; }
 }
-const parentRef = parentRefOf;
 
 /** Lane-time routing: { route, blocked, pages, reason }. route when a predicted page matches design.routes and has no spec; blocked only with gate: blocking. */
 export function designGate({ files = [], cfg = null, comments = [], labels = [], baseFiles = null } = {}) {
@@ -96,8 +98,6 @@ export const designGateNote = (g) => (g?.route ? `\n\nDesign gate: ${g.reason}. 
 
 // ---- #6335: a later FORGE:DESIGN_SPEC / FORGE:DECISION binds the contract, and the spec's route list binds the diff ----
 const BIND_MAX = 4000;
-const asText = (c) => String(c?.body ?? "").trim();
-export const isDesignSpecComment = (c) => /^<!-- FORGE:DESIGN_SPEC\b/.test(asText(c)) && designSpecApproved([c]);
 const isDecisionComment = (c) => /^<!-- FORGE:DECISION\b/.test(asText(c)) && !/^##\s*Decision: recovery pass/m.test(asText(c));
 const lastContractAt = (list) => list.map((c) => asText(c).startsWith("<!-- FORGE:CONTRACT")).lastIndexOf(true);
 
