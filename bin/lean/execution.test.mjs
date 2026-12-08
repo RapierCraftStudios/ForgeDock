@@ -1565,3 +1565,5 @@ describe("#6523 lane_tool_recipes", () => {
     assert.equal(parseExecution({}).laneToolRecipes, undefined);
   });
 });
+
+// #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.

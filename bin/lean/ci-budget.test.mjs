@@ -240,3 +240,5 @@ test("release CI always runs the full suite: no release path reads an attestatio
 });
 
 // #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.
+
+// #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.

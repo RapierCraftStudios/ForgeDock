@@ -6,6 +6,7 @@
  * failed jobs' log tails for the builder's fix loop. All GitHub effects go through the injected io.
  */
 import { parseProbesMode } from "./probes.mjs"; // #6713
+import { parseBudget, DEFAULT_BUDGET } from "./verify-runner.mjs"; // #6714
 import { ciPollDelayMs } from "../engine.mjs";
 import { parseE2e } from "./e2e.mjs";
 import { parseSandboxes } from "./testsandbox.mjs";
@@ -104,7 +105,8 @@ export function parseVerify(sec = {}) {
   const guardBlock = str(s.guard_block).toLowerCase() !== "false"; // #5239: verify.invariants (the pre-merge guard set) block the merge unless false
   const guardBypass = str(s.guard_bypass).toLowerCase() === "true"; // #5992: opt in: a lane clear of a red guard's files proceeds; the guard is re-run at merge
   const probes = parseProbesMode(s.probes); // #6713: verify.probes off|shadow|enforce, a separate key from `mode`; omitted at the default
-  return { ...(probes !== "off" ? { probes } : {}), ...(settle !== "fixed" ? { settle } : {}), ...(parseCancelSuperseded(s.cancel_superseded) !== "off" ? { cancelSuperseded: parseCancelSuperseded(s.cancel_superseded) } : {}), mode, workflow, pathsInput, skipPaths, maxRounds, precheckTimeoutSeconds, precheckTotalSeconds, checkRun, checks, postMerge, flaky, duplicateExports, ...(execBits ? {} : { execBits: false }), enumeratingMechanical, invariants, ...(precheckBlock ? { precheckBlock } : {}), ...(guardBlock ? {} : { guardBlock: false }), ...(Object.keys(guardCommand).length ? { guardCommand } : {}), ...(baselines.length ? { baselines } : {}), ...(Object.keys(sandboxes).length ? { sandboxes } : {}), e2e: parseE2e(s), ...(guardBypass ? { guardBypass } : {}) };
+  const budget = s.budget && typeof s.budget === "object" ? parseBudget(s.budget) : null; // #6714: verify.budget {probes,turns,seconds,rounds}; omitted at the defaults
+  return { ...(probes !== "off" ? { probes } : {}), ...(budget && JSON.stringify(budget) !== JSON.stringify(DEFAULT_BUDGET) ? { budget } : {}), ...(settle !== "fixed" ? { settle } : {}), ...(parseCancelSuperseded(s.cancel_superseded) !== "off" ? { cancelSuperseded: parseCancelSuperseded(s.cancel_superseded) } : {}), mode, workflow, pathsInput, skipPaths, maxRounds, precheckTimeoutSeconds, precheckTotalSeconds, checkRun, checks, postMerge, flaky, duplicateExports, ...(execBits ? {} : { execBits: false }), enumeratingMechanical, invariants, ...(precheckBlock ? { precheckBlock } : {}), ...(guardBlock ? {} : { guardBlock: false }), ...(Object.keys(guardCommand).length ? { guardCommand } : {}), ...(baselines.length ? { baselines } : {}), ...(Object.keys(sandboxes).length ? { sandboxes } : {}), e2e: parseE2e(s), ...(guardBypass ? { guardBypass } : {}) };
 }
 
 const globRe = (g) => new RegExp(`^${g.split("**").map((p) => p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]")).join(".*")}$`);

@@ -80,3 +80,5 @@ else writeFileSync(rf, JSON.stringify(n === 1 ? { terminalReason: "merged", pr: 
     assert.equal(existsSync(dead.path), false);
   });
 });
+
+// #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.
