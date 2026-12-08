@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { resolveLane, makeLaneCache } from "./lane.mjs";
 import { orchestrate, deferPolicy, DEFER_BACKOFF_S, formatOutcomeLists, CAPACITY_FALLBACK_AFTER, isTransientEngineError, transientRetryDelayMs, DEFAULT_TRANSIENT_RETRIES } from "./orchestrate.mjs";
+import { selectArgs, parseSelected } from "./reconcile.mjs";
 import { coverage, openBatch, fsTypeOf, assertDiskPath, isLaneAlive, writeAtomic, launchLane, detachedLanes, stackedOnOf, keptSandboxes, foreignRunner } from "./batch.mjs";
 import { makeLedger } from "./ledger.mjs";
 import { placeLane } from "./execution.mjs";
@@ -642,9 +643,13 @@ describe("#4408: issues added to a running batch (forgedock orchestrate --add)",
     assert.deepEqual(r.refused.map((x) => x.reason), ["not terminal", "not terminal", "not in batch"]);
   });
 
-  it("#6633 coverage drops closed issues", () => {
-    const c = coverage({ state: { pending: [], results: {} }, open: [{ number: 1, state: "CLOSED" }, { number: 2 }] });
-    assert.deepEqual(c.unscheduled, [2]);
+  it("#6633 closed issues drop out of UNSCHEDULED: the selector asks for state and drops a closed row a lagging search returns", () => {
+    assert.ok(selectArgs("o/r", "label:x").some((a) => /(^|,)state(,|$)/.test(a)));
+    const ghOut = JSON.stringify([{ number: 1, state: "CLOSED", labels: [] }, { number: 2, state: "OPEN", labels: [] }]);
+    const open = parseSelected(ghOut);
+    assert.deepEqual(open.map((x) => x.number), [2]);
+    assert.deepEqual(coverage({ state: { pending: [], results: {} }, open }).unscheduled, [2]);
+    assert.deepEqual(coverage({ state: { pending: [], results: {} }, open: [{ number: 1, state: "CLOSED" }] }).unscheduled, []);
   });
 
   it("#6633 human-blocked names its reason", () => {
