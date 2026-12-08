@@ -220,6 +220,9 @@ through `io` (`lean/effects.mjs` `makeLeanIo`) so `runCore` is unit-testable.
    (`mechfix.mjs` `applyEnumerating` writes the missing entry into the test's string list, `renameDuplicates` renames an
    export only its declaring file mentions to `<App><Name>`; the detector's `others`, which declare the name themselves, do not
    block the rename and are left untouched, any other mentioning file does), commit it (`MECHANICAL_FIX` event) and re-run the detector.
+   #6675: R6's session-count criterion ("narrow sessions per merged lane down 50%", unrecomputable ~0.6 baseline) is retired as a gate;
+   the spend share (met: narrow 0.6-1.1%) gates it, since mechfix makes sessions cheaper, not rarer. `forgedock stats --efficiency` now reports
+   `narrow_sessions_per_merge` (merged lanes, by trigger) beside the stored baseline `NARROW_SESSIONS_BASELINE` = 0.31 (`efficiency.mjs`).
    #5405: `applyEnumerating` collects each test's applied rows per test and adds them to `applied` only after that test's write
    succeeds; a failed write moves only that test's rows to `remaining`, so earlier tests' written fixes stay applied and committed.
    #5480: a `files` group counts a test only when its literals sit next to path context (an `.mjs`/`.js` suffix, `readdir`, `import(` or the
