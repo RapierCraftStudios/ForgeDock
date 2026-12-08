@@ -135,7 +135,7 @@ ${String(stat ?? "").trim() || "(no changes yet)"}
 ${d || "(no changes yet)"}
 </diff>
 
-${est}Last validate result (${LEAN_DIR}/self-check.json, from \`forgedock check\`): ${c ? `\n${c.length > 4000 ? `${c.slice(0, 4000)}\n[truncated]` : c}` : "none recorded; run the validate commands."}`;
+${est}Last validate result (${LEAN_DIR}/self-check.json, from \`forgedock check\`): ${c ? `\n${c}` : "none recorded; run the validate commands."}`;
 }
 
 /**
@@ -154,7 +154,7 @@ export function routeDigestPrompt({ contract = null, read = [], buildReads = "",
   const open = rows(c.requirements).filter((r) => r.disposition && r.disposition !== "deliver").map((r) => (r.disposition === "guidance" ? `${r.id ?? "R?"} guidance (non-binding, not open work; ${one(r.why, 80)}): ${one(r.quote, 120)}` : `${r.id ?? "R?"} ${r.disposition}: ${one(r.quote, 160)}`));
   const reads = [...new Set((Array.isArray(read) ? read : []).filter((p) => typeof p === "string" && p))];
   const budget = Math.max(2048, Number(maxBytes) || 0);
-  const st = String(stat ?? "").trim(), br = String(buildReads ?? "").trim().slice(0, 3000), ck = String(check ?? "").trim().slice(0, 2000);
+  const st = String(stat ?? "").trim(), br = String(buildReads ?? "").trim(), ck = String(check ?? "").trim();
   const d = st ? boundDiff(String(diff ?? ""), { stat, base, maxBytes: Math.floor(budget / 3) }).trim() : "";
   const sections = [
     deliverables.length ? `Deliverables:\n${list(deliverables, 40)}` : "",
@@ -162,7 +162,7 @@ export function routeDigestPrompt({ contract = null, read = [], buildReads = "",
     open.length ? `Open (not delivered in this lane; do not implement):\n${list(open, 20)}` : "",
     reads.length ? `Files planning read (already understood; re-read only what you edit):\n${list(reads, 40)}` : "",
     br ? `Planning's build reads:\n${br}\n` : "",
-    st ? `Branch state (git diff --stat ${base}...HEAD):\n${st.slice(0, 3000)}\n${d ? `\n${d}\n` : ""}` : "",
+    st ? `Branch state (git diff --stat ${base}...HEAD):\n${st}\n${d ? `\n${d}\n` : ""}` : "",
     ck ? `Last validate result (${LEAN_DIR}/self-check.json):\n${ck}\n` : "",
   ].join("");
   const head = `\n\nRoute hand-off: planning ran in a separate session${planTokens ? ` (it ended at about ${planTokens} context tokens)` : ""} that this session does not inherit. Its outcome is on disk: ${CONTRACT_FILE} is the frozen authority and ${INVESTIGATION_FILE} holds the root cause, affected files and test plan; read both first. The digest below is what planning established; do not survey it again.\n\n<route_digest>\n`;
@@ -187,7 +187,7 @@ ${String(stat ?? "").trim() || "(no changes yet)"}
 ${d || "(no changes yet)"}
 </diff>
 
-Last validate result (${LEAN_DIR}/self-check.json): ${c ? `\n${c.length > 4000 ? `${c.slice(0, 4000)}\n[truncated]` : c}` : "none recorded."}`;
+Last validate result (${LEAN_DIR}/self-check.json): ${c ? `\n${c}` : "none recorded."}`;
 }
 
 /** CI could not run (no workflow run, no checks, dispatch refused): the local fallback (#4167). */
@@ -274,7 +274,7 @@ export function investigationVerdict(md) {
 /** R4: the frozen preserve rows as a final checklist, so a preserve_violated finding is caught before hand-off ("" when none). */
 export function preserveChecklist(preserve) {
   const rows = (Array.isArray(preserve) ? preserve : []).filter((p) => p?.id && p?.what);
-  return rows.length ? `\nFinal checklist, preserve rows (confirm each is intact in your diff before reporting done):\n${rows.map((p) => `- [ ] ${p.id}: ${String(p.what).slice(0, 300)}`).join("\n")}` : "";
+  return rows.length ? `\nFinal checklist, preserve rows (confirm each is intact in your diff before reporting done):\n${rows.map((p) => `- [ ] ${p.id}: ${String(p.what)}`).join("\n")}` : "";
 }
 
 /** Builder call 2, same session: implement the frozen contract. */
@@ -333,9 +333,9 @@ export function contextPackNote(pack) {
  * and the test-map commands those paths select. "" when there is nothing to open. The build's first turn issues these reads together.
  */
 export function buildOpeningNote({ paths = [], tests = [], packFiles = [] } = {}) {
-  const ps = [...new Set(paths.filter((p) => typeof p === "string" && p))].slice(0, 12);
-  const ts = [...new Set(tests.filter((t) => typeof t === "string" && t))].slice(0, 6);
-  const fs = [...new Set(packFiles.filter((p) => typeof p === "string" && p && !ps.includes(p)))].slice(0, 8);
+  const ps = [...new Set(paths.filter((p) => typeof p === "string" && p))];
+  const ts = [...new Set(tests.filter((t) => typeof t === "string" && t))];
+  const fs = [...new Set(packFiles.filter((p) => typeof p === "string" && p && !ps.includes(p)))];
   if (!ps.length && !ts.length && !fs.length) return "";
   return `\n\nOpening batch: your first turn reads these together as parallel tool calls (the "Build reads" you listed in the plan, plus):${ps.length ? `\nDeliverables: ${ps.join(", ")}` : ""}${fs.length ? `\nContext pack files (touched by earlier PRs on these symbols): ${fs.join(", ")}` : ""}${ts.length ? `\nMapped tests (test map): ${ts.join("; ")}` : ""}`;
 }
@@ -386,30 +386,30 @@ export function hotspotBuildRule(facts) {
 /** #4322: tests that enumerate the siblings of a module the issue names (bin/lean/enumerating.mjs), for the plan; "" when none. */
 export function enumeratingPlanNote(list) {
   if (!Array.isArray(list) || !list.length) return "";
-  return `\n\nEnumerating tests (found by the engine): these tests list every member of a module or directory this issue names, so a new export, table, job, action, namespace or file there must join their list or CI goes red. List each one you will touch under Affected Files in ${INVESTIGATION_FILE}, and add a validate command that runs only those tests.\n${list.slice(0, 40).map((e) => `- ${e.module} -> ${e.test}:${e.line} (${e.why})`).join("\n")}`;
+  return `\n\nEnumerating tests (found by the engine): these tests list every member of a module or directory this issue names, so a new export, table, job, action, namespace or file there must join their list or CI goes red. List each one you will touch under Affected Files in ${INVESTIGATION_FILE}, and add a validate command that runs only those tests.\n${list.map((e) => `- ${e.module} -> ${e.test}:${e.line} (${e.why})`).join("\n")}`;
 }
 
 /** #4585: the repo's verify.invariants as a checklist for the plan; "" when none. */
 export function invariantsPlanNote(list) {
   if (!Array.isArray(list) || !list.length) return "";
-  return `\n\nRepo-wide invariants (verify.invariants): these commands run before every push whichever tests you choose, and each lists every table, export, key, namespace or file of its kind. A new one needs an entry in every such registry (e.g. registry, export, purge order, seeder, translation status, boundary or placeholder lists). Name each registry you will touch under Affected Files in ${INVESTIGATION_FILE}.\n${list.slice(0, 20).map((c) => `- \`${c}\``).join("\n")}`;
+  return `\n\nRepo-wide invariants (verify.invariants): these commands run before every push whichever tests you choose, and each lists every table, export, key, namespace or file of its kind. A new one needs an entry in every such registry (e.g. registry, export, purge order, seeder, translation status, boundary or placeholder lists). Name each registry you will touch under Affected Files in ${INVESTIGATION_FILE}.\n${list.map((c) => `- \`${c}\``).join("\n")}`;
 }
 
 /** #4585: the builder rule for verify.invariants; "" when none. */
 export function invariantsBuildRule(list) {
   if (!Array.isArray(list) || !list.length) return "";
-  return `\n\nInvariants checklist: for each new table, export, key, namespace, page or file, add its entry to every registry or coverage list that enumerates its kind (e.g. a new table needs registry, export, purge and seeder entries; a new i18n key needs every locale). Then run each command below and fix any failure before you finish.\n${list.slice(0, 20).map((c) => `- \`${c}\``).join("\n")}`;
+  return `\n\nInvariants checklist: for each new table, export, key, namespace, page or file, add its entry to every registry or coverage list that enumerates its kind (e.g. a new table needs registry, export, purge and seeder entries; a new i18n key needs every locale). Then run each command below and fix any failure before you finish.\n${list.map((c) => `- \`${c}\``).join("\n")}`;
 }
 
 /** #4322: the builder rule citing the plan's enumerating tests; "" when none. */
 export function enumeratingBuildRule(list) {
   if (!Array.isArray(list) || !list.length) return "";
-  return `\n\nEnumerating tests: add every new exported symbol, table, job, action, namespace or file to each test listed below whose list enumerates its siblings, one test-list edit per new symbol.\n${list.slice(0, 40).map((e) => `- ${e.module} -> ${e.test}:${e.line}`).join("\n")}`;
+  return `\n\nEnumerating tests: add every new exported symbol, table, job, action, namespace or file to each test listed below whose list enumerates its siblings, one test-list edit per new symbol.\n${list.map((e) => `- ${e.module} -> ${e.test}:${e.line}`).join("\n")}`;
 }
 
 /** #4322: after implement, new symbols that tests enumerating their siblings do not name. */
 export function missingEntriesPrompt(missing, mode = "local") {
-  return `These tests enumerate the siblings of symbols or files this change adds, but do not name them (CI will fail on the stale list):\n${missing.slice(0, 30).map((m) => `- ${m.symbol} (${m.module}) -> ${m.test}:${m.line}`).join("\n")}\n\nFor each, add the symbol to that test's list. ${rerun(mode)}, commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub.`;
+  return `These tests enumerate the siblings of symbols or files this change adds, but do not name them (CI will fail on the stale list):\n${missing.map((m) => `- ${m.symbol} (${m.module}) -> ${m.test}:${m.line}`).join("\n")}\n\nFor each, add the symbol to that test's list. ${rerun(mode)}, commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub.`;
 }
 
 const RENUMBER_RULE = "Renumber the lane's files, never the base's: rename each with git mv to its new number, keep the SQL (or other migration source) byte-identical except that its own old number/name (first-line header, self-references, a `_rollback` pointer) is replaced by the new one, change a numbered document (e.g. an ADR) only in its own number (its title), regenerate the snapshot and journal with the repo's own migration generator (never hand- or text-merge the journal), keep journal entries strictly ordered, and update every reference to the old name, including the series index (e.g. docs/adr/README.md) so it lists both the base's entry and yours.";
@@ -435,20 +435,20 @@ export function sequenceSyncPrompt(base, files, mode = "local") {
 }
 
 export function contractCorrectionPrompt(problems) {
-  return `Your ${CONTRACT_FILE} is not valid:\n${problems.slice(0, 20).map((p) => `- ${p}`).join("\n")}\n\nFix the contract (planning only, no code, no commit) and stop. Do not push or touch GitHub.`;
+  return `Your ${CONTRACT_FILE} is not valid:\n${problems.map((p) => `- ${p}`).join("\n")}\n\nFix the contract (planning only, no code, no commit) and stop. Do not push or touch GitHub.`;
 }
 
 /** #5821: contract correction as one Messages API call: the current contract file and the problems in, the corrected JSON out. */
 export const CONTRACT_CORRECTION_SYSTEM = "You correct one frozen-contract JSON file. Reply with the complete corrected JSON object only, in one ```json fence, changing only what the listed problems require.";
 export function contractCorrectionApiPrompt(problems, contractText) {
-  return `Current ${CONTRACT_FILE}:\n\`\`\`json\n${String(contractText ?? "").slice(0, 60000)}\n\`\`\`\n\nIt is not valid:\n${problems.slice(0, 20).map((p) => `- ${p}`).join("\n")}\n\nReturn the full corrected file.`;
+  return `Current ${CONTRACT_FILE}:\n\`\`\`json\n${String(contractText ?? "").slice(0, 400000)}\n\`\`\`\n\nIt is not valid:\n${problems.map((p) => `- ${p}`).join("\n")}\n\nReturn the full corrected file.`;
 }
 
 /** #5821: enumerating and duplicate-export fixes as one Messages API call: the named files in, exact search/replace edits out (no tools). */
 export const API_EDIT_SYSTEM = "You fix a small defect in the files shown. Reply with one ```json fence holding {\"edits\":[{\"path\":\"<file>\",\"search\":\"<exact unique text in that file>\",\"replace\":\"<new text>\"}]} and nothing else. Edit only the files shown; each search must occur exactly once.";
 export function apiEditPrompt(task, files) {
-  const body = Object.entries(files).map(([path, text]) => `<file path="${path}">\n${String(text).slice(0, 60000)}\n</file>`).join("\n");
-  return `${body}\n\nTask: ${String(task).split(/\n\n(?=Run |Re-run|Rerun)/)[0].slice(0, 6000)}\n\nReturn the edits.`;
+  const body = Object.entries(files).map(([path, text]) => `<file path="${path}">\n${String(text).slice(0, 400000)}\n</file>`).join("\n");
+  return `${body}\n\nTask: ${String(task).split(/\n\n(?=Run |Re-run|Rerun)/)[0]}\n\nReturn the edits.`;
 }
 
 /** The one bounded correction round, in the builder's own session. */
@@ -460,14 +460,14 @@ export function conformanceResumePrompt(failures, mode = "local", lane = "") {
   const skipped = failures.filter((f) => f?.kind === "requirement_no_status" && f.reqId);
   const rest = skipped.length ? failures.filter((f) => !skipped.includes(f)) : failures;
   const targeted = skipped.length
-    ? `You skipped ${skipped.length === 1 ? "a requirement" : `${skipped.length} requirements`}: ${RESULT_FILE} has no status row for ${skipped.map((f) => f.reqId).join(", ")}, so ${skipped.length === 1 ? "it was" : "they were"} not addressed at all:\n${skipped.map((f) => `- ${f.reqId}: "${String(f.quote ?? "").slice(0, 400)}"`).join("\n")}\n\nFor each one, implement it now (a file it needs that no deliverable names is an \`add-deliverable\` amendment), then add its row {"id","status","evidence"} to the requirements array of ${RESULT_FILE}, keeping the rows already there.${rest.length ? "\n\nAlso:\n" : ""}`
+    ? `You skipped ${skipped.length === 1 ? "a requirement" : `${skipped.length} requirements`}: ${RESULT_FILE} has no status row for ${skipped.map((f) => f.reqId).join(", ")}, so ${skipped.length === 1 ? "it was" : "they were"} not addressed at all:\n${skipped.map((f) => `- ${f.reqId}: "${String(f.quote ?? "")}"`).join("\n")}\n\nFor each one, implement it now (a file it needs that no deliverable names is an \`add-deliverable\` amendment), then add its row {"id","status","evidence"} to the requirements array of ${RESULT_FILE}, keeping the rows already there.${rest.length ? "\n\nAlso:\n" : ""}`
     : "The change does not conform to the frozen contract and the issue:\n";
-  return `${targeted}${rest.slice(0, 30).map((f) => `- ${f.code}: ${String(f.detail).slice(0, 900)}`).join("\n")}${baseMoved}\n\nFix each item in the code, or record a typed amendment with a why in ${RESULT_FILE}. ${rerun(mode)}, commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub.`;
+  return `${targeted}${rest.map((f) => `- ${f.code}: ${String(f.detail)}`).join("\n")}${baseMoved}\n\nFix each item in the code, or record a typed amendment with a why in ${RESULT_FILE}. ${rerun(mode)}, commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub.`;
 }
 
 /** forge#4159: the one resume for package.json edges between workspace packages the contract does not name. */
 export function structurePrompt(edges, mode = "local") {
-  return `This change adds dependencies between workspace packages that the frozen contract does not name:\n${edges.slice(0, 30).map((e) => `- ${e.from} -> ${e.to} (${e.kind}, ${e.manifest})`).join("\n")}\n\nFor each one, add it to the contract with a reason, or remove it: either record {"kind":"add-deliverable","path":"<that package.json>","why":"<names the package and why this dependency is right>"} in ${RESULT_FILE}, or drop the dependency from the package.json and the code that needs it. ${rerun(mode)}, commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub.`;
+  return `This change adds dependencies between workspace packages that the frozen contract does not name:\n${edges.map((e) => `- ${e.from} -> ${e.to} (${e.kind}, ${e.manifest})`).join("\n")}\n\nFor each one, add it to the contract with a reason, or remove it: either record {"kind":"add-deliverable","path":"<that package.json>","why":"<names the package and why this dependency is right>"} in ${RESULT_FILE}, or drop the dependency from the package.json and the code that needs it. ${rerun(mode)}, commit, and update ${IMPLEMENTATION_FILE} and ${RESULT_FILE}. Do not push or touch GitHub.`;
 }
 
 /**
@@ -480,7 +480,7 @@ const contractPaths = (contract) => { try { const c = typeof contract === "strin
 export function fixSessionPrompt({ task, diff = "", stat = "", base = "", contract = null, title = "", summary = "", onTruncate = null }) {
   const tr = (part) => (onTruncate ? (t) => onTruncate({ part, ...t }) : null);
   const contractText = capText(typeof contract === "string" ? contract : JSON.stringify(contract ?? {}, null, 1), FIX_CAPS.contract, tr("contract"));
-  const p = `${HOST_RULES}\n\nYou are fixing one failure on an existing branch in this worktree. You have no earlier session: the issue, the frozen contract and the branch's diff against ${base || "the lane base"} are below; read any file you need.\n\n## Issue: ${String(title).slice(0, 300)}\n${capText(summary, FIX_CAPS.summary, tr("summary"))}\n\n## Frozen contract (${CONTRACT_FILE})\n\`\`\`json\n${contractText}\n\`\`\`\n\n## Diff (\`git diff ${base || "<base>"}...HEAD\`)\n\`\`\`diff\n${boundDiff(diff, { stat, base, maxBytes: FIX_CAPS.diff, priority: contractPaths(contract), onTruncate: tr("diff") })}\n\`\`\`\n\n## The failure to fix\n${capText(task, FIX_CAPS.task, tr("task"))}`;
+  const p = `${HOST_RULES}\n\nYou are fixing one failure on an existing branch in this worktree. You have no earlier session: the issue, the frozen contract and the branch's diff against ${base || "the lane base"} are below; read any file you need.\n\n## Issue: ${String(title)}\n${capText(summary, FIX_CAPS.summary, tr("summary"))}\n\n## Frozen contract (${CONTRACT_FILE})\n\`\`\`json\n${contractText}\n\`\`\`\n\n## Diff (\`git diff ${base || "<base>"}...HEAD\`)\n\`\`\`diff\n${boundDiff(diff, { stat, base, maxBytes: FIX_CAPS.diff, priority: contractPaths(contract), onTruncate: tr("diff") })}\n\`\`\`\n\n## The failure to fix\n${capText(task, FIX_CAPS.task, tr("task"))}`;
   return capText(p, FIX_PROMPT_MAX - 100, tr("prompt"));
 }
 
@@ -517,7 +517,7 @@ A check that times out (rc 124) is host load, never a block: run the narrowest t
 Remote sandbox lacking a host-only capability (sops, prod_monitor, ops_credentials): name it in the summary.`;
 
 export function blockCorrectionPrompt(problem) {
-  return `Your ${RESULT_FILE} says "blocked", but ${String(problem).slice(0, 1000)}. That is not a block that needs a human.\n\n${BLOCK_RULES}\n\nEither do the work (fix, commit, update the stage notes and ${RESULT_FILE}) or write a valid typed "block". Do not push or touch GitHub.`;
+  return `Your ${RESULT_FILE} says "blocked", but ${String(problem)}. That is not a block that needs a human.\n\n${BLOCK_RULES}\n\nEither do the work (fix, commit, update the stage notes and ${RESULT_FILE}) or write a valid typed "block". Do not push or touch GitHub.`;
 }
 
 /** refactor:split grouping call (#4211): no tools, no files; the only input is the compact symbol index. */
@@ -650,8 +650,8 @@ export function reviewerPrompt({ issue, comments = [], contract, result, files =
  */
 export function reviewerRepairPrompt({ missing = [], problems = [], rows = null, criteria = [], uncited = [] }) {
   // #5164: a coverage misquote is re-asked with the issue's criterion lines verbatim, so the quote is copied, not retyped
-  const crit = (criteria ?? []).length ? `\n\n<issue_criteria>\nCopy every issue_coverage quote exactly (character for character, including #numbers and plurals) from one of these issue lines:\n${criteria.slice(0, 80).map((c) => `- ${String(c).slice(0, 400)}`).join("\n")}\n</issue_criteria>` : "";
-  return `Your conformance review is incomplete. The engine keeps your other rows; answer ONLY for these ids or sections: ${missing.join(", ") || "(see the problems)"}.\n\n<previous_reply_problems>\nYour previous reply was rejected as incomplete. Fix exactly these:\n${problems.slice(0, 60).map((p) => `- ${String(p).slice(0, 300)}`).join("\n")}\n</previous_reply_problems>${crit}${(uncited ?? []).length ? `\n\n<uncited_files>\nYou cited none of these changed files. Read each one and list every file you read in a "files_reviewed" array (add rows for any problem found):\n${uncited.slice(0, 200).map((f) => `- ${f}`).join("\n")}\n</uncited_files>` : ""}\n\n<previous_reply>\n${cap(JSON.stringify(rows ?? {}), 20000)}\n</previous_reply>\n\nRead the changed files in your worktree as needed. Output ONLY a JSON object in a json code fence with just the rows for those ids (requirements rows by id, preserve rows by id, scope rows by file, issue_coverage in full if it is listed) plus "verdict":"CONFORMS|NONCONFORMING" consistent with all rows. Evidence is a backtick-quoted repo-relative path:line copied verbatim (e.g. \`apps/web/app/(console)/layout.tsx:12\`); for an evidence path reported as not existing, give the full repo-relative path of that file from the changed files or the repository.`;
+  const crit = (criteria ?? []).length ? `\n\n<issue_criteria>\nCopy every issue_coverage quote exactly (character for character, including #numbers and plurals) from one of these issue lines:\n${criteria.map((c) => `- ${String(c)}`).join("\n")}\n</issue_criteria>` : "";
+  return `Your conformance review is incomplete. The engine keeps your other rows; answer ONLY for these ids or sections: ${missing.join(", ") || "(see the problems)"}.\n\n<previous_reply_problems>\nYour previous reply was rejected as incomplete. Fix exactly these:\n${problems.map((p) => `- ${String(p)}`).join("\n")}\n</previous_reply_problems>${crit}${(uncited ?? []).length ? `\n\n<uncited_files>\nYou cited none of these changed files. Read each one and list every file you read in a "files_reviewed" array (add rows for any problem found):\n${uncited.map((f) => `- ${f}`).join("\n")}\n</uncited_files>` : ""}\n\n<previous_reply>\n${cap(JSON.stringify(rows ?? {}), 20000)}\n</previous_reply>\n\nRead the changed files in your worktree as needed. Output ONLY a JSON object in a json code fence with just the rows for those ids (requirements rows by id, preserve rows by id, scope rows by file, issue_coverage in full if it is listed) plus "verdict":"CONFORMS|NONCONFORMING" consistent with all rows. Evidence is a backtick-quoted repo-relative path:line copied verbatim (e.g. \`apps/web/app/(console)/layout.tsx:12\`); for an evidence path reported as not existing, give the full repo-relative path of that file from the changed files or the repository.`;
 }
 
 /** #6516: split the reviewed files into shards of at most `size` files. */

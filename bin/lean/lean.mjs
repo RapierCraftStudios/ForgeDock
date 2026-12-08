@@ -3088,7 +3088,7 @@ export async function runCore(o) {
         T.decisions.push(`Contract frozen (${hash}): ${frozen.requirements.length} requirement(s), ${deferredN} deferred pending review`);
         if (parseProbesMode(o.verify?.probes) !== "off") { // #6713: independent tester: issue body + frozen requirements + repo map only; a failure never stops the lane
           try {
-            const repoMap = String(await git(["ls-files"]).catch(() => "")).split("\n").slice(0, 400).join("\n");
+            const repoMap = String(await git(["ls-files"]).catch(() => "")).split("\n").slice(0, 20000).join("\n");
             probesState = await runProbes({ mode: o.verify.probes, wt, issueBody: iss?.body ?? "", requirements: frozen.requirements, repoMap, call: (a) => callRunner({ ...a, issue, cwd: wt, model: reviewerModel }), post: (m, b) => post(m, b), ev });
             if (probesState?.probes) T.decisions.push(`Probes ${probesState.hash}: ${probesState.inLane.length} in-lane, ${probesState.postRelease.length} post-release (verify.probes: ${o.verify.probes})`);
           } catch (e) { ev({ event: "PROBES_FAILED", error: String(e?.message ?? e).slice(0, 200) }); }
