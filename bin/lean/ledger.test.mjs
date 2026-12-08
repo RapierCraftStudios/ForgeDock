@@ -116,3 +116,5 @@ describe("docker ownership labels (#4181)", () => {
     for (const e of l) assert.match(e, /^forgedock\.[a-z]+=[A-Za-z0-9_.-]+$/);
   });
 });
+
+// #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.

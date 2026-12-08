@@ -237,3 +237,5 @@ test("release CI always runs the full suite: no release path reads an attestatio
     assert.doesNotMatch(src, /attestationDecision|postAttestations|attestConfigSync|attest_required/, f);
   }
 });
+
+// #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.
