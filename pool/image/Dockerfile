@@ -16,6 +16,8 @@ ARG POETRY_VERSION=2.4.3
 ARG YQ_VERSION=4.44.3
 ARG ACTIONLINT_VERSION=1.7.7
 ARG ACTIONLINT_SHA256=023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757
+ARG SHELLCHECK_VERSION=0.11.0
+ARG SHELLCHECK_SHA256=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
 ARG PLAYWRIGHT_VERSION=1.49.1
 
 # Image recipe hash (versionOf().image); pool agents check it after pulling the published image (#6166).
@@ -30,7 +32,7 @@ ENV NODE_OPTIONS=--dns-result-order=ipv4first IS_SANDBOX=1 DEBIAN_FRONTEND=nonin
 RUN echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git jq xz-utils build-essential python3 python-is-python3 python3-pip python3-pytest python3-venv python3-dev python3-yaml gnupg pkg-config libpq-dev \
-      shellcheck xvfb xauth postgresql-client redis-tools \
+      xvfb xauth postgresql-client redis-tools \
     && install -d -m 0755 /etc/apt/keyrings \
     && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli.gpg \
     && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/githubcli.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list \
@@ -61,6 +63,11 @@ RUN curl -fsSL "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}
 RUN curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" -o /tmp/al.tgz \
     && echo "${ACTIONLINT_SHA256}  /tmp/al.tgz" | sha256sum -c - \
     && tar -xzf /tmp/al.tgz -C /usr/local/bin actionlint && rm /tmp/al.tgz
+
+# shellcheck (#6694): pinned release tarball, sha256-checked, so lane checks and the base probe judge with one binary.
+RUN curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" -o /tmp/sc.txz \
+    && echo "${SHELLCHECK_SHA256}  /tmp/sc.txz" | sha256sum -c - \
+    && tar -xJf /tmp/sc.txz -C /usr/local/bin --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck" && rm /tmp/sc.txz
 
 COPY entrypoint.sh /usr/local/bin/cs-entrypoint
 COPY warm-refresh.sh /usr/local/bin/cs-warm-refresh
