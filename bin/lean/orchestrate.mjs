@@ -140,7 +140,7 @@ import { renderAlerts } from "../stats/render.mjs";
 import { formatParkedLine, postDeployOnly } from "./prefilter.mjs";
 import { formatNorthstarLine } from "./northstar.mjs"; // #6368
 import { laneSize, SIZES } from "./budget.mjs";
-import { requeueKey, REQUEUABLE } from "./batch.mjs";
+import { requeueKey, REQUEUABLE, reopenable } from "./batch.mjs";
 import { makeCapWait } from "./capwait.mjs";
 import { mapLimit } from "./pmap.mjs";
 import { quotaRequeue, nextAccountAfterAuthFailure } from "./rotator.mjs";
@@ -1868,9 +1868,10 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         n++;
         continue;
       }
-      if (!row || !REQUEUABLE(row.outcome) || running.has(e.issue)) continue;
+      // #6633: a reopened (`merged` row) or row-less unscheduled issue is re-admitted too
+      if (running.has(e.issue) || (!(row ? REQUEUABLE(row.outcome) : false) && !reopenable({ results: row ? { [e.issue]: row } : {}, pending }, e.issue))) continue;
       train?.drop(e.issue); // #5836: a requeued pr-ready row leaves the train
-      const moved = [e.issue], priors = new Map([[e.issue, row]]);
+      const moved = [e.issue], priors = new Map([[e.issue, row ?? null]]);
       results.delete(e.issue);
       for (let i = 0; i < moved.length; i++) { // dependents skipped behind a requeued issue (fixpoint)
         for (const [m, r] of [...results]) {
@@ -1898,9 +1899,9 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       noteCrossLane();
       save();
       const list = moved.filter((m) => m !== e.issue).map((m) => `#${m}`);
-      decided({ issue: e.issue, what: `requeued by ${e.by ?? "operator"} (forgedock orchestrate --requeue); prior outcome ${row.outcome}${list.length ? `; dependents back to pending: ${list.join(", ")}` : ""}${edited.length ? `; edges re-read: ${edited.join("; ")}` : ""}`,
+      decided({ issue: e.issue, what: `requeued by ${e.by ?? "operator"} (forgedock orchestrate --requeue); prior outcome ${row?.outcome ?? "none"}${list.length ? `; dependents back to pending: ${list.join(", ")}` : ""}${edited.length ? `; edges re-read: ${edited.join("; ")}` : ""}`,
         why: e.reason || "operator decision", alternative: "start a second batch" });
-      update({ issue: e.issue, outcome: "requeued", detail: `${e.reason || "operator decision"} (was ${row.outcome})` });
+      update({ issue: e.issue, outcome: "requeued", detail: `${e.reason || "operator decision"} (was ${row?.outcome ?? "none"})` });
       for (const m of moved) if (m !== e.issue) update({ issue: m, outcome: "requeued", detail: `dependency #${e.issue} requeued`, trigger: e.issue }); // #4687
       n++;
     }

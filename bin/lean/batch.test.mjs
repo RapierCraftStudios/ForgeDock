@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { resolveLane, makeLaneCache } from "./lane.mjs";
 import { orchestrate, deferPolicy, DEFER_BACKOFF_S, formatOutcomeLists, CAPACITY_FALLBACK_AFTER, isTransientEngineError, transientRetryDelayMs, DEFAULT_TRANSIENT_RETRIES } from "./orchestrate.mjs";
-import { openBatch, fsTypeOf, assertDiskPath, isLaneAlive, writeAtomic, launchLane, detachedLanes, stackedOnOf, keptSandboxes, foreignRunner } from "./batch.mjs";
+import { coverage, openBatch, fsTypeOf, assertDiskPath, isLaneAlive, writeAtomic, launchLane, detachedLanes, stackedOnOf, keptSandboxes, foreignRunner } from "./batch.mjs";
 import { makeLedger } from "./ledger.mjs";
 import { placeLane } from "./execution.mjs";
 import { liveRemote } from "./live-execution.mjs";
@@ -625,6 +625,44 @@ describe("#4408: issues added to a running batch (forgedock orchestrate --add)",
     assert.deepEqual(b.addIssues([2]).requeued, [2]);
   });
 
+  it("#6633 requeue accepts a reopened merged issue", () => {
+    const b = openBatch(tmpDir("batch-reopen-"), "b1");
+    b.writePlan({ argv: ["1"], repo: "o/r" });
+    b.store.save({ order: [1], results: { 1: { outcome: "merged" } } });
+    assert.deepEqual(b.requeue([1]).requeued, [1]);
+    assert.equal(b.requeue([1]).refused[0].reason, "already requeued");
+  });
+
+  it("#6633 unscheduled issue can be requeued; a running or pending one is still refused", () => {
+    const b = openBatch(tmpDir("batch-unsched-"), "b1");
+    b.writePlan({ argv: ["1"], repo: "o/r" });
+    b.store.save({ order: [1, 2, 3], pending: [2], running: { 3: {} }, results: {} });
+    const r = b.requeue([1, 2, 3, 9]);
+    assert.deepEqual(r.requeued, [1]);
+    assert.deepEqual(r.refused.map((x) => x.reason), ["not terminal", "not terminal", "not in batch"]);
+  });
+
+  it("#6633 coverage drops closed issues", () => {
+    const c = coverage({ state: { pending: [], results: {} }, open: [{ number: 1, state: "CLOSED" }, { number: 2 }] });
+    assert.deepEqual(c.unscheduled, [2]);
+  });
+
+  it("#6633 human-blocked names its reason", () => {
+    const c = coverage({ state: { pending: [], results: {} }, open: [{ number: 5, labels: ["human:credentials"] }, { number: 6 }] });
+    assert.deepEqual(c.humanBlocked, [5]);
+    assert.match(c.reasons[5], /human:credentials/);
+    assert.match(c.reasons[6], /requeue/);
+  });
+
+  it("#6633 reopened merged issue is readmitted by the runner", async () => {
+    const ran = [];
+    let applied = false;
+    const rows = await orchestrate({ issues: [1], parallel: 1, readBody: async () => "", runOne: async (n) => { ran.push(n); return { terminalReason: "merged" }; },
+      getRequeued: () => (ran.length && !applied ? (applied = true, [{ issue: 1, reason: "reopened", by: "operator", at: "t" }]) : []) });
+    assert.deepEqual(ran, [1, 1]);
+    assert.ok(rows.length >= 1);
+  });
+
   it("#4791 a transient lane-resolution failure is retried with backoff, never capped, and not terminal", async () => {
     const { now, sleep } = fakeClock();
     const updates = [];
@@ -1187,12 +1225,12 @@ describe("#4550: forgedock orchestrate --requeue", () => {
   it("batch.requeue: terminal issues are recorded; unknown, merged and double requests are refused; --add still says already in batch", () => {
     const b = openBatch(tmpDir("batch-requeue-"), "b1");
     b.writePlan({ argv: ["1"], repo: "o/r" });
-    b.store.save({ order: [1, 2, 3, 4], results: { 1: { outcome: "needs-human" }, 2: { outcome: "merged" }, 3: { outcome: "dependency-blocked" } } });
+    b.store.save({ order: [1, 2, 3, 4], pending: [4], results: { 1: { outcome: "needs-human" }, 2: { outcome: "merged" }, 3: { outcome: "dependency-blocked" } } });
     const r = b.requeue([1, 2, 3, 4, 9, "x", 1], { reason: "why", by: "me" });
-    assert.deepEqual(r.requeued, [1, 3]);
-    assert.deepEqual(r.refused.map((x) => [x.issue, x.reason]), [[2, "not terminal"], [4, "not terminal"], [9, "not in batch"], ["x", "not an integer"], [1, "already requeued"]]);
-    assert.deepEqual(b.readRequeued().map((e) => [e.issue, e.reason, e.by]), [[1, "why", "me"], [3, "why", "me"]]);
-    assert.equal(b.unrunRequeues().length, 2);
+    assert.deepEqual(r.requeued, [1, 2, 3]); // #6633: a merged row is a reopened issue
+    assert.deepEqual(r.refused.map((x) => [x.issue, x.reason]), [[4, "not terminal"], [9, "not in batch"], ["x", "not an integer"], [1, "already requeued"]]);
+    assert.deepEqual(b.readRequeued().map((e) => [e.issue, e.reason, e.by]), [[1, "why", "me"], [2, "why", "me"], [3, "why", "me"]]);
+    assert.equal(b.unrunRequeues().length, 3);
     assert.deepEqual(b.addIssues([1]).skipped, [{ issue: 1, reason: "already in batch" }]);
   });
 
@@ -1943,8 +1981,8 @@ describe("#5168: --requeue accepts engine-error; a claude login failure is held,
     b.writePlan({ argv: ["1"], repo: "o/r" });
     b.store.save({ order: [1, 2], results: { 1: { outcome: "engine-error" }, 2: { outcome: "merged" } } });
     const r = b.requeue([1, 2], { reason: "login fixed", by: "operator" });
-    assert.deepEqual(r.requeued, [1]);
-    assert.deepEqual(r.refused, [{ issue: 2, reason: "not terminal" }]);
+    assert.deepEqual(r.requeued, [1, 2]); // #6633: a merged row is a reopened issue
+    assert.deepEqual(r.refused, []);
 
     // The runner applies it: the issue returns to pending with a fresh relaunch (its engine-error count reset).
     let entries = [];
@@ -1970,9 +2008,9 @@ describe("#5168: --requeue accepts engine-error; a claude login failure is held,
     b.writePlan({ argv: ["1"], repo: "o/r" });
     b.store.save({ order: [1, 2, 3], pending: [1, 2], results: { 3: { outcome: "merged" } }, notBefore: { 1: 9e12, 2: 9e12 }, quota: { 1: { cost_usd: 0, minutes: 1, resumeAt: 9e12, rotations: 0 } } });
     const r = b.requeue([1, 2, 3], { reason: "accounts usable", by: "operator" });
-    assert.deepEqual(r.requeued, [1]);
-    assert.deepEqual(r.refused, [{ issue: 2, reason: "not terminal" }, { issue: 3, reason: "not terminal" }]);
-    assert.deepEqual(b.readRequeued().map((e) => e.issue), [1]);
+    assert.deepEqual(r.requeued, [1, 3]);
+    assert.deepEqual(r.refused, [{ issue: 2, reason: "not terminal" }]);
+    assert.deepEqual(b.readRequeued().map((e) => e.issue), [1, 3]);
   });
 
   it("#5762 deferPolicy retries backend.cli_failed shortly, capped, with no account hold", () => {
