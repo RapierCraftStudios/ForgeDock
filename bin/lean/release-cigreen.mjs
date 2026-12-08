@@ -127,7 +127,7 @@ const baseRelativeOf = (config) => { const l = (Array.isArray(config?.ciGreen?.b
 
 /**
  * #6603: when the release head's tree equals the tree of the staging SHA preflight found green, the required checks that are not base-relative
- * already passed on it. @returns the staging SHA (the non-base-relative required checks are green there), else null; any unreadable read is null.
+ * already passed on it. @returns `{sha, passed}` (the non-base-relative required checks are green on staging SHA `sha`; `passed` names its green checks), else null; any unreadable read is null.
  */
 async function stagingReuse(ctx, seam, head, required) {
   const sha = ctx.state?.stagingGreen?.sha;
@@ -136,8 +136,9 @@ async function stagingReuse(ctx, seam, head, required) {
     const [a, b] = [await seam.treeOf(head), await seam.treeOf(sha)];
     if (!a || a !== b) return null;
     const baseRel = baseRelativeOf(ctx.config);
-    const st = ciState(await seam.checks({ pr: null, head: sha }), required.filter((n) => !baseRel(n)));
-    return st.green ? sha : null;
+    const checks = await seam.checks({ pr: null, head: sha });
+    const st = ciState(checks, required.filter((n) => !baseRel(n)));
+    return st.green ? { sha, passed: [...new Set(checks.filter((k) => k?.bucket === "pass").map((k) => String(k.name)))] } : null;
   } catch { return null; }
 }
 
@@ -193,13 +194,14 @@ async function waitGreen(ctx, pr, seam) {
     const head = await seam.headOf(pr);
     let [checks, required] = [await seam.checks({ pr, head }), await seam.required()];
     const rec = headRec(state, head);
-    if (rec.reusedFrom === undefined) rec.reusedFrom = await stagingReuse(ctx, seam, head, required);
-    if (rec.reusedFrom) { // #6603: only the base-relative required checks are awaited on this head
+    if (rec.reusedFrom === undefined) { const r = await stagingReuse(ctx, seam, head, required); rec.reusedFrom = r?.sha ?? null; rec.stagingPassed = r?.passed ?? []; }
+    if (rec.reusedFrom) { // #6603: only the base-relative checks, and checks staging never ran green (#6632: pull_request-only), are awaited on this head
       const baseRel = baseRelativeOf(ctx.config);
-      required = required.filter(baseRel); checks = checks.filter((k) => baseRel(k.name));
-      if (!rec.reuseNoted) { rec.reuseNoted = true; ctx.io.print?.(`release: ci-green: tree of ${String(head).slice(0, 7)} equals green staging ${String(rec.reusedFrom).slice(0, 7)}; awaiting only base-relative checks (${required.join(", ") || "none"})`); ctx.save?.(); }
+      const awaited = (n) => baseRel(n) || !(rec.stagingPassed ?? []).includes(String(n));
+      required = required.filter(awaited); checks = checks.filter((k) => awaited(k.name));
+      if (!rec.reuseNoted) { rec.reuseNoted = true; ctx.io.print?.(`release: ci-green: tree of ${String(head).slice(0, 7)} equals green staging ${String(rec.reusedFrom).slice(0, 7)}; awaiting only base-relative and PR-only checks (${required.join(", ") || "none"})`); ctx.save?.(); }
     }
-    const st = required.length || !rec.reusedFrom ? ciState(checks, required) : { green: true, pending: [], failing: [] };
+    const st = ciState(checks, required);
     if (st.green) {
       const flakes = [];
       for (const [check, ff] of Object.entries(rec.firstFail)) {
