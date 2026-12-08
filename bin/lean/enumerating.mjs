@@ -8,6 +8,7 @@
  */
 import fs from "node:fs";
 import { basename, dirname, extname, join, posix } from "node:path";
+import { ruleSig, matchEntry } from "./nonmembers.mjs";
 
 const SOURCE_RE = /\.(?:[cm]?[jt]sx?|py)$/;
 const TEST_RE = /(?:^|\/)(?:__tests__|tests?)\/|\.(?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|_test\.[^/]+$/;
@@ -44,7 +45,7 @@ export function exportNames(text, path = "") {
 }
 
 /** #6566: naming styles a name is compatible with; a lone lowercase word fits any lowercase style. */
-function styles(n) {
+export function styles(n) {
   if (/^[A-Z][A-Z0-9_]*$/.test(n) && /[A-Z]{2}|_/.test(n)) return ["upper"];
   if (/^[A-Z]/.test(n)) return ["pascal"];
   if (n.includes("-")) return ["kebab"];
@@ -193,7 +194,7 @@ export async function enumeratingTests({ git, cwd, paths = [] }) {
  * After implement: each new export (vs `base`) of a changed source file and each new file, paired with every test that
  * enumerates its existing siblings but never names it. @returns {Promise<Array<{symbol, module, test, line}>>}
  */
-export async function missingEntries({ git, cwd, base }) {
+export async function missingEntries({ git, cwd, base, excluded = [], audit = null }) {
   try {
     const changed = lines(await git(["-c", "core.quotepath=off", "diff", "--name-only", "--diff-filter=AM", `${base}...HEAD`]));
     const added = new Set(lines(await git(["-c", "core.quotepath=off", "diff", "--name-only", "--diff-filter=A", `${base}...HEAD`])));
@@ -223,9 +224,23 @@ export async function missingEntries({ git, cwd, base }) {
     }
     const out = [];
     for (const g of groups.slice(0, MAX_MODULES)) {
+      const rule = ruleSig(g.names), mine = excluded.filter((x) => x.group === g.module && x.kind === g.kind);
+      if (audit) (audit.groups ??= {})[g.module] = { module: g.module, kind: g.kind, rule };
       for (const e of enumerators(tests, g, pkgs)) {
         const text = tests.find((t) => t.path === e.test)?.text ?? "";
-        for (const s of g.fresh) if (!new RegExp(`(?<![\\w$])${esc(s)}(?![\\w$])`).test(text)) out.push({ symbol: s, module: g.module, test: e.test, line: e.line });
+        const named = (x) => new RegExp(`(?<![\\w$])${esc(x)}(?![\\w$])`).test(text);
+        // #6656: a cached exclusion lapses when the group's rule changed or a test now lists its symbol by hand
+        const live = mine.filter((x) => {
+          const why = x.rule !== rule ? "rule-changed" : named(x.symbol) ? "listed-by-hand" : null;
+          if (why && audit) (audit.expired ??= []).push({ symbol: x.symbol, module: g.module, test: e.test, why });
+          return !why;
+        });
+        for (const s of g.fresh) {
+          if (named(s)) continue;
+          const hit = live.find((x) => matchEntry(x, { module: g.module, kind: g.kind, symbol: s, rule }));
+          if (hit) { if (audit) (audit.skipped ??= []).push({ symbol: s, module: g.module, test: e.test, entry: hit.symbol }); continue; }
+          out.push({ symbol: s, module: g.module, test: e.test, line: e.line });
+        }
       }
     }
     return out;

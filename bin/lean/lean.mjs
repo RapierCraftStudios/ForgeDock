@@ -114,6 +114,7 @@ import { floorRoute, parseBuilderRouting, provisionalRoute, routeBuilder, should
 import { makeTurnBudget, TURN_BUDGET_DEFAULTS, scaledExtra, laneSize, recoverySize, wrapupGrant, budgetDigest } from "./budget.mjs";
 import { pendingPitfall, pitfallRecord, foldPitfalls, selectPitfalls, failureLog } from "./pitfalls.mjs";
 import { unjustified } from "./enumerating.mjs";
+import { settleNonMembers } from "./nonmembers.mjs"; // #6656
 import { applyEnumerating, renameDuplicates, verifyApplied } from "./mechfix.mjs"; // #5348
 import { addLaneWorktree, DEFAULT_SPARSE_MAX_KB, isSpawnError, repoMissing } from "./worktree.mjs";
 import { ceilingEnv, listedWorktree } from "./laneconfine.mjs";
@@ -3591,7 +3592,8 @@ export async function runCore(o) {
     // ---- 3d. enumerating tests (#4322): new symbols that tests listing their siblings do not name; one resume, then an
     // anomaly (CI stays the gate). Sequence numbers the base already uses: renumbered at hand-off, still colliding = base.conflict.
     if (io.enumeratingMissing && !isSplit) {
-      const missingNow = async () => unjustified((await io.enumeratingMissing({ cwd: wt, base }).catch(() => null)) ?? [], result?.not_members);
+      const nmCache = (await io.nonMembers?.load?.(repo).catch(() => null)) ?? [], nmAudit = {}, nmSeen = []; // #6656: learned exclusions; recorded as annotations, no repo commit
+      const missingNow = async () => { const raw = (await io.enumeratingMissing({ cwd: wt, base, excluded: nmCache, audit: nmAudit }).catch(() => null)) ?? []; nmSeen.push(...raw); return unjustified(raw, result?.not_members); };
       let missing = await missingNow();
       if (missing.length && vcfg.enumeratingMechanical !== false) { // #5348: the detector names the list entry: write it, then re-check; a session only for the rest (#5480: forge.yaml lean.enumerating.mechanical false skips it)
         const m = await enumeratingMech(missing);
@@ -3612,6 +3614,7 @@ export async function runCore(o) {
         result = (await readResult()) ?? result;
         missing = await missingNow();
       }
+      await settleNonMembers({ repo, issue, run: runId, seen: nmSeen, notMembers: result?.not_members, audit: nmAudit, post, ev, cache: nmCache, save: io.nonMembers?.save });
       if (!missing.length) await gatePassed("enumerating");
       if (missing.length) T.decisions.push(`Enumerating detector still flags ${missing.slice(0, 5).map((m) => m.symbol).join(", ")} after the mechanical pass; recorded in the run log, no repo commit`); // #6566
       if (missing.length) T.anomalies.push(`Enumerating test(s) still miss new symbol(s): ${missing.slice(0, 5).map((m) => `${m.symbol} → ${m.test}`).join(", ")}`);
