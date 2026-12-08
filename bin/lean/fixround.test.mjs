@@ -3,6 +3,7 @@
 // bin/lean siblings (#6716): rollup-runner is not enumerated here.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { MECHANICAL_KINDS, citesFileLine, freshFix, issueSummary, capText, TRIGGERS, REWORK_TRIGGERS, firstPassOf, formatFirstPassSummary, sessionCostDelta, NARROW_PROMPT_MAX, NARROW_CAPS, mergeNarrowTasks } from "./fixround.mjs";
 import { fixSessionPrompt, ciFailurePrompt, narrowFixPrompt, boundDiff } from "./prompts.mjs";
 
@@ -176,5 +177,18 @@ describe("#6734 boundDiff reports the cut and keeps contract files first", () =>
     const seen = [];
     boundDiff(chunk("a.js", 2), { maxBytes: 1000, onTruncate: (t) => seen.push(t) });
     assert.equal(seen.length, 0);
+  });
+});
+
+describe("#6734 docs/engine-caps.md inventory", () => {
+  const doc = readFileSync(new URL("../../docs/engine-caps.md", import.meta.url), "utf8");
+  it("lists each remaining cap with its location, origin and a safety|relevance|arbitrary class", () => {
+    for (const name of ["DEFAULT_CONTEXT_BYTES", "FIX_PROMPT_MAX", "NARROW_PROMPT_MAX", "RESTART_DIFF_MAX_BYTES", "REVIEW_DIFF_MAX_BYTES", "LOG_CAP", "VERIFY_TEXT_CAP", "EVIDENCE_CAP", "BIND_MAX"]) assert.ok(doc.includes(name), name);
+    const rows = doc.split("\n").filter((l) => /^\| `/.test(l));
+    assert.ok(rows.length >= 10);
+    for (const r of rows) assert.match(r, /safety|relevance|arbitrary/, r);
+  });
+  it("names every TRUNCATED event the engine emits", () => {
+    for (const e of ["CONTEXT_PACK_TRUNCATED", "FIX_PROMPT_TRUNCATED", "REVIEW_DIFF_TRUNCATED", "CI_LOG_TRUNCATED"]) assert.ok(doc.includes(e), e);
   });
 });
