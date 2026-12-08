@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ownerQueue, openAsks, parseOptions, renderQueue, summaryLine, median } from "./owner-queue.mjs";
+import { ownerQueue, openAsks, parseOptions, renderQueue, summaryLine, medianOf } from "./owner-queue.mjs";
 
 const NOW = Date.parse("2026-12-08T00:00:00Z");
 const bot = (body, created_at) => ({ body, created_at, user: { login: "rapiercraft-forgedock[bot]", type: "Bot" }, author_association: "CONTRIBUTOR" });
@@ -78,7 +78,7 @@ describe("owner queue (#6650)", () => {
     assert.equal(q.repo, "o/r");
   });
   it("median and option parsing edge cases; empty queue", async () => {
-    assert.equal(median([]), 0); assert.equal(median([1, 3]), 2);
+    assert.equal(medianOf([]), 0); assert.equal(medianOf([1, 3]), 2);
     assert.deepEqual(parseOptions("owner-ask", "## Owner ask\n\n- decide a\n- decide b"), ["decide a", "decide b"]);
     assert.deepEqual(parseOptions("rollout-ask", "no markers here"), []);
     const q = await ownerQueue({ io: fake({}), repo: "o/r", now: () => NOW });

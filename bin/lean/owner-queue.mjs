@@ -57,7 +57,7 @@ export function openAsks(comments) {
   return [...asks.values()];
 }
 
-export const median = (xs) => { const s = [...xs].sort((a, b) => a - b), n = s.length; return n ? (n % 2 ? s[(n - 1) >> 1] : (s[n / 2 - 1] + s[n / 2]) / 2) : 0; };
+export const medianOf = (xs) => { const s = [...xs].sort((a, b) => a - b), n = s.length; return n ? (n % 2 ? s[(n - 1) >> 1] : (s[n / 2 - 1] + s[n / 2]) / 2) : 0; };
 
 /** The queue: `{schema, repo, open, median_age_days, max_age_days, items:[{issue, kind, flag, age_days, created_at, options}]}`. */
 export async function ownerQueue({ io, repo, now = () => Date.now() }) {
@@ -75,7 +75,7 @@ export async function ownerQueue({ io, repo, now = () => Date.now() }) {
   }
   items.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || a.issue - b.issue);
   const ages = items.map((i) => i.age_days).filter((d) => d !== null);
-  return { schema: OWNER_QUEUE_SCHEMA, repo: slug, open: items.length, median_age_days: median(ages), max_age_days: ages.length ? Math.max(...ages) : 0, items };
+  return { schema: OWNER_QUEUE_SCHEMA, repo: slug, open: items.length, median_age_days: medianOf(ages), max_age_days: ages.length ? Math.max(...ages) : 0, items };
 }
 
 /** The one summary line the digest (G5) reads. */
