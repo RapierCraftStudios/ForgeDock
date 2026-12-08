@@ -61,10 +61,10 @@ import { laneConfigEnv } from "./hostconfig.mjs"; // #5917
 import { prepareToolchain } from "./toolchain.mjs";
 import { toolStats } from "./toolstats.mjs";
 import { readTestMap, readTestMapAtRef, selectCommands, mergeChecks, factsPath, TEST_MAP_FILE } from "./testmap.mjs";
-import { affectedCommands } from "./affected-tests.mjs";
+import { affectedCommands, collectProbe } from "./affected-tests.mjs";
 import { deriveCiPrecheck, ciPrecheckOutcome, parseCiPrecheckConfig } from "./ci-precheck.mjs";
 import { attestConfigSync, attestationDecision, attestStale, postAttestations } from "./ci-budget.mjs";
-import { runChecks, runWithTimeoutRetry, splitPrecheckResults, timedOutDetail, planPrecheck, worktreeFingerprint, selfCheckState, quietFailure, checkFailureTail, CHECK_PLAN_FILE, SELF_CHECK_FILE, CHECK_LOG_DIR } from "./precheck.mjs";
+import { runChecks, runWithTimeoutRetry, splitPrecheckResults, isUnrunnableCheck, checkFailureSignature, ENV_UNRUNNABLE, timedOutDetail, planPrecheck, worktreeFingerprint, selfCheckState, quietFailure, checkFailureTail, CHECK_PLAN_FILE, SELF_CHECK_FILE, CHECK_LOG_DIR } from "./precheck.mjs";
 import { makeGhMeter, ghCallsEvent } from "./gh-budget.mjs";
 import { retrying, ghCacheRetry, refreshAuthOnce, runRefreshScript, GH_AUTH_RE, GH_AUTH_RETRY_SECONDS, PUSH_TRANSIENT_RE, PUSH_PERMANENT_RE, GH_TRANSIENT_RE, MERGE_TRANSIENT_RE, MERGE_CONFLICT_RE } from "./retry.mjs";
 import { renderInvestigation, renderImplementation, renderReview, renderPrBody, renderTrajectory, renderContract, renderAmendments, renderShadowReview, parseContractComment, parseAmendmentsComment, contractJson, capComment, sanitizeMd, MAX_COMMENT_CHARS, recoveryEvidence } from "./render.mjs";
@@ -3474,7 +3474,8 @@ export async function runCore(o) {
       }
       return affected.commands;
     };
-    const pickChecks = () => planPrecheck({ testMap, files, learned: [...learnedCommands, ...ciCommands, ...affectedNow()], maxMinutes: o.precheck?.maxMinutes, verify: vcfg });
+    const unrunnableCmds = new Set(); // #6693: checks the environment cannot run (collection probe or a rc 4/5 result): no builder round
+    const pickChecks = () => planPrecheck({ testMap, files, learned: [...learnedCommands, ...ciCommands, ...affectedNow()].filter((c) => !unrunnableCmds.has(c)), maxMinutes: o.precheck?.maxMinutes, verify: vcfg });
     let picked = pickChecks();
     // #4270: the last result of each deterministic gate, as computed below; only reportVerify (verify.check_run) reads it
     const verifyFacts = { commands: null, structure: null, undeclaredEdges: [], docs: null, precheck: null, amendments: [], hotspots: false };
@@ -3485,6 +3486,7 @@ export async function runCore(o) {
       let depsReprovisioned = false;
       const flakeReran = new Set();
       const pyModTried = new Set(); // #6138
+      let precheckSigs = null; // #6693
       const reprovisionDeps = async (why) => {
         if (depsReprovisioned || !io.deps?.prepare) return false;
         depsReprovisioned = true;
@@ -3492,6 +3494,20 @@ export async function runCore(o) {
         ev({ event: "PRECHECK_DEPS_PREPARED", why });
         return true;
       };
+      if (picked.commands.some((c) => /\bpy\.?test\b/.test(c))) await reprovisionDeps("declared python test dependencies, once before the first precheck"); // #6693: from the lockfile, not one module per failed round
+      { // #6693: a collection-only probe decides runnability before the first builder round; a usage/collection error is environment, the check is left to CI
+        const probes = picked.commands.map((command) => ({ command, probe: collectProbe(command) })).filter((x) => x.probe);
+        if (probes.length) {
+          const runs = await heavyStep("precheck", async () => { const out = []; for (const x of probes) { try { out.push(await io.runCommand({ command: x.probe, cwd: wt, timeoutMs: Math.min(60000, vcfg.precheckTimeoutSeconds * 1000), env: laneEnv() })); } catch { out.push({ rc: 1 }); } } return out; });
+          const bad = probes.filter((x, i) => isUnrunnableCheck({ command: x.probe, rc: runs[i]?.rc, output: runs[i]?.output }));
+          if (bad.length) {
+            for (const x of bad) unrunnableCmds.add(x.command);
+            ev({ event: "PRECHECK_UNRUNNABLE", code: ENV_UNRUNNABLE, phase: "probe", commands: bad.map((x) => x.command) });
+            T.anomalies.push(`${ENV_UNRUNNABLE}: collection probe failed in this environment (not a code failure); left to CI: ${bad.map((x) => `\`${x.command}\``).join(", ")}`);
+            picked = pickChecks();
+          }
+        }
+      }
       { const unprepared = packageDirsMissingDeps(picked.commands, (rel) => existsSync(join(wt, rel))); if (unprepared.length) await reprovisionDeps(`no node_modules in ${unprepared.join(", ")}`); }
       for (let round = 0; ; round++) {
         await renew();
@@ -3520,7 +3536,12 @@ export async function runCore(o) {
         }
         precheckMs += round$.ms; phaseLedger.addStep("precheck", "checks", round$.ms); precheckDeferred += deferred.length;
         if (deferred.length) T.anomalies.push(`deferred-to-ci: pre-PR check budget ${totalMs / 1000} s reached; left to CI: ${deferred.map((c) => `\`${c}\``).join(", ")}`);
-        let { failed, timedOut } = splitPrecheckResults(results); // #5332: rc 124 is host load, never a failing check
+        let { failed, timedOut, unrunnable } = splitPrecheckResults(results); // #5332: rc 124 is host load, never a failing check; #6693: rc 4/5 and no-collect output are env.unrunnable
+        if (unrunnable.length) {
+          for (const x of unrunnable) unrunnableCmds.add(x.command);
+          ev({ event: "PRECHECK_UNRUNNABLE", code: ENV_UNRUNNABLE, phase: "run", round, commands: unrunnable.map((x) => ({ command: x.command, rc: x.rc })) });
+          T.anomalies.push(`${ENV_UNRUNNABLE}: check(s) could not run in this environment (exit ${unrunnable.map((x) => x.rc).join("/")}, not a code failure); left to CI: ${unrunnable.map((x) => `\`${x.command}\``).join(", ")}`);
+        }
         failed = await ciBaseRed(failed, round); // #6565
         const roundFailed = failed.length > 0 || timedOut.length > 0;
         ev({ event: "PRECHECK_COMMANDS", round, results: [...results.map(({ command, rc, ms }) => ({ command, rc, ms })), ...deferred.map((command) => ({ command, status: "deferred-to-ci" }))],
@@ -3568,6 +3589,17 @@ export async function runCore(o) {
         }
         checkCommandsFailing = true;
         { const red = await guardRed(failed, { bypass: vcfg.guardBypass === true }); if (red === "bypass") { checkCommandsFailing = false; break; } if (red) return red; } // #5239: a guard that also fails on the base defers the lane; #5992: unless the lane is clear of the guarded surface
+        { // #6693: identical failing output to the previous round: another builder round (and tier escalation) cannot change it
+          const sigs = new Map(failed.map((f) => [f.command, checkFailureSignature(f.output)]));
+          const same = precheckSigs && failed.every((f) => precheckSigs.get(f.command) === sigs.get(f.command));
+          precheckSigs = sigs;
+          if (same) {
+            ev({ event: "PRECHECK_REPEAT", round, commands: failed.map((f) => f.command) });
+            if (vcfg.precheckBlock || guardFailing(failed)) return await needsHuman(`Declared check command(s) fail with output identical to the previous builder round (verify.precheck_block); no further builder round spent; nothing merged: ${names}${failTail(failed)}`, OUTCOME_CODES.CI_RED);
+            T.anomalies.push(`Declared check command(s) still fail with output identical to the previous round; no further builder round: ${names}`);
+            break;
+          }
+        }
         if (round >= vcfg.maxRounds || !sessionId) { if (vcfg.precheckBlock || guardFailing(failed)) return await needsHuman(`Declared check command(s) still failing before the PR (verify.precheck_block); nothing merged: ${names}${failTail(failed)}`, OUTCOME_CODES.CI_RED); T.anomalies.push(`Declared check command(s) still failing before the PR: ${names}`); break; }
         T.decisions.push(`Declared check command(s) failed: ${names}; builder resumed (round ${round + 1}/${vcfg.maxRounds})`);
         const before = String(await git(["rev-parse", "HEAD"])).trim();

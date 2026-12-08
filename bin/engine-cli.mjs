@@ -3367,7 +3367,8 @@ export async function precheckCheckFromCli(argv, deps = {}) {
     run: ({ command, timeoutMs, workers }) => runCommand({ command, cwd: repo, timeoutMs, env: pinned ? { FORGE_HOST_PARALLELISM: String(workers) } : null }) });
   // the engine's classification: an unrunnable or deferred derived job is left to CI; a timeout is host load; the rest that exited non-zero fail
   const skip = new Set(round.results.filter((x) => ciDerived.has(x.command) && ["unrunnable", "deferred"].includes(cip.ciPrecheckOutcome(x).status)).map((x) => x.command));
-  const failing = pre.splitPrecheckResults(round.results.filter((x) => !skip.has(x.command))).failed
+  const split = pre.splitPrecheckResults(round.results.filter((x) => !skip.has(x.command))); // #6693: unrunnable (rc 4/5, no-collect output) is environment, left to CI
+  const failing = split.failed
     .filter((x) => !ciDerived.has(x.command) || cip.ciPrecheckOutcome(x).status === "fail");
   const ran = round.results.map((x) => x.command);
   const mk = deps.mkdir ?? ((p) => fsp.mkdir(p, { recursive: true })), wf = deps.writeFile ?? ((p, t) => fsp.writeFile(p, t));
@@ -3387,7 +3388,7 @@ export async function precheckCheckFromCli(argv, deps = {}) {
     const rec = pl.preflightRecord(pl.PRECHECK_SELFCHECK_EVENT, { ok, failures: failing.map(() => ({ code: "check_failed" })), at, fingerprint, ran, failingCommands: failing.map((f) => f.command) });
     await (deps.appendFile ?? (async (p, t) => { await fsp.mkdir(dirname(p), { recursive: true }); await fsp.appendFile(p, t); }))(join(repo, pl.PREFLIGHT_LOG_FILE), `${JSON.stringify(rec)}\n`);
   } catch { /* observability only */ }
-  const summary = `precheck self-check: ${ok ? "PASS" : `FAIL (${failing.length} of ${ran.length} command(s))`}; ran ${ran.length}${round.deferred.length ? `, ${round.deferred.length} deferred to CI (budget)` : ""}${skip.size ? `, ${skip.size} CI job(s) unrunnable here, left to CI` : ""}`;
+  const summary = `precheck self-check: ${ok ? "PASS" : `FAIL (${failing.length} of ${ran.length} command(s))`}; ran ${ran.length}${round.deferred.length ? `, ${round.deferred.length} deferred to CI (budget)` : ""}${skip.size ? `, ${skip.size} CI job(s) unrunnable here, left to CI` : ""}${split.unrunnable.length ? `, ${split.unrunnable.length} env.unrunnable (left to CI)` : ""}`;
   const text = [...ran.map((c) => `${failing.some((f) => f.command === c) ? "FAIL" : "PASS"}  ${c}`), ...lines, summary].join("\n");
   out(o.json ? JSON.stringify({ ok, failing: failing.map((f) => ({ command: f.command, rc: f.rc, output: f.output })), ran, deferred: round.deferred, base, fingerprint }, null, 2) : text);
   return { ok, failing, ran, deferred: round.deferred, base, fingerprint, files, exitCode: ok ? 0 : 1 };
