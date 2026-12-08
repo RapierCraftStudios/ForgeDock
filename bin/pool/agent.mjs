@@ -69,6 +69,19 @@ function clampToVm(cpusWanted, memWanted) {
   const vm = vmSize();
   return { cpus: vm.cpus ? Math.min(cpusWanted, vm.cpus) : cpusWanted, mem: vm.mem_gb ? Math.min(memWanted, Math.max(1, vm.mem_gb - 1)) : memWanted };
 }
+let prevCpuStat = null;
+/** #6574: host CPU busy fraction (0..1 of all cores) since the previous call, from /proc/stat jiffies; null on the first call or off linux. */
+function cpuBusyFraction() {
+  try {
+    const f = readFileSync("/proc/stat", "utf8").split("\n", 1)[0].trim().split(/\s+/).slice(1).map(Number);
+    const idle = (f[3] ?? 0) + (f[4] ?? 0), total = f.slice(0, 8).reduce((a, x) => a + x, 0), prev = prevCpuStat;
+    if (!prev) { prevCpuStat = { idle, total, at: Date.now(), val: null }; return null; }
+    if (Date.now() - prev.at < 1000 || total <= prev.total) return prev.val; // callers poll several times per pass: keep a >=1s window
+    const val = Math.min(1, Math.max(0, 1 - (idle - prev.idle) / (total - prev.total)));
+    prevCpuStat = { idle, total, at: Date.now(), val };
+    return val;
+  } catch { return null; }
+}
 /** Live headroom: MemAvailable and 1-min load per core, so overlapping bursts slow down instead of OOM-killing lanes. */
 export function liveHeadroom(cfg = {}) {
   try {
@@ -76,7 +89,8 @@ export function liveHeadroom(cfg = {}) {
     const total = Number(/MemTotal:\s+(\d+)/.exec(mi)[1]) / 1048576, avail = Number(/MemAvailable:\s+(\d+)/.exec(mi)[1]) / 1048576;
     const load1 = Number(readFileSync("/proc/loadavg", "utf8").split(" ")[0]), cores = cpus().length || 1;
     const minFree = cfg.min_free_mem_gb ?? Math.max(2, total * 0.1), maxLoad = cfg.max_load_per_core ?? 2;
-    const r = { mem_available_gb: Math.round(avail * 10) / 10, load_per_core: Math.round((load1 / cores) * 100) / 100 };
+    const busy = cpuBusyFraction();
+    const r = { mem_available_gb: Math.round(avail * 10) / 10, load_per_core: Math.round((load1 / cores) * 100) / 100, ...(busy === null ? {} : { cpu_busy_per_core: Math.round(busy * 100) / 100 }) };
     if (avail < minFree) return { ok: false, reason: `only ${r.mem_available_gb} GB available (< ${minFree.toFixed(1)})`, ...r };
     if (load1 / cores > maxLoad) return { ok: false, reason: `load ${r.load_per_core}/core (> ${maxLoad})`, ...r };
     return { ok: true, ...r };
@@ -454,12 +468,13 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     const free = { cpus: e.cpus - u.cpus - coTenant.cpus, mem: e.mem - u.mem - coTenant.mem_gb };
     return { act, rs, tot, free, unreserved: { cpus: Math.max(0, Math.min(free.cpus, e.cpus - tot.cpus - nonRes.cpus)), mem: Math.max(0, Math.min(free.mem, e.mem - tot.mem - nonRes.mem)) } };
   }
-  /** Owner load per core with this agent's own sandboxes subtracted (the box's primary workload), or null when unknown. */
+  /** Owner load per core: instantaneous host CPU busy (loadavg when unavailable) minus the CPU of this agent's non-reserved sandboxes (lane + dind, cgroup stats). Reserved-lane and co-tenant CPU stays in: it is the reservation holder's activity. Null when unknown. */
   function ownerLoad(h) {
-    if (!Number.isFinite(h?.load_per_core)) return null;
+    const busy = Number.isFinite(h?.cpu_busy_per_core) ? h.cpu_busy_per_core : h?.load_per_core;
+    if (!Number.isFinite(busy)) return null;
     const cores = cfg.cores ?? (cpus().length || 1);
-    const own = activeRecs().reduce((a, r) => a + (r.cpu_now ?? 0), 0);
-    return Math.max(0, h.load_per_core - own / cores);
+    const own = activeRecs().filter((r) => prioOf(r) !== "reserved").reduce((a, r) => a + (r.cpu_now ?? 0), 0);
+    return Math.max(0, busy - own / cores);
   }
   /** idle_only: the reason the host is not idle enough to run borrowed lanes, or null. */
   function notIdle(h) {
