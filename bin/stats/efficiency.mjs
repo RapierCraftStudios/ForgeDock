@@ -33,7 +33,7 @@ export const TRIGGER_CAUSE = Object.freeze({
   plan: null, build: null, verifier: null,
   ci_unavailable: "env",
   timeout_restart: "engine", context_restart: "engine", budget_wrapup: "engine", recovery: "engine",
-  precheck: "code", structure: "code", docs: "code", enumerating: "code", sequence: "code", post_merge: "code", duplicate: "code", ci_red: "code", conformance: "code", exec_bits: "code",
+  precheck: "code", structure: "code", docs: "code", enumerating: "code", sequence: "code", post_merge: "code", duplicate: "code", ci_red: "code", conformance: "code", exec_bits: "code", handoff: "code",
   merge_ci: "code", block_correction: "code", block_escalation: "code", contract_correction: "code", enum_literals: "code",
   review: "review",
 });
