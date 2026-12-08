@@ -68,6 +68,16 @@ describe("requirement -> file:line -> test matrix (R1, R2)", () => {
       assert.match(f[0].detail, /^R1: requirement -> file:line -> test row is missing/);
     }
   });
+  it("unresolved evidence is an empty matrix row (#6672)", () => {
+    const result = done([{ id: "R1", evidence: "src/missing.js:3", validated_by: "V1" }]), validate = [{ id: "V1", rc: 0 }];
+    const f = preflightFindings({ contract: contract(), result, validate, readFile: () => "" });
+    assert.equal(f.length, 1);
+    assert.equal(f[0].code, CONFORMANCE_MATRIX_EMPTY);
+    assert.match(f[0].detail, /src\/missing\.js:3 not found/);
+    assert.equal(preflightFindings({ contract: contract(), result: done([{ id: "R1", evidence: "src/p.js:99", validated_by: "V1" }]), validate, readFile: () => "a\nb\n" }).length, 1, "a line past the end of the file");
+    assert.equal(preflightFindings({ contract: contract(), result: done([{ id: "R1", evidence: "src/p.js:2", validated_by: "V1" }]), validate, readFile: () => "a\nb\n" }).length, 0, "a resolving citation is closed");
+    assert.equal(preflightFindings({ contract: contract(), result, validate }).length, 0, "no readFile: format-only, as before");
+  });
   it("a missing status row is an empty row; no result yet is not judged; out-of-band needs no test id", () => {
     assert.equal(preflightFindings({ contract: contract(), result: done([]), validate: [{ id: "V1", rc: 0 }] }).filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY).length, 1);
     assert.deepEqual(requirementMatrix(contract(), null)[0].empty, ["file:line evidence"], "the linked test deliverable supplies the test id");

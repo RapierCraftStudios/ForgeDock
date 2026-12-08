@@ -3338,7 +3338,7 @@ export async function runCore(o) {
         if (red.length) result = (await readResult()) ?? result;
       }
       if (result?.status === "fixed" && sessionId && !isSplit && !adoptPr && frozen) { // R2 (#4149): the implement-done hand-off is refused while any requirement -> file:line -> test row is empty
-        const empty = () => preflightFindings({ contract: frozen, result }).filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY && f.kind !== "requirement_no_status"); // a row with no status at all keeps its own targeted resume and park (#6058) in the conformance check below
+        const empty = () => preflightFindings({ contract: frozen, result, readFile: (f) => readFileSync(join(wt, f), "utf8") }).filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY && f.kind !== "requirement_no_status"); // a row with no status at all keeps its own targeted resume and park (#6058) in the conformance check below
         let rows = empty();
         if (rows.length && !matrixResumed) { // not already resumed by the self-check round above: resume once
           ev({ event: "HANDOFF_MATRIX_EMPTY", rows: rows.map((f) => String(f.detail).split(":")[0]), resumed: true });

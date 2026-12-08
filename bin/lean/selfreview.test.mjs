@@ -83,7 +83,7 @@ describe("selfReviewFindings (#5345)", () => {
     assert.equal((await selfCheck({ contract, plan: { commands: [], budgetMs: 0, perCommandMs: 1 }, run: async () => ({ rc: 0 }) })).ok, true);
   });
   it("pitfalls cover the recurring kinds and map to sections", () => {
-    assert.deepEqual(Object.keys(FINDING_PITFALLS).sort(), ["conformance.omission", "conformance.preserve_violated", "conformance.scope_creep"]);
+    assert.deepEqual(Object.keys(FINDING_PITFALLS).sort(), ["conformance.omission", "conformance.preserve_violated", "conformance.scope_creep", "conformance.unimplemented"]);
     assert.equal(sectionOfKind("conformance.preserve_violated"), "preserve");
   });
 });
