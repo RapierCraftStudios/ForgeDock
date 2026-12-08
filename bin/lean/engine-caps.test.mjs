@@ -16,7 +16,7 @@ const rows = doc
       l.startsWith("| `.slice"),
   );
 
-test("engine caps inventory classifies every row and drops the arbitrary baseline", () => {
+test("R1 R4 R5 R6 R7 R8 R9 R10: engine caps inventory classifies every row and drops the arbitrary baseline", () => {
   assert.ok(rows.length >= 10);
   for (const r of rows) {
     const cols = r.split("|").map((c) => c.trim());
