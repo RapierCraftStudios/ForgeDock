@@ -123,11 +123,25 @@ export async function guardIssue({ gh, git, repo, issue, pr = null, post = null,
   return { posted: true, guard: built.guard };
 }
 
-/** Guards read from a repo's issue comments (the register of record). */
-export async function collectGuards({ gh, repo, limit = 500 }) {
-  const rows = json(await gh(["issue", "list", "-R", repo, "--state", "all", "--search", `${GUARD_MARKER} in:comments`, "--limit", String(limit), "--json", "number,comments"]), []);
-  const guards = [];
-  for (const r of rows) for (const c of r.comments ?? []) { const g = hasMarker(c?.body) && isTrustedIssueComment(c) ? parseGuard(c.body) : null; if (g) { guards.push(g); break; } }
+/**
+ * Guards read from a repo's issue comments (the register of record). #6684: paged (`pageSize` issues per call, newest first, the
+ * next page continues from the oldest `createdAt` seen) so no single call drags 500 issues' comments; stops on a short page or no new issue.
+ */
+export async function collectGuards({ gh, repo, limit = 500, pageSize = 50 }) {
+  const guards = [], seen = new Set();
+  let before = null;
+  while (seen.size < limit) {
+    const q = `${GUARD_MARKER} in:comments${before ? ` created:<=${before}` : ""}`;
+    const rows = json(await gh(["issue", "list", "-R", repo, "--state", "all", "--search", q, "--limit", String(Math.min(pageSize, limit - seen.size)), "--json", "number,createdAt,comments"]), []);
+    const fresh = rows.filter((r) => !seen.has(r.number));
+    for (const r of fresh) {
+      seen.add(r.number);
+      for (const c of r.comments ?? []) { const g = hasMarker(c?.body) && isTrustedIssueComment(c) ? parseGuard(c.body) : null; if (g) { guards.push(g); break; } }
+    }
+    const oldest = rows.map((r) => r.createdAt).filter(Boolean).sort()[0];
+    if (rows.length < pageSize || !fresh.length || !oldest) break;
+    before = oldest;
+  }
   return guards;
 }
 

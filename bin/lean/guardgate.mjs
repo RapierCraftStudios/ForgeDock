@@ -17,19 +17,30 @@ import { isWeakGuardTest } from "./weakguard.mjs";
 
 export const GUARD_CAP_MS = 120000;
 export const INDEX_MAX_AGE_MS = 6 * 3600000;
+export const INDEX_REBUILD_BUDGET_MS = 20000; // #6684
 const TIMEOUT_RC = 124;
 const SLACK = 10; // lines a guarded hunk may have drifted since its merge when only a later commit kept it
 const SHA_RE = /^[0-9a-f]{40}$/;
 const ok = async (fn) => { try { await fn(); return true; } catch { return false; } };
 const norm = (p) => String(p ?? "").replace(/^\.\//, "");
 
-/** Guards from the local index; rebuilt from the GitHub register when absent or older than INDEX_MAX_AGE_MS (a stale index is still used when GitHub is unreachable). */
-export async function loadGuards({ repo, gh, root, fs = nodeFs, now = Date.now() }) {
+/**
+ * Guards from the local index; rebuilt from the GitHub register when absent or older than INDEX_MAX_AGE_MS (a stale index is still used when GitHub is unreachable).
+ * #6684: the rebuild is bounded by `budgetMs`; over it the cached index (else []) is used and nothing partial is written, so a cold lane never waits minutes on the crawl.
+ */
+export async function loadGuards({ repo, gh, root, fs = nodeFs, now = Date.now(), budgetMs = INDEX_REBUILD_BUDGET_MS }) {
   const cached = readIndex(repo, { root, fs });
   let age = Infinity;
   try { age = now - fs.statSync(guardsIndexPath(repo, root)).mtimeMs; } catch { /* no index yet */ }
   if (cached && age < INDEX_MAX_AGE_MS) return cached;
-  try { const g = await collectGuards({ gh, repo }); writeIndex(repo, g, { root, fs }); return g; } catch { return cached ?? []; }
+  let timer, timedOut = false;
+  const cap = new Promise((res) => { timer = setTimeout(() => { timedOut = true; res(null); }, budgetMs); });
+  try {
+    const g = await Promise.race([collectGuards({ gh, repo }), cap]);
+    if (timedOut || !g) return cached ?? [];
+    writeIndex(repo, g, { root, fs });
+    return g;
+  } catch { return cached ?? []; } finally { clearTimeout(timer); }
 }
 
 /** Old-side line ranges of a `git diff -U0` text for non-test files: {file: [[start, end]]}. Pure insertions touch no old line. */

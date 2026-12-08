@@ -196,3 +196,15 @@ test("guardAfterMerge adds the posted guard to an existing local index only", as
   await guardAfterMerge({ io, repo: "o/r", issue: 9, pr: 3, cwd: "/x", root });
   assert.deepEqual(readIndex("o/r", { root }).map((g) => g.issue), [5, 9]);
 });
+
+test("collectGuards pages the guard search until a short page", async () => {
+  const mk = (issue) => renderGuard(buildGuard({ issue, title: "t", contract: nodeContract, diff: DIFF }).guard);
+  const row = (n, d) => ({ number: n, createdAt: d, comments: [{ body: mk(n), authorAssociation: "OWNER" }] });
+  const calls = [];
+  const gh = async (a) => {
+    calls.push(a[a.indexOf("--search") + 1]);
+    return JSON.stringify(calls.length === 1 ? [row(5, "2026-02-02T00:00:00Z"), row(4, "2026-02-01T00:00:00Z")] : [row(4, "2026-02-01T00:00:00Z"), row(3, "2026-01-01T00:00:00Z")]);
+  };
+  assert.deepEqual((await collectGuards({ gh, repo: "o/r", pageSize: 2 })).map((g) => g.issue), [5, 4, 3]);
+  assert.match(calls[1], /created:<=2026-02-01T00:00:00Z/);
+});
