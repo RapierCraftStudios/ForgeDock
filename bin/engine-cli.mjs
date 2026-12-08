@@ -3008,6 +3008,7 @@ async function scheddDue() {
   await sweepDue({ repo, cwd: process.cwd(), io: leanIo, onResult: probeEventSink(repo) });
   await sweepParkedFollowups({ repo, io: leanIo }); // #4689: re-queue parked post-deploy follow-ups on the same pass
   await sweepOrphanPrFollowups({ repo, io: leanIo }); // #5505: close open PRs whose issue is closed
+  try { const rr = await import("./lean/rollup-runner.mjs"); await rr.sweepRollups({ repo, cwd: process.cwd(), io: leanIo, minIntervalMs: rr.DAILY_MS }); } catch { /* best effort (#6716): daily rollup measurement */ }
   try { const prem = await import("./lean/needs-human-premise.mjs"); await prem.sweepPremises({ repo, io: { gh: (a) => leanIo.gh(a), pkgVersion: prem.registryPkgVersion } }); } catch { /* best effort (#4725) */ } // clear needs-human whose recorded premise now holds
   try { // #4894: opt-in nightly live selftest (forge.yaml selftest.nightly_interval_hours); best effort
     const { nightlyDue, launchNightly } = await import("./lean/selftest-nightly.mjs");
@@ -3745,6 +3746,10 @@ export async function probeFromCli(argv, deps = {}) {
     console.log(formatParkedSweepSummary(parkedRows) || "parked: nothing released");
     const orphanRows = await sweepOrphanPrFollowups({ repo, io: leanIo, dryRun: argv.includes("--dry-run") }); // #5505
     console.log((await import("./lean/orphan-pr.mjs")).formatOrphanSummary(orphanRows) || "orphan PRs: none");
+    try { // #6716: the post-release pass: due rollup items are measured, ticked, filed or marked stale
+      const rr = await import("./lean/rollup-runner.mjs");
+      console.log(`rollups: ${rr.formatRollupSummary(await rr.sweepRollups({ repo, cwd: process.cwd(), io: leanIo, dryRun: argv.includes("--dry-run"), ...(deps.spawn ? { spawn: deps.spawn } : {}) })) || "none"}`);
+    } catch (e) { console.log(`rollups: error (${String(e?.message ?? e).split("\n")[0]})`); }
     // #5704: the post-release pass: merged issues now in the live SHA are checked, then closed or reported
     let live = null;
     try { live = await runLiveReconcile({ repo, io: leanIo, dryRun: argv.includes("--dry-run"), spawn: deps.spawn }); } catch (e) { console.log(`live reconcile: error (${String(e?.message ?? e).split("\n")[0]})`); }

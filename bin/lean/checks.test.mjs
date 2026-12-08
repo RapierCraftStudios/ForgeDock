@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /** #4218: change-scoped typecheck/lint/test commands and the shared tsc/eslint cache (fixture repos, no tool runs). */
+// bin/lean siblings (#6716): rollup-runner is not enumerated here.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
