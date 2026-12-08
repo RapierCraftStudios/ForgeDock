@@ -3622,7 +3622,14 @@ export async function runCore(o) {
           }
         }
         checkCommandsFailing = true;
-        { const red = await guardRed(failed, { bypass: vcfg.guardBypass === true, all: true }); if (red === "bypass") { checkCommandsFailing = false; break; } if (red) return red; } // #5239: a guard that also fails on the base defers the lane; #5992: unless the lane is clear of the guarded surface
+        { const pre = []; const red = await guardRed(failed, { bypass: vcfg.guardBypass === true, all: true, onPreexisting: (p) => pre.push(...p) }); if (red === "bypass") { checkCommandsFailing = false; break; } if (red) return red;
+          if (pre.length) { // #6694: pre-existing red (fails on the base too, not a guard): dropped from this lane's failures, no builder round, no deferral
+            T.decisions.push(`Declared check(s) ${pre.map((f) => `\`${f.command}\``).join(", ")} also fail on ${base} and are not in the guard set: pre-existing, not this lane's; no fix round spent`);
+            ev({ event: "PRECHECK_BASE_PREEXISTING", round, commands: pre.map((f) => f.command) });
+            failed = failed.filter((f) => !pre.includes(f));
+            if (!failed.length) { checkCommandsFailing = false; break; }
+          }
+        } // #5239: a guard that also fails on the base defers the lane; #5992: unless the lane is clear of the guarded surface
         { // #6693: identical failing output to the previous round: another builder round (and tier escalation) cannot change it
           const sigs = new Map(failed.map((f) => [f.command, checkFailureSignature(f.output)]));
           const same = precheckSigs && failed.every((f) => precheckSigs.get(f.command) === sigs.get(f.command));
@@ -3942,7 +3949,7 @@ export async function runCore(o) {
     function guardOn() { return vcfg.guardBlock !== false && (vcfg.invariants ?? []).length > 0; }
     function guardFailing(failed) { return guardOn() && failed.some((f) => vcfg.invariants.includes(f.command)); }
     /** #5239: guard commands failing here are run once on the base; failing there too, the lane is deferred (base.red) and the introducing issue is told. null: the failure is the lane's. */
-    async function guardRed(failed, { bypass = false, all = false } = {}) { // #6694: all = probe every failed check on the base, not only the guard set (precheck rounds)
+    async function guardRed(failed, { bypass = false, all = false, onPreexisting = null } = {}) { // #6694: all = probe every failed check on the base, not only the guard set (precheck rounds)
       const g = all ? failed.filter((f) => guardOn() || !(vcfg.invariants ?? []).includes(f.command)) : failed.filter((f) => guardFailing([f]));
       if (!g.length || isSplit || !io.runCommand) return null;
       const baseRuns = await heavyStep("precheck", () => runOnBase({ commands: g.map((f) => f.command), git, runCommand: io.runCommand, mergeBase: base, cwd: wt, env: laneEnv(), timeoutMs: vcfg.precheckTimeoutSeconds * 1000 }));
@@ -3959,6 +3966,10 @@ export async function runCore(o) {
         if (ok.length) { T.decisions.push(`env.base_probe: guard command(s) ${ok.map((f) => `\`${f.command}\``).join(", ")} pass on the bare ${base} tip at the host; the sandbox base failure is environment, no issue filed`); baseRed = baseRed.filter((f) => !ok.includes(f)); }
       }
       if (!baseRed.length) return null;
+      if (all && !vcfg.precheckBlock) { // a non-guard check that is red on the base too is pre-existing: not the lane's to fix, and (checks non-blocking) no reason to defer it; the guard set, or verify.precheck_block, still defers (#5239, #6694 R1)
+        const pre = baseRed.filter((f) => !guardFailing([f]));
+        if (pre.length) { onPreexisting?.(pre); baseRed = baseRed.filter((f) => !pre.includes(f)); if (!baseRed.length) return null; }
+      }
       // #5913: a lane whose own diff touches the failing guard's files may be the base fix; deferring it behind the red it repairs is circular. Skip the deferral only when the guard re-run on the lane tree passes.
       const changedNow = String(await git(["diff", "--name-only", `${base}...HEAD`]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean);
       if (diffTouchesGuard({ changed: changedNow, failed: baseRed })) {

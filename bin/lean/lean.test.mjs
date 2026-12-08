@@ -7494,6 +7494,16 @@ describe("local-mode CI fix rounds at merge and declared pre-PR check commands (
     assert.equal(builders(w).length, 2, "no builder fix round spent on a check that also fails on the base");
   });
 
+  it("#6694 non-blocking checks: a non-guard check red on the base too is pre-existing — no builder round, no deferral, the lane merges", async () => {
+    const w = world(); const git = w.io.git; const dir = tmpDir("core-6694-");
+    w.io.runCommand = async () => ({ rc: 1, output: "assertion failed at app/routers/listing_feeds.py" });
+    w.io.git = async (a, o) => (a[0] === "log" && a.includes("--format=%H%x1f%s%x1f%b") ? `${"a".repeat(40)}\x1ffeat: feeds (#39805)\x1f` : git(a, o));
+    const r = await atIdleLoad(() => run(w, { dir, precheck: { commands: ["make lint"] } }));
+    assert.notEqual(r.code, "base.red"); assert.equal(r.terminalReason, "merged");
+    assert.equal(builders(w).length, 2, "no builder fix round spent on a check that also fails on the base");
+    assert.ok(readLog(dir, 7).some((e) => e.event === "PRECHECK_BASE_PREEXISTING"));
+  });
+
   it("#5913 a lane whose diff touches the failing guard's files and makes it pass on the lane tree is not deferred on base.red", async () => {
     const w = world({ changed: ["app/routers/listing_feeds.py", "test/foo.test.js"] }); let laneRuns = 0;
     w.io.runCommand = async ({ cwd }) => (/basered-/.test(cwd) ? { rc: 1, output: "bare 429 at app/routers/listing_feeds.py" } : ++laneRuns === 1 ? { rc: 1, output: "bare 429 at app/routers/listing_feeds.py" } : { rc: 0, output: "" });
@@ -8832,7 +8842,7 @@ describe("#4362 attempt triggers", () => {
   it("#5346: a lane whose start is at 60% of the ceiling is narrowed before the build; named files alone over the ceiling run uncapped", async () => {
     const big = (bytes, ceil) => {
       const w = world({ dirty: true }); const seen = []; const orig = w.io.runner;
-      w.files[`${WT}/src/foo.js`] = "x".repeat(bytes);
+      w.files[`${WT}/src/foo.js`] = "x\n".repeat(bytes / 2); // multi-line, so the src/foo.js:3 evidence citation resolves (#6737)
       w.io.runner = async (c) => { if (c.role === "builder") seen.push({ contextMax: c.contextMax ?? 0, prompt: c.prompt }); return orig(c); };
       return { w, seen, go: () => run(w, { dir: tmpDir("core-pred-"), contextCeilingTokens: ceil }) };
     };
