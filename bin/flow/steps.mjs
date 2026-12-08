@@ -13,7 +13,7 @@ const step = (id, inputs, outputs, impl, evidence, effects = {}, actor = "engine
 /** Artifacts present before any step runs. */
 export const ROOT_ARTIFACTS = Object.freeze(["issue"]);
 
-export const STEPS = Object.freeze(Object.fromEntries([
+export const FLOW_STEPS = Object.freeze(Object.fromEntries([
   step("worktree", ["issue"], ["workspace"], "lean/lane+worktree", "FORGE:STATE lease comment"),
   step("reproduce", ["workspace"], ["repro"], "lean/acceptance probe on base", "probe result in FORGE:STATUS comment", {}, "verifier"),
   step("probe-spec", ["issue"], ["spec_probes"], "lean/acceptance probes from spec", "probe list in FORGE:STATUS comment"),

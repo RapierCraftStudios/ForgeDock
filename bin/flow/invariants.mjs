@@ -3,15 +3,15 @@
 /**
  * #6721: the invariant checker. validateWorkflow(workflow, ctx) is pure and runs before a workflow does, so a model-proposed workflow can
  * never pick a lighter path past verification. Returns {ok, violations:[{invariant, step, message}]}.
- * ctx: {issueKind: "issue"|"epic"|"tracker" (default "issue"), registry (default STEPS), roots (default ROOT_ARTIFACTS)}.
+ * ctx: {issueKind: "issue"|"epic"|"tracker" (default "issue"), registry (default FLOW_STEPS), roots (default ROOT_ARTIFACTS)}.
  * Invariants: independent-verify, green-check-before-merge, no-build-on-tracker, owner-gate, recorded. Structure: structure.
  */
-import { STEPS, ROOT_ARTIFACTS } from "./steps.mjs";
+import { FLOW_STEPS, ROOT_ARTIFACTS } from "./steps.mjs";
 
 export const INVARIANTS = Object.freeze(["independent-verify", "green-check-before-merge", "no-build-on-tracker", "owner-gate", "recorded"]);
 
 export function validateWorkflow(workflow, ctx = {}) {
-  const registry = ctx.registry ?? STEPS, roots = ctx.roots ?? ROOT_ARTIFACTS, issueKind = ctx.issueKind ?? "issue";
+  const registry = ctx.registry ?? FLOW_STEPS, roots = ctx.roots ?? ROOT_ARTIFACTS, issueKind = ctx.issueKind ?? "issue";
   const violations = [];
   const bad = (invariant, step, message) => violations.push({ invariant, step: step ?? null, message });
   const nodes = Array.isArray(workflow?.steps) ? workflow.steps : [];

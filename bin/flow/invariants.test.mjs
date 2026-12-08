@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { validateWorkflow, STEPS, CATALOGUE, WORKFLOW_TYPES, INVARIANTS } from "./index.mjs";
+import { validateWorkflow, FLOW_STEPS, CATALOGUE, WORKFLOW_TYPES, INVARIANTS } from "./index.mjs";
 
 const n = (id, needs = [], step = id) => ({ id, step, needs });
 const inv = (r) => r.violations.map((v) => v.invariant);
@@ -15,7 +15,7 @@ describe("workflow invariants (#6721)", () => {
     assert.deepEqual(inv(r), ["independent-verify"]);
   });
   it("rejects a verify run by the builder's own actor", () => {
-    const registry = { ...STEPS, verify: { ...STEPS.verify, actor: "builder" } };
+    const registry = { ...FLOW_STEPS, verify: { ...FLOW_STEPS.verify, actor: "builder" } };
     assert.ok(inv(validateWorkflow(good, { registry })).includes("independent-verify"));
   });
   it("rejects a verify that is not downstream of the build", () => {
@@ -31,13 +31,13 @@ describe("workflow invariants (#6721)", () => {
     assert.equal(validateWorkflow(CATALOGUE["epic-tracker"], { issueKind: "epic" }).ok, true);
   });
   it("rejects deploy, secrets and spend steps without an owner gate", () => {
-    const reg = { ...STEPS, spend: { ...STEPS.deploy, id: "spend", inputs: ["plan"], effects: { spend: true } }, secrets: { ...STEPS.deploy, id: "secrets", inputs: ["plan"], effects: { secrets: true } } };
+    const reg = { ...FLOW_STEPS, spend: { ...FLOW_STEPS.deploy, id: "spend", inputs: ["plan"], effects: { spend: true } }, secrets: { ...FLOW_STEPS.deploy, id: "secrets", inputs: ["plan"], effects: { secrets: true } } };
     const wf = (s) => ({ steps: [n("worktree"), n("dry-run", ["worktree"]), n(s, ["dry-run"])] });
-    reg.deploy = { ...STEPS.deploy, inputs: ["plan"] };
+    reg.deploy = { ...FLOW_STEPS.deploy, inputs: ["plan"] };
     for (const s of ["deploy", "spend", "secrets"]) assert.deepEqual(inv(validateWorkflow(wf(s), { registry: reg })), ["owner-gate"]);
   });
   it("rejects a step not recorded on the register", () => {
-    const registry = { ...STEPS, report: { ...STEPS.report, evidence: "" } };
+    const registry = { ...FLOW_STEPS, report: { ...FLOW_STEPS.report, evidence: "" } };
     assert.deepEqual(inv(validateWorkflow({ steps: [n("report")] }, { registry })), ["recorded"]);
     assert.deepEqual(inv(validateWorkflow({ steps: [{ ...n("report"), evidence: " " }] })), ["recorded"]);
   });
@@ -58,6 +58,6 @@ describe("workflow invariants (#6721)", () => {
     for (const t of WORKFLOW_TYPES) assert.deepEqual(validateWorkflow(CATALOGUE[t], { issueKind: CATALOGUE[t].kind }), { ok: true, violations: [] }, t);
   });
   it("steps are codebase-agnostic data: no repo paths", () => {
-    for (const s of Object.values(STEPS)) assert.doesNotMatch(JSON.stringify(s), /(apps|packages|src)\//);
+    for (const s of Object.values(FLOW_STEPS)) assert.doesNotMatch(JSON.stringify(s), /(apps|packages|src)\//);
   });
 });
