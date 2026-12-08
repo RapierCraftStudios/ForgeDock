@@ -60,6 +60,7 @@ If you have both a local `claude` CLI and `ANTHROPIC_API_KEY` set and want to pi
 | [`verify`](#verify-optional) | No | Core work-on: run lane verification on CI runners instead of the host (`mode: local\|ci\|hybrid`) |
 | [`selftest`](#selftest-optional) | No | `forgedock selftest --live`: the disposable sandbox repo and fixture language of the live contract harness |
 | [`billing`](#billing-optional) | No | Enable financial integrity audit phase |
+| [`flow`](#flow-optional) | No | Dynamic per-issue workflows (`bin/flow`): `mode: off\|shadow\|ab\|on`, default `off` |
 | [`adaptive_scripts`](#adaptive_scripts-optional) | No | Per-repo script override configuration |
 
 ---
@@ -743,6 +744,19 @@ execution:
 An explicit `--backend api` / `FORGEDOCK_BACKEND=api` still selects the API backend without this section; that flag is itself the explicit choice.
 
 **Commands that use this section**: `forgedock run`, `forgedock run-issue`, `forgedock backend-check`
+
+---
+
+## `flow` (OPTIONAL)
+
+Dynamic per-issue workflows (#6721, epic #6719): a catalogue of workflow types as step DAGs, validated against fixed invariants before a run (`bin/flow/`).
+
+```yaml
+flow:
+  mode: off   # off | shadow | ab | on (default off: the current pipeline runs unchanged)
+```
+
+Selection, switches and outcomes are logged as `FLOW_SELECTED`, `FLOW_SWITCH` and `FLOW_TERMINAL`.
 
 ---
 
