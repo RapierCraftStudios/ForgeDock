@@ -93,6 +93,10 @@ describe("verify runner (#6714)", () => {
     assert.equal(consolidatedReport([{ verdict: "pass" }]), ""); assert.deepEqual(reverifySet([{ requirement: "R1", verdict: "fail" }, { requirement: "R2", verdict: "pass" }]), { failed: ["R1"], regression: ["R2"] });
     assert.equal(parseObservation("no"), null); assert.equal(parseObservation('{"matches":"yes"}'), null);
   });
+  it("renderVerify escapes backslash before pipe in the Ran cell", () => {
+    const body = renderVerify({ mode: "enforce", results: [{ requirement: "R1", verdict: "pass", action: "a", head: { ran: "a\\|b", observed: "o", output: "" } }] });
+    assert.ok(body.includes("| a\\\\\\|b |"), body);
+  });
   it("verify.budget parses with safe defaults and is omitted at the default", () => {
     assert.deepEqual(parseBudget(undefined), DEFAULT_BUDGET); assert.equal(parseBudget({ probes: "-3", turns: "x" }).probes, DEFAULT_BUDGET.probes);
     assert.equal("budget" in parseVerify({}), false); assert.equal(parseVerify({ budget: { probes: 5 } }).budget.probes, 5);
