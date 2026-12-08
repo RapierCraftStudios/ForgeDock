@@ -30,6 +30,7 @@ import { openDependency, laneMergedPrs, dependencyOnLane, isTrustedComment, deco
 import { createHash, randomBytes } from "node:crypto";
 import { buildInputSnapshot } from "./input-snapshot.mjs"; // #6420
 import { otherLaneOwner } from "./lanelock.mjs";
+import { openClaimingPr, overridden, CLAIM_CODE } from "./claimed.mjs"; // #6742
 import { stampText, checkStamp } from "./stagestamp.mjs";
 import { acquireBranchLock, waitPidsExit } from "./branchlock.mjs";
 import { parseRecurrenceConfig } from "./recurrence.mjs"; // #5751: hot-area locks only; recurrence design routing was cut (#6083)
@@ -2834,6 +2835,14 @@ export async function runCore(o) {
           T.decisions.push(`Pre-filter (first stage): ${v.detail}`);
           if (v.outcome === "needs-human") return await needsHuman(v.detail, OUTCOME_CODES[v.codeKey]);
           return await finish(v.outcome, v.detail, v.outcome === "deferred" ? { code: v.code, retryInSeconds: v.retryInSeconds } : {}, v.code ?? null);
+        }
+      }
+      if (!o.batchId && !recover && !resumed && !adoptPr) { // #6742: an open PR from outside the pipeline that links the issue holds it (a batch lane was already checked by its runner); fail-open
+        let claim = null; try { claim = await openClaimingPr({ gh: ghc, repo, issue }); } catch { claim = null; }
+        if (claim && o.forceClaim) T.decisions.push(`FORGE:DECISION: forced past open PR #${claim.pr}, which already links #${issue} (${o.forceClaim})`);
+        else if (claim && !(await overridden({ gh: ghc, repo, issue, pr: claim.pr }))) {
+          T.decisions.push(`${CLAIM_CODE}: open PR #${claim.pr} links #${issue}; not admitted`);
+          return await finish("deferred", `${CLAIM_CODE}: open PR #${claim.pr} (not from the pipeline) already links #${issue}; rerun when it closes, or --force "<reason>"`, { code: CLAIM_CODE, retryInSeconds: 600, claimed: { open_pr: claim.pr } }, CLAIM_CODE);
         }
       }
       { // #6206: the admit probe: base health, login, contract dry-run and the failure fingerprint, before any builder or plan session (zero builder spend, no LLM)

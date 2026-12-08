@@ -809,6 +809,10 @@ summary is written. `/milestone drift <slug>` prints the script's text report.
 
 `bin/lean/intake.mjs`: `intake pause|resume|status` writes `_active.intake` (via `updateActive`, audit line) plus the `forge:intake-paused` tracker label; `githubPause` is read by `runWatch` (`issuewatch.mjs`, next to `releaseInFlight`) when `release.managed` is on: intake flag, active ledger entry, open `release|train|hotfix/*` PR heads. Read errors fail open (`state.pauseError`). `freeze.intake_auto_resume` clears a pause naming an ended release.
 
+## Claimed by an open PR (#6742)
+
+`bin/lean/claimed.mjs`: an open PR whose head branch is not `feat/issue-<n>-lean` and that links the issue (closing keyword, `closingIssuesReferences`, or a plain `#N` in body or title) holds it. The batch runner (`orchestrate.mjs` `claimCheck`, one `gh pr list` per `claimEveryMs`) keeps the issue pending, logs `claimed.open_pr` with the PR once and posts one `FORGE:CLAIMED pr=N` comment; it launches when the PR closes unmerged, and `dispatchCheck` drops it once the PR merged and closed the issue. A single `run-issue` defers with `claimed.open_pr` before the admit probe (not on recover, resume, adopt or in a batch lane). `--force "<reason>"` overrides: `run-issue` and a forced batch start skip the check; `orchestrate --add --force` leaves a `FORGE:CLAIM_OVERRIDE pr=N` comment the runner honours. Gh failures fail open.
+
 ## Other files
 
 `apishape.mjs` (public-API-shape change detector for the light lane, #4449; see its entry below),
