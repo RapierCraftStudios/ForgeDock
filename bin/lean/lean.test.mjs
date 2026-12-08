@@ -62,10 +62,6 @@ if (process.platform === "win32") {
 }
 
 const WT = "/wt/lean-7";
-// #6694: the hand-off matrix resolves result.json evidence (src/foo.js:3) in the real tree at /wt/lean-7: give it the file when the host lacks it
-let madeFoo = false;
-before(() => { const f = join(WT, "src", "foo.js"); if (!existsSync(f)) { mkdirSync(join(WT, "src"), { recursive: true }); writeFileSync(f, "1\n2\n3\n4\n5\n"); madeFoo = true; } });
-after(async () => { if (madeFoo) (await import("node:fs")).rmSync(join(WT, "src"), { recursive: true, force: true }); });
 /** Windows: `path.join` yields backslashes; the fake fs keys are POSIX paths. */
 const posix = (p) => String(p).replace(/\\/g, "/");
 const fp = posix; // #5753 alias
@@ -112,7 +108,7 @@ function statusLogical(w, body) {
 }
 function world(o = {}) {
   const w = {
-    comments: [], rawComments: [], statusPatches: [], statusSections: {}, labels: [], closed: [], edits: [], prs: [], merges: [], calls: [], telemetry: [], files: {}, head: "aaaa1111aaaa1111", followups: [], prEdits: [], patches: [],
+    comments: [], rawComments: [], statusPatches: [], statusSections: {}, labels: [], closed: [], edits: [], prs: [], merges: [], calls: [], telemetry: [], files: { [`${WT}/src/foo.js`]: "1\n2\n3\n4\n5\n" }, head: "aaaa1111aaaa1111", followups: [], prEdits: [], patches: [],
     contract: o.contract ?? CONTRACT, issueComments: o.issueComments, issueStates: o.issueStates,
     changed: o.changed ?? ["src/foo.js", "test/foo.test.js"], reviews: [...(o.reviews ?? [])], waits: [...(o.waits ?? [])], clock: 0,
     result: o.result ?? { status: "fixed", summary: "fixed foo", evidence: [], tests: ["test/foo.test.js"] },
@@ -8835,7 +8831,7 @@ describe("#4362 attempt triggers", () => {
   it("#5346: a lane whose start is at 60% of the ceiling is narrowed before the build; named files alone over the ceiling run uncapped", async () => {
     const big = (bytes, ceil) => {
       const w = world({ dirty: true }); const seen = []; const orig = w.io.runner;
-      w.files[`${WT}/src/foo.js`] = "x".repeat(bytes);
+      w.files[`${WT}/src/foo.js`] = "x\n".repeat(bytes / 2); // multi-line, so the src/foo.js:3 evidence citation resolves (#6737)
       w.io.runner = async (c) => { if (c.role === "builder") seen.push({ contextMax: c.contextMax ?? 0, prompt: c.prompt }); return orig(c); };
       return { w, seen, go: () => run(w, { dir: tmpDir("core-pred-"), contextCeilingTokens: ceil }) };
     };

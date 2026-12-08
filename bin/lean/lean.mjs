@@ -3389,13 +3389,16 @@ export async function runCore(o) {
         if (red.length) result = (await readResult()) ?? result;
       }
       if (result?.status === "fixed" && sessionId && !isSplit && !adoptPr && frozen && !matrixReplaced) { // R2 (#4149): the implement-done hand-off is refused while any requirement -> file:line -> test row is empty
-        const empty = () => preflightFindings({ contract: frozen, result, readFile: (f) => readFileSync(join(wt, f), "utf8") }).filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY && f.kind !== "requirement_no_status"); // a row with no status at all keeps its own targeted resume and park (#6058) in the conformance check below
-        let rows = empty();
+        const empty = async () => { // #6737: cited evidence is read through io.fs (prefetch the paths the matrix cites, then a sync lookup), not the host filesystem
+          const cited = new Set(); preflightFindings({ contract: frozen, result, readFile: (f) => { cited.add(f); throw new Error("prefetch"); } });
+          const got = new Map(); for (const f of cited) { try { got.set(f, String(await io.fs.read(`${wt}/${f}`))); } catch { /* not in the tree */ } }
+          return preflightFindings({ contract: frozen, result, readFile: (f) => { if (got.has(f)) return got.get(f); throw new Error("ENOENT"); } }).filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY && f.kind !== "requirement_no_status"); }; // a row with no status at all keeps its own targeted resume and park (#6058) in the conformance check below
+        let rows = await empty();
         if (rows.length && !matrixResumed) { // not already resumed by the self-check round above: resume once
           ev({ event: "HANDOFF_MATRIX_EMPTY", rows: rows.map((f) => String(f.detail).split(":")[0]), resumed: true });
           await fixRound("conformance", conformanceResumePrompt(rows, vcfg.mode, lane), rows, "conformance", failureLog(rows));
           result = (await readResult()) ?? result;
-          rows = result?.status === "fixed" ? empty() : [];
+          rows = result?.status === "fixed" ? await empty() : [];
         }
         if (rows.length) return await needsHuman(`The builder reported done with ${rows.length} empty requirement row(s) after a resume; the engine refuses the hand-off.\n\n${rows.map((f) => `- ${f.detail}`).join("\n")}`, OUTCOME_CODES.CONFORMANCE_OMISSION);
       }
