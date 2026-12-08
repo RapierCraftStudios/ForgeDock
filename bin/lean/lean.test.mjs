@@ -8212,6 +8212,19 @@ describe("enumerating tests + sequence numbers at hand-off (#4322)", () => {
     assert.equal(w.dupArgs.cwd, WT);
   });
 
+  it("#6656 a justified non-member is recorded as a FORGE:NONMEMBER annotation, saved to the cache and costs no builder round", async () => {
+    const w = hworld({ missing: [MISS], result: { status: "fixed", summary: "fixed foo", evidence: [], tests: ["test/foo.test.js"], not_members: [{ symbol: "fooNew", test: "test/registry.test.js", why: "not a registry entry" }] } });
+    const seenArgs = [], saved = [];
+    w.io.enumeratingMissing = async (x) => { seenArgs.push(x); (x.audit.groups ??= {})["src/foo.js"] = { module: "src/foo.js", kind: "exports", rule: "camel" }; return MISS; };
+    w.io.nonMembers = { load: async () => [], save: async (r, e) => saved.push(e) };
+    assert.equal((await run(w)).terminalReason, "merged");
+    assert.equal(builders(w).length, 2, "no enumerating round");
+    assert.deepEqual(seenArgs[0].excluded, []);
+    assert.equal(w.comments.filter((c) => c.includes("<!-- FORGE:NONMEMBER {")).length, 1);
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0][0].symbol, "fooNew");
+  });
+
   const XB = [{ path: "bin/run.sh", kind: "missing-x", why: "has a shebang but mode is 100644" }];
   it("#6239 exec-bit: a 100644 shebang script is fixed mechanically and committed with no builder round", async () => {
     const w = hworld(); const f = [XB, []]; w.xfix = null;
