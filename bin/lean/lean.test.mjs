@@ -146,6 +146,7 @@ function world(o = {}) {
       if (k === "issue edit") { w.edits.push(a); return ""; }
       if (k === "pr create") { w.prs.push(a); w.seq.push("pr"); return "https://github.com/o/r/pull/77\n"; }
       if (k === "pr view" && a.includes("mergeable,mergeStateStatus")) { const v = w.prView.length > 1 ? w.prView.shift() : (w.prView[0] ?? { mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" }); return JSON.stringify(v); }
+      if (k === "pr view" && a.includes("labels")) return JSON.stringify({ labels: (o.prLabels ?? []).map((name) => ({ name })) }); // #6634/#6635: the lane PR labels (release-fix exemption)
       if (k === "pr merge" && w.mergeErrors.length) { w.mergeAttempts++; throw new Error(w.mergeErrors.shift()); }
       if (k === "pr merge") { w.mergeAttempts++; }
       if (k === "pr merge") { w.merges.push(a); w.seq.push("merge"); return ""; }
@@ -4734,7 +4735,7 @@ describe("base-sync (#4100)", () => {
     assert.ok(!w.edits.some((e) => e.includes("needs-human")));
   });
 
-  const RELEASE_PENDING = [{ number: 40, baseRefName: "main", statusCheckRollup: [{ __typename: "CheckRun", status: "IN_PROGRESS" }] }];
+  const RELEASE_PENDING = [{ number: 40, baseRefName: "main", isDraft: true, statusCheckRollup: [{ __typename: "CheckRun", status: "IN_PROGRESS" }] }];
   it("#5709 merge.held_release: holds while the release PR CI runs, merges after it ends", async () => {
     let polls = 0, mergesWhileHeld = 0;
     const w = world({ releasePrs: (ww) => { mergesWhileHeld += ww.merges.length; return ++polls <= 3 ? RELEASE_PENDING : []; } });
@@ -4745,6 +4746,26 @@ describe("base-sync (#4100)", () => {
     assert.equal(mergesWhileHeld, 0, "no merge into staging while held");
     assert.equal(w.merges.length, 1);
     assert.ok(progress.some((p) => p.phase === "merge" && /merge\.held_release: release PR #40/.test(p.detail ?? "")), "merge.held_release recorded");
+  });
+  const RELEASE_OPEN = [{ number: 40, baseRefName: "main", isDraft: false, statusCheckRollup: [] }];
+  it("#6635 an open release PR parks the lane at the merge step with no timer, then it merges once the release PR closes", async () => {
+    let polls = 0, mergesWhileFrozen = 0;
+    const w = world({ releasePrs: (ww) => { mergesWhileFrozen += ww.merges.length; return ++polls <= 6 ? RELEASE_OPEN : []; } });
+    const progress = [];
+    const r = await run(w, { ciMaxMinutes: 1, onProgress: (p) => progress.push(p) }); // 6 polls x 30s > ciMaxMinutes: a timer would end ci-pending
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(mergesWhileFrozen, 0, "no merge while the release PR is open");
+    assert.equal(w.merges.length, 1);
+    const p = progress.find((x) => x.parked?.reason === "release-freeze");
+    assert.ok(p, "parked: release-freeze reported");
+    assert.equal(p.detail, "parked: release-freeze (#40)");
+    assert.equal(p.parked.auto_clear, "the release PR is merged or closed (never a timer)");
+  });
+  it("#6635 a release-fix PR merges during the freeze; a draft release PR does not freeze", async () => {
+    const w = world({ releasePrs: RELEASE_OPEN, prLabels: ["release-fix"] });
+    assert.equal((await run(w, { ciMaxMinutes: 1 })).terminalReason, "merged");
+    const d = world({ releasePrs: [{ ...RELEASE_OPEN[0], isDraft: true }] });
+    assert.equal((await run(d, { ciMaxMinutes: 1 })).terminalReason, "merged");
   });
   it("#5776 the manual merge hold holds a lane whose io has no api (gh-backed ledger read)", async () => {
     const w = world({ releasePrs: [], activeJson: { mergeHold: { reason: "freeze" } } });

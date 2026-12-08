@@ -3,9 +3,9 @@
 /**
  * #6205: one typed `parked{reason, auto_clear, since}` for every hold-like lane row (hold, held, pause, paused, hold-expired,
  * hold-alert). The legacy outcome strings stay on the row (readers key on them); `parked` is derived from them, pure, no I/O.
- * A release freeze is not a park: it gates the merge step only (releaseMergeHold), never admission.
+ * #6635: a release freeze parks the lane at its merge step (`releaseFreeze:{pr}`, auto-clears when the release PR merges or closes); it never gates admission.
  */
-export const PARK_REASONS = Object.freeze(["operator-hold", "operator-pause", "dependency", "env", "base-wait", "quota", "kept-for-adopt"]);
+export const PARK_REASONS = Object.freeze(["operator-hold", "operator-pause", "dependency", "env", "base-wait", "quota", "kept-for-adopt", "release-freeze"]);
 
 const AUTO_CLEAR = Object.freeze({
   "operator-hold": "release or hold expiry (--hold --for)",
@@ -15,6 +15,7 @@ const AUTO_CLEAR = Object.freeze({
   "base-wait": "the dependency merge commit lands on the base",
   quota: "the quota resume time",
   "kept-for-adopt": "adopt, or the dispatcher takes the lane",
+  "release-freeze": "the release PR is merged or closed (never a timer)",
 });
 
 /** `{reason, auto_clear, since?}` for a hold-like row, else null. `since` is the row's own timestamp or `envHold.since` when present. */
@@ -31,6 +32,7 @@ export function parkedOf(row) {
     else if (/dependency|merge commit|base/i.test(detail)) reason = "base-wait";
     else reason = "dependency";
   } else if (row.suspend?.reason === "kept for adopt") reason = "kept-for-adopt";
+  else if (row.releaseFreeze) reason = "release-freeze";
   if (!reason) return null;
   const since = row.envHold?.since ?? row.since ?? null;
   const auto_clear = reason === "quota" && row.quota?.resumeAt ? `at ${row.quota.resumeAt}` : AUTO_CLEAR[reason];
@@ -48,4 +50,10 @@ export function withParked(row) {
 export function parkedFromSuspend(reason, at = null) {
   const r = reason === "paused" ? "operator-pause" : reason === "held" ? "operator-hold" : "kept-for-adopt";
   return { reason: r, auto_clear: AUTO_CLEAR[r], ...(at ? { since: at } : {}) };
+}
+
+/** #6635: `parked: release-freeze (#<pr>)`, the text of the status row and the lane comment. */
+export function parkedText(parked, pr = null) {
+  const n = pr ?? parked?.pr ?? null;
+  return `parked: ${parked?.reason ?? "release-freeze"}${n != null ? ` (#${n})` : ""}`;
 }

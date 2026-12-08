@@ -7,6 +7,7 @@
  */
 import { routeEscalation, ROUTES } from "./escalation-route.mjs";
 import { releaseMergeHold, ledgerIoFromGh } from "./release-merge-hold.mjs";
+import { parkedOf, parkedText } from "./parked.mjs";
 import { stagingRedHold } from "./staging-red-hold.mjs";
 import { issuePrMarker, supersedeOlderPrs, openPrBlockingClose } from "./orphan-pr.mjs";
 import { siblingDedupeMode, siblingDuplicates, mergedDuplicate, supersededComment } from "./sibling-dup.mjs"; // #6337
@@ -5280,8 +5281,9 @@ export async function runCore(o) {
         const hold = await releaseMergeHold({ gh: ghc, repo, branch: target, defaults, enabled: holdMergesDuringReleaseCi, policy: holdPolicy, pr, skipReleaseCi: (io.env ?? process.env).FORGE_RELEASE_FIX_LANE === "1", readActive: async () => { const { readActive } = await import("./release-ledger.mjs"); return readActive({ io: io.api ? io : ledgerIoFromGh(ghc), repo, credential: "driver" }); } }); // #5776: lanes have no io.api
         if (!hold.held) break;
         if (heldSince === null) { heldSince = now(); T.merge = [policyText, "merge.held_release"]; T.decisions.push(`merge.held_release: ${hold.reason}; PR #${pr} stays open and green`); ev({ event: "MERGE_HELD_RELEASE", pr, kind: hold.kind, releasePr: hold.pr ?? null }); }
-        if (now() - heldSince >= ciMaxMinutes * 60000) return await finish("ci-pending", `PR #${pr} merge held ${ciMaxMinutes} min (${hold.reason}); rerun resumes the PR`, { pr });
-        onProgress({ event: "phase_paused", phase: "merge", detail: `merge.held_release: ${hold.reason}` });
+        const frozen = hold.kind === "release-freeze"; // #6635: a freeze parks the lane, no timer lifts it; only the release PR merging or closing does
+        if (!frozen && now() - heldSince >= ciMaxMinutes * 60000) return await finish("ci-pending", `PR #${pr} merge held ${ciMaxMinutes} min (${hold.reason}); rerun resumes the PR`, { pr });
+        onProgress({ event: "phase_paused", phase: "merge", detail: frozen ? parkedText(parkedOf({ releaseFreeze: { pr: hold.pr } }), hold.pr) : `merge.held_release: ${hold.reason}`, ...(frozen ? { parked: parkedOf({ releaseFreeze: { pr: hold.pr } }), releasePr: hold.pr } : {}) });
         await sleep(30000);
         await renew();
       }
