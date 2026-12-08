@@ -220,6 +220,9 @@ through `io` (`lean/effects.mjs` `makeLeanIo`) so `runCore` is unit-testable.
    (`mechfix.mjs` `applyEnumerating` writes the missing entry into the test's string list, `renameDuplicates` renames an
    export only its declaring file mentions to `<App><Name>`; the detector's `others`, which declare the name themselves, do not
    block the rename and are left untouched, any other mentioning file does), commit it (`MECHANICAL_FIX` event) and re-run the detector.
+   #6675: R6's session-count criterion ("narrow sessions per merged lane down 50%", unrecomputable ~0.6 baseline) is retired as a gate;
+   the spend share (met: narrow 0.6-1.1%) gates it, since mechfix makes sessions cheaper, not rarer. `forgedock stats --efficiency` now reports
+   `narrow_sessions_per_merge` (merged lanes, by trigger) beside the stored baseline `NARROW_SESSIONS_BASELINE` = 0.31 (`efficiency.mjs`).
    #5405: `applyEnumerating` collects each test's applied rows per test and adds them to `applied` only after that test's write
    succeeds; a failed write moves only that test's rows to `remaining`, so earlier tests' written fixes stay applied and committed.
    #5480: a `files` group counts a test only when its literals sit next to path context (an `.mjs`/`.js` suffix, `readdir`, `import(` or the
@@ -653,6 +656,11 @@ through `io` (`lean/effects.mjs` `makeLeanIo`) so `runCore` is unit-testable.
    number, and the directory must hold a series on the base — a `_journal.json` /
    `meta/_journal.json`, or ≥2 distinct numbers of the file's width filling at least
    half of their range (sparse issue-numbered docs are not a series).
+
+   #6656 non-member exclusions (`bin/lean/nonmembers.mjs`): a flagged symbol the builder justifies in result.json `not_members` is recorded as a
+   `FORGE:NONMEMBER` issue annotation (repo, group, kind, symbol pattern, run, rule signature); no target-repo file changes. `~/.forge/nonmembers/<repo>.json`
+   is a cache rebuilt from those comments. The detector skips later symbols matching a group's entry (same naming style and last word) and logs
+   `NONMEMBER_SKIPPED`; an entry lapses (`NONMEMBER_EXPIRED`) when the group's member-style rule changes or a test lists the symbol by hand.
 
 #6196: `env.capability_docker` is a validate that needs a Docker daemon or image the sandbox lacks. Signatures (`ENV_SIGNATURES` in conformance.mjs, tool "Docker daemon"): `Cannot connect to the Docker daemon`, `no ... image present locally`, `Unable to find image ... locally` followed by a pull failure, `Could not find a valid Docker environment` (testcontainers); `docker: command not found` is a missing `docker` command. A validate environment failure whose tool is docker ends needs-human `env.capability_docker` (recoverable, engine-owned, mechanical budget; no builder resume, never `conformance.unimplemented`). Recovery: the orchestrator re-places the lane on the host, which has Docker, like `env.capability_remote`; a repeat is held by signature (`REPEAT_ENV_CODES`). When host fallback is off the orchestrator records a FORGE:DECISION deferring the Docker-dependent validate to CI. The dind sidecar is operator-owned pool config (`bin/pool/router.mjs` `repoCfg(spec).docker`), not lane-requested; `forgedock init` proposes `docker: true` (commented) when tests or compose files reference docker, testcontainers or postgres images (`detectDocker`). A real assertion failure that mentions docker stays a conformance failure (`ASSERTION_RE`).
 
@@ -3922,3 +3930,7 @@ builder round (trigger `enum_literals`), then an anomaly; it never blocks. Off w
 ### Hand-off rounds are not first-pass rework (#6661)
 
 The in-session conformance rounds at the implement hand-off (preflight, self-check red, empty matrix rows: `fixRound(..., null, "handoff")` in `lean.mjs`) run before any reviewer or CI sees the diff. Their attempts carry trigger `handoff`, which is not in `REWORK_TRIGGERS`, so `firstPassOf` stays true; `zeroReworkOf` still counts them, and `stats` lists them by trigger. Pitfall and escalation bookkeeping keeps `conformance`. The post-review conformance round stays rework. First-pass figures from before the hand-off gate (1.78-1.79) are not comparable with 1.81.x counted the old way.
+
+## Entry 2026-12-08 — Spike amendment for epic #6646 (#6664)
+
+#6652 invalidated its design: its contract linked `activation.test.mjs` only to R5-R7, leaving R1, R2, R3 and R9 with no linked test deliverable, and amendments cannot relink. Replacement decision: #6652's contract lists `activation.test.mjs` as the test deliverable for R1, R2, R3 and R9 as well as R5-R7. Dispositions for the held child (`replan.mjs` `forge-replan-dispositions`; values `unchanged`, `re-scoped`, `dropped`): #6653 (R4, `postdeploy-check.mjs` only) is `unchanged`. `replan.mjs` is not changed.

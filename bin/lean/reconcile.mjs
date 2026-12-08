@@ -92,3 +92,13 @@ export const needsDecisionDigest = (parked) => (parked.length ? `needs decision 
 
 /** Whether a merge into `lane` leaves the issue open on GitHub (`Closes` only fires on the default branch): staging / milestone lanes. */
 export const closesManually = (lane, defaultBranch = "main") => Boolean(lane) && lane !== defaultBranch && /^(staging|milestone\/|release\/|lane\/)/.test(String(lane));
+
+/** #6676: freeze reasons (staging red, release snapshot, base red): a state the owner sets, not a manual command. null when the reason is none of them. */
+export const freezeKind = (reason) => (/\b(staging|base)[ -]?(is )?red\b/i.test(String(reason ?? "")) ? "staging-red" : /\b(release|snapshot|freeze|frozen)\b/i.test(String(reason ?? "")) ? "release" : null);
+
+/** #6676: operator commands in batch log rows: manual add / hold / release / requeue. Selector and children joins, freezes (pause, unpause, a freeze-tagged hold) and hold alerts never count. */
+export const operatorCommands = (rows) => (rows ?? []).filter((r) => {
+  if (r?.outcome === "added") return r.issue == null && r.by !== "selector" && r.by !== "children";
+  if (r?.outcome === "hold" || r?.outcome === "release") return r.issue == null && !r.freeze;
+  return r?.outcome === "requeued" && r.by !== "reconcile" && r.trigger == null;
+}).length;

@@ -64,6 +64,7 @@ export const isBuilderCatchable = (code) => BUILDER_CATCHABLE.has(code);
 /** Builder pitfall per recurring finding kind (the three that are 80% of first-round findings). */
 export const FINDING_PITFALLS = Object.freeze({
   "conformance.omission": "Map every issue requirement to the diff line that delivers it; omission is the top finding.",
+  "conformance.unimplemented": "Report implemented only with evidence citing a file:line that exists in your tree, and run the test linked to the requirement green.",
   "conformance.scope_creep": "Edit only contract-listed files (tests aside); amend a needed extra file in first.",
   "conformance.preserve_violated": "Re-check each preserve path is unchanged; an edited one needs a covering deliverable.",
 });

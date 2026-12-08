@@ -177,6 +177,12 @@ describe("upgradeTriggers (#4448)", () => {
     assert.deepEqual(codes(upgradeTriggers({ ...quiet, repro: null })), ["repro_not_red"]);
     assert.equal(upgradeTriggers({ ...quiet, repro: RED }).upgrade, false);
   });
+  it("reproRequired false (#6663): a missing or non-red repro does not fire; the default still does", () => {
+    assert.equal(upgradeTriggers({ ...quiet, repro: null, reproRequired: false }).upgrade, false);
+    assert.equal(upgradeTriggers({ ...quiet, repro: { base: "RAN", head: "RAN" }, reproRequired: false }).upgrade, false);
+    assert.deepEqual(codes(upgradeTriggers({ ...quiet, repro: null, reproRequired: true })), ["repro_not_red"]);
+    assert.deepEqual(codes(upgradeTriggers({ ...quiet, repro: null, reproRequired: false, testFailures: 2 })), ["tests_failed_twice"]);
+  });
   it("tests fail twice: 2 failures fire, 1 does not", () => {
     assert.deepEqual(codes(upgradeTriggers({ ...quiet, testFailures: 2 })), ["tests_failed_twice"]);
     assert.equal(upgradeTriggers({ ...quiet, testFailures: 1 }).upgrade, false);

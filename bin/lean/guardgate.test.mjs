@@ -382,3 +382,12 @@ test("the implement prompt's final checklist lists each preserve row (R4)", () =
   assert.match(p, /Final checklist, preserve rows[^\n]*\n- \[ \] P1: bin\/a\.mjs keeps its export\n- \[ \] P2: stats fields stay/);
   for (const none of [null, [], [{ id: "P3" }]]) { assert.equal(preserveChecklist(none), ""); assert.doesNotMatch(builderImplementPrompt("local", { preserve: none }), /Final checklist/); }
 });
+
+test("loadGuards stays within its rebuild budget when the register crawl is slow, and writes no index", async () => {
+  const root = tmpDir("guardgate-slow-");
+  const t0 = Date.now();
+  const slow = () => new Promise((res) => setTimeout(() => res("[]"), 300));
+  assert.deepEqual(await loadGuards({ repo: "o/slow", gh: slow, root, budgetMs: 50 }), []);
+  assert.ok(Date.now() - t0 < 1500, "returned within the budget, not after the crawl");
+  assert.equal(nodeFs.existsSync(join(root, "o_slow.json")), false);
+});

@@ -9,7 +9,7 @@ import { tmpDir } from "../tests/_tmp.mjs";
 import { TRIGGERS } from "../lean/fixround.mjs";
 import {
   TRIGGER_CAUSE, RETRY_CAUSES, WEEK_MS, codeCause, issueSlices, sliceRetries, issueQuality, acceptanceOf, efficiencyMetrics,
-  COMPARE_KEYS, batchEfficiency, windowEfficiency, formatEfficiencyLines, parseWindows, compareEfficiency, formatCompareLines,
+  COMPARE_KEYS, upgradeCodesOf, batchEfficiency, windowEfficiency, formatEfficiencyLines, parseWindows, compareEfficiency, formatCompareLines,
 } from "./efficiency.mjs";
 import { comparePivot, parseArgs, runStats } from "./index.mjs";
 import { runLogPath } from "../engine/runlog.mjs";
@@ -129,10 +129,11 @@ describe("#4402 efficiencyMetrics", () => {
   });
   it("renders n/a, never NaN, for an empty cohort", () => {
     const lines = formatEfficiencyLines(efficiencyMetrics({}));
-    assert.equal(lines.length, 12);
+    assert.equal(lines.length, 13);
     assert.equal(lines[9], "implement wall p50 n/a, merge rate n/a, conformance pass n/a"); // #4491, appended
     assert.equal(lines[10], "baseline tokens by profile: n/a"); // #5348
-    assert.equal(lines[11], "wait (non-model time): n/a"); // #5349
+    assert.equal(lines[11], "narrow sessions per merged lane: n/a (0 over 0 merged; baseline 0.31)"); // #6675
+    assert.equal(lines[12], "wait (non-model time): n/a"); // #5349
     assert.ok(!lines.some((l) => /NaN|undefined/.test(l)), lines.join("\n"));
     assert.match(lines[0], /^efficiency: merged 0, n\/a\/merge/);
     assert.equal(lines[6], "acceptance (7d after promotion): n/a");
@@ -164,7 +165,14 @@ describe("#4452 light/full split and upgrade rate", () => {
       upgraded: { n: 2, cost_usd: 0.9 },
       full: { n: 1, cost_usd: 1 }, // 0.6 + 0.4 delta, not 1.2
       upgrade_rate: 0.5,
+      upgrade_reasons: { diff_lines: 1 }, // #6663: issue 5 has a LIGHT_UPGRADE without reasons
     });
+  });
+  it("counts LIGHT_UPGRADE reason codes (#6663): `codes`, else `reasons`; a malformed entry is ignored", () => {
+    assert.deepEqual(upgradeCodesOf({ codes: ["repro_not_red", "scope_creep"], reasons: [{ code: "x" }] }), ["repro_not_red", "scope_creep"]);
+    assert.deepEqual(upgradeCodesOf({ reasons: [{ code: "diff_lines" }, null, { code: "" }, {}] }), ["diff_lines"]);
+    assert.deepEqual(upgradeCodesOf({}), []);
+    assert.deepEqual(issueSlices([start("2026-10-22T10:00:00Z"), { event: "LIGHT_UPGRADE", codes: ["repro_not_red"] }, term("failed", "x")])[0].upgradeCodes, ["repro_not_red"]);
     assert.deepEqual(m.per_issue.map((x) => [x.issue, x.shape]), [[1, "light"], [2, "upgraded"], [3, "full"]]);
   });
   it("the batch report prints the split and the upgrade rate", () => {
@@ -400,6 +408,26 @@ describe("#5348 baseline tokens per session profile", () => {
   it("reports sessions and median baseline per lane_profile; attempts without a baseline are skipped", () => {
     assert.deepEqual(m.baseline_by_profile, { lane: { sessions: 1, median: 30000 }, narrow: { sessions: 2, median: 10000 } });
     assert.equal(formatEfficiencyLines(m).find((l) => l.startsWith("baseline tokens")), "baseline tokens by profile: lane n=1 median 30000; narrow n=2 median 10000");
+  });
+});
+
+describe("#6675 narrow sessions per merged lane", () => {
+  const ev = (o) => ({ event: "PHASE_ATTEMPT_USAGE", phase: "implement", ...o });
+  const logs = new Map([
+    [1, [start("2026-10-01T00:00:00Z"), ev({ trigger: "enumerating", lane_profile: "narrow" }), ev({ trigger: "duplicate", lane_profile: "narrow" }), ev({ trigger: "build", lane_profile: "lane" }), term("merged", "completed")]],
+    [2, [start("2026-10-01T01:00:00Z"), ev({ trigger: "enumerating", lane_profile: "narrow" }), term("merged", "completed")]],
+    [3, [start("2026-10-01T02:00:00Z"), ev({ trigger: "build", lane_profile: "lane" }), term("merged", "completed")]],
+    [4, [start("2026-10-01T03:00:00Z"), ev({ trigger: "enumerating", lane_profile: "narrow" }), term("failed", "builder.blocked")]]]);
+  const entries = [1, 2, 3, 4].map((issue) => ({ row: { issue, outcome: issue === 4 ? "blocked" : "merged" }, settleAt: null }));
+  const m = efficiencyMetrics({ entries, logs, repo: "o/r", now: Date.parse("2026-10-02T00:00:00Z") });
+  it("counts narrow sessions of merged lanes only, per merge and by trigger, against the stored baseline", () => {
+    assert.deepEqual(m.narrow_sessions_per_merge, { total: 3, per_merge: 1, by_trigger: { enumerating: 2, duplicate: 1 }, baseline: 0.31 });
+    assert.equal(formatEfficiencyLines(m).find((l) => l.startsWith("narrow sessions")), "narrow sessions per merged lane: 1.00 (3 over 3 merged; baseline 0.31; enumerating 2, duplicate 1)");
+  });
+  it("is zero with no narrow attempts", () => {
+    const z = efficiencyMetrics({ entries: [entries[2]], logs, repo: "o/r" });
+    assert.equal(z.narrow_sessions_per_merge.total, 0);
+    assert.equal(z.narrow_sessions_per_merge.per_merge, 0);
   });
 });
 
