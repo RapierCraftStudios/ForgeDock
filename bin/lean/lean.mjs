@@ -3338,7 +3338,8 @@ export async function runCore(o) {
       let matrixResumed = false;
       if (result?.status === "fixed" && sessionId && !result.amendments?.length) { // #5345: a red self-check on the final tree is fixed before any reviewer runs
         let rec = null; try { rec = JSON.parse(await io.fs.read(`${wt}/${SELF_CHECK_FILE}`)); } catch { /* none recorded */ }
-        const red = ((await selfCheckNow()) === "red" ? selfCheckFailures(rec) : []).filter((f) => !(f.code === CONFORMANCE_MATRIX_EMPTY && prefilledRows.includes(String(f.detail).split(":")[0]))); // #6692: a row the engine just closed is not red
+        const red = (await selfCheckNow()) === "red" ? selfCheckFailures(rec) : [];
+        if (prefilledRows.length) for (let k = red.length - 1; k >= 0; k--) if (red[k].code === CONFORMANCE_MATRIX_EMPTY && prefilledRows.includes(String(red[k].detail).split(":")[0])) red.splice(k, 1); // #6692: a row the engine just closed is not red
         if (red.length) ev({ event: "SELF_CHECK_RED", codes: red.map((f) => f.code) });
         if (red.some((f) => f.code === CONFORMANCE_MATRIX_EMPTY)) matrixResumed = true;
         if (red.some((f) => f.code === CONFORMANCE_MATRIX_EMPTY)) ev({ event: "HANDOFF_MATRIX_EMPTY", rows: red.filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY).map((f) => String(f.detail).split(":")[0]) }); // R2: handoff refused until every requirement row is closed
