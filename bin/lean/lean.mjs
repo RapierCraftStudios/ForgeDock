@@ -3465,6 +3465,7 @@ export async function runCore(o) {
         ev({ event: "PRECHECK_DEPS_PREPARED", why });
         return true;
       };
+      if (picked.commands.some((c) => /\bpy\.?test\b/.test(c))) await reprovisionDeps("declared python test dependencies, once before the first precheck"); // #6693: from the lockfile, not one module per failed round
       { // #6693: a collection-only probe decides runnability before the first builder round; a usage/collection error is environment, the check is left to CI
         const probes = picked.commands.map((command) => ({ command, probe: collectProbe(command) })).filter((x) => x.probe);
         if (probes.length) {

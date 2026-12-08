@@ -7581,6 +7581,19 @@ describe("local-mode CI fix rounds at merge and declared pre-PR check commands (
     assert.match(traj(w)[0], /identical to the previous round/);
   });
 
+  it("#6693 deps prepared once before the first precheck when a pytest check is picked; none for a non-python check", async () => {
+    const w = world(); let prep = 0; const order = [];
+    w.io.deps = { prepare: async () => { prep++; order.push("prepare"); return []; } };
+    w.io.runCommand = async (a) => { order.push(a.command); return { rc: 0, output: "" }; };
+    await run(w, { precheck: { commands: ["python -m pytest -q tests/test_a.py"] } });
+    assert.ok(order.indexOf("prepare") < order.findIndex((c) => /pytest/.test(c)), "prepared before the probe");
+    const w2 = world(); let prep2 = 0;
+    w2.io.deps = { prepare: async () => { prep2++; return []; } };
+    w2.io.runCommand = async () => ({ rc: 0, output: "" });
+    await run(w2, { precheck: { commands: ["make lint"] } });
+    assert.equal(prep - prep2, 1, "exactly one more prepare than a non-python check lane (the install gate runs one in both)");
+  });
+
   it("#4318/#4331 pre-PR: a round has a total budget; a command gets what is left, the rest are deferred to CI, not a failure", async () => {
     const w = world(); const ran = [];
     w.io.runCommand = async ({ command, timeoutMs }) => { ran.push([command, timeoutMs]); w.clock += 60000; return { rc: 0, output: "" }; };
