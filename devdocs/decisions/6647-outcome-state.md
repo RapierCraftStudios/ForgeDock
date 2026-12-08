@@ -26,4 +26,3 @@ Evaluation is idempotent: the same check on the same data yields the same state 
 - Treating "no bound check" as `met`: it would make repeat closures look like real fixes, the problem this solves.
 
 See also: `5750-outcome-vs-proposal.md`, `6495-outcome-purpose-close.md`.
-Superseded for issues declaring `## Outcome` by `6735-close-on-outcome.md`.
