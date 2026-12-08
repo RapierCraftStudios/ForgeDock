@@ -2723,7 +2723,9 @@ export async function runCore(o) {
         const x = await io.runCommand({ command, cwd: wt, timeoutMs: 120000, env: laneEnv() }).then((y) => y?.r ?? y).catch(() => null);
         return x?.rc === 0;
       };
-      return io.mechFix ? r : await verifyApplied({ result: r, cwd: wt, runTest });
+      const v = io.mechFix ? r : await verifyApplied({ result: r, cwd: wt, runTest });
+      for (const m of v.remaining ?? []) if (m.reason) T.decisions.push(`Mechanical enumerating fallback (#6660): ${m.reason}`);
+      return v;
     }
     let dupMech = 0; // #5348: duplicate renames the last dupsResidual() applied
     /** Duplicate-export findings that still need a model: the detector, then the deterministic rename, then the detector again. */

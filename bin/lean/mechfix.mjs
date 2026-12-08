@@ -106,7 +106,7 @@ export async function verifyApplied({ result, cwd, runTest, fsx = fs } = {}) {
     try { const g = await runTest(test); green = g === true || g === null; } catch { green = false; }
     if (green) { applied.push(...rows); continue; }
     try { fsx.writeFileSync(join(cwd, test), before); } catch { /* the detector re-run still sees the file */ }
-    remaining.push(...rows);
+    remaining.push(...rows.map((m) => ({ ...m, reason: `edited test ${test} failed its run; original restored` })));
   }
   return { applied, remaining };
 }
