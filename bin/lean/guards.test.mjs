@@ -197,6 +197,41 @@ test("guardAfterMerge adds the posted guard to an existing local index only", as
   assert.deepEqual(readIndex("o/r", { root }).map((g) => g.issue), [5, 9]);
 });
 
+const guardComment = (issue, assoc = "OWNER") => ({ body: renderGuard(buildGuard({ issue, title: "t", contract: nodeContract, diff: DIFF }).guard), authorAssociation: assoc });
+const pagedGh = ({ bulk, failView = [], failList = false }) => {
+  const calls = [];
+  const gh = async (a) => {
+    calls.push(a);
+    if (a[1] === "list" && a.includes("number,createdAt,comments")) return bulk();
+    if (a[1] === "list") { if (failList) throw new Error("reset"); return JSON.stringify([{ number: 1 }, { number: 2 }, { number: 3 }]); }
+    const n = Number(a[2]);
+    if (failView.includes(n)) throw new Error("reset");
+    return JSON.stringify({ number: n, comments: [guardComment(n, n === 2 ? "NONE" : "OWNER")] });
+  };
+  return { gh, calls };
+};
+
+test("collectGuards falls back to per-issue reads when the bulk call fails", async () => {
+  const { gh, calls } = pagedGh({ bulk: () => { throw new Error("connection reset"); } });
+  assert.deepEqual((await collectGuards({ gh, repo: "o/r" })).map((g) => g.issue), [1, 3]);
+  assert.ok(calls.some((a) => a[1] === "view"));
+});
+
+test("collectGuards falls back when the bulk JSON is cut off instead of returning no guards", async () => {
+  const { gh } = pagedGh({ bulk: () => '[{"number":1,"comments":[{"bo' });
+  assert.deepEqual((await collectGuards({ gh, repo: "o/r" })).map((g) => g.issue), [1, 3]);
+});
+
+test("collectGuards fallback skips an issue whose read keeps failing", async () => {
+  const { gh } = pagedGh({ bulk: () => "{", failView: [1] });
+  assert.deepEqual((await collectGuards({ gh, repo: "o/r" })).map((g) => g.issue), [3]);
+});
+
+test("collectGuards throws when the bulk call and the issue listing both fail", async () => {
+  const { gh } = pagedGh({ bulk: () => { throw new Error("x"); }, failList: true });
+  await assert.rejects(collectGuards({ gh, repo: "o/r" }));
+});
+
 test("collectGuards pages the guard search until a short page", async () => {
   const mk = (issue) => renderGuard(buildGuard({ issue, title: "t", contract: nodeContract, diff: DIFF }).guard);
   const row = (n, d) => ({ number: n, createdAt: d, comments: [{ body: mk(n), authorAssociation: "OWNER" }] });
