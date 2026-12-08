@@ -21,7 +21,7 @@ import { isAbsPath } from "./winspawn.mjs";
 import { hostname as osHostname, tmpdir as osTmpdir } from "node:os";
 import { appendEvent } from "../engine/runlog.mjs";
 import { testAdequacyRows, testAdequacyFailures, testAdequacyTelemetry, adequacyCounts, regressionRan } from "./testadequacy.mjs";
-import { preflightFindings } from "./conformance-preflight.mjs";
+import { preflightFindings, evidenceFiles } from "./conformance-preflight.mjs";
 import { prefillMatrix } from "./matrix-prefill.mjs";
 import { readSelfReview, compareSelfReview, firstReviewRecord, selfCheckFailures, CONFORMANCE_MATRIX_EMPTY } from "./selfreview.mjs";
 import { codeForTerminalReason, parkedLabel, OUTCOME_CODES, ENV_VALIDATE_TIMEOUT, ENV_VALIDATE_PLACEMENT, ENV_ENGINE_OWNED_CODES } from "../engine/outcome-codes.mjs";
@@ -3389,13 +3389,14 @@ export async function runCore(o) {
         if (red.length) result = (await readResult()) ?? result;
       }
       if (result?.status === "fixed" && sessionId && !isSplit && !adoptPr && frozen && !matrixReplaced) { // R2 (#4149): the implement-done hand-off is refused while any requirement -> file:line -> test row is empty
-        const empty = () => preflightFindings({ contract: frozen, result, readFile: (f) => readFileSync(join(wt, f), "utf8") }).filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY && f.kind !== "requirement_no_status"); // a row with no status at all keeps its own targeted resume and park (#6058) in the conformance check below
-        let rows = empty();
+        const evTexts = new Map(); const loadEvidence = async () => { evTexts.clear(); for (const f of evidenceFiles(result)) { try { evTexts.set(f, String(await io.fs.read(`${wt}/${f}`))); } catch { /* unreadable: unresolved */ } } }; // #6737: evidence is read through io.fs, not the host filesystem
+        const empty = () => preflightFindings({ contract: frozen, result, readFile: (f) => { if (!evTexts.has(f)) throw new Error("ENOENT"); return evTexts.get(f); } }).filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY && f.kind !== "requirement_no_status"); // a row with no status at all keeps its own targeted resume and park (#6058) in the conformance check below
+        await loadEvidence(); let rows = empty();
         if (rows.length && !matrixResumed) { // not already resumed by the self-check round above: resume once
           ev({ event: "HANDOFF_MATRIX_EMPTY", rows: rows.map((f) => String(f.detail).split(":")[0]), resumed: true });
           await fixRound("conformance", conformanceResumePrompt(rows, vcfg.mode, lane), rows, "conformance", failureLog(rows));
           result = (await readResult()) ?? result;
-          rows = result?.status === "fixed" ? empty() : [];
+          if (result?.status === "fixed") await loadEvidence(); rows = result?.status === "fixed" ? empty() : [];
         }
         if (rows.length) return await needsHuman(`The builder reported done with ${rows.length} empty requirement row(s) after a resume; the engine refuses the hand-off.\n\n${rows.map((f) => `- ${f.detail}`).join("\n")}`, OUTCOME_CODES.CONFORMANCE_OMISSION);
       }

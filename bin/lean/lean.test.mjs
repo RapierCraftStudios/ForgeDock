@@ -62,10 +62,6 @@ if (process.platform === "win32") {
 }
 
 const WT = "/wt/lean-7";
-// #6694: the hand-off matrix resolves result.json evidence (src/foo.js:3) in the real tree at /wt/lean-7: give it the file when the host lacks it
-let madeFoo = false;
-before(() => { const f = join(WT, "src", "foo.js"); if (!existsSync(f)) { mkdirSync(join(WT, "src"), { recursive: true }); writeFileSync(f, "1\n2\n3\n4\n5\n"); madeFoo = true; } });
-after(async () => { if (madeFoo) (await import("node:fs")).rmSync(join(WT, "src"), { recursive: true, force: true }); });
 /** Windows: `path.join` yields backslashes; the fake fs keys are POSIX paths. */
 const posix = (p) => String(p).replace(/\\/g, "/");
 const fp = posix; // #5753 alias
@@ -112,7 +108,8 @@ function statusLogical(w, body) {
 }
 function world(o = {}) {
   const w = {
-    comments: [], rawComments: [], statusPatches: [], statusSections: {}, labels: [], closed: [], edits: [], prs: [], merges: [], calls: [], telemetry: [], files: {}, head: "aaaa1111aaaa1111", followups: [], prEdits: [], patches: [],
+    comments: [], rawComments: [], statusPatches: [], statusSections: {}, labels: [], closed: [], edits: [], prs: [], merges: [], calls: [], telemetry: [], files: { [`${WT}/src/foo.js`]: "1\n2\n3\n4\n5\n" }, // #6737: the hand-off matrix evidence the builder cites, in the fake fs
+    head: "aaaa1111aaaa1111", followups: [], prEdits: [], patches: [],
     contract: o.contract ?? CONTRACT, issueComments: o.issueComments, issueStates: o.issueStates,
     changed: o.changed ?? ["src/foo.js", "test/foo.test.js"], reviews: [...(o.reviews ?? [])], waits: [...(o.waits ?? [])], clock: 0,
     result: o.result ?? { status: "fixed", summary: "fixed foo", evidence: [], tests: ["test/foo.test.js"] },
@@ -11340,6 +11337,21 @@ describe("hand-off refused on an empty requirement row (R1, R2)", () => {
   it("a resume that fills the row lets the hand-off through", async () => {
     const w = world({ claims: [{ id: "R1", status: "implemented", evidence: "" }], resumeClaims: [{ id: "R1", status: "implemented", evidence: "src/foo.js:3" }], reviews: [conf({})] });
     assert.equal((await run(w)).terminalReason, "merged");
+  });
+  it("hand-off matrix reads evidence through io.fs", async () => {
+    const cited = (w) => w.io.fs.read(`${WT}/src/foo.js`);
+    const ok = world({ claims: [{ id: "R1", status: "implemented", evidence: "src/foo.js:3" }], reviews: [conf({})] });
+    assert.ok(await cited(ok), "the fake fs holds the cited file");
+    assert.equal((await run(ok)).terminalReason, "merged");
+    const gone = world({ claims: [{ id: "R1", status: "implemented", evidence: "src/foo.js:3" }], reviews: [conf({})] });
+    delete gone.files[`${WT}/src/foo.js`]; // absent from io.fs: unresolved, whatever the host holds at /wt
+    const r = await run(gone);
+    assert.equal(r.terminalReason, "needs-human"); assert.equal(r.code, OUTCOME_CODES.CONFORMANCE_OMISSION);
+    assert.match(builders(gone)[2][4], /not found in the tree/);
+  });
+  it("hand-off R3 (#6737): ci.yml carries no /wt fixture step", () => {
+    const yml = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
+    assert.doesNotMatch(yml, /install -d.* \/wt/);
   });
   it("lean.mjs resumes the builder through the SELF_CHECK_RED path on a matrix finding", () => {
     const src = readFileSync(new URL("./lean.mjs", import.meta.url), "utf8");
