@@ -1414,11 +1414,19 @@ followups:
 rollouts:
   files: "config/rollouts.json,src/flags.py"   # comma-separated rollout registry / env flag list paths
   dormant_days: 14                            # dormancy report threshold (default 14)
+  target_exposure: 100                        # optional (#6652): exposure percent a flag must reach to stop being dormant
+  targets: "flag_a=5,EXTRACTION_*=50"         # optional: per-flag target percent (a trailing * matches a prefix); wins over target_exposure
+  starved_days: 7                             # optional: a flag whose state shows no jobs seen (`lastSeen`) in N days is dormant
+  promote_file: ".forge/promote.json"         # optional: allow-listed promote commands; absent = nothing is ever promoted
 ```
 
 A diff that adds a key to one of these files with a default of `false`, `0`, `off` or `null` (#4769) must be covered by an activation row in the contract: a `defer` requirement with bucket `owner:promote:<flag>` (a trailing `*` matches a prefix) or a `deliver` row whose why names the flag. Without one conformance fails with `activation_missing`, and an acceptance criterion naming `shadow`, `cohort` or `treated` fails with `mode_unreachable`. Without `rollouts` nothing changes.
 
 A post-deploy check whose output has a line `BLOCKED: <flag> = off ...` is not a failure: it posts one `FORGE:ROLLOUT_ASK` owner ask per flag on the rollup and parks `awaiting-measurement`; the ask is posted again only when the output (the evidence) changes. `dormancyReport` (`bin/lean/activation.mjs`) lists introduced flags still `off` after `dormant_days`, with days dormant and the parent issue, through an injected read-only `flagState(flag)` hook; a `keep-off` decision for a flag (or `PREFIX*`) silences it.
+
+`flagState(flag)` (#6652) returns `{mode, percent, since, exposure, lastSeen}` with `mode` one of `off`, `shadow`, `percent`, `on`; an adapter that still returns a string (`"off"`, `"on"`, `"shadow"`, `"5"`, `"5%"`) is normalised by `normalizeFlagState`. A flag is dormant after `dormant_days` when it is `off`, its exposure is below the target (`targets`, else `target_exposure`; with neither declared only `off` counts), or it is starved (`starved_days`). An unrecognised state fails closed: reason `unknown`, reported. Each report row carries `reason` (`off`, `below_target`, `starved`, `unknown`).
+
+`promote_file` (optional, default absent = unchanged) is a JSON file read like `.forge/post-deploy-checks.json`: `{ "<flag or PREFIX*>": {"run": "<command>"} }`. `applyPromotion` runs the listed command only for a recorded owner decision (`{flag, decision: "promote", by}`), never on a timeout and never for an unlisted flag, and returns an audit record (`applied`, `cmd`, `by`, `at`, `exit`).
 
 ## `deploy` (OPTIONAL)
 
