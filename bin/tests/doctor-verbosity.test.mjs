@@ -41,4 +41,8 @@ describe("doctor verbosity", () => {
       assert.match(out, new RegExp(`[✔✗]\\s+${label}\\b`), `${label} line`);
     }
   });
+
+  it("reports the outcome loop status line (#6645)", () => {
+    assert.match(run(), /outcome loop: off \(prod_watch, rollouts, outcome_evidence, post_deploy\)/);
+  });
 });

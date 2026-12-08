@@ -1179,6 +1179,7 @@ async function initFlow(c) {
       stagingBranch: draft.branches.staging.value,
       sandboxes: draft.meta?.sandboxes, // #5450: commented verify.sandboxes proposal
       ciTiers: draft.meta?.ciTiers, // #6373: commented ci.tiers proposal
+      outcomeLoop: draft.meta?.outcomeLoop, // #6645: commented outcome-loop proposal
     });
     atomicWriteFile(outputPath, content);
     ensureToolStateIgnored(c);
@@ -3451,6 +3452,13 @@ async function doctor(fix = false, verbose = false) {
       }
     } catch { /* no systemd here: nothing to report */ }
   }
+
+  // ── Outcome loop status (#6645): informational line, absent when all four features are configured ──
+  try {
+    const { readOutcomeLoop, outcomeLoopLine } = await import("./lean/outcome-loop.mjs");
+    const ol = outcomeLoopLine(readOutcomeLoop(process.cwd()));
+    if (ol) console.log(`  ${ol}`);
+  } catch { /* advisory: never fail doctor */ }
 
   // ── Summary ────────────────────────────────────────────────────────────────
   console.log("");
