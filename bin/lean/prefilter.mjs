@@ -135,6 +135,7 @@ export function namedPaths(text) {
   return [...new Set([...s.matchAll(PATH_RE)].map((m) => m[1].replace(/^\.\//, "")).filter((p) => !p.startsWith("/") && !p.startsWith("../")))];
 }
 
+export const isTrustedIssueComment = (c) => Boolean(c) && (trusted(c) || bareLogin(loginOf(c)) === bareLogin(APP_SLUG));
 /**
  * #6285: the design gate evaluated at admission from the issue text alone (forge.yaml design.gate: blocking, design.routes):
  * the issue names a page entry under design.routes that is not on origin/<lane> and carries no FORGE:DESIGN_SPEC or
@@ -228,6 +229,7 @@ export function postDeployOnly(body) {
 /** #4689: true when a checklist item is a `decision:` item (owner ask, never a lane). */
 export const hasDecisionItem = (body) => checkItems(body).some((t) => DECISION_ITEM_RE.test(t));
 const DUE_RE = /\bdue:(\d{4})-(\d{2})-(\d{2})\b/;
+const POST_DEPLOY_ITEM_RE = /^`[^`]*`\s+(?:\*\*known-flaw\*\*\s+)?[—-]+\s*post-deploy:(.*)$/;
 /** #4689: the latest `due:YYYY-MM-DD` of the post-deploy items (ms, UTC midnight), or null when none states one. */
 export function itemDueMs(body) {
   const ds = checkItems(body).map((t) => POST_DEPLOY_ITEM_RE.exec(t)?.[1]).filter((t) => t != null).map((t) => DUE_RE.exec(t)).filter(Boolean)
@@ -246,7 +248,6 @@ const SHA_RE = /^[0-9a-f]{7,40}$/i;
  * `authorAssociation`): what isTrustedComment trusts, or the ForgeDock App, which `gh issue view` reports as a bare
  * `rapiercraft-forgedock` CONTRIBUTOR with no type and no `[bot]` suffix (#4315).
  */
-export const isTrustedIssueComment = (c) => Boolean(c) && (trusted(c) || bareLogin(loginOf(c)) === bareLogin(APP_SLUG));
 /** Merge commits of the merged PRs that claim to fix #parent; else the `merged at <sha>` of its trusted FORGE:TRAJECTORY. */
 export async function parentMergeShas({ parent, repo, io }) {
   const shas = new Set();
@@ -281,7 +282,6 @@ export function parseMinAge(s) {
   return m ? Math.round(Number(m[1]) * UNIT_MS[(m[2] || "m").toLowerCase()]) : null;
 }
 const WINDOW_RE = /\b(\d+(?:\.\d+)?)\s*(h|hrs?|hours?|d|days?|w|wks?|weeks?)\b/gi;
-const POST_DEPLOY_ITEM_RE = /^`[^`]*`\s+(?:\*\*known-flaw\*\*\s+)?[—-]+\s*post-deploy:(.*)$/;
 /** Per post-deploy checklist item: the largest duration its why states (ms), or null when it states none. */
 export function itemWindowsMs(body) {
   return noComments(String(body ?? ""), " ").split("\n").map((l) => CHECK_RE.exec(l)?.[1]).filter((x) => x != null)

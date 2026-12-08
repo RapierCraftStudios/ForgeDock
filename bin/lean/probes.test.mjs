@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { tmpDir } from "../tests/_tmp.mjs";
 import { join } from "node:path";
 import { validateProbes, routeProbes, probesHash, probesEdited, parseProbesMode, runProbes, testerPrompt, probesBuildBlock, parseTesterOutput, PROBES_FILE } from "./probes.mjs";
 import { parseVerify } from "./verify.mjs";
@@ -61,7 +61,7 @@ describe("mode and tester isolation (#6713)", () => {
     assert.equal("probes" in parseVerify({}), false);
   });
   it("the tester prompt has the issue, requirements and repo map only; probes are written and posted", async () => {
-    const [, fx] = fixtures[1], wt = mkdtempSync(join(tmpdir(), "probes-")); mkdirSync(join(wt, ".forge-lean"));
+    const [, fx] = fixtures[1], wt = tmpDir("probes-"); mkdirSync(join(wt, ".forge-lean"));
     const posted = []; let seen = null;
     const r = await runProbes({ mode: "shadow", wt, issueBody: "ISSUE-BODY", requirements: fx.requirements, repoMap: "bin/mycli.mjs",
       call: async (a) => { seen = a; return { text: JSON.stringify({ probes: fx.probes }) }; }, post: async (m, b) => posted.push([m, b]) });

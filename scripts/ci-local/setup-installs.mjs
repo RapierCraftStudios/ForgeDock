@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildPlan } from './plan.mjs';
+import { parseSetupInstall } from './adapters/common.mjs';
 
 /** Setup installs of a plan's jobs: { installs, skipped, hash }. Skipped commands (outside the allowlist or safe form) are listed, never run. */
 export function scanSetupInstalls(jobs) {
