@@ -227,7 +227,7 @@ through `io` (`lean/effects.mjs` `makeLeanIo`) so `runCore` is unit-testable.
    succeeds; a failed write moves only that test's rows to `remaining`, so earlier tests' written fixes stay applied and committed.
    #5480: a `files` group counts a test only when its literals sit next to path context (an `.mjs`/`.js` suffix, `readdir`, `import(` or the
    directory's name within two lines); a line asserting `.has(x)` of an imported Set never does. `verifyApplied` runs each edited test
-   (`node --test <file>`) and restores a red or unrunnable one, leaving its rows to the narrow session, so no red edit is committed.
+   (`node --test <file>`) and restores a red one, leaving its rows to the narrow session, so no red edit is committed. #6660: the runner is per language (`enumeratingTestCommand`: `node --test` for js, `python -m pytest -q` for py); a test with no known runner (ts/tsx) keeps its edit, the detector re-run after the commit is its check (before, every non-js registry edit was restored and fell to a builder round).
    forge.yaml `lean.enumerating.mechanical: false` (parsed by `readVerify` into `enumeratingMechanical`) skips the mechanical step.
    What is left goes to one narrow session per stage: the enumerating round also carries the pending duplicate-export and
    English-copy findings (`mergeNarrowTasks`; their gates re-check). The session runs profile `narrow` (no lane text,
