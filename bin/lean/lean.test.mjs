@@ -62,6 +62,10 @@ if (process.platform === "win32") {
 }
 
 const WT = "/wt/lean-7";
+// #6694: the hand-off matrix resolves result.json evidence (src/foo.js:3) in the real tree at /wt/lean-7: give it the file when the host lacks it
+let madeFoo = false;
+before(() => { const f = join(WT, "src", "foo.js"); if (!existsSync(f)) { mkdirSync(join(WT, "src"), { recursive: true }); writeFileSync(f, "1\n2\n3\n4\n5\n"); madeFoo = true; } });
+after(async () => { if (madeFoo) (await import("node:fs")).rmSync(join(WT, "src"), { recursive: true, force: true }); });
 /** Windows: `path.join` yields backslashes; the fake fs keys are POSIX paths. */
 const posix = (p) => String(p).replace(/\\/g, "/");
 const fp = posix; // #5753 alias
