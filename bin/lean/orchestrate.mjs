@@ -380,7 +380,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   store = null, adopt = null, getParallel = null, usageRows = null, repoSlug = null, repoOf = null, getAdded = null, getRequeued = null, reconcile = null, select = null, breaker = null, maxDeferrals = DEFAULT_MAX_DEFERRALS, sleep = cancellableSleep, pollMs = 5000, getClearBreaker = null, consumeClearBreaker = null, ackClearBreaker = null,
   classify = null, maintenance = null, limits = null, identity = () => "default", batchId = null, drift = null, integration = null, sched = null, priorityOf = null, remote = null, beforeAdmit = null, stagingRedHold = null, preflight = null, baseProbe = null, stagingRed = null,
   recovery = null, decide = () => {}, conflicting = null, relabelNeedsHuman = null, markRecovering = null, onExit = null, issueLabels = null, heldFacts = null, issueState = null, getCancelled = null, getHeld = null, expireHolds = null, getPause = null, expirePause = null, getHoldInfo = null, authProbe = null, onEscalate = null, quarantineAgent = null, reseedCache = null, suspendLane = null, getBlocked = null, trusted = null, getGates = null, stopLane = null, releaseLease = null, leaseHolderOf = null, stopRetryMs = STOP_RETRY_MS, stopTimeoutMs = STOP_TIMEOUT_MS,
-  estimate = null, starveMs = DEFAULT_STARVE_MS, setupConcurrency = DEFAULT_SETUP_CONCURRENCY, signal = null, dispatchCheck = null, syncParked = null, syncEveryMs = DEFAULT_SYNC_EVERY_MS, lifecycle = null,
+  estimate = null, starveMs = DEFAULT_STARVE_MS, setupConcurrency = DEFAULT_SETUP_CONCURRENCY, signal = null, dispatchCheck = null, claimCheck = null, claimEveryMs = 60000, syncParked = null, syncEveryMs = DEFAULT_SYNC_EVERY_MS, lifecycle = null,
   getChildren = null, autoChildren = null, baseWait = null, rotator = null, stacking = "off", readPrReady = null, transientRetries = DEFAULT_TRANSIENT_RETRIES, overload = null, ghRate = null, version = null, onInterrupted = null, envHold = null, envIssue = null, logicalDeps = null, engineFiledCap = DEFAULT_ENGINE_FILED_CAP, isEngineFiledIssue = null, takeEdgeReleases = null, trackerLineTicked: lineTicked = null, satisfiedDeps = null, rtPollMs = 60000,
   train = null, trainEveryMs = DEFAULT_TRAIN_EVERY_MS, attempts = null }) {
   const saved = store?.load?.() ?? null;
@@ -468,6 +468,9 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   let pfAll = false, pfRemote = false, pfNoted = new Set(); // #4866: lane preflight holds
   let redTracker = null, redHoldAt = -Infinity; // #6525: the open staging-red tracker {number,url} while red, polled at most once a minute
   const redHeld = new Map(); // issue -> reason (held by the staging-red tracker this pass)
+  const claimHeld = new Map(); // #6742: issue -> {pr} an open non-pipeline PR that links it claims; re-read at most every claimEveryMs, never a terminal skip
+  const claimLogged = new Set(); // `${issue}:${pr}` already logged as claimed.open_pr
+  let claimAt = -Infinity;
   let stagingRedAt = -Infinity; // #6482: last staging-red read (throttled to STAGING_RED_POLL_MS)
   let baseProbePending = false; // #6528: the pool probe job for the current base sha is still running: admissions wait for its exact-sha verdict (no stale verdict is used)
   let baseRedHold = null; // #5992: {sha, issue, detail}: the base is red; only the attributed fixer is admitted until the sha moves or the guard passes
@@ -1714,7 +1717,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
 
   // #5469: a final held row names the owner and since when the hold recorded them (`forgedock orchestrate --hold ... --for`)
   const heldByOperator = (n) => { let e = null; try { e = getHoldInfo?.()?.[n] ?? null; } catch { e = null; } return e ? `held by operator (${e.owner}, since ${e.since})` : "held by operator"; };
-  const heldDetail = (n) => cancelled ? "cancelled by operator" : opHeld.has(n) ? heldByOperator(n) : opPause ? pauseText() : baseHeld.has(n) ? baseHeld.get(n) : redHeld.has(n) ? redHeld.get(n) : tripped?.detail ?? (integHeld.has(n) ? `integration: ${integHeld.get(n)}` : (driftHeld.has(n) ? `drift: ${driftHeld.get(n)} flagged` : budgetStop ? `execution budget: ${budgetStop}` : budgetHeld ? "maintenance share" : "not run"));
+  const heldDetail = (n) => cancelled ? "cancelled by operator" : opHeld.has(n) ? heldByOperator(n) : opPause ? pauseText() : baseHeld.has(n) ? baseHeld.get(n) : redHeld.has(n) ? redHeld.get(n) : claimHeld.has(n) ? `claimed.open_pr: open PR #${claimHeld.get(n).pr} links this issue` : tripped?.detail ?? (integHeld.has(n) ? `integration: ${integHeld.get(n)}` : (driftHeld.has(n) ? `drift: ${driftHeld.get(n)} flagged` : budgetStop ? `execution budget: ${budgetStop}` : budgetHeld ? "maintenance share" : "not run"));
   // #4315: a recovery queued but never launched (the batch stopped: breaker, budget, hold; or a resume that did not relaunch a
   // lost run) left the issue without needs-human, since a non-final attempt does not relabel. Relabel it once, with the full reason.
   // #4318: also on a throw out of the loop and on a signal (`onExit`); `cause` overrides the held reason. Runs once per process.
@@ -2432,10 +2435,22 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       }
       let planPass = false; // #5831: the plan pass evaluates every other gate but the in-batch dependencies
       await gateEnvSigs(); // #5755
+      if (claimCheck && pending.length && now() - claimAt >= claimEveryMs) { // #6742: an open PR from outside the pipeline that links the issue holds it; fail-open
+        claimAt = now();
+        let got = null; try { got = await claimCheck([...pending]); } catch { got = null; }
+        if (got) {
+          claimHeld.clear();
+          for (const [n, c] of got) {
+            claimHeld.set(n, c);
+            if (!claimLogged.has(`${n}:${c.pr}`)) { claimLogged.add(`${n}:${c.pr}`); update({ issue: n, outcome: "preflight", code: "claimed.open_pr", pr: null, claimed: { open_pr: c.pr }, detail: `claimed.open_pr: open PR #${c.pr} links #${n}; not admitted` }); decided({ issue: n, what: `held #${n} (claimed.open_pr #${c.pr}): not launched`, why: "an open PR from outside the pipeline already links it; admitted again if that PR closes unmerged" }); }
+          }
+        }
+      }
       const isReady = (n) => {
         if (pfAll || (pfRemote && isRemote(n))) return false;
         if (baseProbePending) return false; // #6528
         if (baseRedHold && n !== baseRedHold.issue) return false; // #5992
+        if (claimHeld.has(n)) return false; // #6742
         if (redTracker && n !== redTracker.number && (!lanes.get(n)?.lane || lanes.get(n).lane === stagingRedHold.staging) && !redExempt({ number: redTracker.number, prBody: bodies.get(n) ?? "" })) { redHeld.set(n, `staging red: tracker #${redTracker.number} is open (${redTracker.url})`); return false; } // #6525
         if (opPause) { pauseHit = true; return false; } // #5975: every admission path (dependency merge, env/engine re-admit, requeue, add, recovery) ends here
         if (opHeld.has(n)) { opHeldHit.add(n); return false; }
@@ -2604,6 +2619,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if (getRequeued && pending.some((n) => quota.has(n) || notBefore.has(n))) wake = Math.min(wake ?? pollMs, pollMs); // #5203: a --requeue releasing a quota pause
       if ((pfAll || pfRemote || baseRedHold || baseProbePending || redTracker) && pending.length) wake = Math.min(wake ?? pollMs, pollMs); // #4866
       if (baseWait && pending.length && baseHeld.size) wake = Math.min(wake ?? pollMs, pollMs); // #5031: a landed commit releases on the next tick
+      if (claimHeld.size && pending.length) wake = Math.min(wake ?? claimEveryMs, claimEveryMs); // #6742: re-check the claiming PRs
       if (getBlocked && pending.length && blockedHit.size) wake = Math.min(wake ?? pollMs, pollMs); // #4773: a removed label releases on the next tick
       if (rtDeps.size) wake = Math.min(wake ?? pollMs, Math.max(pollMs, Math.min(rtPollMs, 1000))); // #6568: re-check the tracker lines
       if (getHeld && running.size) wake = Math.min(wake ?? pollMs, pollMs); // #4592: a release while only lanes run
@@ -2628,7 +2644,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       }
       else if (train?.size()) await nap(wake ?? trainEveryMs); // #5836: only train-held PRs are left: poll the train
       else if (pending.length && offered.size) await nap(wake); // waiting for a host slot
-      else if (pending.length && (pfAll || pfRemote || baseRedHold || baseProbePending || redHeld.size)) await nap(Math.min(wake ?? pollMs, pollMs)); // #4866: a failing lane preflight is re-checked on the next poll
+      else if (pending.length && (pfAll || pfRemote || baseRedHold || baseProbePending || redHeld.size || claimHeld.size)) await nap(Math.min(wake ?? pollMs, pollMs)); // #4866: a failing lane preflight is re-checked on the next poll
       else if (pending.length && blockedHit.size) await nap(wake ?? pollMs); // #4773: only blocked issues wait: poll for the label's removal
       else if (pending.length && baseHit.size) await nap(wake ?? pollMs); // #5031: only issues waiting for a base commit: poll for it
       else if (pending.length && waits.length) await nap(Math.min(wake, getCancelled ? pollMs : Infinity)); // wake is poll-capped by a hold or a live K; #4454: nap wakes on a stop
