@@ -21,6 +21,11 @@ describe("zeroReworkOf (the headline first-pass metric)", () => {
     assert.equal(firstPassOf(t("build", "contract_correction")), true, "the older metric misses contract_correction");
     assert.equal(zeroReworkOf(t("build", "contract_correction")), false);
   });
+  it("#6661: an in-session handoff round keeps firstPassOf true but is not zero-rework", () => {
+    assert.equal(firstPassOf(t("plan", "build", "handoff")), true);
+    assert.equal(zeroReworkOf(t("plan", "build", "handoff")), false);
+    assert.equal(firstPassOf(t("plan", "build", "handoff", "conformance")), false, "the post-review conformance round stays rework");
+  });
   it("null when it never built or an attempt has no trigger", () => {
     assert.equal(zeroReworkOf([]), null);
     assert.equal(zeroReworkOf(t("plan")), null);
