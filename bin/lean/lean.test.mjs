@@ -9314,7 +9314,7 @@ describe("#4397 independent adversarial verifier", () => {
 describe("#4394 builder model routing", () => {
   const prechecked = () => { // the first precheck fails, the fix round makes it pass
     const w = world(); let rc = 1;
-    w.io.runCommand = async () => ({ rc, output: rc ? "lint: src/foo.js:3 unused var" : "" });
+    w.io.runCommand = async ({ cwd }) => ({ rc: /basered-/.test(cwd ?? "") ? 0 : rc, output: rc ? "lint: src/foo.js:3 unused var" : "" });
     const inner = w.io.runner;
     w.io.runner = async (c) => { const res = await inner(c); if (/declared check commands failed/.test(c.prompt)) rc = 0; return res; };
     return w;
