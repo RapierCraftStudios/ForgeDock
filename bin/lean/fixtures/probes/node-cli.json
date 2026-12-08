@@ -1,0 +1,11 @@
+{
+  "requirements": [
+    { "id": "R1", "disposition": "deliver", "quote": "`mycli greet --name Ada` prints Hello, Ada" },
+    { "id": "R2", "disposition": "deliver", "quote": "`mycli greet` without --name exits 2" },
+    { "id": "R3", "disposition": "not-applicable", "quote": "Part of epic 1" }
+  ],
+  "probes": [
+    { "requirement": "R1", "action": "node bin/mycli.mjs greet --name Ada", "inputs": { "args": ["greet", "--name", "Ada"] }, "expected": "stdout is \"Hello, Ada\", exit 0", "tier": "in_process" },
+    { "requirement": "R2", "action": "node bin/mycli.mjs greet", "inputs": { "args": ["greet"] }, "expected": "exit code 2 and a usage message on stderr", "tier": "in_process" }
+  ]
+}

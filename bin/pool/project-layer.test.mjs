@@ -71,3 +71,25 @@ describe("#6038 project layer", () => {
     assert.equal(built, 1);
   });
 });
+
+describe("#6644 workflow setup installs in the project layer", () => {
+  const installs = [{ eco: "pip", specs: ["libcst"], line: "pip install libcst", job: "j", step: "s" }];
+  const scan = () => ({ installs, skipped: [], hash: "abc123" });
+  it("the install set is part of the layer hash; a repo with none keeps its hash", () => {
+    const plain = deriveProjectDeps(W, repo(), { scan: () => ({ installs: [], skipped: [], hash: "" }) });
+    const withSetup = deriveProjectDeps(W, repo(), { scan });
+    assert.notEqual(plain.hash, withSetup.hash);
+    assert.equal(plain.hash, deriveProjectDeps(W, repo()).hash);
+  });
+  it("a repo with setup installs and no lockfile still gets a layer hash", () => {
+    const d = deriveProjectDeps(W, fakeFs({}), { scan });
+    assert.ok(d.hash); assert.equal(d.setup.installs.length, 1);
+    assert.equal(deriveProjectDeps(W, fakeFs({}), { scan: () => ({ installs: [], skipped: [], hash: "" }) }).hash, null);
+  });
+  it("the Dockerfile installs outside any worktree and points ci-local at the manifest", () => {
+    const df = projectLayerDockerfile("img:1", deriveProjectDeps(W, repo(), { scan }));
+    assert.match(df, /RUN 'python3' '-m' 'pip' 'install'.*'--target' '\/opt\/project-deps\/setup\/py' 'libcst'/);
+    assert.match(df, /ENV FORGE_CI_LOCAL_SETUP_PROVIDED=\/opt\/project-deps\/setup\/manifest\.json/);
+    assert.doesNotMatch(projectLayerDockerfile("img:1", deriveProjectDeps(W, repo())), /FORGE_CI_LOCAL_SETUP_PROVIDED/);
+  });
+});

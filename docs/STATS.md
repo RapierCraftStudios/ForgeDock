@@ -148,6 +148,10 @@ size buckets both have. Met when median cost ratio <= 1.2x, median wall/model <=
 worse than the control's; a cell under `--min-n` (default 10) is `insufficient data`, with n per cell printed. Flipping
 `lean.light.mode: on` stays a config decision.
 
+Upgrade reasons (#6663): `light upgrade reasons` counts the `LIGHT_UPGRADE` reason codes (`repro_not_red`, `scope_creep`,
+`diff_lines`, ...) and `verdict share` the eligible/ambiguous/ineligible split of the lanes. `--efficiency` prints the same
+per-code counts as `upgrade reasons`. The event carries `reasons` (code and detail) and `codes`; older events are read from `reasons`.
+
 ## Pool utilisation (`--pool`, forge#4549)
 
 `forgedock stats --pool [--window 7d,30d] [--json]` reads the repo's local batch `report.json` rows and prints, per window,

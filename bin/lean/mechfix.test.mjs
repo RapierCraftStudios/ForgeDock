@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
-import { insertIntoList, applyEnumerating, verifyApplied, renamedExport, renameDuplicates } from "./mechfix.mjs";
+import { insertIntoList, applyEnumerating, verifyApplied, enumeratingTestCommand, renamedExport, renameDuplicates } from "./mechfix.mjs";
 import { tmpDir } from "../tests/_tmp.mjs";
 
 const tmp = () => tmpDir("mechfix-");
@@ -128,6 +128,20 @@ describe("#5480 verify-after-edit", () => {
     const r = await verifyApplied({ result, cwd, runTest: async () => true });
     assert.equal(r.applied.length, 1); assert.equal(r.remaining.length, 0);
     assert.match(fs.readFileSync(join(cwd, "t.test.mjs"), "utf8"), /"delta"/);
+  });
+  it("verifyApplied keeps an edit to a test with no known runner", async () => {
+    const cwd = tmp();
+    fs.writeFileSync(join(cwd, "reg.test.ts"), `const names = [\n  "alpha",\n  "beta",\n  "gamma",\n];\n`);
+    const result = applyEnumerating({ missing: [{ symbol: "delta", module: "m", test: "reg.test.ts", line: 3 }], cwd });
+    const r = await verifyApplied({ result, cwd, runTest: async (t) => (enumeratingTestCommand(t) ? false : null) });
+    assert.equal(r.applied.length, 1); assert.equal(r.remaining.length, 0);
+    assert.match(fs.readFileSync(join(cwd, "reg.test.ts"), "utf8"), /"delta"/);
+  });
+  it("enumeratingTestCommand: node for js, pytest for py, none for ts", () => {
+    assert.equal(enumeratingTestCommand("a/b.test.mjs"), "node --test a/b.test.mjs");
+    assert.equal(enumeratingTestCommand("tests/test_x.py"), "python -m pytest -q tests/test_x.py");
+    assert.equal(enumeratingTestCommand("a.test.ts"), null);
+    assert.equal(enumeratingTestCommand("a.test.tsx"), null);
   });
   it("a runner that throws counts as red", async () => {
     const { cwd, orig, result } = setup();

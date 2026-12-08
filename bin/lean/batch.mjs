@@ -111,6 +111,8 @@ const readAdded = (file) => {
 };
 
 /** `outcome`s `--requeue` may move back to pending (#4550); #5168: a final `engine-error` too (the runner clears its engine-error count); #5162: `held` rows too. */
+/** #6633: a reopened issue (its row says `merged`) or an open one the batch holds no row for and nothing will run: `--requeue` re-admits it (the CLI checks it is open). */
+export const reopenable = (st, n) => st.results?.[n]?.outcome === "merged" || (st.results?.[n] === undefined && !(st.pending ?? []).includes(n) && !(st.running && Object.hasOwn(st.running, String(n))));
 export const REQUEUABLE = (outcome) => ["needs-human", "engine-error", "held", "invalid", "skipped", "ci-pending", "pr-ready", "budget-exceeded", "lane-refused", "deferred"].includes(outcome) || /^dependency-/.test(String(outcome));
 /** Key of one requeue entry; the runner records the applied keys in state.json `requeueApplied`. */
 /** #5832: the `{dependency, branch, sha}` a stacked build of `issue` was admitted on (batch state `stacked`), or null. Rows carry `stacked`/`stackedOn`. */
@@ -203,6 +205,7 @@ export const dispatchOwner = (root, repo, issue, exceptId, opts = {}) => {
   return (live.find((o) => o.running) ?? live.find((o) => o.id < exceptId))?.id ?? null;
 };
 
+const humanReason = (row, labels) => labels.find((l) => humanCode(null, [l])) ? `label ${labels.find((l) => humanCode(null, [l]))}` : String(row?.detail ?? "needs a human decision").slice(0, 120);
 /**
  * #5978: coverage of a selector batch: every open issue the selector matches is exactly one of running, queued, backing-off (a
  * deferral or re-admission wait), waiting on deps, human-blocked (the only reason to stay unscheduled), or `unscheduled`
@@ -211,22 +214,24 @@ export const dispatchOwner = (root, repo, issue, exceptId, opts = {}) => {
  */
 export function coverage({ state, open, now = Date.now() }) {
   const st = state ?? {}, pending = new Set(st.pending ?? []), res = st.results ?? {}, readmit = st.readmit ?? {};
-  const out = { running: [], queued: [], backingOff: [], waitingDeps: [], humanBlocked: [], unscheduled: [] };
-  for (const { number: n, labels = [] } of open ?? []) {
+  const out = { running: [], queued: [], backingOff: [], waitingDeps: [], humanBlocked: [], unscheduled: [], reasons: {} };
+  for (const { number: n, labels = [], state: gh } of open ?? []) {
+    if (/^closed$/i.test(String(gh ?? ""))) continue; // #6633: a closed issue is no longer a match anybody must run
     const row = res[n], deps = (st.deps?.[n] ?? []).filter((d) => res[d]?.outcome !== "merged" && res[d]?.outcome !== "invalid");
     if (st.running && Object.hasOwn(st.running, String(n))) out.running.push(n);
-    else if (row && humanCode(row, labels)) out.humanBlocked.push(n);
-    else if (!row && labels.some((l) => humanCode(null, [l]))) out.humanBlocked.push(n);
+    else if (row && humanCode(row, labels)) { out.humanBlocked.push(n); out.reasons[n] = humanReason(row, labels); }
+    else if (!row && labels.some((l) => humanCode(null, [l]))) { out.humanBlocked.push(n); out.reasons[n] = humanReason(null, labels); }
     else if (pending.has(n) && (st.notBefore?.[n] ?? 0) > now) out.backingOff.push(n);
     else if (pending.has(n) && deps.length) out.waitingDeps.push(n);
     else if (pending.has(n)) out.queued.push(n);
     else if (row && ["deferred", "held", "engine-error"].includes(row.outcome) && readmit[n]) out.backingOff.push(n);
     else if (row && (row.outcome === "pr-ready" || row.outcome === "ci-pending")) out.queued.push(n); // a PR is on its way to merge
     else if (row && /^(skipped|held)$/.test(row.outcome) && deps.length) out.waitingDeps.push(n);
-    else out.unscheduled.push(n);
+    else { out.unscheduled.push(n); out.reasons[n] = row ? `last outcome ${row.outcome}${row.outcome === "merged" ? " (reopened after merge)" : ""}; \`--requeue\` re-admits it` : "no result and not pending; `--requeue` re-admits it"; }
   }
   return out;
 }
+/** #6633: why a human-blocked issue is blocked: its label, else the row's detail. */
 
 /** Handle on one batch directory. */
 export function openBatch(root, id) {
@@ -331,7 +336,7 @@ export function openBatch(root, id) {
         if (!Number.isSafeInteger(n) || n < 1) refused.push({ issue: x, reason: "not an integer" });
         else if (!order.has(n)) refused.push({ issue: n, reason: "not in batch" });
         else if (pend.has(n)) refused.push({ issue: n, reason: "already requeued" });
-        else if (!REQUEUABLE(st.results?.[n]?.outcome) && !quotaPaused(n) && !leaseOrphaned(n)) {
+        else if (!REQUEUABLE(st.results?.[n]?.outcome) && !quotaPaused(n) && !leaseOrphaned(n) && !(reopenable(st, n) && !self.readHeld().includes(n))) {
           // #5592: held here while another batch runs it: say so, and release the hold here (`--release`) or requeue in that batch
           const other = st.results?.[n] === undefined && self.readHeld().includes(n) ? activeBatchOf(dirname(dir), readJson(f("plan.json"))?.repo, n, { exceptId: id }) : null;
           refused.push({ issue: n, reason: other ? `not terminal: held here, run by ${other}; requeue it there` : "not terminal" });

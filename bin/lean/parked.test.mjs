@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parkedOf, withParked, parkedFromSuspend, PARK_REASONS } from "./parked.mjs";
+import { parkedOf, withParked, parkedFromSuspend, parkedText, PARK_REASONS } from "./parked.mjs";
 
 describe("parked state (#6205)", () => {
   it("maps each legacy hold-like row to one typed reason with an auto_clear", () => {
@@ -48,5 +48,21 @@ describe("R5: parked rides on FORGE:STATE (#6205)", () => {
     const got = parseState(body);
     assert.equal(got.parked.reason, "operator-hold");
     assert.ok(got.parked.auto_clear);
+  });
+});
+
+describe("release-freeze park (#6635)", () => {
+  it("a row with releaseFreeze maps to release-freeze, auto-cleared by the release PR, never a timer", () => {
+    assert.ok(PARK_REASONS.includes("release-freeze"));
+    const p = parkedOf({ releaseFreeze: { pr: 40 } });
+    assert.equal(p.reason, "release-freeze");
+    assert.match(p.auto_clear, /release PR is merged or closed/);
+    assert.doesNotMatch(p.auto_clear, /expiry|--for/);
+    assert.equal(parkedText(p, 40), "parked: release-freeze (#40)");
+    assert.equal(parkedText(p), "parked: release-freeze");
+  });
+  it("rows without releaseFreeze are not release-freeze parks", () => {
+    assert.equal(parkedOf({ outcome: "merged" }), null);
+    assert.equal(parkedOf({ outcome: "hold" }).reason, "operator-hold");
   });
 });

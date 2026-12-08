@@ -246,7 +246,7 @@ describe("conformance gate end-to-end (real git, disposable repo)", { skip: !HAV
     const learned = [V1, "exit 3"];
     const o = await runCase({ contract: FULL, impl: (t) => fix(t, ["scrape", "search", "export"]),
       selfCheck: async (wt) => { cli = await checkFromCli([], { cwd: wt, git: async (a, cwd) => git(a, cwd), out: () => {} }); } },
-    "enforce", { runCommand: runCheckCommand, opts: { precheck: { commands: learned }, verify: { maxRounds: 0 } } });
+    "enforce", { runCommand: async (a) => (/basered-/.test(a.cwd ?? "") && a.command === "exit 3" ? { rc: 0, output: "" } : runCheckCommand(a)), opts: { precheck: { commands: learned }, verify: { maxRounds: 0 } } }); // #6715: the lane-only failure passes on the base probe (#6694 defers a precheck failing on base too)
     merged(o);
     const [engine] = o.log.filter((e) => e.event === "PRECHECK_COMMANDS");
     assert.deepEqual(cli.commands.map(({ command, rc }) => ({ command, rc })), engine.results.map(({ command, rc }) => ({ command, rc })));

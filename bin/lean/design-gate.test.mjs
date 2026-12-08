@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseDesignConfig, designOn, designFiles, designPages, routeOf, specApproved, designGate, designGateNote, critiqueMarkup, visualGate, designFailures, visualGateComment, bindingNote, specRoutes, specRouteRows } from "./design-gate.mjs";
+import { parseDesignConfig, designOn, designFiles, designPages, routeOf, specApproved, parentRefOf, inheritedApproval, designGate, designGateNote, critiqueMarkup, visualGate, designFailures, visualGateComment, bindingNote, specRoutes, specRouteRows } from "./design-gate.mjs";
 import { precheck } from "./conformance.mjs";
 import { parseForgeYaml } from "../forge-utils.mjs";
 
@@ -247,5 +247,31 @@ describe("#6335 the approved FORGE:DESIGN_SPEC and later decisions bind the lane
     assert.match(after, /newer owner call/);
     assert.doesNotMatch(after, /old owner call|raw-results/);
     assert.equal(bindingNote([{ body: "plain comment" }]), "");
+  });
+});
+
+describe("#6596 a decomposed child inherits its parent's design approval", () => {
+  const P = "web/src/app/(site)/feeds/page.tsx";
+  const SPEC = { body: "<!-- FORGE:DESIGN_SPEC -->\nRoutes: /feeds", author: { login: "x" } };
+  it("#6596 child inherits parent design approval", async () => {
+    const child = { body: "Part of #43301\n\nbuild /feeds", comments: [], labels: [] };
+    assert.equal(designGate({ files: [P], cfg, comments: child.comments, labels: child.labels }).route, true, "alone it is gated");
+    const gh = async (a) => (a[2] === "43301" ? JSON.stringify({ labels: [{ name: "design:approved" }], comments: [SPEC] }) : "{}");
+    const inh = await inheritedApproval({ iss: child, gh, repo: "o/r", cfg });
+    assert.equal(inh.comments.length, 1);
+    const g = designGate({ files: [P], cfg, comments: inh.comments, labels: inh.labels });
+    assert.deepEqual([g.route, g.blocked], [false, false]);
+  });
+  it("#6596 parent refs: Parent line, Part of, FORGE:DECOMPOSED link; none otherwise", () => {
+    assert.equal(parentRefOf({ body: "x\n**Parent**: #5" }), 5);
+    assert.equal(parentRefOf({ body: "Part of #6" }), 6);
+    assert.equal(parentRefOf({ body: "x", comments: [{ body: "<!-- FORGE:DECOMPOSED -->\nParent: #7" }] }), 7);
+    assert.equal(parentRefOf({ body: "see #8 for context", comments: [] }), null);
+  });
+  it("#6596 an unapproved, unreadable or absent parent adds nothing", async () => {
+    const child = { body: "**Parent**: #9" };
+    assert.deepEqual(await inheritedApproval({ iss: child, gh: async () => JSON.stringify({ labels: [{ name: "bug" }], comments: [{ body: "hello" }] }), repo: "o/r", cfg }), { comments: [], labels: [] });
+    assert.deepEqual(await inheritedApproval({ iss: child, gh: async () => { throw new Error("x"); }, repo: "o/r", cfg }), { comments: [], labels: [] });
+    assert.deepEqual(await inheritedApproval({ iss: { body: "none" }, gh: async () => "{}", repo: "o/r", cfg }), { comments: [], labels: [] });
   });
 });

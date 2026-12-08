@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { releaseMergeHold, rollupPending, holdEnabled, ledgerIoFromGh } from "./release-merge-hold.mjs";
+import { releaseMergeHold, rollupPending, holdEnabled, ledgerIoFromGh, freezeEnabled, fixLabelOf } from "./release-merge-hold.mjs";
 import { CI_EXCLUDED_CHECKS } from "../review-staging.mjs";
 
 const run = (rows) => async () => JSON.stringify(rows);
@@ -65,5 +65,32 @@ describe("release merge hold (#5709)", () => {
     }
     const real = await releaseMergeHold(O(run([{ ...PEND, statusCheckRollup: [gate, { __typename: "CheckRun", name: "ci", status: "IN_PROGRESS" }] }])));
     assert.equal(real.held, true); assert.equal(real.kind, "release-ci");
+  });
+  it("#6634 an open non-draft release PR freezes merges even with green CI; drafts do not", async () => {
+    const GREEN = { number: 7, baseRefName: "main", isDraft: false, statusCheckRollup: [{ __typename: "CheckRun", status: "COMPLETED" }] };
+    const r = await releaseMergeHold(O(run([GREEN]), { pr: 9 }));
+    assert.equal(r.held, true); assert.equal(r.kind, "release-freeze"); assert.equal(r.pr, 7);
+    assert.equal((await releaseMergeHold(O(run([{ ...GREEN, isDraft: true }]), { pr: 9 }))).held, false);
+    assert.equal((await releaseMergeHold(O(run([{ ...GREEN, baseRefName: "dev" }]), { pr: 9 }))).held, false);
+  });
+  it("#6634 release-fix label and `release allow` exempt a PR from the freeze", async () => {
+    const GREEN = { number: 7, baseRefName: "main", isDraft: false, statusCheckRollup: [] };
+    const gh = (labels) => async (a) => (a[0] === "pr" && a[1] === "view" ? JSON.stringify({ labels }) : JSON.stringify([GREEN]));
+    const l = await releaseMergeHold(O(gh([{ name: "release-fix" }]), { pr: 9 }));
+    assert.equal(l.held, false); assert.equal(l.exempt, "label");
+    assert.equal((await releaseMergeHold(O(gh([{ name: "other" }]), { pr: 9 }))).held, true);
+    const al = await releaseMergeHold(O(gh([]), { pr: 9, readActive: async () => ({ releaseAllow: { 9: { reason: "ci fix" } } }) }));
+    assert.equal(al.held, false); assert.equal(al.exempt, "allow");
+    assert.equal((await releaseMergeHold(O(gh([]), { pr: 10, readActive: async () => ({ releaseAllow: { 9: {} } }) }))).held, true);
+    const pol = { release: { fix_label: "hotfix" } };
+    assert.equal(fixLabelOf(pol), "hotfix"); assert.equal(fixLabelOf(null), "release-fix");
+    assert.equal((await releaseMergeHold(O(gh([{ name: "hotfix" }]), { pr: 9, policy: pol }))).held, false);
+  });
+  it("#6634 freeze off falls back to the pending-CI hold", async () => {
+    const policy = { release: { freeze_during_release_pr: false } };
+    const GREEN = { number: 7, baseRefName: "main", isDraft: false, statusCheckRollup: [] };
+    assert.equal(freezeEnabled(policy), false); assert.equal(freezeEnabled(null), true);
+    assert.equal((await releaseMergeHold(O(run([GREEN]), { pr: 9, policy }))).held, false);
+    assert.equal((await releaseMergeHold(O(run([PEND]), { pr: 9, policy }))).kind, "release-ci");
   });
 });

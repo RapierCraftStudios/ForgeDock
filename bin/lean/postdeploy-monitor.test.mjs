@@ -34,6 +34,7 @@ function world({ comments = [rec({})], head = "rel1", file = CHECKS, code = 0, s
 const sweep = (w, o = {}) => sweepDue({ repo: "o/r", cwd: "/repo", io: w.io, now: () => T0 + H, config: { env: [], timeoutS: 5 }, env: {}, spawn: w.spawn, ...o });
 const calls = (w, k) => w.gh.filter((a) => a.slice(0, 2).join(" ") === k);
 
+const MONITOR_LABEL_ARG = "post-deploy-monitoring";
 const trustedOk = isTrustedIssueComment(rec({}));
 
 describe("post-deploy windowed monitoring (#4627)", () => {
@@ -145,3 +146,29 @@ describe("post-deploy windowed monitoring (#4627)", () => {
     assert.deepEqual(seen, ["fail"]);
   });
 });
+
+describe("outcome rows in the monitor sweep (#6654)", () => {
+  it("formatDueSummary reports met, missed and unknown outcomes", () => {
+    assert.equal(formatDueSummary([{ issue: 1, outcome: "outcome-met" }, { issue: 2, outcome: "outcome-missed" }, { issue: 3, outcome: "outcome-unknown" }]), "monitoring: outcome met #1; outcome missed #2; outcome unknown #3");
+  });
+  it("sweepDue with nothing monitored and no pending outcome stays empty", async () => {
+    const w = world();
+    const gh = w.io.gh; w.io.gh = async (a) => (a.slice(0, 2).join(" ") === "issue list" && !a.includes("--search") ? "[]" : gh(a));
+    assert.deepEqual(await sweep(w), []);
+  });
+  it("sweepDue evaluates a closed outcome:pending issue and reports its outcome", async () => {
+    const w = world();
+    const pend = { authorAssociation: "OWNER", author: { login: "bot" }, body: `<!-- FORGE:OUTCOME -->\n${JSON.stringify({ state: "pending", check: "lat", metric: "p95", baseline: 100, better: "lower", window_ms: 7 * 24 * H, at: new Date(T0).toISOString() })}\n` };
+    w.io.gh = async (a) => {
+      const k = a.slice(0, 2).join(" ");
+      if (k === "repo view") return "main\n";
+      if (k === "issue list") return a.includes(MONITOR_LABEL_ARG) ? "[]" : JSON.stringify([{ number: 9 }]);
+      if (k === "issue view") return JSON.stringify({ number: 9, state: "CLOSED", body: "", labels: [], comments: [pend] });
+      return "";
+    };
+    w.io.git = async (a) => (a[0] === "show" ? JSON.stringify({ lat: { run: "echo 80", baseline: { metric: "p95", value: 100, better: "lower" } } }) : "");
+    const rows = await sweep(w, { spawn: async () => ({ code: 0, stdout: "80", stderr: "" }) });
+    assert.deepEqual(rows.map((r) => r.outcome), ["outcome-met"]);
+  });
+});
+

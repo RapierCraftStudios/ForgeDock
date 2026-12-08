@@ -191,3 +191,23 @@ describe("#5162: failed roots hold their subtree; only real cycles are cycles", 
   });
 });
 
+describe("#6658: tracker edges and --stop", () => {
+  it("a Depends on edge to a tracking issue is dropped: the dependent runs without waiting on it", async () => {
+    const started = [];
+    const rows = await orchestrate({ issues: [2], parallel: 1, pollMs: 5, trusted: () => true, readBody: async () => "Child of #9\nDepends on #9 G3",
+      issueLabels: async (n) => (n === 9 ? ["tracking"] : []), issueState: async () => "OPEN", runOne: async (n) => { started.push(n); return merged; } });
+    assert.deepEqual(started, [2]);
+    assert.equal(rows[0].outcome, "merged");
+  });
+  it("a hold whose reason is `stop lane` stops the running lane", async () => {
+    let held = [], stopped = [], release;
+    const gate = new Promise((r) => { release = r; });
+    const done = orchestrate({ issues: [1], parallel: 1, pollMs: 5, getHeld: () => held, getHoldInfo: () => ({ 1: { reason: "stop lane (--stop)" } }),
+      stopLane: async (n) => { stopped.push(n); release(); return true; }, runOne: async () => { await gate; return merged; } });
+    await new Promise((r) => setTimeout(r, 30));
+    held = [1];
+    await until(() => stopped.length > 0);
+    await done;
+    assert.deepEqual(stopped, [1]);
+  });
+});

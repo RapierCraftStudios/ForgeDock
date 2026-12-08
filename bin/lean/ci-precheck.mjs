@@ -253,7 +253,7 @@ export function ciPrecheckOutcome(r) {
   const missing = missingToolOnly(out);
   if (rc === 1 && missing) return { status: "unrunnable", reason: `required tool absent here (CI installs it in a step ci-local does not run): ${missing}`.slice(0, 200) };
   const gap = rc === 1 ? setupGapOnly(out) : "";
-  if (gap) return { status: "unrunnable", reason: `env.setup_step: ${gap} is not run by ci-local; the failing step needs what it installs`.slice(0, 200) };
+  if (gap) return { status: "unrunnable", reason: (/\[pre-install failed:/.test(gap) ? `env.setup_step: ${gap}; the failing step needs what it installs` : `env.setup_step: ${gap} is not run by ci-local; the failing step needs what it installs`).slice(0, 300) }; // #6644: a failed pre-install names its step
   if (rc === 1) return { status: "fail", reason: lineAfter(out, "CI_LOCAL_FAIL:") || "exit 1" };
   if (rc === 0) { const d = lineAfter(out, "CI_LOCAL_DEFERRED:"); return d ? { status: "deferred", reason: d.split(" | ").slice(2).join(" | ") || d } : { status: "pass", reason: "" }; }
   if (rc === 124) return { status: "unrunnable", reason: "timed out (host load or a long suite); left to CI" };

@@ -18,7 +18,7 @@ import { cmpVersion, versionOf, upgradeGate } from "./version.mjs";
  * What the router ships to pool agents (self-update and bootstrap). Every module the agent can load statically from
  * bin/pool/agent.mjs must live under these paths; bin/tests/pool-agent-bundle.test.mjs enforces it.
  */
-export const AGENT_BUNDLE_PATHS = Object.freeze(["package.json", "bin/pool", "bin/lean/concurrency.mjs", "bin/lean/depcache.mjs", "bin/lean/ledger.mjs", "bin/engine/sandbox-end.mjs", "bin/engine/outcome-codes.mjs", "bin/lean/engine-skew.mjs", "pool"]); // engine-skew.mjs: imported by pool/cli.mjs (#6537; it has no static imports); sandbox-end.mjs+outcome-codes.mjs: end-reason typing in pool/agent.mjs (#6538; outcome-codes has no imports); depcache.mjs+ledger.mjs: pool/project-layer.mjs (#6038); concurrency.mjs: thresholds imported by pool/lane-target.mjs (#6061); it has no imports
+export const AGENT_BUNDLE_PATHS = Object.freeze(["package.json", "bin/pool", "bin/lean/concurrency.mjs", "bin/lean/depcache.mjs", "bin/lean/ledger.mjs", "bin/engine/sandbox-end.mjs", "bin/engine/outcome-codes.mjs", "bin/lean/engine-skew.mjs", "scripts/ci-local", "pool"]); // scripts/ci-local: imported by bin/pool/project-layer.mjs (setup-installs.mjs and its plan/adapters closure); // engine-skew.mjs: imported by pool/cli.mjs (#6537; it has no static imports); sandbox-end.mjs+outcome-codes.mjs: end-reason typing in pool/agent.mjs (#6538; outcome-codes has no imports); depcache.mjs+ledger.mjs: pool/project-layer.mjs (#6038); concurrency.mjs: thresholds imported by pool/lane-target.mjs (#6061); it has no imports
 
 const run = promisify(execFile);
 
@@ -342,11 +342,11 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   const windowHeld = (c) => Boolean(own(agents(), c.name)?.upgrade_window) && engineBelow(c, targetVersion());
   const windowUpgraded = new Map(); // agent -> ms of the last in-window upgrade request, so a restarting agent is asked once
   /** #6537: inside its window, an idle stale agent is upgraded by the router itself (never forced, never outside the window). */
-  function upgradeInWindow(name, a, cap) {
-    if (!a?.upgrade_window || !inUpgradeWindow(a) || !engineBelow(cap, targetVersion()) || cap.active !== 0 || cap.pending_upgrade || typeof cap.upgrading === "string" && cap.upgrading !== "idle") return;
+  function upgradeInWindow(name, a, cap, { anyAgent = false, want = targetVersion() } = {}) {
+    if (!anyAgent && (!a?.upgrade_window || !inUpgradeWindow(a)) || a?.upgrade_window && !inUpgradeWindow(a) || !engineBelow(cap, want) || cap.active !== 0 || cap.pending_upgrade || typeof cap.upgrading === "string" && cap.upgrading !== "idle") return;
     if (now() - (windowUpgraded.get(name) ?? -Infinity) < 600000) return;
     windowUpgraded.set(name, now());
-    log.info?.(`agent ${name}: stale and inside its upgrade_window, upgrading`);
+    log.info?.(`agent ${name}: stale and idle, upgrading`);
     agentCall(a, "POST", "/admin/update", { force: false, wait: false }).catch((e) => log.warn?.(`agent ${name}: in-window upgrade failed: ${e?.message ?? e}`));
   }
   const engineOld = (spec, below) => ({ status: 503, body: { error: `no host runs lane engine ${minEngine(spec)} or newer`, code: "pool.engine_old", min_lane_engine: minEngine(spec), agents: below.map((c) => ({ name: c.name, version: engineOf(c) })) }, retryAfter: cfg.engine_old_retry_after_s ?? cfg.retry_after_s ?? 60 });
@@ -482,6 +482,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
     const tv = targetVersion(), min = minEngine(spec);
     const placed = (await capacities()).filter((c) => c.ok && !c.paused && !silent(c) && !windowHeld(c) && placeable(c, spec) && fitsPriority(c, spec, size));
     const tooOld = min ? placed.filter((c) => engineBelow(c, min)) : [];
+    for (const c of tooOld) upgradeInWindow(c.name, own(agents(), c.name), c, { anyAgent: true, want: min }); // #6573: an idle agent behind the lane's engine is upgraded by the router, no operator
     const sized = tooOld.length ? placed.filter((c) => !tooOld.includes(c)) : placed;
     const diskLow = sized.filter((c) => c.host_disk_low === true).map((c) => c.name); // #5733: never POST to a host whose drive is short
     const capped = sized.filter((c) => c.disk_capped === true && c.host_disk_low !== true).map((c) => c.name); // #5884: lane disk at its hard cap
@@ -524,7 +525,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
     // #6265: a lane waiting only on an image build retries soon (another host or the finished build), not after the agent's 300 s capacity hint
     if (busy) return { status: 503, body: { ...agentBody(busy.r, busy.name), agent: busy.name }, retryAfter: busy.r.data?.code === "lane_tools.building" ? (cfg.lane_build_retry_after_s ?? 30) : busy.r.retryAfter ?? cfg.retry_after_s ?? 60 };
     if (buildFailed) return { status: buildFailed.r.status, body: { ...agentBody(buildFailed.r, buildFailed.name), agent: buildFailed.name } };
-    if (tooOld.length && !sized.length) return engineOld(spec, tooOld); // a deferral: the lane waits for an upgraded host
+    if (tooOld.length) return engineOld(spec, tooOld); // a deferral: the lane waits for an upgraded host
     if (diskLow.length) return { status: 503, body: { error: "no host has free disk", code: "pool.disk_low", agents: diskLow }, retryAfter: cfg.disk_low_retry_after_s ?? 300 }; // a capacity deferral, not a failure
     if (capped.length) return { status: 503, body: { error: "no host has lane disk below its cap", code: "pool.disk_cap", agents: capped }, retryAfter: cfg.disk_low_retry_after_s ?? 300 };
     if (memLow.length) return { status: 503, body: { error: "no host has free memory", code: "pool.host_mem", reason: "host_mem", agents: memLow }, retryAfter: cfg.host_mem_retry_after_s ?? 60 }; // a capacity deferral, not a failure

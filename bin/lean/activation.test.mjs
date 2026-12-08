@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readRollouts, detectNewOffKeys, activationFailures, dormancyReport, coversFlag, rolloutModes, liveDeferralBlocks } from "./activation.mjs";
+import { readRollouts, detectNewOffKeys, activationFailures, dormancyReport, normalizeFlagState, applyPromotion, coversFlag, rolloutModes, liveDeferralBlocks } from "./activation.mjs";
 import { precheck } from "./conformance.mjs";
 
 const cfg = { files: ["config/rollouts.json"], days: 14 };
@@ -106,5 +106,71 @@ describe("liveDeferralBlocks transferred requirements (#5339)", () => {
     const c = { requirements: [{ id: "R2", quote: "Search works against the live web [type:e2e]", disposition: "post-deploy", bucket: "date:2027-01-01" }] };
     assert.deepEqual(liveDeferralBlocks(c, [{ flag: "pool", mode: "on", live: true }]), [{ id: "R2", flag: "pool" }]);
     assert.deepEqual(liveDeferralBlocks(c, [{ flag: "pool", mode: "off", live: false }]), []);
+  });
+});
+
+describe("#6652 structured dormancy", () => {
+  const now = Date.parse("2026-10-29T00:00:00Z");
+  const since = "2026-10-09"; // 20 days
+  const dcfg = { files: ["r.json"], days: 14, target: 100 };
+  const run = async (st, c = dcfg) => (await dormancyReport({ introduced: [{ flag: "f", parent: 1, since }], flagState: async () => st, now, cfg: c })).map((x) => x.reason);
+  it("off, shadow 20d and 5% 20d are dormant; 100% and on are not", async () => {
+    assert.deepEqual(await run({ mode: "off" }), ["off"]);
+    assert.deepEqual(await run({ mode: "shadow" }), ["below_target"]);
+    assert.deepEqual(await run({ mode: "percent", percent: 5 }), ["below_target"]);
+    assert.deepEqual(await run({ mode: "percent", percent: 100 }), []);
+    assert.deepEqual(await run("on"), []);
+  });
+  it("a per-flag target overrides the registry target", async () => {
+    assert.deepEqual(await run({ mode: "percent", percent: 5 }, { ...dcfg, targets: { f: 5 } }), []);
+    assert.deepEqual(await run({ mode: "percent", percent: 5 }, { ...dcfg, targets: { "f*": 10 } }), ["below_target"]);
+  });
+  it("starved exposure (no jobs seen in N days) is dormant even at 100%", async () => {
+    const c = { ...dcfg, starvedDays: 7 };
+    assert.deepEqual(await run({ mode: "on", lastSeen: "2026-10-01" }, c), ["starved"]);
+    assert.deepEqual(await run({ mode: "on", lastSeen: "2026-10-27" }, c), []);
+    assert.deepEqual(await run({ mode: "on", lastSeen: "2026-10-01" }), []);
+  });
+  it("an unrecognised state fails closed to unknown and is reported", async () => {
+    assert.deepEqual(await run("canary-ish"), ["unknown"]);
+    assert.deepEqual(await run({ mode: "percent", percent: 500 }), ["unknown"]);
+    assert.deepEqual(await run(undefined, null), ["off"]);
+    assert.equal(normalizeFlagState("weird").mode, "unknown");
+  });
+  it("string adapters keep working (back-compat)", () => {
+    assert.deepEqual(normalizeFlagState("off"), { mode: "off", percent: 0, since: null, exposure: 0, lastSeen: null });
+    assert.equal(normalizeFlagState("5%").percent, 5);
+    assert.equal(normalizeFlagState("ON").exposure, 100);
+  });
+  it("without target keys a shadow flag is not reported (behaviour unchanged)", async () => {
+    assert.deepEqual(await run("shadow", { files: ["r.json"], days: 14 }), []);
+  });
+  it("readRollouts reads the optional keys only when declared", () => {
+    const y = 'rollouts:\n  files: "a.json"\n  target_exposure: 50\n  starved_days: 7\n  targets: "x=100, y_*=10%, bad"\n  promote_file: ".forge/promote.json"\n';
+    assert.deepEqual(readRollouts("/x", () => y), { files: ["a.json"], days: 14, target: 50, starvedDays: 7, targets: { x: 100, "y_*": 10 }, promoteFile: ".forge/promote.json" });
+  });
+});
+
+describe("#6652 applyPromotion", () => {
+  const cfg = { promoteFile: ".forge/promote.json" };
+  const read = () => JSON.stringify({ "flag_a": { run: "promote a" }, "grp_*": "promote grp" });
+  const owner = [{ flag: "flag_a", decision: "promote", by: "owner", at: "2026-10-28" }];
+  it("applies the allow-listed command for a recorded owner decision and audits it", async () => {
+    const ran = [];
+    const r = await applyPromotion({ cfg, flag: "flag_a", decisions: owner, read, run: async (c) => { ran.push(c); return 0; }, now: 0 });
+    assert.deepEqual(ran, ["promote a"]);
+    assert.deepEqual(r, { applied: true, flag: "flag_a", cmd: "promote a", by: "owner", at: "1970-01-01T00:00:00.000Z", exit: 0 });
+  });
+  it("never runs without the key, a decision (a timeout is not one), or an allow-list entry", async () => {
+    const run = async () => { throw new Error("must not run"); };
+    assert.equal((await applyPromotion({ cfg: {}, flag: "flag_a", decisions: owner, read, run })).reason, "disabled");
+    assert.equal((await applyPromotion({ cfg, flag: "flag_a", decisions: [{ flag: "flag_a", decision: "keep-off", by: "o" }], read, run })).reason, "no_owner_decision");
+    assert.equal((await applyPromotion({ cfg, flag: "flag_a", decisions: [{ flag: "flag_a", decision: "promote" }], read, run })).reason, "no_owner_decision");
+    assert.equal((await applyPromotion({ cfg, flag: "other", decisions: [{ flag: "other", decision: "promote", by: "o" }], read, run })).reason, "not_allow_listed");
+    assert.equal((await applyPromotion({ cfg, flag: "flag_a", decisions: owner, read: () => { throw new Error("x"); }, run })).reason, "promote_file_unreadable");
+  });
+  it("a failing command is not reported applied", async () => {
+    const r = await applyPromotion({ cfg, flag: "flag_a", decisions: owner, read, run: async () => 2 });
+    assert.equal(r.applied, false); assert.equal(r.reason, "command_failed");
   });
 });

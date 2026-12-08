@@ -280,6 +280,27 @@ describe("rollout-blocked rows raise one owner ask per flag (#4769)", () => {
     assert.equal(asks(w3).length, 1, "changed evidence: re-raised");
   });
 
+  it("the ask carries mode, percent, days since change, exposure and the decision options (#6653)", async () => {
+    const since = new Date(Date.now() - 20 * 864e5).toISOString();
+    const w = world({ file: checks, spawn: spawn(`ROLLOUT_STATE: ${JSON.stringify({ mode: "percent", percent: 5, since, exposure: 0.04 })}`) });
+    await run(w, b);
+    const t = asks(w)[0];
+    assert.match(t, /mode: percent/); assert.match(t, /percent: 5/); assert.match(t, /days since last change: 20/); assert.match(t, /exposure: 0.04/);
+    assert.match(t, /promote it/); assert.match(t, /keep-off/); assert.match(t, /extend the hold/);
+  });
+
+  it("missing state shows unknown; a malformed or unrecognised state fails closed to unknown, still reported (#6653)", async () => {
+    const w = world({ file: checks, spawn: spawn("hits=0") });
+    await run(w, b);
+    assert.match(asks(w)[0], /days since last change: unknown/); assert.match(asks(w)[0], /exposure: unknown/);
+    const w2 = world({ file: checks, spawn: spawn("ROLLOUT_STATE: {nope") });
+    await run(w2, b);
+    assert.match(asks(w2)[0], /mode: unknown/);
+    const w3 = world({ file: checks, spawn: spawn('ROLLOUT_STATE: {"mode":"weird"}') });
+    await run(w3, b);
+    assert.match(asks(w3)[0], /mode: unknown/);
+  });
+
   it("a plain failing check is still a failure", async () => {
     const w = world({ file: checks, spawn: () => ({ code: 1, stdout: "boom", stderr: "" }) });
     const r = await run(w, rollup([item("R1", "[check:a] x")]));

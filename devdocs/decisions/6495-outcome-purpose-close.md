@@ -5,3 +5,5 @@ Decision: deterministic checks only (no LLM call). Out-of-band rows need an `art
 Rejected: counting a single deferral over 1/3 as purpose (would reverse #6332's "one deferral never holds"); filtering `followupItems` (rows are index-aligned with the filing result, so `pendingTracking` excludes them instead).
 
 Δm: none (no new filing path; it removes rollup filing for these rows).
+
+See also: `6647-outcome-state.md` (close on merge is unchanged; the outcome state is recorded afterwards).

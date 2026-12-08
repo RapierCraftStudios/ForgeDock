@@ -142,7 +142,7 @@ export function mergeRecords(batches, ledgers = new Map()) {
   for (const b of batches) {
     const spans = globalSpans(b.rows);
     const added = new Map();
-    for (const r of b.rows) if (r.outcome === "added" && r.issue == null) for (const m of String(r.detail ?? "").matchAll(/#(\d+)/g)) if (!added.has(+m[1])) added.set(+m[1], r.t);
+    for (const r of b.rows) if ((r.outcome === "added" || r.outcome === "selector-joined") && r.issue == null) for (const m of String(r.detail ?? "").matchAll(/#(\d+)/g)) if (!added.has(+m[1])) added.set(+m[1], r.t);
     const per = new Map();
     for (const r of b.rows) if (Number.isInteger(r.issue)) { if (!per.has(r.issue)) per.set(r.issue, []); per.get(r.issue).push(r); }
     const holdSpan = new Map(); // issue -> [[placed, expired|Infinity]]: an operator hold row lists the issues; a hold-expired row ends it

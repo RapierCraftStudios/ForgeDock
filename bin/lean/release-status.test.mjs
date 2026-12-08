@@ -64,7 +64,7 @@ describe("release status / explain (#5554)", () => {
     const out = renderReleaseStatus(await collectStatus(base(fakeIo(), { id: ID })));
     assert.equal(out, [
       `${ID}  o/r  status=running next=promotion  source=ledger  hold=no  intake=unknown`,
-      "  wave: unknown  lane: unknown", "  lease: holder=h epoch=2 heartbeat_age_s=unknown", "  cut: s1",
+      "  parked: release-freeze (#7)", "  wave: unknown  lane: unknown", "  lease: holder=h epoch=2 heartbeat_age_s=unknown", "  cut: s1",
       "  [x] preflight  T1", "  [ ] host-preflight", "  [x] release-pr  T2", "  [ ] ci-green", "  [ ] review", "  [ ] fixes", "  [ ] mark-ready", "  [ ] rehearsal", "  [ ] promotion  T3", "  [ ] post-merge",
       `  PR #7  head ${HEAD}  gate marker=pass deploy-gate=success  ci: total=1 failed=0 pending=0`,
       "  timing: unknown", `  review: verdict=GATE_PASS head=${HEAD}`, "  merge: unknown", "  deploy: unknown", "  rollback: target=unknown auto=unknown",
@@ -295,5 +295,16 @@ describe("gateState marker (#6605)", () => {
   it("only the staging-review verdict is the pass marker, one per head", async () => {
     assert.equal((await state([pre, final])).marker, "pass");
     assert.equal((await state([final, pre])).marker, "pass");
+  });
+});
+
+describe("release freeze status (#6635)", () => {
+  it("shows parked: release-freeze (#pr) while the release PR is open, nothing once terminal", async () => {
+    const s = await collectStatus(base(fakeIo(), { id: ID }));
+    assert.deepEqual(s.release_freeze, { pr: 7 });
+    assert.match(renderReleaseStatus(s), /^ {2}parked: release-freeze \(#7\)$/m);
+    const done = await collectStatus(base(fakeIo({ state: { ...STATE, status: "done" } }), { id: ID }));
+    assert.equal(done.release_freeze, null);
+    assert.doesNotMatch(renderReleaseStatus(done), /release-freeze/);
   });
 });

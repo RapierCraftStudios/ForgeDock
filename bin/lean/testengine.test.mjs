@@ -3,7 +3,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -222,6 +222,9 @@ describe("fullReason / planRun", () => {
 });
 
 describe("forgedock tests CLI", () => {
+  it("the ci-local planner modules the engine builds on are all present", () => {
+    for (const f of ["plan.mjs", "run.mjs", "select.mjs", "scoping.mjs", "setup-installs.mjs"]) assert.ok(existsSync(join(FIX, "..", "..", "..", "..", "scripts", "ci-local", f)), f);
+  });
   const setup = (yaml) => {
     const dir = tmpDir("testengine-");
     cpSync(JS.root, dir, { recursive: true });

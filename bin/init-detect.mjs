@@ -27,6 +27,7 @@
 import { execFileSync } from "child_process";
 import { join, resolve } from "path";
 import { readdirSync, existsSync, readFileSync } from "fs";
+import { detectOutcomeLoop, outcomeLoopProposalYaml } from "./init-outcome.mjs";
 
 // ---------------------------------------------------------------------------
 // Field factory helpers
@@ -476,6 +477,7 @@ export async function detectConfig(cwd = process.cwd()) {
       stagingMissing: stagingBranchField.source !== "git branch -r",
       sandboxes: detectSandboxes(gitRoot),
       ciTiers: detectCiTiers(gitRoot),
+      outcomeLoop: detectOutcomeLoop(gitRoot), // #6645: commented rollouts/prod_watch/outcome_evidence/post_deploy proposal
     },
   };
 }
@@ -691,6 +693,7 @@ export function buildMinimalForgeYaml({
   stagingBranch,
   sandboxes = {},
   ciTiers = {},
+  outcomeLoop = null,
 }) {
   const e = escapeYamlScalar;
   const descLine = description
@@ -730,5 +733,5 @@ branches:
   default: "${e(defaultBranch)}"
   staging: "${e(stagingBranch)}"
   feature_pattern: "milestone/{slug}"
-${sandboxesProposalYaml(sandboxes)}${ciTiersProposalYaml(ciTiers)}`;
+${sandboxesProposalYaml(sandboxes)}${ciTiersProposalYaml(ciTiers)}${outcomeLoopProposalYaml(outcomeLoop)}`;
 }

@@ -19,7 +19,19 @@ export function readRollouts(cwd, read = (p) => readFileSync(p, "utf8")) {
   const files = String(sec?.files ?? "").split(",").map((x) => x.trim()).filter(Boolean);
   if (!files.length) return null;
   const days = Number(sec?.dormant_days);
-  return { files, days: Number.isFinite(days) && days > 0 ? days : DEFAULT_DORMANT_DAYS };
+  const cfg = { files, days: Number.isFinite(days) && days > 0 ? days : DEFAULT_DORMANT_DAYS };
+  // Optional keys (#6652), added only when declared so an absent key leaves the shape and behaviour unchanged.
+  const target = Number(sec?.target_exposure), starved = Number(sec?.starved_days), promote = String(sec?.promote_file ?? "").trim();
+  if (sec?.target_exposure !== undefined && Number.isFinite(target) && target >= 0) cfg.target = target;
+  if (sec?.starved_days !== undefined && Number.isFinite(starved) && starved > 0) cfg.starvedDays = starved;
+  const targets = {};
+  for (const kv of String(sec?.targets ?? "").split(",")) {
+    const m = /^\s*([A-Za-z_][\w.*-]*)\s*=\s*(\d+(?:\.\d+)?)\s*%?\s*$/.exec(kv);
+    if (m) targets[m[1]] = Number(m[2]);
+  }
+  if (Object.keys(targets).length) cfg.targets = targets;
+  if (promote) cfg.promoteFile = promote;
+  return cfg;
 }
 
 const inRegistry = (cfg, path) => (cfg?.files ?? []).some((f) => path === f || path.startsWith(f.endsWith("/") ? f : `${f}/`));
@@ -60,19 +72,75 @@ export function activationFailures(contract, keys) {
   return out;
 }
 
+const ON_RE = /^(?:on|true|1|enforce|enforced|live|treated|active)$/i, OFF_RE = /^(?:off|false|0|null|none|disabled|)$/i;
+const pct = (v) => (Number.isFinite(Number(v)) && v !== null && v !== "" && Number(v) >= 0 && Number(v) <= 100 ? Number(v) : null);
 /**
- * Dormancy report: introduced `[{flag, parent, since}]` (since: ms or ISO) that `flagState(flag)` (injected, read-only) says are still
- * "off" after `days`, minus flags with a recorded keep-off decision (`decisions`: `[{flag, decision:"keep-off"}]`, flag may end in `*`).
+ * #6652: a flag state as `{mode: off|shadow|percent|on|unknown, percent, since, exposure, lastSeen}`. An adapter may still return a
+ * string ("off", "on", "shadow", "5", "5%"); an object keeps its fields. Anything unrecognised is mode "unknown" (fail closed).
  */
-export async function dormancyReport({ introduced = [], flagState, decisions = [], now = Date.now(), days = DEFAULT_DORMANT_DAYS }) {
+export function normalizeFlagState(raw) {
+  const o = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : { mode: raw };
+  const m = String(o.mode ?? "").trim(), pm = /^(\d+(?:\.\d+)?)\s*%?$/.exec(m);
+  let mode = "unknown", percent = pct(o.percent);
+  if (OFF_RE.test(m)) mode = "off";
+  else if (ON_RE.test(m)) mode = "on";
+  else if (/^shadow$/i.test(m)) mode = "shadow";
+  else if (/^percent$/i.test(m) && percent !== null) mode = "percent";
+  else if (pm && pct(pm[1]) !== null) { mode = "percent"; percent = pct(pm[1]); }
+  if (mode === "off") percent = 0;
+  if (mode === "on") percent = 100;
+  const ex = pct(o.exposure);
+  const exposure = mode === "unknown" ? null : ex ?? (mode === "shadow" ? 0 : percent);
+  return { mode, percent: mode === "unknown" ? null : percent, since: o.since ?? null, exposure, lastSeen: o.lastSeen ?? null };
+}
+
+const targetFor = (cfg, flag) => {
+  for (const [k, v] of Object.entries(cfg?.targets ?? {})) if (matches(k, flag)) return v;
+  return cfg?.target ?? null;
+};
+
+/**
+ * Dormancy report: introduced `[{flag, parent, since}]` (since: ms or ISO) that `flagState(flag)` (injected, read-only; a string or the
+ * structured state, see normalizeFlagState) shows dormant after `days`: still "off", exposure below the declared target
+ * (`cfg.targets` per flag, else `cfg.target`), starved (no `lastSeen` within `cfg.starvedDays`), or "unknown" (fails closed, reported).
+ * Minus flags with a recorded keep-off decision (`decisions`: `[{flag, decision:"keep-off"}]`, flag may end in `*`).
+ * Entries are `{flag, parent, days, reason}`, reason one of off|below_target|starved|unknown.
+ */
+export async function dormancyReport({ introduced = [], flagState, decisions = [], now = Date.now(), days = DEFAULT_DORMANT_DAYS, cfg = null }) {
   const kept = decisions.filter((d) => d?.decision === "keep-off").map((d) => String(d.flag));
   const out = [];
   for (const i of introduced) {
     const age = Math.floor((now - new Date(i.since).getTime()) / 86400e3);
     if (!(age >= days) || kept.some((k) => matches(k, i.flag))) continue;
-    if (String(await flagState(i.flag)).toLowerCase() === "off") out.push({ flag: i.flag, parent: i.parent ?? null, days: age });
+    const st = normalizeFlagState(await flagState(i.flag)), target = targetFor(cfg, i.flag);
+    const seen = st.lastSeen == null ? NaN : new Date(st.lastSeen).getTime();
+    let reason = null;
+    if (st.mode === "unknown") reason = "unknown";
+    else if (st.mode === "off") reason = "off";
+    else if (cfg?.starvedDays && st.lastSeen != null && !(now - seen < cfg.starvedDays * 86400e3)) reason = "starved";
+    else if (target !== null && st.exposure < target) reason = "below_target";
+    if (reason) out.push({ flag: i.flag, parent: i.parent ?? null, days: age, reason });
   }
   return out.sort((a, b) => b.days - a.days);
+}
+
+/**
+ * #6652, optional (needs `cfg.promoteFile`; absent -> nothing happens): apply a RECORDED owner decision `{flag, decision:"promote", by, at}`
+ * by running the command the repo-declared promote file (read like .forge/post-deploy-checks.json: `{ "<flag or PREFIX*>": {"run": "cmd"} }`,
+ * a bare string is `run`) lists for that flag. Never a timeout or an unlisted command. `read(path)` and `run(cmd)` are injected; returns an
+ * audit record `{applied, flag, reason?, cmd?, by?, at?, exit?}`.
+ */
+export async function applyPromotion({ cfg, flag, decisions = [], read, run, now = Date.now() }) {
+  if (!cfg?.promoteFile) return { applied: false, flag, reason: "disabled" };
+  const d = decisions.find((x) => x?.decision === "promote" && x.by && matches(String(x.flag), flag));
+  if (!d) return { applied: false, flag, reason: "no_owner_decision" };
+  let table;
+  try { table = JSON.parse(String(read(cfg.promoteFile))); } catch { return { applied: false, flag, reason: "promote_file_unreadable" }; }
+  const hit = table && typeof table === "object" ? Object.entries(table).find(([k]) => matches(k, flag)) : null;
+  const cmd = typeof hit?.[1] === "string" ? hit[1] : hit?.[1]?.run;
+  if (typeof cmd !== "string" || !cmd.trim()) return { applied: false, flag, reason: "not_allow_listed" };
+  const exit = Number(await run(cmd)) || 0;
+  return { applied: exit === 0, flag, cmd, by: d.by, at: new Date(now).toISOString(), exit, ...(exit ? { reason: "command_failed" } : {}) };
 }
 
 const LIVE_MODES = /^(?:on|true|1|enforce|enforced|live|treated|active)$/i;

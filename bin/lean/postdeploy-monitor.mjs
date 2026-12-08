@@ -11,6 +11,7 @@ import { readProbeConfig, resolveDefaultBranch, PROBE_MARKER, OUTPUT_TAIL } from
 import { MONITORING_LABEL, checksAt, itemCheckIds, monitorRecord, runNamedChecks, CHECKS_FILE } from "./postdeploy-check.mjs";
 import { deferredFrom, isTrustedIssueComment } from "./prefilter.mjs";
 import { stampBody } from "./origin-stamp.mjs";
+import { evaluateOutcomes, pendingOutcomes } from "./outcomestate.mjs";
 
 export const REGRESSION_MARKER = "FORGE:REGRESSION";
 const fenced = (s) => { const f = "`".repeat(Math.max(3, ...[...String(s).matchAll(/`+/g)].map((m) => m[0].length + 1))); return `${f}\n${String(s).trim() || "(no output)"}\n${f}`; };
@@ -76,23 +77,25 @@ export async function sweepDue({ repo, cwd = process.cwd(), io, dryRun = false, 
   if (!def) throw new Error("no default branch");
   const found = JSON.parse(String(await io.gh(["issue", "list", "-R", repo, "--state", "open", "--label", MONITORING_LABEL, "--limit", "100", "--json", "number"])));
   const list = (Array.isArray(found) ? found : []).map((i) => i.number).filter(Number.isInteger);
-  if (!list.length) return [];
+  const pending = await pendingOutcomes({ repo, io }); // #6654
+  if (!list.length && !pending.length) return [];
   try { await io.git(["fetch", "origin", def], { cwd }); } catch { /* offline: the local ref */ }
   let defaultSha = null;
   try { defaultSha = String(await io.git(["rev-parse", `origin/${def}`], { cwd })).trim() || null; } catch { /* unknown release */ }
   const rows = [];
-  for (const issue of list) {
+  for (const issue of list) { // #6654: an empty list still evaluates outcomes below
     try { rows.push(await monitorOne({ issue, repo, def, defaultSha, cwd, io, now: now(), dryRun, config, env, spawn })); } catch (e) {
       rows.push({ issue, outcome: "error", detail: String(e?.message ?? e).slice(0, 160) });
     }
     try { if (!dryRun) await onResult?.(rows[rows.length - 1]); } catch { /* an event sink never fails the sweep */ }
   }
+  try { rows.push(...await evaluateOutcomes({ issues: pending, repo, def, cwd, io, now: now(), dryRun, config, env, spawn })); } catch { /* outcome state never fails the monitor sweep */ }
   return rows;
 }
 
 /** One line, e.g. `monitoring: pass #1; regression #2; closed #3`; "" when nothing is monitored. */
 export function formatDueSummary(rows) {
-  const g = [["pass", "pass"], ["fail", "regression"], ["window-ended", "window ended"], ["due", "due"], ["not-due", "not due"], ["unrunnable", "unrunnable"], ["error", "error"]];
+  const g = [["pass", "pass"], ["fail", "regression"], ["window-ended", "window ended"], ["due", "due"], ["not-due", "not due"], ["unrunnable", "unrunnable"], ["outcome-met", "outcome met"], ["outcome-missed", "outcome missed"], ["outcome-unknown", "outcome unknown"], ["error", "error"]];
   const parts = g.map(([k, l]) => [l, (rows ?? []).filter((r) => r.outcome === k).map((r) => `#${r.issue}`)]).filter(([, a]) => a.length).map(([l, a]) => `${l} ${a.join(" ")}`);
   return parts.length ? `monitoring: ${parts.join("; ")}` : "";
 }

@@ -248,5 +248,20 @@
     "name": "external-prerequisite",
     "color": "E99695",
     "description": "Follow-up that waits on an external prerequisite. Managed by ForgeDock."
+  },
+  {
+    "name": "outcome:pending",
+    "color": "FEF2C0",
+    "description": "Outcome of a merged outcome-class issue (pending). Managed by ForgeDock."
+  },
+  {
+    "name": "outcome:met",
+    "color": "0E8A16",
+    "description": "Outcome of a merged outcome-class issue (met). Managed by ForgeDock."
+  },
+  {
+    "name": "outcome:missed",
+    "color": "B60205",
+    "description": "Outcome of a merged outcome-class issue (missed). Managed by ForgeDock."
   }
 ]

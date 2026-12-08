@@ -69,10 +69,10 @@ describe("#6269 probeValidateTools (Python, Node, Go, Rust fixtures)", () => {
     const r = await probeValidateTools({ contract: C("python3 -m pytest"), probe, install: async (cmds) => { installed = /pip install/.test(cmds.join(" ")); mods.python3.push("pytest"); return { ok: true }; } });
     assert.ok(installed); assert.equal(r.results[0].status, "provisioned"); assert.equal(r.contract.validate[0].command, "python3 -m pytest");
   });
-  it("Python: a tool with a lane_tools recipe (shellcheck) is provisioned, not dropped", async () => {
+  it("Python: a tool with a lane_tools recipe (jq; shellcheck is a pinned download since #6694) is provisioned, not dropped", async () => {
     const cmds = ["python3"];
-    const r = await probeValidateTools({ contract: C("python3 -c 1", "shellcheck a.sh"), probe: image({ cmds }), install: async () => { cmds.push("shellcheck"); return { ok: true }; } });
-    assert.deepEqual(r.provision.map((p) => p.tool), ["shellcheck"]); assert.equal(r.results[1].status, "provisioned"); assert.equal(r.contract.validate.length, 2);
+    const r = await probeValidateTools({ contract: C("python3 -c 1", "jq . a.json"), probe: image({ cmds }), install: async () => { cmds.push("jq"); return { ok: true }; } });
+    assert.deepEqual(r.provision.map((p) => p.tool), ["jq"]); assert.equal(r.results[1].status, "provisioned"); assert.equal(r.contract.validate.length, 2);
   });
   it("Node: a runner absent from the image with no installer is marked out of band, never frozen", async () => {
     const r = await probeValidateTools({ contract: C("python3 -c 1", "cd web && pnpm exec tsc --noEmit"), probe: image({ cmds: ["python3"] }), install: async () => ({ ok: true }) });
@@ -94,7 +94,7 @@ describe("#6269 probeValidateTools (Python, Node, Go, Rust fixtures)", () => {
     assert.equal(r.contract.validate.length, 1); assert.equal(r.results[0].status, "unresolved"); assert.deepEqual(r.unresolved, ["V1"]);
   });
   it("without an install seam (a host placement) an installable tool is left unresolved, not installed", async () => {
-    const r = await probeValidateTools({ contract: C("python3 -c 1", "shellcheck a.sh"), probe: image({ cmds: ["python3"] }) });
+    const r = await probeValidateTools({ contract: C("python3 -c 1", "jq . a.json"), probe: image({ cmds: ["python3"] }) });
     assert.equal(r.results[1].status, "unresolved"); assert.equal(r.contract.validate.length, 2);
   });
   it("names the repo tracks or a dependency install owns are not probed", async () => {

@@ -5,9 +5,9 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { openPrerequisites } from "./prereq.mjs";
 
-const states = { 2: "OPEN", 3: "CLOSED", 4: "OPEN", 5: "OPEN", 6: "boom" };
+const states = { 8: "OPEN", 9: "OPEN", 2: "OPEN", 3: "CLOSED", 4: "OPEN", 5: "OPEN", 6: "boom" };
 const issueState = async (n) => { if (n === 6) throw new Error("gh down"); return states[n]; };
-const issueLabels = async (n) => (n === 4 ? ["needs-human"] : []);
+const issueLabels = async (n) => (n === 4 ? ["needs-human"] : n === 8 ? ["tracking"] : n === 9 ? ["epic"] : []);
 
 describe("openPrerequisites (#5340)", () => {
   it("pulls open out-of-batch prerequisites; skips closed, in-batch, finished, parked and unreadable ones", async () => {
@@ -16,5 +16,8 @@ describe("openPrerequisites (#5340)", () => {
   });
   it("without a state probe nothing is known to be open", async () => {
     assert.deepEqual(await openPrerequisites({ deps: [2], inBatch: () => false }), { pull: [], parked: [] });
+  });
+  it("#6658: an open tracking or epic issue is neither pulled in nor parked", async () => {
+    assert.deepEqual(await openPrerequisites({ deps: [8, 9, 2], inBatch: () => false, issueState, issueLabels }), { pull: [2], parked: [] });
   });
 });

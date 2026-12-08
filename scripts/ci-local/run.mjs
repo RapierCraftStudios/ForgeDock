@@ -12,7 +12,8 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { run as runSync, commandExists, scrubbedEnv, capParallel, homeForgeDir, sha256, fileHash, toolVersion, shellSplit } from './lib.mjs';
-import { shellArgv } from './adapters/common.mjs';
+import { shellArgv, parseSetupInstall } from './adapters/common.mjs';
+import { scanSetupInstalls, findProvided, findSetupFailure } from './setup-installs.mjs';
 import { checkPortability } from './adapters/portability.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -237,7 +238,9 @@ function jobCost(job, ctx) {
 function jobEnv(job, step, ctx, ghFiles) {
   const extra = { ...job.env, ...step.env };
   if (job.source === 'github-actions') Object.assign(extra, { GITHUB_WORKSPACE: ctx.repo, GITHUB_SHA: ctx.plan.head_sha, GITHUB_REF_NAME: ctx.plan.head_branch, GITHUB_BASE_REF: ctx.plan.base_branch, GITHUB_HEAD_REF: ctx.plan.head_branch, GITHUB_EVENT_NAME: 'pull_request', RUNNER_OS: { linux: 'Linux', darwin: 'macOS', win32: 'Windows' }[process.platform], RUNNER_TEMP: ctx.tmp, GITHUB_ENV: ghFiles.env, GITHUB_PATH: ghFiles.path, GITHUB_OUTPUT: ghFiles.output, GITHUB_STEP_SUMMARY: ghFiles.summary });
-  return scrubbedEnv(extra);
+  const env = scrubbedEnv(extra);
+  if (ctx.provided) for (const [k, v] of Object.entries(ctx.provided.env)) env[k] = /^(PATH|PYTHONPATH|NODE_PATH)$/.test(k) && env[k] ? `${v}${path.delimiter}${env[k]}` : String(v); // #6644: provided tools first
+  return env;
 }
 function absorbGhFiles(ghFiles, env) {
   try {
@@ -255,10 +258,37 @@ function absorbGhFiles(ghFiles, env) {
 /** #6565: tail lines that show a tool or module a skipped setup step should have installed. */
 const SETUP_GAP_TAIL = /ModuleNotFoundError|No module named|ImportError|Cannot find (?:module|package)|command not found|: not found$|No such file or directory/;
 
+/** #6644: the setup installs the depcache pre-installed (a manifest {hash, lines, env} from FORGE_CI_LOCAL_SETUP_PROVIDED, else the depcache entry keyed by the plan's install hash); null when none. */
+let setupFailure = null; // #6644: the recorded pre-install failure of this plan's install set
+function loadProvided(plan) {
+  setupFailure = null;
+  if (String(process.env.FORGE_DEPCACHE ?? '').trim() === '0') return null;
+  let m = null;
+  const f = process.env.FORGE_CI_LOCAL_SETUP_PROVIDED;
+  try {
+    if (f) m = JSON.parse(fs.readFileSync(f, 'utf8'));
+    else {
+      const root = String(process.env.FORGE_DEPCACHE_ROOT ?? '').trim() || path.join(os.homedir(), '.forge', 'depcache');
+      const hash = scanSetupInstalls(plan.jobs).hash;
+      m = findProvided(root, hash);
+      if (!m) { const fail = findSetupFailure(root, hash); if (fail) setupFailure = fail; }
+    }
+  } catch { return null; }
+  try { return Array.isArray(m?.lines) && m.lines.length ? { hash: String(m.hash || ''), lines: new Set(m.lines), env: m.env && typeof m.env === 'object' ? m.env : {} } : null; } catch { return null; }
+}
+const providedLine = (step, ctx) => { const p = ctx.provided && step.kind === 'install' ? parseSetupInstall(step.command) : null; return p && !p.skip && ctx.provided.lines.has(p.line) ? p.line : ''; };
+
 async function runJob(job, ctx) {
   const t0 = Date.now(); const res = { id: job.id, name: job.name, source: job.source, status: 'pass', steps: [], reason: '', duration_ms: 0, wait_ms: 0 };
   const jobTimeout = (job.timeout_s || ctx.jobTimeoutS) * 1000;
   const log = (m) => { res.notes = (res.notes || []).concat(m); };
+  // #6644: a setup step whose install the depcache provided is satisfied (skipped); the job env gets the provided tools
+  for (const st of job.steps) {
+    const line = providedLine(st, ctx);
+    if (!line) continue;
+    st.noop = false; st.skip = `provided by depcache setup-install ${ctx.provided.hash}`;
+    (res.provided = res.provided || []).push({ step: st.name, install: line });
+  }
   const runnableSteps = job.steps.filter((s) => !s.noop);
   // #6565: install steps ci-local does not run (python/ruby/php pip-style installs): a later failure may be this gap, not the code
   const setupGaps = job.steps.filter((s) => s.noop && s.kind === 'install').map((s) => ({ step: s.name, command: String(s.command || '').split('\n')[0].slice(0, 200) }));
@@ -385,6 +415,7 @@ export async function runPlan(plan, o = {}) {
     tracked: runSync('git', ['-C', repo, 'ls-files', '--cached', '--others', '--exclude-standard', '-z']).out.split('\0').filter(Boolean),
     noResultCache: process.env.FORGE_CI_LOCAL_NO_CACHE === '1',
     flight: new Map(),
+    provided: loadProvided(plan),
   };
   const runnable = plan.jobs.filter((j) => !j.not_applicable && !j.deferred_reason);
   const ids = new Set(runnable.map((j) => j.id));
@@ -453,6 +484,7 @@ export async function runPlan(plan, o = {}) {
 }
 
 function printJob(r) {
+  for (const p of r.provided || []) console.log(`CI_LOCAL_SETUP_PROVIDED: ${r.id} | ${p.step} | ${p.install}`); // #6644
   const secs = (r.duration_ms / 1000).toFixed(1);
   const waitS = ((r.wait_ms || 0) / 1000).toFixed(1);
   const dedup = r.steps.filter((s) => s.cache === 'dedup').length;
@@ -464,7 +496,7 @@ function printJob(r) {
     // #6565: a failing job with un-run setup steps and an empty or missing-module/command tail names the setup gap (additive line)
     if (r.status === 'fail' && r.setup_gaps?.length && (!(r.tail || []).some((l) => String(l).trim()) || (r.tail || []).some((l) => SETUP_GAP_TAIL.test(l)))) {
       const g = r.setup_gaps[0];
-      console.log(`CI_LOCAL_SETUP_GAP: ${r.id} | ${g.step} | ${g.command}`);
+      console.log(`CI_LOCAL_SETUP_GAP: ${r.id} | ${g.step} | ${g.command}${setupFailure ? ` [pre-install failed: ${setupFailure.step}: ${setupFailure.reason}]`.replace(/\n/g, ' ') : ''}`);
     }
     if (r.failed_command) console.log(`CI_LOCAL_FAIL_COMMAND: ${r.failed_command.split('\n')[0].slice(0, 300)}`);
     for (const l of r.tail || []) console.log(`  | ${l}`);

@@ -301,6 +301,10 @@ export async function decompositionRevoked(issue, io) {
 }
 
 /** Read one issue's REST record (`state`, `body`, author provenance). Throws on a failed read; null on unparsable/non-object output. */
+/** #6658: a `tracking` / `epic` issue never closes, so a `Child of` / `Depends on #T` reference to it is not a blocking edge. */
+export const TRACKER_LABELS = ["tracking", "epic"];
+export const isTrackerLabels = (labels) => (Array.isArray(labels) ? labels : []).some((l) => TRACKER_LABELS.includes(String(l?.name ?? l).toLowerCase()));
+
 async function readIssueRecord(n, io) {
   const out = String((await io.gh(["api", `repos/{owner}/{repo}/issues/${n}`])) ?? "").trim();
   if (!out) return { empty: true };
@@ -381,6 +385,7 @@ export async function openDependency(issue, io, { lane = null } = {}) {
       return { unreadable: true, detail: `dependency #${dep} of issue ${issue} could not be read: ${e?.message || e}` };
     }
     const st = typeof d?.state === "string" ? d.state.toLowerCase() : "";
+    if (isTrackerLabels(d?.labels)) continue; // #6658: a tracker is never a prerequisite
     // #4153 / #4337: a decomposed parent, open or closed, is a tracker; the edge resolves to its sub-issues (satisfied
     // when all close). No usable trail (none, untrusted, revoked, unreadable) keeps the parent itself open (fail closed).
     if (isDecomposedRecord(d) && (st === "open" || st === "closed")) {

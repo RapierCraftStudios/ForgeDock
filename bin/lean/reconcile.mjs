@@ -19,7 +19,7 @@ export const HELD_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 export const BREAKER_COOLDOWN_MS = 15 * 60 * 1000;
 
 /** gh args listing the open issues `select` matches (a GitHub search query: `no:milestone`, `milestone:X`, `label:Y`). */
-export const selectArgs = (repo, select) => ["issue", "list", "-R", repo, "--state", "open", "--search", String(select), "--limit", "500", "--json", "number,labels,milestone,title,body"];
+export const selectArgs = (repo, select) => ["issue", "list", "-R", repo, "--state", "open", "--search", String(select), "--limit", "500", "--json", "number,labels,milestone,title,body,state"];
 
 /** Open issue numbers (and labels) from the `gh issue list --json` output; null when it cannot be read (nobody leaves on a failed read). */
 export function parseSelected(text, { skipLabels } = {}) {
@@ -27,7 +27,7 @@ export function parseSelected(text, { skipLabels } = {}) {
   try { v = JSON.parse(text); } catch { return null; }
   if (!Array.isArray(v)) return null;
   // #6299 / #6278: a selector never matches an engine-filed issue (env issue, host-task tracker, external prerequisite): by label, FORGE:ENVSIG / FORGE:WAITERS marker or env title.
-  return v.filter((x) => Number.isSafeInteger(x?.number) && x.number > 0 && !isEngineFiled(x, skipLabels) && !isHeld(x)).map((x) => ({ number: x.number, labels: (x.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean) }));
+  return v.filter((x) => Number.isSafeInteger(x?.number) && x.number > 0 && !/^closed$/i.test(String(x.state ?? "")) && !isEngineFiled(x, skipLabels) && !isHeld(x)).map((x) => ({ number: x.number, labels: (x.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean) }));
 }
 
 /**
@@ -92,3 +92,13 @@ export const needsDecisionDigest = (parked) => (parked.length ? `needs decision 
 
 /** Whether a merge into `lane` leaves the issue open on GitHub (`Closes` only fires on the default branch): staging / milestone lanes. */
 export const closesManually = (lane, defaultBranch = "main") => Boolean(lane) && lane !== defaultBranch && /^(staging|milestone\/|release\/|lane\/)/.test(String(lane));
+
+/** #6676: freeze reasons (staging red, release snapshot, base red): a state the owner sets, not a manual command. null when the reason is none of them. */
+export const freezeKind = (reason) => (/\b(staging|base)[ -]?(is )?red\b/i.test(String(reason ?? "")) ? "staging-red" : /\b(release|snapshot|freeze|frozen)\b/i.test(String(reason ?? "")) ? "release" : null);
+
+/** #6676: operator commands in batch log rows: manual add / hold / release / requeue. Selector and children joins, freezes (pause, unpause, a freeze-tagged hold) and hold alerts never count. */
+export const operatorCommands = (rows) => (rows ?? []).filter((r) => {
+  if (r?.outcome === "added") return r.issue == null && r.by !== "selector" && r.by !== "children";
+  if (r?.outcome === "hold" || r?.outcome === "release") return r.issue == null && !r.freeze;
+  return r?.outcome === "requeued" && r.by !== "reconcile" && r.trigger == null;
+}).length;

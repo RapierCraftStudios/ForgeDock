@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { planAffected, affectedCommands, jsRunner, readAffectedMax, AFFECTED_MAX_DEFAULT } from "./affected-tests.mjs";
+import { collectProbe, planAffected, affectedCommands, jsRunner, readAffectedMax, AFFECTED_MAX_DEFAULT } from "./affected-tests.mjs";
 import { splitPrecheckResults, planPrecheck } from "./precheck.mjs";
 import { parseTestsConfig } from "./testengine.mjs";
 
@@ -87,5 +87,16 @@ describe("affected tests join the pre-PR round (#6558)", () => {
     assert.ok(plan.commands.includes(cmd));
     assert.equal(plan.budgetMs, 120000);
     assert.deepEqual(splitPrecheckResults([{ command: cmd, rc: 1, output: "not ok" }, { command: "npm run lint", rc: 0 }]).failed.map((x) => x.command), [cmd]);
+  });
+});
+
+describe("#6693 collection probe", () => {
+  it("maps pytest, jest and vitest to their collection-only form; node --test and compound commands have none", () => {
+    assert.equal(collectProbe("python -m pytest -q a.py b.py"), "python -m pytest -q a.py b.py --collect-only -q");
+    assert.equal(collectProbe("npx jest a.test.js"), "npx jest a.test.js --listTests");
+    assert.equal(collectProbe("npx vitest run a.test.ts"), "npx vitest list a.test.ts");
+    assert.equal(collectProbe("node --test${FORGE_HOST_PARALLELISM:+ --test-concurrency=$FORGE_HOST_PARALLELISM} a.test.mjs"), null);
+    assert.equal(collectProbe("pytest a.py && make lint"), null);
+    assert.equal(collectProbe("make test"), null);
   });
 });

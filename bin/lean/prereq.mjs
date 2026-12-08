@@ -22,6 +22,7 @@ export async function openPrerequisites({ deps = [], inBatch, results = new Map(
     if (st !== "OPEN") continue; // closed (satisfied) or unreadable (fail-open)
     let names = [];
     try { names = typeof issueLabels === "function" ? ((await issueLabels(d)) ?? []) : []; } catch { names = []; }
+    if (Array.isArray(names) && names.some((l) => ["tracking", "epic"].includes(String(l?.name ?? l).toLowerCase()))) continue; // #6658: a tracker never closes: not a lane, not a prerequisite
     (Array.isArray(names) && names.includes("needs-human") ? parked : pull).push(d);
   }
   return { pull, parked };

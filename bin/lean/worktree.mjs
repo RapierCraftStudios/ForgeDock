@@ -74,3 +74,20 @@ export async function addLaneWorktree(git, write, { cwd, wt, addArgs, ref, maxBl
     return { sparse: false, excluded: 0, bytes: 0, fallback: reason || "sparse checkout failed" };
   }
 }
+
+/**
+ * #6694: bring size-excluded tracked files that the checks read back into a sparse worktree (on-demand fetch). `texts` are the
+ * check commands, the contents of the scripts they run and any failure output; every skip-worktree path (`git ls-files -t`)
+ * named in them is added with `git sparse-checkout add`. Returns the paths added; never throws (a failure leaves the tree as it was).
+ */
+export async function materializeExcluded(git, { wt, texts = [] }) {
+  try {
+    const hay = texts.map((t) => String(t ?? "")).join("\n");
+    if (!hay) return [];
+    const out = String(await git(["ls-files", "-t", "-z"], { cwd: wt }));
+    const want = out.split("\0").filter((r) => r.startsWith("S ")).map((r) => r.slice(2)).filter((p) => p && !/[\n\r]/.test(p) && hay.includes(p));
+    if (!want.length) return [];
+    await git(["sparse-checkout", "add", ...want.map((p) => `/${esc(p)}`)], { cwd: wt });
+    return want;
+  } catch { return []; }
+}

@@ -82,6 +82,22 @@ function step(o = {}) {
 }
 const codes = (r) => r.reasons.map((x) => x.code);
 
+describe("light lane without a repro gate (#6663)", () => {
+  const noRepro = { reproOf: async () => null };
+  it("non-bug light lane without a repro stays light", async () => {
+    const r = await runLightStep(step({ ctx: { ...noRepro, reproRequired: false } }).ctx);
+    assert.equal(r.upgrade, false, JSON.stringify(r.reasons));
+    assert.ok(r.contract);
+  });
+  it("a lane that needs a repro (default) still upgrades with no repro result", async () => {
+    for (const extra of [{}, { reproRequired: true }]) assert.deepEqual(codes(await runLightStep(step({ ctx: { ...noRepro, ...extra } }).ctx)), ["repro_not_red"]);
+  });
+  it("other triggers still fire when the repro is not required", async () => {
+    const r = await runLightStep(step({ numstat: "60\t0\tsrc/foo.js\n", ctx: { ...noRepro, reproRequired: false } }).ctx);
+    assert.deepEqual(codes(r), ["diff_lines"]);
+  });
+});
+
 describe("runLightStep (#4450)", () => {
   it("nothing triggers: one build, the derived contract, no fix round", async () => {
     const { ctx, calls } = step();

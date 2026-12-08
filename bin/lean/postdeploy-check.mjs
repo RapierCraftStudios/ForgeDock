@@ -129,10 +129,22 @@ export function tickItems(body, ids = null) {
 }
 
 /** #4755: per checklist item `{id, done}`: its check id (null when none) and whether it is already ticked. */
-const itemStates = (body) => {
+const DUE_TOKEN_RE = /\bdue:(\d{4})-(\d{2})-(\d{2})\b/; // #6716: `due:YYYY-MM-DD` or `[due:YYYY-MM-DD]` in the item text
+export const itemStates = (body) => {
   const ids = itemCheckIds(body);
-  return noComments(String(body ?? ""), " ").split("\n").map((l) => ITEM_RE.exec(l)).filter(Boolean).map((m, i) => ({ id: ids[i], done: /^\s*[-*]\s+\[[xX]\]/.test(m[0]) }));
+  return noComments(String(body ?? ""), " ").split("\n").map((l) => ITEM_RE.exec(l)).filter(Boolean).map((m, i) => {
+    const d = DUE_TOKEN_RE.exec(m[1]);
+    return { id: ids[i], done: /^\s*[-*]\s+\[[xX]\]/.test(m[0]), dueMs: d ? Date.UTC(+d[1], +d[2] - 1, +d[3]) : null, text: m[1] };
+  });
 };
+/** #6716: tick the `index`-th checklist item and append `note` (`measured: ...` or `stale: reason`, one line); others are untouched. */
+export function tickItemAt(body, index, note) {
+  let i = 0;
+  return String(body ?? "").split("\n").map((l) => {
+    if (!ITEM_RE.test(l) || i++ !== index) return l;
+    return `${l.replace(/\[ \]/, "[x]")} — ${String(note).replace(/\s+/g, " ").trim().slice(0, 300)}`;
+  }).join("\n");
+}
 const ROLLUP_RE = /<!--\s*FORGE:POSTDEPLOY_ROLLUP:/;
 /** #4755: the check ids a FORGE:PROBE record of `fix` reported failing. */
 const failedIdsOf = (body, fix) => {
@@ -147,22 +159,38 @@ async function postOwnerAsk({ iss, repo, io, dryRun, isTrusted, ids, missing, de
   try { await io.gh(["issue", "comment", String(iss.number), "-R", repo, "--body", `<!-- ${OWNER_ASK_MARKER} -->\n## Owner ask\nNo lane was started and none will be. Needed from the owner: ${what}, or measure the item by hand.`]); } catch { /* the label still shows it */ }
 }
 
-/** #4769: a check output `BLOCKED: ... <flag> = off ...` means the rollout is off, not that the change is broken: {flag, evidence} or null. */
+const ROLLOUT_MODES = new Set(["off", "shadow", "percent", "on"]);
+/** #6653: the optional `ROLLOUT_STATE: {"mode","percent","since","exposure"}` line of a check output; an unreadable or unrecognised one fails closed to mode "unknown". */
+function rolloutState(output) {
+  const m = /^ROLLOUT_STATE:\s*(.*)$/m.exec(String(output ?? ""));
+  if (!m) return null;
+  let j; try { j = JSON.parse(m[1]); } catch { j = null; }
+  if (!j || typeof j !== "object") return { mode: "unknown" };
+  return { mode: ROLLOUT_MODES.has(j.mode) ? j.mode : "unknown", percent: j.percent ?? null, since: j.since ?? null, exposure: j.exposure ?? null };
+}
+/** #4769: a check output `BLOCKED: ... <flag> = off|shadow|<n>% ...` means the rollout is not live, not that the change is broken: {flag, evidence, state} or null. */
 export function blockedRollout(output) {
-  const m = /^BLOCKED:\s*(?:.*?\s)?([A-Za-z0-9_.:*-]+)\s*=\s*off\b.*$/m.exec(String(output ?? ""));
-  return m ? { flag: m[1], evidence: String(output).trim().slice(-OUTPUT_TAIL) } : null;
+  const m = /^BLOCKED:\s*(?:.*?\s)?([A-Za-z0-9_.:*-]+)\s*=\s*(off|shadow|\d+%).*$/m.exec(String(output ?? ""));
+  return m ? { flag: m[1], evidence: String(output).trim().slice(-OUTPUT_TAIL), state: rolloutState(output) ?? { mode: m[2] === "off" ? "off" : m[2] === "shadow" ? "shadow" : "percent", percent: m[2].endsWith("%") ? Number.parseFloat(m[2]) : null } } : null;
+}
+const show = (v) => (v == null || v === "" ? "unknown" : String(v));
+/** #6653: the evidence block of a rollout ask: mode, percent, days since the last change, exposure. */
+function rolloutEvidence(state, now) {
+  const t = Date.parse(state?.since ?? "");
+  const days = Number.isFinite(t) ? Math.max(0, Math.floor((now - t) / 864e5)) : null;
+  return `- mode: ${show(state?.mode)}\n- percent: ${show(state?.percent)}\n- days since last change: ${show(days)}\n- exposure: ${show(state?.exposure)}`;
 }
 const evidenceHash = (text) => createHash("sha1").update(String(text).replace(/\d{4}-\d{2}-\d{2}[T ][\d:.]+Z?/g, "").trim()).digest("hex").slice(0, 12);
 const ASK_RE = /FORGE:ROLLOUT_ASK rollout:(\S+) evidence:([0-9a-f]+)/g;
 /** #4769: one typed owner ask per blocked flag, re-posted only when its evidence hash changes. Returns the flags newly raised. */
-async function postRolloutAsks({ iss, repo, io, isTrusted, blocked, def }) {
+async function postRolloutAsks({ iss, repo, io, isTrusted, blocked, def, now = () => Date.now() }) {
   const prior = new Map();
   for (const c of iss.comments ?? []) if (isTrusted(c)) for (const m of String(c?.body ?? "").matchAll(ASK_RE)) prior.set(m[1], m[2]);
   const raised = [];
   for (const b of blocked) {
     const hash = evidenceHash(b.evidence);
     if (prior.get(b.flag) === hash) continue;
-    const body = `<!-- ${ROLLOUT_ASK_MARKER} rollout:${b.flag} evidence:${hash} -->\n## Owner ask: promote \`${b.flag}\`\nThe post-deploy check on \`${def}\` is blocked because \`${b.flag}\` is off. No lane was started and none will be. Decide: promote it (first cohort, guard metrics, shadow evidence below) or record a keep-off decision.\n\n${fenced(b.evidence)}`;
+    const body = `<!-- ${ROLLOUT_ASK_MARKER} rollout:${b.flag} evidence:${hash} -->\n## Owner ask: promote \`${b.flag}\`\nThe post-deploy check on \`${def}\` is blocked because \`${b.flag}\` is not live.\n\n${rolloutEvidence(b.state, now())}\n\nNo lane was started and none will be. Decide one of:\n- promote it (first cohort, guard metrics, shadow evidence below)\n- record a keep-off decision\n- extend the hold and re-check after the next release\n\n${fenced(b.evidence)}`;
     try { await io.gh(["issue", "comment", String(iss.number), "-R", repo, "--body", body]); raised.push(b.flag); } catch { /* retried next pass */ }
   }
   return raised;
@@ -196,7 +224,7 @@ async function measureItems({ iss, repo, def, shas, checks, cwd, io, dryRun, isT
   const blockedRows = rows.filter((r) => r.result === "fail" && blockedRollout(r.output)); // #4769
   const good = rows.filter((r) => r.result === "pass"), bad = rows.filter((r) => r.result === "fail" && !blockedRows.includes(r));
   const blocked = [...new Map(blockedRows.map((r) => [blockedRollout(r.output).flag, blockedRollout(r.output)])).values()];
-  if (blocked.length) await postRolloutAsks({ iss, repo, io, isTrusted, blocked, def });
+  if (blocked.length) await postRolloutAsks({ iss, repo, io, isTrusted, blocked, def, now });
   if (good.length || bad.length) {
     let defaultSha = null;
     try { defaultSha = String(await io.git(["rev-parse", `origin/${def}`], { cwd })).trim() || null; } catch { /* recorded as null */ }

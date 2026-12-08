@@ -1032,6 +1032,8 @@ One row per key path of `POLICY_SCHEMA` (`bin/lean/release-config.mjs`). `<name>
 | `branches.hotfix` | string | none | Branch prefix or name for hotfix (P0) branches. |
 | `release` | object | - | Release-merge settings. |
 | `release.hold_merges_during_release_ci` | boolean | `true` | While a release PR (head = the integration branch, base = the default branch) has CI running, lane merges into the integration branch wait (`merge.held_release`) so they do not restart that CI; `false` disables the hold. |
+| `release.freeze_during_release_pr` | boolean | `true` | While a non-draft release PR (head = the integration branch, base = the default branch) is open, lane merges into the integration branch wait, whatever the release PR's CI state (#6634). A lane PR labelled `release.fix_label`, or allowed with `forgedock release allow <pr> --reason ...`, still merges (the exception is logged). `false` keeps only the pending-CI hold above. |
+| `release.fix_label` | string | `release-fix` | The PR label that exempts a lane PR from the release freeze (#6634). |
 | `trust` | object | - | Who the pipeline believes. |
 | `trust.actors` | array | none | Logins whose control comments and commits are trusted. |
 | `trust.require_verified_commits` | boolean | off | Refuse release commits that are not verified. |
@@ -1229,7 +1231,7 @@ These keys are rejected by `release check-config` until their phase ships:
 | `forgedock release explain` | Rule trace for an id, issue or PR. |
 | `forgedock release check-config` | Validate the policy file (`--ref`, `--coverage`). |
 | `forgedock release init` | Write the zero-config profile. |
-| `forgedock release control` | Audited controls: `hold`, `resume`, `cancel`, `lane`, `exempt`, `freeze`, `unfreeze`; each also runs as `forgedock release <verb>` and needs `--reason`. `demote`, `promote`, `rollback` and `regate` are control verbs too. |
+| `forgedock release control` | Audited controls: `hold`, `resume`, `cancel`, `lane`, `exempt`, `freeze`, `unfreeze`, `allow`; each also runs as `forgedock release <verb>` and needs `--reason`. `demote`, `promote`, `rollback` and `regate` are control verbs too. |
 | `forgedock release gates` | Gate telemetry (`check`, `demote`, `record`). |
 | `forgedock release promote` | With `--check`, `--gate`, `--attest`, `--observed`, `--report` or `--images`: build once, promote (`deploy.promote` in forge.yaml, #5711). With a gate id and `--fixture`: the control verb. |
 | `forgedock release report` | Model vs measured Actions minutes. |
@@ -1412,11 +1414,19 @@ followups:
 rollouts:
   files: "config/rollouts.json,src/flags.py"   # comma-separated rollout registry / env flag list paths
   dormant_days: 14                            # dormancy report threshold (default 14)
+  target_exposure: 100                        # optional (#6652): exposure percent a flag must reach to stop being dormant
+  targets: "flag_a=5,EXTRACTION_*=50"         # optional: per-flag target percent (a trailing * matches a prefix); wins over target_exposure
+  starved_days: 7                             # optional: a flag whose state shows no jobs seen (`lastSeen`) in N days is dormant
+  promote_file: ".forge/promote.json"         # optional: allow-listed promote commands; absent = nothing is ever promoted
 ```
 
 A diff that adds a key to one of these files with a default of `false`, `0`, `off` or `null` (#4769) must be covered by an activation row in the contract: a `defer` requirement with bucket `owner:promote:<flag>` (a trailing `*` matches a prefix) or a `deliver` row whose why names the flag. Without one conformance fails with `activation_missing`, and an acceptance criterion naming `shadow`, `cohort` or `treated` fails with `mode_unreachable`. Without `rollouts` nothing changes.
 
 A post-deploy check whose output has a line `BLOCKED: <flag> = off ...` is not a failure: it posts one `FORGE:ROLLOUT_ASK` owner ask per flag on the rollup and parks `awaiting-measurement`; the ask is posted again only when the output (the evidence) changes. `dormancyReport` (`bin/lean/activation.mjs`) lists introduced flags still `off` after `dormant_days`, with days dormant and the parent issue, through an injected read-only `flagState(flag)` hook; a `keep-off` decision for a flag (or `PREFIX*`) silences it.
+
+`flagState(flag)` (#6652) returns `{mode, percent, since, exposure, lastSeen}` with `mode` one of `off`, `shadow`, `percent`, `on`; an adapter that still returns a string (`"off"`, `"on"`, `"shadow"`, `"5"`, `"5%"`) is normalised by `normalizeFlagState`. A flag is dormant after `dormant_days` when it is `off`, its exposure is below the target (`targets`, else `target_exposure`; with neither declared only `off` counts), or it is starved (`starved_days`). An unrecognised state fails closed: reason `unknown`, reported. Each report row carries `reason` (`off`, `below_target`, `starved`, `unknown`).
+
+`promote_file` (optional, default absent = unchanged) is a JSON file read like `.forge/post-deploy-checks.json`: `{ "<flag or PREFIX*>": {"run": "<command>"} }`. `applyPromotion` runs the listed command only for a recorded owner decision (`{flag, decision: "promote", by}`), never on a timeout and never for an unlisted flag, and returns an audit record (`applied`, `cmd`, `by`, `at`, `exit`).
 
 ## `deploy` (OPTIONAL)
 
@@ -1697,6 +1707,10 @@ verify:
   duplicate_exports: false      # optional; turn off the same-app duplicate-export check (default true)
   settle: condition             # optional; fixed (default) | shadow | condition: wait for unreported gate checks
   cancel_superseded: own        # optional; off (default) | own | all: cancel runs of the head a push replaced
+  probes: off                   # optional (#6713); off (default) | shadow | enforce. An independent tester session writes one acceptance probe per deliver requirement after the contract freezes (.forge-lean/probes.json, FORGE:PROBES). shadow: written and posted only; enforce: the builder gets the in-lane probes read-only and a lane that edits probes.json is stopped. #6714: after the build a tester runs each in-lane probe on a base and a head worktree (env prepared once; a base that cannot come up is `env.unrunnable`, no builder round). Verdicts per requirement: pass, fail (retried once), no_delta (passes on base too, flagged), inconclusive; evidence is posted as FORGE:VERIFY. shadow records verdicts (VERIFY_SHADOW) beside the unchanged hand-off matrix; enforce lets FORGE:VERIFY replace the matrix refusal and sends one consolidated report on `fail` only, then re-verifies the failed probes plus a short head-only regression pass. `measurement` probes are post-release checks, never probed in-lane. Separate from `mode`.
+  budget: { probes: 15, turns: 12, seconds: 600, rounds: 1 }   # optional (#6714); limits of the in-process probe run: probes per run, tester turns per probe, wall seconds, builder rounds on `fail`. Probes past the budget are `inconclusive`.
+  test_policy: off              # optional (#6715); off (default) | shadow | enforce. Lane tests must be area tests: a new test file whose name carries an issue number (`test_x_6715.py`, `x.6715.test.mjs`) is a violation, and an added or modified test file that passes on base (run in a base worktree) is a violation naming the file. shadow records the violations; enforce fails the gate. Earned V2 probes (verdict `pass`, durable) are frozen into the existing area test file, never a new per-issue file.
+  test_policy_patterns: ['(?<![A-Za-z0-9])\d{3,}(?![A-Za-z0-9])']  # optional; regex sources matched against test file base names (default: a standalone 3+ digit number, optionally after issue/gh/pr)
 
 lean:
   enumerating:

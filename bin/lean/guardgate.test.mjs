@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// bin/lean siblings (#6716): rollup-runner is not enumerated here.
+// bin/lean siblings (#6742): claimed is not enumerated here.
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as nodeFs from "node:fs";
@@ -382,3 +384,17 @@ test("the implement prompt's final checklist lists each preserve row (R4)", () =
   assert.match(p, /Final checklist, preserve rows[^\n]*\n- \[ \] P1: bin\/a\.mjs keeps its export\n- \[ \] P2: stats fields stay/);
   for (const none of [null, [], [{ id: "P3" }]]) { assert.equal(preserveChecklist(none), ""); assert.doesNotMatch(builderImplementPrompt("local", { preserve: none }), /Final checklist/); }
 });
+
+test("loadGuards stays within its rebuild budget when the register crawl is slow, and writes no index", async () => {
+  const root = tmpDir("guardgate-slow-");
+  const t0 = Date.now();
+  const slow = () => new Promise((res) => setTimeout(() => res("[]"), 300));
+  assert.deepEqual(await loadGuards({ repo: "o/slow", gh: slow, root, budgetMs: 50 }), []);
+  assert.ok(Date.now() - t0 < 1500, "returned within the budget, not after the crawl");
+  assert.equal(nodeFs.existsSync(join(root, "o_slow.json")), false);
+});
+
+// #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.
+// #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.
+
+// #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.

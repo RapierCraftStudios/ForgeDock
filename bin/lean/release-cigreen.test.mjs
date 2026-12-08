@@ -251,6 +251,16 @@ describe("ci-green reuses a green staging result for an identical tree (#6603)",
     assert.equal(r.ok, true); assert.equal(s.log.filter((x) => x === "sleep").length, 0);
     assert.equal(c.state.ciGreen.heads[H].reusedFrom, S);
   });
+  it("awaits a PR-only pending check on a reused tree", async () => {
+    const spec = (bucket) => ({ name: "Spec marker", bucket, link: link(2) });
+    const req = ["build", "CodeQL"];
+    const s = reuseSeam({ required: req, headSnaps: [[named("build", "pass"), named("CodeQL", "pass"), spec("pending")], [named("build", "pass"), named("CodeQL", "pass"), spec("pending")], [named("build", "pass"), named("CodeQL", "pass"), spec("pass")]], stagingChecks: green });
+    const r = await ciGreenWait(rctx(s), 7);
+    assert.equal(r.ok, true); assert.equal(s.log.filter((x) => x === "sleep").length, 2);
+    const s2 = reuseSeam({ required: [], headSnaps: [[named("build", "pass"), named("CodeQL", "pass"), spec("fail")]], stagingChecks: green });
+    const r2 = await ciGreenWait(rctx(s2), 7, { noFix: true });
+    assert.equal(r2.red, true); assert.deepEqual(r2.failing, ["Spec marker"]);
+  });
   it("still awaits base-relative checks on a reused tree", async () => {
     const s = reuseSeam({ headSnaps: [[named("build", "pending"), named("CodeQL", "pending")], [named("build", "pending"), named("CodeQL", "pending")], [named("build", "pending"), named("CodeQL", "pass")]], stagingChecks: green });
     const r = await ciGreenWait(rctx(s), 7);

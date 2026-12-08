@@ -245,3 +245,16 @@ describe("#6109 per-context attestation inputs", () => {
     assert.deepEqual(s.laneGaps, ["Links"]);
   });
 });
+
+describe("#6644 failed setup pre-install", () => {
+  it("names the failed pre-install step and is still unrunnable env.setup_step", () => {
+    const out = "CI_LOCAL_FAIL: gha:check:spec | step: bash check.sh | exit 1\nCI_LOCAL_SETUP_GAP: gha:check:spec | python3 -m pip install libcst [pre-install failed: Install tool: no matching distribution]";
+    const o = ciPrecheckOutcome({ rc: 1, output: out });
+    assert.equal(o.status, "unrunnable");
+    assert.match(o.reason, /^env\.setup_step: .*pre-install failed: Install tool/);
+    assert.doesNotMatch(o.reason, /is not run by ci-local/);
+  });
+  it("negative: a real failure without a gap line stays a failure", () => {
+    assert.equal(ciPrecheckOutcome({ rc: 1, output: "CI_LOCAL_FAIL: j | step: s | exit 1\n  | AssertionError: boom" }).status, "fail");
+  });
+});

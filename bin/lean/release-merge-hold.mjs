@@ -23,6 +23,16 @@ export function holdEnabled(policy) {
   return policy?.release?.hold_merges_during_release_ci !== false;
 }
 
+/** #6634: `release.freeze_during_release_pr` of a parsed release policy; default true. Off = the pending-CI hold only (repos without a release-branch flow). */
+export function freezeEnabled(policy) {
+  return policy?.release?.freeze_during_release_pr !== false;
+}
+
+/** #6634: the label that exempts a lane PR (a fix for the release PR itself) from the freeze; default `release-fix`. */
+export function fixLabelOf(policy) {
+  return policy?.release?.fix_label || "release-fix";
+}
+
 /**
  * #5776: a release-ledger io for lanes. `makeLeanIo` has no `api`, which the ledger reader needs, so the hold's read threw a
  * TypeError that the fail-open catch swallowed (the manual hold never held). Read-only (GET): gh errors propagate unchanged
@@ -42,22 +52,34 @@ export function ledgerIoFromGh(gh) {
  * @param {boolean} [o.enabled]  explicit switch (false disables)
  * @param {object|null} [o.policy]  parsed release policy; `release.hold_merges_during_release_ci: false` disables
  * @param {boolean} [o.skipReleaseCi]  the release job's own fix lane (#5794): skip only the release-PR pending-CI hold; the manual hold still applies
- * @param {() => Promise<object|null>} [o.readActive]  the `_active` record, for the manual hold
- * @returns {Promise<{held: boolean, kind?: "manual"|"release-ci", reason?: string, pr?: number}>}
+ * @param {() => Promise<object|null>} [o.readActive]  the `_active` record, for the manual hold and the `releaseAllow` exceptions
+ * @param {number|string|null} [o.pr]  the lane PR asking to merge (#6634): exempt from the freeze by label or `release allow`
+ * @returns {Promise<{held: boolean, kind?: "manual"|"release-ci"|"release-freeze", reason?: string, pr?: number}>}
  */
-export async function releaseMergeHold({ gh, repo, branch, defaults = [], enabled = true, policy = null, readActive = null, skipReleaseCi = false }) {
+export async function releaseMergeHold({ gh, repo, branch, defaults = [], enabled = true, policy = null, readActive = null, skipReleaseCi = false, pr = null }) {
   if (enabled === false || !holdEnabled(policy) || !branch) return { held: false };
+  let allow = null;
   try {
     const a = readActive ? await readActive() : null;
     const m = a?.mergeHold;
     if (m) return { held: true, kind: "manual", reason: `manual merge hold (${m.reason ?? "no reason"})` };
+    allow = a?.releaseAllow ?? null;
   } catch { /* fail-open */ }
   if (skipReleaseCi) return { held: false };
   try {
-    const rows = JSON.parse(String(await gh(["pr", "list", "-R", repo, "--head", branch, "--state", "open", "--json", "number,baseRefName,statusCheckRollup"])) || "[]");
+    const rows = JSON.parse(String(await gh(["pr", "list", "-R", repo, "--head", branch, "--state", "open", "--json", "number,baseRefName,isDraft,statusCheckRollup"])) || "[]");
     const names = new Set(defaults.filter(Boolean));
     for (const p of Array.isArray(rows) ? rows : []) {
       if (!names.has(p?.baseRefName)) continue;
+      if (pr != null && freezeEnabled(policy) && p.isDraft !== true) { // #6634: an open, non-draft release PR freezes the branch, whatever its CI state
+        if (pr != null && allow?.[String(pr)]) return { held: false, exempt: "allow", pr: p.number };
+        if (pr != null) {
+          let lbl = [];
+          try { lbl = JSON.parse(String(await gh(["pr", "view", String(pr), "-R", repo, "--json", "labels"])) || "{}").labels ?? []; } catch { /* unreadable labels: the freeze holds */ }
+          if (lbl.some((l) => (l.name ?? l) === fixLabelOf(policy))) return { held: false, exempt: "label", pr: p.number };
+        }
+        return { held: true, kind: "release-freeze", pr: p.number, reason: `release PR #${p.number} (${branch} -> ${p.baseRefName}) is open (release freeze); only release fixes (label ${fixLabelOf(policy)} or \`forgedock release allow <pr>\`) merge` };
+      }
       if ((p.statusCheckRollup ?? []).some(rollupPending)) return { held: true, kind: "release-ci", pr: p.number, reason: `release PR #${p.number} (${branch} -> ${p.baseRefName}) has CI running` };
     }
   } catch { /* fail-open */ }

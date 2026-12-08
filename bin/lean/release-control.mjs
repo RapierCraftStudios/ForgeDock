@@ -15,11 +15,11 @@ import { UNSKIPPABLE_CLASSES, isUnskippable, parseFlakeConfig, canQuarantine } f
 
 export const CONTROL_SCHEMA = "forgedock.release.control/v1";
 export const CONTROL_MARKER = "FORGE:CONTROL";
-export const VERBS = ["hold", "resume", "cancel", "lane", "exempt", "freeze", "unfreeze", "demote", "promote", "rollback", "regate", "merge-hold", "merge-release"];
+export const VERBS = ["hold", "resume", "cancel", "lane", "exempt", "freeze", "unfreeze", "demote", "promote", "rollback", "regate", "merge-hold", "merge-release", "allow"];
 export { UNSKIPPABLE_CLASSES as UNSKIPPABLE };
 export const EXEMPT_MAX_H = { skip: 24, quarantine: 14 * 24 };
 export const LANES = ["train", "release", "p0", "exclude"];
-const OWNED = ["holds", "cancelled", "lanes", "exemptions", "freeze", "gateModes", "rollbacks", "regates", "mergeHold"];
+const OWNED = ["holds", "cancelled", "lanes", "exemptions", "freeze", "gateModes", "rollbacks", "regates", "mergeHold", "releaseAllow"];
 export const DEMOTE_MAX_H = 30 * 24;
 const BREAK_GLASS = /^(override_freeze|acknowledge_hotfix_revert|override_.*|acknowledge_.*)$/;
 
@@ -90,6 +90,11 @@ export async function runControl(verb, argv, ctx) {
     };
   } else if (verb === "merge-hold" || verb === "merge-release") { // #5709: a manual hold on lane merges into the integration branch
     apply = (a) => ({ patch: { mergeHold: verb === "merge-hold" ? { reason, actor, at } : null }, before: a.mergeHold ?? null, after: verb === "merge-hold" ? { reason, actor, at } : null });
+  } else if (verb === "allow") { // #6634: a release-fix PR merges past the release freeze; logged like every control
+    const pr = (pos[0] ?? "").replace(/^#/, "");
+    if (!/^\d+$/.test(pr)) return fail("allow: PR number required");
+    const entry = { reason, actor, at };
+    apply = (a) => ({ patch: { releaseAllow: { ...(a.releaseAllow ?? {}), [pr]: entry } }, before: a.releaseAllow?.[pr] ?? null, after: entry });
   } else if (verb === "lane") {
     const force = flagOf(argv, "--force");
     if (!LANES.includes(force)) return fail(`lane: --force must be one of ${LANES.join("|")}`);

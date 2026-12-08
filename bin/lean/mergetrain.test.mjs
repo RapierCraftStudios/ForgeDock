@@ -332,6 +332,14 @@ describe("mergetrain phase 3 (#5839)", () => {
     await t.tick();
     assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "close"), "a plain entry closes");
   });
+  it("#6739: a record with a declared outcome binds awaiting-outcome and never closes the issue", async () => {
+    const f = fake({ 5: { head: H, checks: [ok("build")] } });
+    const t = createMergeTrain({ gh: f.gh, repo: "o/r" });
+    t.add(entry(1, 5, { postMerge: { keepOpen: true, notes: [], outcome: { decl: { run: "node stats.js", threshold: { op: "<=", value: 5 }, windowMs: 1000 }, pr: 5 } } }));
+    await t.tick();
+    assert.ok(!f.calls.some((a) => a[0] === "issue" && a[1] === "close"), "not closed");
+    assert.ok(f.calls.some((a) => a.join(" ").includes("workflow:awaiting-outcome")), "awaiting-outcome label added");
+  });
   it("counts base.conflict hand-backs and lane-side counts per batch; p90 in the report line", async () => {
     const f = fake({ 5: { head: H, mergeable: "CONFLICTING", checks: [ok("build")] } });
     const t = createMergeTrain({ gh: f.gh, repo: "o/r" }); t.add(entry(1, 5, { laneSide: { syncs: 2, baseConflicts: 1 } }));

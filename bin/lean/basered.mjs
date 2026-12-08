@@ -7,7 +7,7 @@
  * failure names, then the issue number in the commit message), 0 LLM calls.
  */
 import { createHash } from "node:crypto";
-import { basename } from "node:path";
+import { basename, dirname } from "node:path";
 import * as nodeFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -93,7 +93,7 @@ export async function attribute({ failed = [], git, base } = {}) {
 }
 
 /** Run each command once on a detached worktree of `mergeBase`, returning `[{command, rc, output}]` (output: ~4KB tail), with BASE_SHA and LANE_CHECK_BASE set to the merge base sha so diff-scoped guards see an empty diff; removed afterwards. Empty when the worktree cannot be made (every failure then stays the lane's). */
-export async function runOnBase({ commands = [], git, runCommand, mergeBase, cwd, env, timeoutMs, fs = nodeFs, alive = pidAlive, lockWaitMs = LOCK_WAIT_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+export async function runOnBase({ commands = [], git, runCommand, mergeBase, cwd, env, timeoutMs, seed = [], fs = nodeFs, alive = pidAlive, lockWaitMs = LOCK_WAIT_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   let dir = null, unlock = () => {};
   const out = [];
   try {
@@ -105,6 +105,7 @@ export async function runOnBase({ commands = [], git, runCommand, mergeBase, cwd
     let sha = ""; try { sha = String(await git(["rev-parse", mergeBase])).trim(); } catch { /* fall back to the ref */ }
     env = { ...(env ?? {}), BASE_SHA: sha || mergeBase, LANE_CHECK_BASE: sha || mergeBase };
     try { if (fs.existsSync(join(cwd, "node_modules"))) fs.symlinkSync(join(cwd, "node_modules"), join(dir, "node_modules")); } catch { /* best effort */ }
+    for (const f of seed ?? []) { try { const to = join(dir, f.path); fs.mkdirSync(dirname(to), { recursive: true }); fs.writeFileSync(to, f.content); } catch { /* best effort */ } } // #6715: a head-only test file runs against the base tree
     for (const command of commands) {
       let r;
       try { r = await runCommand({ command, cwd: dir, timeoutMs, env }); } catch (e) { r = { rc: MISSING_RC, output: String(e?.message ?? e) }; }

@@ -89,16 +89,6 @@
       "count": 1
     }
   },
-  "bin/lean/precheck.mjs": {
-    "no-use-before-define": {
-      "count": 2
-    }
-  },
-  "bin/lean/prefilter.mjs": {
-    "no-use-before-define": {
-      "count": 3
-    }
-  },
   "bin/lean/prompts.mjs": {
     "no-use-before-define": {
       "count": 4

@@ -819,7 +819,7 @@ export function providerLanes({ provider, laneArgs, ledgerFor, env = process.env
       if (st !== "running") {
         const last = await g(() => provider.fetchResult(h)); // it may have written the result just before exiting
         if (last) return last;
-        const why = `sandbox ${h.id} ${st} without a result${h.endReason ? ` (${h.endReason})` : ""}`; // #6538: the agent's reason, e.g. "exit code 0"
+        const why = `sandbox ${h.id} ${st} without a result${h.endReason ? ` (${h.endReason})` : ` (no end reason reported by agent ${typeof h?.agent === "string" && h.agent ? h.agent : "unknown"})`}`; // #6538: the agent's reason, e.g. "exit code 0"; #6662: its absence is named too
         const tail = await tailOf(h);
         // #5095: the pool account hit its usage limit: a known-time wait (held, never the breaker), not an engine-error
         const lim = usageLimitInTail(tail);

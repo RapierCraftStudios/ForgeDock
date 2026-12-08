@@ -628,6 +628,9 @@ export async function runStats(argv, deps = {}) {
     } catch (err) { process.stderr.write(`forgedock stats: ${err.message}\n`); return 1; }
   }
   if (opts.card && (opts.week || opts.month)) opts.since = new Date((deps.now?.() ?? Date.now()) - (opts.week ? 7 : 30) * 86400000).toISOString().slice(0, 10);
+  if (!opts.json) { // #6645: stderr, so stdout (and --json) is unchanged
+    try { const ol = await import("../lean/outcome-loop.mjs"); const line = ol.outcomeLoopLine(ol.readOutcomeLoop(process.cwd())); if (line) process.stderr.write(`${line}\n`); } catch { /* advisory */ }
+  }
   try {
     const report = await buildReport(opts, { onProgress: makeProgressPrinter(), ...deps });
     if (opts.card) {

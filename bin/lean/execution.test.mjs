@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Lane execution targets (#4253): config, sandbox-provider seam, ledger-tracked teardown, gc reaping, max_remote admission.
+// bin/lean siblings (#6716): rollup-runner is not enumerated here.
+// bin/lean siblings (#6742): claimed is not enumerated here.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
@@ -293,7 +295,7 @@ describe("providerLanes: sandbox ledger and teardown on every exit path (#4253)"
     assert.equal(r.terminalReason, "engine-error");
     assert.equal(r.agent, "legion");
     assert.equal(r.lostWithoutResult, true);
-    assert.match(r.detail, /^sandbox fake-7 exited without a result$/, "detail text unchanged");
+    assert.match(r.detail, /^sandbox fake-7 exited without a result \(no end reason reported by agent legion\)$/);
     const lim = await lost("x\n[lane] deferred: usage limit hit; resets at 3:20pm (UTC)\n");
     assert.equal(lim.terminalReason, "deferred");
     assert.equal(lim.code, "rate_limited");
@@ -1564,3 +1566,6 @@ describe("#6523 lane_tool_recipes", () => {
     assert.equal(parseExecution({}).laneToolRecipes, undefined);
   });
 });
+// #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.
+
+// #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.

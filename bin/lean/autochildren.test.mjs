@@ -91,7 +91,7 @@ describe("#4965 readers", () => {
   it("liveElsewhere holds the unsettled issues of other live batches of the repo only", () => {
     const mk = (o) => ({ readReport: () => o.report ?? null, readPlan: () => ({ repo: o.repo ?? "o/r" }), store: { load: () => ({ order: o.order, results: o.results ?? {} }) } });
     const bs = { a: mk({ order: [1, 2], results: { 1: {} } }), b: mk({ order: [3], report: {} }), c: mk({ order: [4], repo: "x/y" }), self: mk({ order: [5] }) };
-    const batchMod = { listBatches: () => Object.keys(bs), openBatch: (_r, id) => bs[id] };
+    const batchMod = { listBatches: () => Object.keys(bs), openBatch: (_r, id) => bs[id], reopenable: () => false };
     assert.deepEqual([...liveElsewhere({ batchMod, root: "/r", self: "self", repo: "o/r" })], [2]);
   });
 });

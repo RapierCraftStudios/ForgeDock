@@ -24,6 +24,7 @@ import { createHash } from "node:crypto";
 import { homedir, hostname } from "node:os";
 import { join, dirname, basename, relative, resolve, isAbsolute } from "node:path";
 import { safeSegment } from "./ledger.mjs";
+import { scanRepoSetupInstalls, setupDir, setupInstallArgv, setupProvidedEnv } from "../../scripts/ci-local/setup-installs.mjs";
 
 export const depcacheRoot = (env = process.env) => String(env.FORGE_DEPCACHE_ROOT ?? "").trim() || join(homedir(), ".forge", "depcache");
 /**
@@ -658,7 +659,58 @@ export function makeDepCache({ root = depcacheRoot(), exec, fs = nodeFs, now = (
    * Materialize or build node_modules/.venv for `wt`; one result per detected ecosystem. Never throws.
    * `env` (#4347): the lane's toolchain env (PATH with the pinned pm shims) for install/repair; absent means the host PATH.
    */
-  async function prepare({ wt, repoKey, env: laneEnv, publish: publishSnap = true } = {}) {
+  /**
+   * #6644: pre-install the packages the repo's CI workflows install in setup steps (scripts/ci-local/setup-installs.mjs), keyed by the
+   * hash of the extracted install lines, into <root>/<repo>/setup/setup-<hash> (never inside the worktree, #5819). Row, or null when
+   * the workflows install nothing. A failure names the failing setup step (the lane classifies it env.setup_step, #6565).
+   */
+  async function prepareSetup({ wt, repoKey, env: laneEnv, scan = scanRepoSetupInstalls } = {}) {
+    let found;
+    try { found = await scan({ repo: wt }); } catch { return null; }
+    if (!found?.installs?.length) return null;
+    const t0 = now();
+    const nsRoot = join(root, safeSegment(repoKey ?? "repo"));
+    const dir = setupDir(nsRoot, found.hash);
+    const base = { eco: "setup", key: found.hash, dir: ".", skipped: found.skipped, provided: found.installs.map((i) => i.line) };
+    if (inside(real(dirname(dir)) ?? dirname(dir), real(wt) ?? wt)) return { ...base, status: "failed", ms: 0, reason: "setup store inside the worktree" };
+    const manifest = join(dir, "manifest.json");
+    if (fs.existsSync(manifest)) return { ...base, status: "hit", ms: now() - t0, manifest };
+    const tmp = `${dir}.tmp-${pid}`;
+    fs.mkdirSync(dirname(dir), { recursive: true });
+    const res = await withLock(`${dir}.lock`, async () => {
+      if (fs.existsSync(manifest)) return { hit: true };
+      fs.rmSync(tmp, { recursive: true, force: true });
+      fs.mkdirSync(tmp, { recursive: true });
+      for (const i of found.installs) {
+        const [cmd, args, extra] = setupInstallArgv(i, tmp);
+        try { await exec(cmd, args, { cwd: tmp, env: { ...(laneEnv ?? {}), ...env(), ...extra }, timeoutMs: installTimeoutMs }); } catch (e) { fs.rmSync(tmp, { recursive: true, force: true }); return { fail: i, error: msg(e) }; }
+      }
+      // the env points at the final location: rename first, then write the manifest that marks the store complete
+      fs.mkdirSync(dirname(dir), { recursive: true });
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.renameSync(tmp, dir);
+      fs.writeFileSync(manifest, JSON.stringify({ hash: found.hash, lines: base.provided, env: setupProvidedEnv(dir) }));
+      return {};
+    });
+    if (!res.locked) return { ...base, status: "failed", ms: now() - t0, reason: "setup install lock busy" };
+    const v = res.value;
+    if (!v.fail) { try { fs.rmSync(`${dir}.failed.json`, { force: true }); } catch { /* best effort */ } }
+    if (v.fail) {
+      // the marker lets the replayed job (scripts/ci-local/run.mjs) name the failed pre-install in its setup-gap line (#6565 env.setup_step)
+      try { fs.mkdirSync(dirname(dir), { recursive: true }); fs.writeFileSync(`${dir}.failed.json`, JSON.stringify({ step: v.fail.step, line: v.fail.line, reason: v.error.slice(0, 200) })); } catch { /* best effort */ }
+      return { ...base, eco: null, setup: true, status: "failed", ms: now() - t0, step: v.fail.step, reason: `setup step ${v.fail.step} (${v.fail.line}) failed: ${v.error}`.slice(0, 300) };
+    }
+    return { ...base, status: v.hit ? "hit" : "installed", ms: now() - t0, manifest };
+  }
+
+  async function prepare(o = {}) {
+    const rows = await prepareLocks(o);
+    if (disabled()) return rows;
+    const s = await prepareSetup(o).catch(() => null); // additive: a repo whose workflows install nothing gets the lockfile rows unchanged
+    return s ? [...rows, s] : rows;
+  }
+
+  async function prepareLocks({ wt, repoKey, env: laneEnv, publish: publishSnap = true } = {}) {
     if (disabled()) return [{ status: "skipped", eco: null, key: null, ms: 0, reason: "FORGE_DEPCACHE=0" }];
     let found;
     try { found = detect(fs, wt); } catch (e) { return [{ status: "failed", eco: null, key: null, ms: 0, reason: msg(e) }]; }
@@ -753,6 +805,6 @@ export function makeDepCache({ root = depcacheRoot(), exec, fs = nodeFs, now = (
     return removed;
   }
 
-  return Object.assign(api, { env, prepare, describe, prune, scan, remove, root, linkTree, readOnly, safeRm });
+  return Object.assign(api, { env, prepare, prepareSetup, describe, prune, scan, remove, root, linkTree, readOnly, safeRm });
 }
 

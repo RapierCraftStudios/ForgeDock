@@ -31,6 +31,16 @@ describe("pool/image/manifest.json", () => {
     assert.equal(new Set(names).size, names.length);
     for (const t of manifest.tools) assert.ok(t.binary && CHECKS[t.kind], `${t.name}: binary/kind`);
   });
+  it("#6694 pins the lint tools (shellcheck, actionlint): manifest version+sha256 match the Dockerfile ARGs", () => {
+    const docker = lines.join("\n");
+    for (const n of ["shellcheck", "actionlint"]) {
+      const e = manifest.tools.find((t) => t.name === n); const U = n.toUpperCase();
+      assert.equal(e.kind, "download", `${n} is a pinned download, not an unpinned apt package`);
+      assert.match(e.sha256, /^[0-9a-f]{64}$/);
+      assert.ok(docker.includes(`ARG ${U}_VERSION=${e.version}`), `${n} version matches the Dockerfile`);
+      assert.ok(docker.includes(`ARG ${U}_SHA256=${e.sha256}`), `${n} sha256 matches the Dockerfile`);
+    }
+  });
   for (const e of manifest.tools) {
     it(`Dockerfile installs ${e.name}`, () => assert.ok(CHECKS[e.kind](e), `${e.name} (${e.kind}) not installed by Dockerfile`));
   }

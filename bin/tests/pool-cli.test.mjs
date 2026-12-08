@@ -85,6 +85,22 @@ describe("forgedock pool (#4544)", () => {
       await assert.rejects(runDeps(["upgrade", "a1", "--wait", "--timeout", "3"], s2, (m) => (m === "GET" ? agents(1) : { ok: true, status: 202, data: { pending: true, draining: 1 } }), deps), /after 3s/);
       assert.equal(s2.calls.filter((c) => c.method === "POST").length, 1);
     });
+    it("pool upgrade --wait: unknown engine_version is not success (#6630)", async () => {
+      const lines = [];
+      const capture = async (fn) => { const log = console.log; console.log = (...a) => lines.push(a.join(" ")); try { await fn(); } finally { console.log = log; } };
+      const status = (v) => ({ ok: true, status: 200, data: { agents: [{ name: "a1", engine_version: v }] } });
+      const post = { ok: true, status: 202, data: { target: { version: "2.0.0" } } };
+      let t = 0;
+      const deps = { sleep: async (ms) => { t += ms; }, now: () => t, pollMs: 1000 };
+      const s = setup();
+      await assert.rejects(capture(() => poolFromCli(["upgrade", "a1", "--wait", "--timeout", "3", "--config", s.config], { poolDeps: { call: s.reply((m) => (m === "GET" ? status(undefined) : post)), ...deps } })), /still on unknown after 3s/);
+      assert.doesNotMatch(lines.join("\n"), /now on/);
+      t = 0; let polls = 0;
+      const s2 = setup();
+      await capture(() => poolFromCli(["upgrade", "a1", "--wait", "--config", s2.config], { poolDeps: { call: s2.reply((m) => (m === "GET" ? status(polls++ < 2 ? undefined : "2.0.0") : post)), ...deps } }));
+      assert.match(lines.join("\n"), /a1: now on 2\.0\.0/);
+      assert.ok(polls >= 3);
+    });
     it("pool upgrade --now posts force:true; idle or unreported active upgrades as before", async () => {
       const s = setup(); const bodies = [];
       const reply = async (base, method, path, o) => { if (method === "POST") bodies.push(o.body); return agents(3); };

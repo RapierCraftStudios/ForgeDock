@@ -37,6 +37,16 @@ export function jsRunner(read) {
   return null;
 }
 
+/** #6693: the collection-only form of a simple pytest/jest/vitest command (the runnability probe), or null when the runner has none (node --test) or the command is compound. */
+export function collectProbe(command) {
+  const c = String(command ?? "").trim();
+  if (/[&;|`$()<>]/.test(c.replace(/\$\{FORGE_HOST_PARALLELISM:\+[^}]*\}/g, ""))) return null;
+  if (/^(?:python3? -m pytest|pytest)\b/.test(c)) return `${c} --collect-only -q`;
+  if (/^npx jest\b/.test(c)) return `${c} --listTests`;
+  if (/^npx vitest run\b/.test(c)) return c.replace(/^npx vitest run/, "npx vitest list");
+  return null;
+}
+
 /** Import distance (edges) from any changed file to each file that reaches it (breadth-first over reverse imports), and each file's direct import count. */
 export function distances({ files, changed, read }) {
   const { deps } = buildGraph({ files, read });

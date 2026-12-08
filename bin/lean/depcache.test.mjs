@@ -904,3 +904,62 @@ describe("depcache (#5819): a failed publish or materialize never touches worksp
     assert.equal(clean(wt), "");
   });
 });
+
+describe("#6644 workflow setup installs", () => {
+  const PY = { eco: "pip", specs: ["libcst"], line: "pip install libcst", job: "gha:ci:spec", step: "Install libcst" };
+  const NODE = { eco: "npm", specs: ["ts-morph@23.0.0"], line: "npm install ts-morph@23.0.0", job: "gha:ci:ast", step: "Install ts-morph" };
+  const hashOf = (installs) => `h${installs.length}${installs[0].eco}`;
+  /** Fake installer: creates what the real one leaves under --target/--prefix; refuses the network on request. */
+  const setupExec = ({ offline = false, fail = null } = {}) => {
+    const calls = [];
+    const exec = async (cmd, args, o) => {
+      calls.push([cmd, ...args]);
+      if (offline) throw new Error("network unreachable");
+      if (fail && args.includes(fail)) throw new Error("no matching distribution");
+      const at = (flag) => args[args.indexOf(flag) + 1];
+      if (cmd === "python3") put(join(at("--target"), "bin", "libcst-tool"), "#!py\n", 0o755);
+      if (cmd === "npm") put(join(at("--prefix"), "node_modules", ".bin", "ts-morph"), "#!js\n", 0o755);
+      return "";
+    };
+    return { exec, calls };
+  };
+  const scanOf = (installs, skipped = []) => async () => ({ installs, skipped, hash: hashOf(installs) });
+  for (const [name, inst, probe] of [["python", [PY], "py/bin/libcst-tool"], ["node", [NODE], "node/node_modules/.bin/ts-morph"]]) {
+    it(`${name} repo: installs once outside the worktree, then the second lane hits with no network`, async () => {
+      const base = scratch(), root = join(base, "cache"), wt1 = join(base, "wt1"), wt2 = join(base, "wt2");
+      mkdirSync(wt1); mkdirSync(wt2);
+      const first = setupExec();
+      const r1 = await makeDepCache({ root, exec: first.exec, env: {}, pollMs: 5 }).prepareSetup({ wt: wt1, repoKey: "r", scan: scanOf(inst) });
+      assert.equal(r1.status, "installed");
+      assert.ok(existsSync(join(dirname(r1.manifest), probe)));
+      assert.ok(!r1.manifest.startsWith(wt1), "the store is outside the worktree");
+      const m = JSON.parse(readFileSync(r1.manifest, "utf8"));
+      assert.deepEqual(m.lines, inst.map((i) => i.line));
+      assert.ok(m.env.PATH);
+      const offline = setupExec({ offline: true });
+      const r2 = await makeDepCache({ root, exec: offline.exec, env: {}, pollMs: 5 }).prepareSetup({ wt: wt2, repoKey: "r", scan: scanOf(inst) });
+      assert.equal(r2.status, "hit");
+      assert.equal(offline.calls.length, 0);
+      assert.deepEqual(readdirSync(wt1), [], "no workspace source touched");
+    });
+  }
+  it("a failed install is reported with the failing step and leaves a marker, never a half store", async () => {
+    const base = scratch(), root = join(base, "cache"), wt = join(base, "wt");
+    mkdirSync(wt);
+    const f = setupExec({ fail: "libcst" });
+    const r = await makeDepCache({ root, exec: f.exec, env: {}, pollMs: 5 }).prepareSetup({ wt, repoKey: "r", scan: scanOf([PY]) });
+    assert.equal(r.status, "failed"); assert.equal(r.step, "Install libcst"); assert.equal(r.eco, null);
+    assert.match(r.reason, /Install libcst/);
+    const marker = join(root, "r", "setup", `setup-${hashOf([PY])}.failed.json`);
+    assert.equal(JSON.parse(readFileSync(marker, "utf8")).step, "Install libcst");
+    assert.ok(!existsSync(join(root, "r", "setup", `setup-${hashOf([PY])}`)));
+  });
+  it("prepare adds a setup row only when workflows install something; lockfile rows are unchanged", async () => {
+    const base = scratch(), root = join(base, "cache"), wt = join(base, "wt");
+    mkdirSync(wt);
+    const f = setupExec();
+    const none = await makeDepCache({ root, exec: f.exec, env: {}, pollMs: 5 }).prepare({ wt, repoKey: "r" });
+    assert.equal(none.some((r) => r.eco === "setup"), false);
+    assert.equal(none[0].reason, "no lockfile");
+  });
+});

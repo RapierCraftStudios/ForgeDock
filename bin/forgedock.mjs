@@ -1179,6 +1179,7 @@ async function initFlow(c) {
       stagingBranch: draft.branches.staging.value,
       sandboxes: draft.meta?.sandboxes, // #5450: commented verify.sandboxes proposal
       ciTiers: draft.meta?.ciTiers, // #6373: commented ci.tiers proposal
+      outcomeLoop: draft.meta?.outcomeLoop, // #6645: commented outcome-loop proposal
     });
     atomicWriteFile(outputPath, content);
     ensureToolStateIgnored(c);
@@ -3452,6 +3453,13 @@ async function doctor(fix = false, verbose = false) {
     } catch { /* no systemd here: nothing to report */ }
   }
 
+  // ── Outcome loop status (#6645): informational line, absent when all four features are configured ──
+  try {
+    const { readOutcomeLoop, outcomeLoopLine } = await import("./lean/outcome-loop.mjs");
+    const ol = outcomeLoopLine(readOutcomeLoop(process.cwd()));
+    if (ol) console.log(`  ${ol}`);
+  } catch { /* advisory: never fail doctor */ }
+
   // ── Summary ────────────────────────────────────────────────────────────────
   console.log("");
   if (fix && fixesApplied > 0) {
@@ -4112,6 +4120,13 @@ switch (command) {
     const c = ctx();
     // #5167: `--batch <id>` is not the status directory
     const statusArgs = positional.slice(1), bi = statusArgs.indexOf("--batch");
+    if (statusArgs.includes("--owner-queue") || process.argv.includes("--owner-queue")) { // #6650: GitHub-only owner queue
+      const { ownerQueue, renderQueue } = await import("./lean/owner-queue.mjs");
+      const ri = process.argv.indexOf("--repo");
+      const q = await ownerQueue({ io: { gh: async (a) => execFileSync("gh", a, { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] }) }, repo: ri !== -1 ? process.argv[ri + 1] : "" });
+      c.stdout.write((process.argv.includes("--json") ? JSON.stringify(q, null, 2) : renderQueue(q)) + "\n");
+      break;
+    }
     const statusDir = statusArgs.find((a, i) => !(bi !== -1 && (i === bi || i === bi + 1)));
     if (statusDir) c.cwd = resolve(statusDir);
     await statusScreen(c);
