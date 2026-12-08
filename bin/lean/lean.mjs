@@ -2670,16 +2670,16 @@ export async function runCore(o) {
     function fixRound(...a) { stageRep?.note(fixReason(a[3], a[2])); return phaseLedger.during("fix", () => fixRoundRaw(...a)); } // #5649: fix rounds are their own ledger phase
     // #5728: a context-ceiling restart of a fix resume carries the failure list (no diff), not the full build prompt
     const fixResumeRestart = (task) => () => fixSessionPrompt({ task, stat: "", base, contract: frozen, title: iss?.title ?? "", summary: issueSummary(iss?.body) });
-    async function fixRoundRaw(kind, task, failures, trigger, failureText = "", narrow = null) { // #5348: `narrow` {files} = the minimal profile (no diff, no lane text)
+    async function fixRoundRaw(kind, task, failures, trigger, failureText = "", narrow = null, attemptTrigger = trigger) { // #5348: `narrow` {files} = the minimal profile (no diff, no lane text)
       await notePitfall(trigger, failureText); await escalateOn(trigger); // #4375: learned once the same gate passes; #4394
-      if (!freshFix(kind, failures)) return await builder(++attemptN, task, sessionId ?? null, false, fixResumeRestart(task), { mode: "resume", trigger });
+      if (!freshFix(kind, failures)) return await builder(++attemptN, task, sessionId ?? null, false, fixResumeRestart(task), { mode: "resume", trigger: attemptTrigger });
       const before = String(await git(["rev-parse", "HEAD"])).trim();
       const ex = [".", `:!${LEAN_DIR}`], diff = narrow ? "" : String(await git(["diff", `${base}...HEAD`, "--", ...ex]).catch(() => "")), stat = narrow ? "" : String(await git(["diff", "--stat", `${base}...HEAD`, "--", ...ex]).catch(() => ""));
       const prompt = narrow ? narrowFixPrompt({ task, contract: frozen, files: narrow.files }) : fixSessionPrompt({ task, diff, stat, base, contract: frozen, title: iss?.title ?? "", summary: issueSummary(iss?.body) });
-      const r = await builder(++attemptN, prompt, null, false, () => prompt, { model: escalated ? null : fixModel ?? reviewerModel, mode: "fresh", keepSession: true, ...(narrow ? { profile: "narrow" } : {}), trigger });
+      const r = await builder(++attemptN, prompt, null, false, () => prompt, { model: escalated ? null : fixModel ?? reviewerModel, mode: "fresh", keepSession: true, ...(narrow ? { profile: "narrow" } : {}), trigger: attemptTrigger });
       if (!sessionId || String(await git(["rev-parse", "HEAD"])).trim() !== before) return r;
       T.decisions.push(`Fresh ${kind} fix session made no commit; builder session resumed once`);
-      return await builder(++attemptN, task, sessionId, false, fixResumeRestart(task), { mode: "resume", trigger });
+      return await builder(++attemptN, task, sessionId, false, fixResumeRestart(task), { mode: "resume", trigger: attemptTrigger });
     }
     /** #5348: commit what the engine applied without a model (only the files it wrote); the findings it fixed were named by a detector. */
     async function mechCommit(gate, applied, paths) {
@@ -3299,7 +3299,7 @@ export async function runCore(o) {
           if (pf.ok !== true && failures.length) {
             T.decisions.push(`The builder reported done without running \`forgedock conformance check\`; the engine ran it (${failures.length} finding(s)) and resumed the builder once with the exact output`);
             const withExact = (prompt) => `${prompt}\n\nThe engine ran \`forgedock conformance check\` on your final tree because you did not. Its exact output:\n\n${capText(String(pf.text ?? ""), 8000)}`;
-            await fixRound("conformance", withExact(conformanceResumePrompt(failures, vcfg.mode, lane)), failures, "conformance", failureLog(failures));
+            await fixRound("conformance", withExact(conformanceResumePrompt(failures, vcfg.mode, lane)), failures, "conformance", failureLog(failures), null, "handoff");
             result = (await readResult()) ?? result;
             await syncPreflight();
           }
@@ -3331,7 +3331,7 @@ export async function runCore(o) {
         if (red.length) ev({ event: "SELF_CHECK_RED", codes: red.map((f) => f.code) });
         if (red.some((f) => f.code === CONFORMANCE_MATRIX_EMPTY)) matrixResumed = true;
         if (red.some((f) => f.code === CONFORMANCE_MATRIX_EMPTY)) ev({ event: "HANDOFF_MATRIX_EMPTY", rows: red.filter((f) => f.code === CONFORMANCE_MATRIX_EMPTY).map((f) => String(f.detail).split(":")[0]) }); // R2: handoff refused until every requirement row is closed
-        if (red.length) await fixRound("conformance", conformanceResumePrompt(red, vcfg.mode, lane), red, "conformance", failureLog(red));
+        if (red.length) await fixRound("conformance", conformanceResumePrompt(red, vcfg.mode, lane), red, "conformance", failureLog(red), null, "handoff");
         if (red.length) result = (await readResult()) ?? result;
       }
       if (result?.status === "fixed" && sessionId && !isSplit && !adoptPr && frozen) { // R2 (#4149): the implement-done hand-off is refused while any requirement -> file:line -> test row is empty
@@ -3339,7 +3339,7 @@ export async function runCore(o) {
         let rows = empty();
         if (rows.length && !matrixResumed) { // not already resumed by the self-check round above: resume once
           ev({ event: "HANDOFF_MATRIX_EMPTY", rows: rows.map((f) => String(f.detail).split(":")[0]), resumed: true });
-          await fixRound("conformance", conformanceResumePrompt(rows, vcfg.mode, lane), rows, "conformance", failureLog(rows));
+          await fixRound("conformance", conformanceResumePrompt(rows, vcfg.mode, lane), rows, "conformance", failureLog(rows), null, "handoff");
           result = (await readResult()) ?? result;
           rows = result?.status === "fixed" ? empty() : [];
         }

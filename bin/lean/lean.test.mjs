@@ -8679,7 +8679,7 @@ describe("#4362 attempt triggers", () => {
     const known = (lit, l, n) => assert.ok(lit && TRIGGERS.includes(lit), `lean.mjs:${n} passes no known trigger: ${l.trim().slice(0, 120)}`);
     const fixLines = at(/async function fixRoundRaw\(/)[0][1];
     for (const [l, n] of builderSites) {
-      if (n > fixLines && n < fixLines + 10 && /trigger \}\)/.test(l)) continue; // fixRound forwards its own trigger, checked below
+      if (n > fixLines && n < fixLines + 10 && /trigger(?:: attemptTrigger)? \}\)/.test(l)) continue; // fixRound forwards its own trigger, checked below
       known(/trigger: "([a-z_]+)"/.exec(l)?.[1], l, n);
     }
     // #4375: a fixRound call may pass the failure text after its trigger
