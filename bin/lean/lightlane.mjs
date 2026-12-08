@@ -213,7 +213,7 @@ export async function runLightStep(ctx) {
     // #4451: the three deterministic gates are independent, so they run concurrently
     const [repro, numstat, shape] = await Promise.all([ctx.reproOf(contract), ctx.numstat(), ctx.apiShape()]);
     const diff = parseNumstat(numstat), apiShape = apiShapeReasons(shape);
-    const t = upgradeTriggers({ diff, repro, testFailures, riskPaths: ctx.riskPaths ?? [], apiShape, cfg: ctx.cfg ?? {} });
+    const t = upgradeTriggers({ diff, repro, testFailures, riskPaths: ctx.riskPaths ?? [], apiShape, cfg: ctx.cfg ?? {}, reproRequired: ctx.reproRequired !== false });
     const outside = predicted ? scopeCreep(now, predicted) : [];
     const reasons = outside.length ? [...t.reasons, { code: "scope_creep", detail: `changed file(s) the issue does not name: ${one(outside.slice(0, 5).join(", "))}` }] : t.reasons;
     const latest = deriveLightContract({ title: ctx.title, issueText: ctx.issueText, result: (await ctx.readResult()) ?? result, files: now, predictedFiles: predicted });

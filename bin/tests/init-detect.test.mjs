@@ -776,3 +776,24 @@ it("#6373 buildMinimalForgeYaml embeds the ci.tiers proposal and is unchanged wi
   assert.equal(buildMinimalForgeYaml({ ...b, ciTiers: {} }), buildMinimalForgeYaml(b));
   assert.match(buildMinimalForgeYaml({ ...b, ciTiers: { nightly: ["n.yml"] } }), /^#     nightly: \[n.yml\]$/m);
 });
+
+import { detectOutcomeLoop, outcomeLoopProposalYaml } from "../init-outcome.mjs";
+const mkfs = (files) => ({ existsSync: (f) => f in files || Object.keys(files).some((k) => k.startsWith(`${f}/`)), readFileSync: (f) => files[f], readdirSync: (d) => Object.keys(files).filter((k) => k.startsWith(`${d}/`)).map((k) => k.slice(d.length + 1)) });
+it("#6645 detectOutcomeLoop: Node env-flag registry, Python settings registry, and none", () => {
+  const node = detectOutcomeLoop("/n", mkfs({ "/n/.env.example": "FEATURE_NEW_CHECKOUT=false\n", "/n/docker-compose.yml": "services:\n  prometheus:\n    image: prom\n" }));
+  assert.deepEqual(node.rollouts, [".env.example"]);
+  assert.deepEqual(node.metrics, ["docker-compose.yml"]);
+  const py = detectOutcomeLoop("/p", mkfs({ "/p/settings.py": "ENABLE_NEW_SEARCH = False\n" }));
+  assert.deepEqual(py.rollouts, ["settings.py"]);
+  const none = detectOutcomeLoop("/q", mkfs({ "/q/README.md": "hi" }));
+  assert.deepEqual(none, { rollouts: [], metrics: [], labels: [] });
+  assert.equal(outcomeLoopProposalYaml(none), "");
+  assert.equal(detectOutcomeLoop("/r", mkfs({ "/r/.env.example": "PORT=3000\n" })).rollouts.length, 0); // negative: no flag-shaped keys
+});
+it("#6645 outcome proposal is commented and absent output is unchanged", () => {
+  const b = { projectName: "A", owner: "o", repo: "r", root: "/r", worktreeBase: "/r/w", defaultBranch: "main", stagingBranch: "staging" };
+  assert.equal(buildMinimalForgeYaml({ ...b, outcomeLoop: { rollouts: [], metrics: [], labels: [] } }), buildMinimalForgeYaml(b));
+  const y = buildMinimalForgeYaml({ ...b, outcomeLoop: { rollouts: [".env.example"], metrics: [], labels: [] } });
+  assert.match(y, /^#   files: ".env.example"$/m);
+  assert.doesNotMatch(y, /^rollouts:/m);
+});

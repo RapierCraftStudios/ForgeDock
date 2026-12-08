@@ -32,6 +32,7 @@ ForgeDock Doctor — Installation Health Check
   ⚠  GitHub App / bot token
        Note: pipeline commands use your active `gh auth` (personal token, unless you've manually configured a bot token). Installing the GitHub App alone does not create one — see docs/CONFIG.md "GitHub App Install".
   ✔  Resource hygiene  owned: none; 0 reclaimable
+  outcome loop: off (prod_watch, rollouts, outcome_evidence, post_deploy)
 
 6 check(s) failed, 4 warning(s). See fix hints above.
   Some of these may be auto-fixable: run npx forgedock doctor --fix
