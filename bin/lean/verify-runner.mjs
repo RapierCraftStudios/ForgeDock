@@ -5,7 +5,7 @@
 // Every effect (environment, tester session, clock, post) is injected, so the module runs under stub fixtures.
 import { routeProbes } from "./probes.mjs";
 
-export const VERIFY_MARKER = "FORGE:VERIFY";
+export const VerifyRunnerVERIFY_MARKER = "FORGE:VERIFY";
 export const ENV_UNRUNNABLE = "env.unrunnable"; // same label as precheck.mjs (#6693)
 export const VERDICTS = Object.freeze(["pass", "fail", "no_delta", "inconclusive"]);
 export const DEFAULT_BUDGET = Object.freeze({ probes: 15, turns: 12, seconds: 600, rounds: 1 });
@@ -70,7 +70,7 @@ export function consolidatedReport(results) {
 export function renderVerify({ results, mode, env }) {
   const rows = results.map((r) => `| ${r.requirement} | ${r.verdict}${r.verdict === "no_delta" ? " (passes on base too: reviewer, check)" : ""} | ${cut(r.head?.ran ?? r.action, 120).replace(/\|/g, "\\|")} | ${cut(r.head?.observed ?? "", 160).replace(/[|\n]/g, " ")} |`);
   const ev = results.filter((r) => r.head).map((r) => `#### ${r.requirement}\nhead: \`${cut(r.head.ran, 200)}\`\n\n\`\`\`\n${cut(r.head.output)}\n\`\`\`\n${r.base ? `base:\n\n\`\`\`\n${cut(r.base.output)}\n\`\`\`\n` : ""}`);
-  return `<!-- ${VERIFY_MARKER} ${mode} -->\n## Acceptance verification (${mode})\n\n${env && env.ok === false ? `Environment: ${env.code}\n\n` : ""}| Requirement | Verdict | Ran | Observed |\n|---|---|---|---|\n${rows.join("\n")}\n\n${ev.join("\n")}`;
+  return `<!-- ${VerifyRunnerVERIFY_MARKER} ${mode} -->\n## Acceptance verification (${mode})\n\n${env && env.ok === false ? `Environment: ${env.code}\n\n` : ""}| Requirement | Verdict | Ran | Observed |\n|---|---|---|---|\n${rows.join("\n")}\n\n${ev.join("\n")}`;
 }
 
 /**
@@ -102,7 +102,7 @@ export async function runVerify({ probes, requirements = [], budget = DEFAULT_BU
  */
 export async function verifyStage({ mode, probes, requirements, budget, env, tester, scratch, now, post, builderRound, diffFor, ev = () => {} }) {
   if (!routeProbes(probes).inLane.length) return { env: null, results: [], rounds: 0, replaced: false };
-  if (!env.ok) { ev({ event: "VERIFY_ENV_UNRUNNABLE", code: env.code, error: env.error }); await post([VERIFY_MARKER], renderVerify({ results: [], mode, env })); return { env, results: [], rounds: 0, replaced: false };
+  if (!env.ok) { ev({ event: "VERIFY_ENV_UNRUNNABLE", code: env.code, error: env.error }); await post([VerifyRunnerVERIFY_MARKER], renderVerify({ results: [], mode, env })); return { env, results: [], rounds: 0, replaced: false };
   }
   const dirs = { head: env.headDir, base: env.baseDir }, args = { probes, requirements, budget, tester, dirs, scratch, now, diffFor };
   let results = await runVerify(args), rounds = 0;
@@ -114,6 +114,6 @@ export async function verifyStage({ mode, probes, requirements, budget, env, tes
     results = results.map((r) => again.find((x) => x.requirement === r.requirement) ?? r);
   }
   ev({ event: mode === "shadow" ? "VERIFY_SHADOW" : "VERIFY_RESULT", mode, rounds, verdicts: Object.fromEntries(results.map((r) => [r.requirement, r.verdict])) });
-  await post([VERIFY_MARKER], renderVerify({ results, mode, env }));
+  await post([VerifyRunnerVERIFY_MARKER], renderVerify({ results, mode, env }));
   return { env, results, rounds, replaced: mode === "enforce" };
 }
