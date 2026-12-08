@@ -159,9 +159,10 @@ const lineCount = (v) => { const n = Number(v); return Number.isFinite(n) && n >
  * Upgrade triggers of a light lane: {upgrade, reasons:[{code, detail}]}. diff: {files:[{path, added, deleted}]}
  * (git numstat; "-" binary counts 0). repro: {base, head} words of scripts/acceptance-red-green.sh. testFailures: count
  * of failed targeted-test runs. apiShape: public-API-shape changes from #4449 (strings or {symbol, kind}).
+ * reproRequired false (#6663: no repro gate for the lane, e.g. a non-bug issue) drops repro_not_red; a missing repro is not a failed check.
  * Codes: diff_lines, diff_files (non-test files only), repro_not_red, tests_failed_twice, risk_path (every path), api_shape.
  */
-export function upgradeTriggers({ diff = null, repro = null, testFailures = 0, riskPaths = [], apiShape = [], cfg = {} } = {}) {
+export function upgradeTriggers({ diff = null, repro = null, testFailures = 0, riskPaths = [], apiShape = [], cfg = {}, reproRequired = true } = {}) {
   const c = cfgOf(cfg);
   const reasons = [];
   const rows = (Array.isArray(diff?.files) ? diff.files : []).filter((f) => f && String(f.path ?? "").trim());
@@ -171,7 +172,7 @@ export function upgradeTriggers({ diff = null, repro = null, testFailures = 0, r
   const nFiles = uniquePaths(nonTest.map((f) => f.path)).length;
   if (nFiles > c.maxFiles) reasons.push({ code: "diff_files", detail: `${nFiles} non-test files (max ${c.maxFiles})` });
   const base = repro && typeof repro === "object" ? String(repro.base ?? "") : "";
-  if (base !== "FAILED") reasons.push({ code: "repro_not_red", detail: base ? `repro on base: ${base}` : "no repro result" });
+  if (reproRequired !== false && base !== "FAILED") reasons.push({ code: "repro_not_red", detail: base ? `repro on base: ${base}` : "no repro result" });
   const fails = Number(testFailures);
   if (Number.isFinite(fails) && fails >= 2) reasons.push({ code: "tests_failed_twice", detail: `${fails} failed test runs` });
   for (const d of riskDetails(uniquePaths(rows.map((f) => f.path)), riskPaths)) reasons.push({ code: "risk_path", detail: d });
