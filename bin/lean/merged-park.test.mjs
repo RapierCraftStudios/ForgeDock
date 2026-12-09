@@ -85,6 +85,31 @@ describe("repairReopenedTerminal (#6681)", () => {
     assert.deepEqual(await repairReopenedTerminal({ gh: bad, repo: "o/r", issues: [{ number: 7, labels: ["workflow:invalid"] }] }), []);
     assert.ok(!after.calls.some((c) => c.includes("issue edit")));
   });
+  it("lists each terminal label on its own (a comma pair is an AND filter) and merges by issue number (#6849)", async () => {
+    const calls = [];
+    const gh = async (a) => {
+      calls.push(a.join(" "));
+      if (a[0] !== "api") return a[0] === "issue" ? "" : "";
+      const q = decodeURIComponent(a[1]);
+      if (/labels=workflow:merged,workflow:invalid/.test(q)) return "[]"; // AND filter: matches nothing
+      if (q.includes("labels=workflow:merged&")) return JSON.stringify([{ number: 7, labels: [{ name: "workflow:merged" }] }, { number: 8, labels: [{ name: "workflow:merged" }, { name: "workflow:invalid" }] }]);
+      if (q.includes("labels=workflow:invalid&")) return JSON.stringify([{ number: 8, labels: [{ name: "workflow:merged" }, { name: "workflow:invalid" }] }, { number: 9, labels: [{ name: "workflow:invalid" }] }]);
+      return "";
+    };
+    const seen = [];
+    const g2 = async (a) => { if (a[0] === "api" && a[1].includes("/timeline")) seen.push(a[1]); return gh(a); };
+    await repairReopenedTerminal({ gh: g2, repo: "o/r" });
+    const lists = calls.filter((c) => c.includes("issues?state=open"));
+    assert.equal(lists.length, 2);
+    assert.ok(lists.every((c) => !c.includes(",") && !c.includes("%2C")));
+    assert.equal(new Set(calls.filter((c) => /events|timeline/.test(c)).map((c) => c.match(/issues\/(\d+)/)?.[1])).size, 3, "issues 7, 8, 9 each examined once");
+  });
+  it("one unreadable label query does not stop the other", async () => {
+    const gh = async (a) => { if (a[0] === "api" && a[1].includes("labels=workflow%3Amerged")) throw new Error("x"); if (a[0] === "api" && a[1].includes("issues?state=open")) return JSON.stringify([{ number: 9, labels: [{ name: "workflow:invalid" }] }]); return ""; };
+    const calls = [];
+    await repairReopenedTerminal({ gh: async (a) => { calls.push(a.join(" ")); return gh(a); }, repo: "o/r" });
+    assert.ok(calls.some((c) => /issues\/9\//.test(c)));
+  });
   it("class-sync issue is not closed on a verdict: isClassSync names only source:class-sync", () => {
     assert.equal(isClassSync({ labels: [{ name: "source:class-sync" }] }), true);
     assert.equal(isClassSync({ labels: ["bug", "source:class-sync"] }), true);

@@ -78,11 +78,11 @@ describe("live reconcile (#5704)", () => {
     }
   });
 
-  it("#6680: no merged PR off the default branch means no awaiting-promotion label (and a stale one is dropped)", async () => {
+  it("#6680/#6849: the fix (FORGE:TRAJECTORY) is not on main: the label is evidence-backed even with no lane-branch PR", async () => {
     const w = world({ ancestor: false, headPrs: [], labels: ["workflow:merged", "awaiting-promotion"] });
     const r = await reconcile(w);
     assert.deepEqual(r.rows.map((x) => x.outcome), ["awaiting-promotion"]);
-    assert.ok(!w.labels.includes("awaiting-promotion"));
+    assert.ok(w.labels.includes("awaiting-promotion"));
     assert.ok(w.edits.every((e) => !e.includes("needs-human")));
   });
   it("a check that fails after going live is never closed: post-deploy-failed added, awaiting-promotion removed, output commented", async () => {

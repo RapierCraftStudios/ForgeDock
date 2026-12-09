@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /**
  * #6680: evidence for `awaiting-promotion`. The label means "merged to a non-default lane, not on the default branch yet". It is
- * applied only with that evidence: at least one PR from `feat/issue-<n>-lean` merged to a branch other than the default whose merge
+ * applied only with that evidence: at least one PR of the fix (the lane branch `feat/issue-<n>-lean`, any merged PR whose title/body closes the issue, or the
+ * trusted FORGE:TRAJECTORY `merged at <sha>`; never the branch-name convention alone, #6849) merged to a branch other than the default whose merge
  * commit is not an ancestor of origin/<default>. No merged PR is no label (an open FORGE:DEPENDENCY maps to `waiting-dependency`);
  * a PR already on the default branch releases the hold. Facts only (gh + git), no model call, never throws.
  */
 import { REMEDIATION_TRACKED_MARKER } from "./issuewatch-reconcile.mjs";
+import { closesRe } from "./probe.mjs";
+import { isTrustedComment } from "../engine/phases.mjs";
 
 export const WAITING_DEPENDENCY_LABEL = "workflow:waiting-dependency";
 
@@ -21,6 +24,16 @@ export function dependencyRefs(comments) {
   if (!b || /Dependency satisfied/i.test(b)) return [];
   const head = /^##\s*(?:Blocked by|Waiting on)\b(.*)$/im.exec(b);
   return head ? [...new Set([...head[1].matchAll(/#(\d+)/g)].map((m) => Number(m[1])))] : [];
+}
+
+/** The sha of the newest trusted FORGE:TRAJECTORY `merged at <sha>` comment, or null. */
+function trajectorySha(comments) {
+  for (const c of [...(comments ?? [])].reverse()) {
+    if (!String(c?.body ?? "").includes("FORGE:TRAJECTORY") || !isTrustedComment(c)) continue;
+    const m = /merged at ([0-9a-f]{7,40})\b/.exec(c.body);
+    if (m) return m[1];
+  }
+  return null;
 }
 
 /** true / false / null (unknown): is `sha` an ancestor of origin/<def>? git when the io has it, else the GitHub compare API. */
@@ -43,8 +56,14 @@ async function stateOf({ n, repo, io }) {
  */
 export async function evaluateHold({ n, repo, io, cwd = process.cwd(), def, comments = [] }) {
   let prs;
-  try { prs = JSON.parse(String(await io.gh(["pr", "list", "-R", repo, "--head", `feat/issue-${n}-lean`, "--state", "merged", "--json", "number,baseRefName,mergeCommit", "--limit", "10"])) || "[]"); }
-  catch { return { action: "keep", reason: "linked PRs unreadable" }; }
+  try {
+    const list = async (extra) => { const r = JSON.parse(String(await io.gh(["pr", "list", "-R", repo, "--state", "merged", ...extra, "--json", "number,title,body,baseRefName,mergeCommit", "--limit", "20"])) || "[]"); return Array.isArray(r) ? r : []; };
+    const byBranch = await list(["--head", `feat/issue-${n}-lean`]);
+    const byRef = (await list(["--search", `#${n}`])).filter((p) => closesRe(n).test(`${p.title ?? ""}\n${p.body ?? ""}`));
+    prs = [...byBranch, ...byRef].filter((p, i, a) => a.findIndex((q) => q?.number === p?.number) === i);
+  } catch { return { action: "keep", reason: "linked PRs unreadable" }; }
+  const sha = trajectorySha(comments);
+  if (sha && !prs.some((p) => p?.mergeCommit?.oid && (p.mergeCommit.oid.startsWith(sha) || sha.startsWith(p.mergeCommit.oid)))) prs.push({ number: 0, baseRefName: null, mergeCommit: { oid: sha } });
   const merged = (Array.isArray(prs) ? prs : []).filter((p) => p?.mergeCommit?.oid);
   if (!merged.length) {
     for (const d of dependencyRefs(comments)) if ((await stateOf({ n: d, repo, io })) === "open") return { action: "waiting-dependency", reason: `no merged PR; FORGE:DEPENDENCY open on #${d}` };
@@ -54,7 +73,7 @@ export async function evaluateHold({ n, repo, io, cwd = process.cwd(), def, comm
   for (const p of merged) {
     if (p.baseRefName === def) continue;
     const on = await onDefault({ sha: p.mergeCommit.oid, def, repo, io, cwd });
-    if (on === false) return { action: "keep", evidence: true, reason: `PR #${p.number} merged to ${p.baseRefName}, not on ${def}` };
+    if (on === false) return { action: "keep", evidence: true, reason: p.number ? `PR #${p.number} merged to ${p.baseRefName}, not on ${def}` : `fix ${p.mergeCommit.oid.slice(0, 9)} (FORGE:TRAJECTORY) not on ${def}` };
     if (on === null) unknown = true;
   }
   return unknown ? { action: "keep", reason: "ancestry unreadable" } : { action: "clear", reason: `merged PR is on ${def}` };

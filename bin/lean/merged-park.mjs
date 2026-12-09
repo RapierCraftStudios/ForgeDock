@@ -90,7 +90,12 @@ export async function repairMergedParked({ gh, repo, issues = null, onFail = nul
 export async function repairReopenedTerminal({ gh, repo, issues = null, onFail = null }) {
   let list = issues;
   if (!list) {
-    try { list = JSON.parse(String(await gh(["api", `repos/${repo}/issues?state=open&labels=${encodeURIComponent(TERMINAL_LABELS.join(","))}&per_page=100`]))); } catch { return []; }
+    // `labels=a,b` is an AND filter (matches nothing here): one query per label, merged by issue number.
+    const byNumber = new Map();
+    for (const l of TERMINAL_LABELS) {
+      try { for (const i of JSON.parse(String(await gh(["api", `repos/${repo}/issues?state=open&labels=${encodeURIComponent(l)}&per_page=100`])))) if (Number.isInteger(i?.number) && !byNumber.has(i.number)) byNumber.set(i.number, i); } catch { /* this label unreadable: the other still runs */ }
+    }
+    list = [...byNumber.values()];
   }
   const out = [];
   for (const i of Array.isArray(list) ? list : []) {
