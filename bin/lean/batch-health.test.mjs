@@ -263,6 +263,15 @@ describe("#5314 dispatch stall and first-hour report", () => {
     assert.ok(summaryLines(root, { now: NOW }).some((l) => l.includes("batch b1: first hour")));
   });
 
+  it("#6696: summaryLines shows PAUSED with its since time for a paused batch", () => {
+    const root = tmpDir("pause-line-"), b = openBatch(root, "b1");
+    b.writePlan({ daemon: true, repo: "o/r" });
+    const rec = b.setPause({ owner: "op@h", reason: "release cut" });
+    assert.ok(summaryLines(root, { now: NOW }).some((l) => l.includes(`PAUSED since ${rec.since}`) && /release cut/.test(l)));
+    b.clearPause();
+    assert.ok(!summaryLines(root, { now: NOW }).some((l) => /PAUSED/.test(l)), "no line once unpaused");
+  });
+
   it("recordStallAlert raises one needs-you item per ready set and statusLines shows it", () => {
     const root = tmpDir("stall-alert-"), b = openBatch(root, "b1");
     b.writePlan({ daemon: true, repo: "o/r" });
