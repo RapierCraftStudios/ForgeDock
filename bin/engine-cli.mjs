@@ -2636,6 +2636,14 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   const healthCheck = (checkpoint) => batchHealth.runCheck({ batch, checkpoint, config: healthConf, repo, now: healthNow,
     resolve: (cands) => batchHealth.resolvedOnGithub(cands, (a) => leanIo.gh(a), repo),
     statelessOf: (st) => batchHealth.statelessOnGithub(st, (a) => leanIo.gh(a), repo),
+    drainedOf: async () => { // #6666: a standing --select batch with nothing workable, while other open issues remain
+      const sel = flag(argv, "--select"); if (!sel) return null;
+      const { selectArgs, parseSelected, allOpenArgs, eligibility } = await import("./lean/reconcile.mjs");
+      const open = parseSelected(await leanIo.gh(selectArgs(repo, sel)));
+      if (!open || open.length) return null;
+      const e = eligibility(await leanIo.gh(allOpenArgs(repo)), []);
+      return e?.total ? { excluded: e.total, summary: Object.entries(e.groups).sort((a, z) => z[1].length - a[1].length).slice(0, 6).map(([k, v]) => `${k} ${v.length}`).join(", ") } : null;
+    },
     alert: (text, health) => batchHealth.deliverAlert({ text, batchId: batch.id, health, sink, gh: (a) => leanIo.gh(a), repo, config: healthConf, epics: epicsOf(argv), ...(deps.notify ? { notify: deps.notify } : {}) }) });
   let healthTimers = { cancel: () => {} };
   try { healthTimers = batchHealth.scheduleChecks({ batch, created: healthCreated, config: healthConf, now: healthNow, ...(deps.healthTimer ? { setTimer: deps.healthTimer.set, clearTimer: deps.healthTimer.clear } : {}), check: healthCheck }); } catch { /* health is advisory */ }
