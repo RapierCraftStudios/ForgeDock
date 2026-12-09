@@ -9,8 +9,25 @@
  */
 import { prefilterIssue, lazyDefaultBranch, AWAITING_PROMOTION_LABEL, AWAITING_DUE_LABEL } from "./prefilter.mjs";
 import { AWAITING_MEASUREMENT_LABEL } from "./postdeploy-check.mjs";
+import { evaluateHold, WAITING_DEPENDENCY_LABEL } from "./promotion-evidence.mjs";
 
 export const PARKED_LABELS = [AWAITING_PROMOTION_LABEL, AWAITING_DUE_LABEL, AWAITING_MEASUREMENT_LABEL];
+
+/**
+ * #6680: a labelled issue that is not a gated follow-up is re-evaluated against its PRs on every pass: a PR now on the default branch (or
+ * no merged PR) clears the label, an open FORGE:DEPENDENCY re-parks it as `waiting-dependency`, a merged-off-default PR keeps it. Never needs-human.
+ */
+async function reevaluateHold({ issue, repo, cwd, io, def, dryRun, row }) {
+  if (!def) return row;
+  const v = JSON.parse(String(await io.gh(["issue", "view", String(issue), "-R", repo, "--json", "labels,comments"])));
+  if (!(v.labels ?? []).some((l) => (l?.name ?? l) === AWAITING_PROMOTION_LABEL)) return row;
+  const hold = await evaluateHold({ n: issue, repo, io, cwd, def, comments: v.comments });
+  if (hold.action === "keep") return { ...row, outcome: "still-parked", detail: hold.reason, kind: AWAITING_PROMOTION_LABEL };
+  if (!dryRun) {
+    await io.gh(["issue", "edit", String(issue), "-R", repo, "--remove-label", AWAITING_PROMOTION_LABEL, ...(hold.action === "waiting-dependency" ? ["--add-label", WAITING_DEPENDENCY_LABEL] : [])]);
+  }
+  return { ...row, outcome: "released", detail: hold.reason, kind: hold.action === "waiting-dependency" ? WAITING_DEPENDENCY_LABEL : AWAITING_PROMOTION_LABEL };
+}
 
 /**
  * Re-evaluate every parked follow-up of the repo. Sequential; an error is an `error` row, never a throw.
@@ -31,6 +48,7 @@ export async function sweepParked({ repo, cwd = process.cwd(), io, defaultBranch
     try {
       const r = await prefilterIssue({ issue, repo, cwd, io, dryRun, defaultBranch: resolve, preconditionCmd, minAge, gateOnly: true });
       row = { issue, outcome: /^pre-filter error/.test(r.detail) ? "error" : r.closed ? "closed" : r.parked ? "still-parked" : /^released/.test(r.detail) ? "released" : "skipped", detail: r.detail, kind: r.kind ?? null };
+      if (row.outcome === "skipped" && /not a gated follow-up/.test(r.detail)) row = await reevaluateHold({ issue, repo, cwd, io, def: typeof resolve === "function" ? await resolve() : resolve, dryRun, row });
     } catch (e) { row = { issue, outcome: "error", detail: String(e?.message ?? e).slice(0, 160) }; }
     rows.push(row);
     try { if (!dryRun) await onResult?.(row); } catch { /* an event sink never fails the sweep */ }

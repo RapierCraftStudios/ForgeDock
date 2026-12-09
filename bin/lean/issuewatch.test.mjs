@@ -899,6 +899,8 @@ test("verify: a failed verification of an awaiting-promotion issue waits: no nee
   const dir = tmp();
   const io = fakeIo(dir, [iss(1)], { exit: (n) => (io.closed.add(n), 0), prs: { 1: [{ number: 1001, baseRefName: "release", headRefOid: "aa1", mergeCommit: { oid: "bb1" }, labels: [] }] } });
   io.labels = { 1: ["awaiting-promotion"] };
+  io.git = async () => { throw Object.assign(new Error("exit 1"), { code: 1 }); }; // #6680: the merge commit is not on main
+  io.gh = ((orig) => async (a) => (a[0] === "repo" && a[1] === "view" ? "main" : orig(a)))(io.gh);
   const state = { claimed: [], inflight: [], merged: [], verified: [], failed: [], folded: [], retries: {}, lanes: {}, phase: "running" };
   const handles = new Map(), watch = W({ max_issues: "1" });
   await tick({ watch, repo: "o/r", io, state, handles }); await tick({ watch, repo: "o/r", io, state, handles });
@@ -930,6 +932,8 @@ test("verify: a green upstream-merged PR with the label waits and is re-verified
   const dir = tmp();
   const io = fakeIo(dir, [iss(1)], { exit: (n) => (io.closed.add(n), 0), prs: { 1: [{ number: 1001, baseRefName: "release", headRefOid: "aa1", mergeCommit: { oid: "bb1" }, labels: [] }] } });
   io.labels = { 1: ["awaiting-promotion"] };
+  io.git = async () => { throw Object.assign(new Error("exit 1"), { code: 1 }); }; // #6680: the merge commit is not on main
+  io.gh = ((orig) => async (a) => (a[0] === "repo" && a[1] === "view" ? "main" : orig(a)))(io.gh);
   const state = { claimed: [], inflight: [], merged: [], verified: [], failed: [], folded: [], retries: {}, lanes: {}, phase: "running" };
   const handles = new Map(), watch = W({ max_issues: "1" });
   await tick({ watch, repo: "o/r", io, state, handles }); await tick({ watch, repo: "o/r", io, state, handles }); await tick({ watch, repo: "o/r", io, state, handles });

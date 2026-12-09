@@ -13,6 +13,7 @@ import { parseForgeYaml } from "../forge-utils.mjs";
 import { VERBS, LANES } from "./release-control.mjs";
 import { priorityOf, classifyTheme, closure } from "./issuewatch-release.mjs";
 import { parkedText } from "./parked.mjs";
+import { isPartialHandOff } from "./promotion-evidence.mjs";
 
 export const STATUS_SCHEMA = "forgedock.release.status/v1";
 export const EXPLAIN_SCHEMA = "forgedock.release.explain/v1";
@@ -182,7 +183,7 @@ export async function explainIssue({ io, repo, number, state, watch = {}, policy
   const trace = [];
   const cls = classificationOf(issue.comments);
   trace.push(item("classification", "FORGE:CLASSIFY", cls ? "pass" : "n/a", cls ? `files ${show(cls.files)}; confidence ${cls.confidence}; source ${cls.source}; set by ${cls.set_by}` : "classification: absent"));
-  const skipList = policy.skip_labels ?? SKIP_LABELS, skip = names.filter((l) => skipList.includes(l));
+  const skipList = policy.skip_labels ?? SKIP_LABELS, skip = names.filter((l) => skipList.includes(l) && !(l === "awaiting-promotion" && isPartialHandOff(issue.comments))); // #6680: partial hand-off stays admitted
   trace.push(item("skip_labels", "plan.skip_labels", res(skip.length === 0), skip.length ? `labelled ${skip.join(", ")}` : "no skip label", skip.length ? [`remove label ${skip.join(", ")}`] : []));
   const min = policy.min_confidence, conf = Number(cls?.confidence);
   trace.push(item("min_confidence", "classify.min_confidence", min === undefined || !cls || Number.isNaN(conf) ? "n/a" : res(conf >= min), min === undefined ? "no minimum configured" : cls ? `confidence ${cls.confidence} vs minimum ${min}` : "no classification to compare", conf < min ? ["raise confidence or lower classify.min_confidence"] : []));
