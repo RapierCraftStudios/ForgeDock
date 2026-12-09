@@ -5926,6 +5926,27 @@ describe("batch robustness (#4112-#4115)", () => {
   };
   const gitCalls = (w, k) => w.calls.filter((c) => c[0] === "git" && c[1] === k);
 
+  it("#6642 a precheck that fails on a left-out file named only in its output fetches it and reruns; an unrestorable one is env.unrunnable, never ci.red", async () => {
+    for (const restorable of [true, false]) {
+      let added = false, runs = 0;
+      const miss = `FileNotFoundError: [Errno 2] No such file or directory: '${restorable ? "openapi.json" : "web/openapi.json"}'`;
+      const w = sparseWorld({}, async (a) => {
+        if (a[0] === "ls-files" && a[1] === "-t") return added || !restorable ? "H src/foo.js\x00" : "S web/openapi.json\x00H src/foo.js\x00";
+        if (a[0] === "sparse-checkout" && a[1] === "add") { if (restorable) added = true; return ""; }
+        if (a[0] === "ls-tree" && a.includes("-r") && a.includes("--name-only")) return "web/openapi.json\nsrc/foo.js\n";
+        return undefined;
+      });
+      const dir = tmpDir("core-6642-");
+      w.io.runCommand = async ({ cwd }) => (/basered-/.test(cwd) ? { rc: 0, output: "" } : (++runs, added ? { rc: 0, output: "" } : { rc: 1, output: miss }));
+      const r = await atIdleLoad(() => run(w, { dir, precheck: { commands: ["python3 -m pytest tests/unit/test_x.py"] } }));
+      assert.notEqual(r.code, "ci.red", `restorable=${restorable}`);
+      assert.equal(builders(w).length, 2, "no builder fix round spent");
+      const log = readLog(dir, 7);
+      assert.equal(log.some((e) => e.event === "SPARSE_MATERIALIZED" && e.from === "failure_output"), restorable);
+      assert.equal(log.some((e) => e.event === "PRECHECK_UNRUNNABLE" && e.phase === "missing_tracked"), !restorable);
+    }
+  });
+
   it("#4221 fresh, resume and #4118 keepLocal paths add a sparse worktree when the ref has a large blob; WORKTREE_SPARSE is logged", async () => {
     const keepLocal = async (a) => (a[0] === "rev-list" && a[1] === "--count" && String(a[2]).includes("refs/heads/feat/issue-7-lean") ? "1\n" : undefined);
     for (const [name, w, ref] of [
