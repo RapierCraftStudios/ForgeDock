@@ -5,12 +5,13 @@
  * gated by an independent tester's probes, kept only if they fail on the base tree, with the failures fed back to the SAME
  * session until a stuck detector (not a budget) stops it. This module holds the decisions only (config, manifest parsing, the
  * keep filter, prompts, dispute parsing, the stuck detector, the contract and the FORGE:THIN_PROBES artifact). No I/O, no
- * model call, no clock: lean.mjs wires the effects (slice 2 of #6766). No turn or token cap exists here (#6734); the one
+ * model call, no clock: lean.mjs wires the effects (slice 2 of #6766); runThinStep below sequences them (every effect injected). No turn or token cap exists here (#6734); the one
  * optional output ceiling of feedbackPrompt is off unless the caller sets it, states its reason and emits THIN_TRUNCATED.
  * Probes are a run artifact (rendered into a FORGE:THIN_PROBES comment), never committed to the target repo (NORTHSTAR #5).
  */
-import { deriveLightContract } from "./lightlane.mjs";
+import { deriveLightContract, isTypedBuilderError } from "./lightlane.mjs";
 import { ENV_UNRUNNABLE } from "./precheck.mjs";
+import { hostRules, RESULT_FILE, IMPLEMENTATION_FILE } from "./prompts.mjs";
 
 export const LANE_MODES = Object.freeze(["current", "thin"]);
 export const THIN_PROBES_MARKER = "FORGE:THIN_PROBES";
@@ -254,4 +255,103 @@ export function renderThinArtifact({ base = "", manifest = [], code = {}, kept =
   const body = safeJson({ base: String(base ?? ""), probes, kept: kept.map(String), dropped, disputes, rulings });
   const lines = probes.map((p) => `- ${p.id}: ${p.checks || p.file}: ${kept.includes(p.id) ? "kept" : `dropped (${dropped[p.id] ?? "unknown"})`}${disputes[p.id] ? `, disputed${rulings[p.id] ? ` (ruled ${rulings[p.id]})` : ""}` : ""}`.replace(/[<>`]/g, " "));
   return `<!-- ${THIN_PROBES_MARKER} v1 -->\n## Thin-path acceptance probes\nIndependent probes written from the issue text and the base tree only. A run artifact: not committed to the repository.\n${lines.join("\n")}\n\n\`\`\`json\n${body}\n\`\`\`\n`;
+}
+
+/** The issue class of a lane: the first `type:<x>` label (lower-cased), else "unclassified". No title or body guessing: labels only. */
+export function issueClass(labels = []) {
+  for (const l of Array.isArray(labels) ? labels : []) {
+    const m = /^type:\s*([^\s]+)\s*$/i.exec(String(l?.name ?? l ?? "").trim());
+    if (m) return m[1].toLowerCase();
+  }
+  return "unclassified";
+}
+
+/**
+ * The thin lane's one builder prompt: plain (resolve the issue in the repo's own style, test, commit), no plan, no frozen contract,
+ * no failing-test-first ritual. The independent probes arrive later as a resume of this same session.
+ */
+export function thinBuildPrompt(n, opts = {}) {
+  return `Resolve issue #${n} (read it with gh issue view ${n} --comments) in ONE session. There is no plan step and no frozen contract.
+
+${hostRules(opts)}
+
+Make the change the issue asks for, in the repository's own style and toolchain. Run the tests that cover what you changed (add or update tests where that is natural), run the repo's formatter on the files you changed, and commit. Do not push or touch GitHub.
+
+After you finish, the engine runs independent acceptance checks, written by a separate tester from the issue text alone, against your commit and the repo's declared checks, and resumes this session with whatever still fails.
+
+When done and committed, write ${IMPLEMENTATION_FILE} (markdown, no HTML comments):
+### Approach
+### Changes   (file: what)
+### Verification   (each test command and its result)
+
+Finally write ${RESULT_FILE}: {"status":"fixed","summary":"one line"}. If the issue is invalid, already fixed or blocked, write {"status":"invalid"|"already-fixed"|"blocked","summary":"<why>"} and stop.`;
+}
+
+export const THIN_TESTER_SYSTEM = "You are an independent acceptance tester. Write executable probes only under the probe directory you are given; never modify the repository tree. Reply in one line.";
+
+const ids = (xs) => xs.map((x) => x.id);
+
+/**
+ * One thin lane (#6766 slice 2): tester and builder in parallel, the keep filter on base, then the probe loop on the builder's
+ * tree until the stuck detector stops it. Every effect is injected (no I/O here):
+ *   ev(rec); tester() -> {manifest, code: {id: text}, costUsd?, ms?}; build() -> the first builder session;
+ *   afterBuild() -> {ok, reason?} (the builder committed a fixed result); runProbes({where: "base"|"head", entries}) -> {id: {rc, output, timedOut?, envUnrunnable?}};
+ *   runChecks() -> {ran, failing: [{command, rc, output}]} (declared checks, base-red already excluded); resume(prompt) -> {text};
+ *   checkpoint(); head() -> sha; dispose() (the base tree); testerModel.
+ * -> {fallback: reason|null, ...}. A fallback (no oracle, the builder left no fixed commit) means the caller runs today's gates;
+ * a typed builder error (budget, deferral, usage limit) from either session is rethrown. Never throws for a tester failure alone.
+ */
+export async function runThinStep(ctx) {
+  const ev = typeof ctx?.ev === "function" ? ctx.ev : () => {};
+  ev({ event: "THIN_START", tester_model: ctx.testerModel ?? null });
+  const [t, b] = await Promise.allSettled([Promise.resolve().then(() => ctx.tester()), Promise.resolve().then(() => ctx.build())]);
+  try {
+    if (b.status === "rejected") throw b.reason;
+    let testerError = null;
+    if (t.status === "rejected") { if (isTypedBuilderError(t.reason)) throw t.reason; testerError = String(t.reason?.message ?? t.reason).slice(0, 200); }
+    const tv = t.status === "fulfilled" && t.value ? t.value : {};
+    const manifest = parseManifest(tv.manifest), code = tv.code && typeof tv.code === "object" ? tv.code : {};
+    ev({ event: "THIN_TESTER", probes: manifest.length, cost_usd: Number.isFinite(tv.costUsd) ? tv.costUsd : 0, ms: Number.isFinite(tv.ms) ? tv.ms : 0, ...(testerError ? { error: testerError } : {}) });
+    const built = await ctx.afterBuild();
+    if (!built?.ok) return { fallback: built?.reason ?? "no_commit", tester: tv };
+    const baseRes = manifest.length ? await ctx.runProbes({ where: "base", entries: manifest }) : {};
+    const kf = keepRedOnBase({ manifest, results: baseRes });
+    ev({ event: "THIN_PROBES_FILTERED", written: manifest.length, kept: kf.kept, dropped: kf.dropped });
+    if (kf.noOracle) {
+      const reason = testerError ? "tester_error" : typeof tv.note === "string" && tv.note ? tv.note : manifest.length ? "none_failed_on_base" : "no_probes";
+      ev({ event: "THIN_NO_ORACLE", reason, dropped: kf.dropped });
+      return { fallback: "no_oracle", reason, dropped: kf.dropped, tester: tv };
+    }
+    const kept = manifest.filter((m) => kf.kept.includes(m.id)).map((m) => ({ ...m, code: typeof code[m.id] === "string" ? code[m.id] : (m.code ?? "") }));
+    const det = makeStuckDetector(), disputes = {};
+    let round = 0, stop = null, passed = 0, probeFail = [], checkFail = [], pr = {};
+    for (;;) {
+      round++;
+      pr = await ctx.runProbes({ where: "head", entries: kept });
+      probeFail = kept.filter((m) => pr[m.id]?.rc !== 0);
+      const ck = await ctx.runChecks();
+      checkFail = (ck?.failing ?? []).map((c, i) => ({ id: `check${i + 1}`, command: c.command, rc: c.rc, output: c.output }));
+      passed = kept.length - probeFail.length + Math.max(0, (Number(ck?.ran) || 0) - checkFail.length);
+      const failing = [...ids(probeFail), ...ids(checkFail)];
+      ev({ event: "THIN_ROUND", round, passed, failing, disputed: Object.keys(disputes) });
+      const g = det.gate({ passed, failing, disputed: Object.keys(disputes) });
+      if (g.stop) { stop = g.reason; break; }
+      const open = probeFail.filter((m) => !disputes[m.id]);
+      const prompt = feedbackPrompt({ failing: [
+        ...open.map((m) => ({ id: m.id, checks: m.checks, code: m.code, rc: pr[m.id]?.rc, output: pr[m.id]?.output })),
+        ...checkFail.map((c) => ({ id: c.id, checks: "a check the repo declares", code: c.command, rc: c.rc, output: c.output })),
+      ] });
+      const before = await ctx.head();
+      const rr = await ctx.resume(prompt);
+      await ctx.checkpoint();
+      const after = await ctx.head();
+      const fresh = parseDisputes(rr?.text, ids(open));
+      Object.assign(disputes, fresh);
+      ev({ event: "THIN_RESUME", round, committed: after !== before, new_disputes: Object.keys(fresh) });
+      const br = det.builderRound({ committed: after !== before, disputes: fresh });
+      if (br.stop) { stop = br.reason; break; }
+    }
+    ev({ event: "THIN_STOP", reason: stop, rounds: round, passed, failing: [...ids(probeFail), ...ids(checkFail)], disputed: Object.keys(disputes) });
+    return { fallback: null, stop, rounds: round, kept, probeFail, checkFail, disputes, probeResults: pr, tester: tv };
+  } finally { try { await ctx.dispose?.(); } catch { /* the base tree is scratch */ } }
 }
