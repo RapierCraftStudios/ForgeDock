@@ -7,6 +7,8 @@
  * (c) rows sharing a `<source>#<R>` key are deduped in the ledger. Idempotent: a second run finds no tracker and no duplicate.
  * `gh` is injected (`(args) => stdout`), so the module is pure of the network.
  */
+import { stampBody } from "./origin-stamp.mjs";
+
 export const FOLLOWUP_KINDS = {
   host: { tracker: "followup:host", ledger: "ledger:host", marker: "FORGE:HOST_BATCH", title: "host: consolidated host-task ledger (living)", extra: ["host-task"] },
   owner: { tracker: "followup:external", ledger: "ledger:owner", marker: "FORGE:EXTERNAL_BATCH", title: "owner: consolidated external prerequisites ledger (living)", extra: ["needs-human"] },
@@ -103,7 +105,7 @@ export function foldFollowups({ gh, kinds = Object.keys(FOLLOWUP_KINDS), dryRun 
       res.created = true;
       if (!dryRun) {
         for (const l of [k.ledger, ...k.extra]) { try { gh(["label", "create", l, "--color", "BFD4F2", "--description", "Living follow-up ledger. Managed by ForgeDock."]); } catch { /* exists */ } }
-        const url = gh(["issue", "create", "--title", k.title, "--body", body, ...[k.ledger, ...k.extra].flatMap((l) => ["--label", l])]);
+        const url = gh(["issue", "create", "--title", k.title, "--body", stampBody(body, "followups-ledger"), ...[k.ledger, ...k.extra].flatMap((l) => ["--label", l])]);
         res.ledger = Number(/(\d+)\s*$/.exec(String(url).trim())?.[1]) || null;
         if (!res.ledger) throw new Error(`could not read the new ${kind} ledger number from: ${url}`);
       }
