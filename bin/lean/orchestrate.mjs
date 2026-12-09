@@ -128,7 +128,7 @@
  */
 import { decideClear, decideAutoReset } from "./clear-breaker.mjs";
 import { createQueueClock } from "./queuecause.mjs";
-import { isHeld, releaseExpired } from "./hold.mjs";
+import { isHeld, releaseExpired, holdReport, holdReportLines } from "./hold.mjs";
 import { engineFiledReason, isHostCapabilityCode, DEFAULT_ENGINE_FILED_CAP } from "./engine-filed.mjs";
 import { RECONCILE_MS, BREAKER_COOLDOWN_MS, freezeKind, diffSelection, readmitDue, needsDecisionDigest, environmentalDetail, closesManually } from "./reconcile.mjs";
 import { parseDependsOn, isTrackerLabels } from "../engine/phases.mjs";
@@ -1762,7 +1762,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   // #5978: standing order (`--select`): one reconcile per interval. Matching open issues and engine-filed env.* issues join through
   // the `getAdded` path below; closed or moved pending issues leave; ended deferred/held/engine-error/conformance rows are requeued
   // through `drainRequeues` by policy (reconcile.mjs). Same DAG, priority and lane rules as an operator `--add`/`--requeue`.
-  let nextReconcile = 0, parkedDigest = "", lastExcluded = "";
+  let nextReconcile = 0, parkedDigest = "", lastExcluded = "", lastOwnerless = "";
   const selFresh = [], autoRequeues = []; // #6022: selMatched (declared with the restores) = issues the selector has matched
   const reconcileTick = async () => {
     if (!reconcile) return;
@@ -1775,6 +1775,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     const ex = open?.excluded; // #6682: surface what the selector dropped; release holds past their FORGE:HOLD expiry (needs reconcile.gh)
     if (ex && (ex.held || ex.waitingDependency || ex.invalid)) {
       const rel = ex.heldNumbers?.length && typeof reconcile.gh === "function" ? releaseExpired(ex.heldNumbers, reconcile.gh, { now: now() }) : [];
+      if (ex.heldNumbers?.length && typeof reconcile.gh === "function") { const ownerless = (await holdReport(ex.heldNumbers.filter((n) => !rel.includes(n)), reconcile.gh, { now: now() })).filter((h) => h.ownerless && !h.expired); const k = ownerless.map((h) => h.number).join(","); if (k !== lastOwnerless) { lastOwnerless = k; for (const l of holdReportLines(ownerless)) decided({ what: l, why: "an ownerless hold never expires: escalated to the operator" }); } }
       const sig = `${ex.held - rel.length}/${ex.waitingDependency}/${ex.invalid}/${rel.join(",")}`;
       if (sig !== lastExcluded) { lastExcluded = sig; decided({ what: `selector excludes ${ex.held - rel.length} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid${rel.length ? `; released expired holds ${rel.map((n) => `#${n}`).join(", ")}` : ""}`, why: "standing selectors must not silently drain" }); }
     }

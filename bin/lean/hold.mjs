@@ -138,3 +138,18 @@ export function releaseExpired(numbers, gh, opts = {}) {
   }
   return done;
 }
+
+/** Holds among `numbers` that are expired or ownerless ({number, expired, ownerless, owner, expires}), via injected `gh(args)` (sync or async); unreadable ones are skipped. */
+export async function holdReport(numbers, gh, { now = Date.now() } = {}) {
+  const out = [];
+  for (const n of numbers ?? []) {
+    try {
+      const s = holdStatus(JSON.parse(await gh(["issue", "view", String(n), "--json", "comments"])).comments ?? [], { now });
+      if (s.expired || s.ownerless) out.push({ number: n, ...s });
+    } catch { /* unreadable: not reported */ }
+  }
+  return out;
+}
+
+/** One status/log line per expired or ownerless hold; an ownerless hold is escalated (named for an operator), never auto-released. */
+export const holdReportLines = (rows) => (rows ?? []).map((h) => `${HOLD_LABEL} #${h.number}: ${h.expired ? `EXPIRED ${h.expires} (owner ${h.owner || "unknown"}); released on the next reconcile pass` : "OWNERLESS (no FORGE:HOLD owner/expiry recorded); escalated: record one with `forgedock issue hold <n> --reason ...` or release it"}`);

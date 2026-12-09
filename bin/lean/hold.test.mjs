@@ -7,7 +7,7 @@ import { readFileSync, writeFileSync, chmodSync, existsSync } from "node:fs";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { HOLD_LABEL, HOLD_DESCRIPTION, HOLD_COLOR, ensureHoldLabel, isHeld, heldReason, closingRefs, staleHolds, prCreateRefs, releaseHeld, releaseOnPrCreate, holdComment, parseHold, holdStatus, expiredHolds, releaseExpired, HOLD_MARKER, DEFAULT_HOLD_TTL_H } from "./hold.mjs";
+import { HOLD_LABEL, HOLD_DESCRIPTION, HOLD_COLOR, ensureHoldLabel, isHeld, heldReason, closingRefs, staleHolds, prCreateRefs, releaseHeld, releaseOnPrCreate, holdComment, parseHold, holdStatus, expiredHolds, releaseExpired, HOLD_MARKER, DEFAULT_HOLD_TTL_H, holdReport, holdReportLines } from "./hold.mjs";
 import { parityMiss } from "./issuewatch.mjs";
 import { parseSelected } from "./reconcile.mjs";
 import { DEFAULT_SKIP_LABELS } from "./issuewatch-parity.mjs";
@@ -175,5 +175,13 @@ describe("#6682 forge:hold owner and TTL", () => {
     assert.ok(calls.some((a) => a[1] === "edit" && a[2] === "1" && a.includes("--remove-label")));
     assert.ok(!calls.some((a) => a[1] === "edit" && a[2] === "2"));
     assert.deepEqual(releaseExpired([3], () => { throw new Error("gh"); }, { now: T0 }), []);
+  });
+  it("holdReport lists expired and ownerless holds for --status and skips live ones", async () => {
+    const gh = (a) => JSON.stringify({ comments: a[2] === "1" ? [{ body: body({ ttlH: 1 }) }] : a[2] === "2" ? [] : [{ body: body({ ttlH: 100 }) }] });
+    const rows = await holdReport([1, 2, 3], gh, { now: T0 + 2 * 3600000 });
+    assert.deepEqual(rows.map((r) => [r.number, r.expired, r.ownerless]), [[1, true, false], [2, false, true]]);
+    const lines = holdReportLines(rows);
+    assert.match(lines[0], /#1: EXPIRED/);
+    assert.match(lines[1], /#2: OWNERLESS.*escalated/);
   });
 });
