@@ -51,6 +51,7 @@ These are records of the per-issue run log (`~/.forge/runs/`), not lifecycle eve
 | `THIN_ROUND` | One probe and declared-check run on the builder's tree. | `round`, `passed`, `failing` (probe ids and `checkN`), `disputed` |
 | `THIN_RESUME` | The same builder session was resumed with the failures (a `thin_probe` attempt, no ceiling, no implement turn budget). | `round`, `committed`, `new_disputes` |
 | `THIN_RECHECK` | The kept probes and declared checks ran again at a head that moved (base-sync, CI fix round). | `probes`, `failing` |
+| `THIN_PROBE_TAMPERED` | A kept probe's script on disk (inside the builder's worktree on a remote lane) differed from, or was missing against, the copy the tester wrote; the held copy was written back before the probe ran (#6790). | `probe`, `missing` |
 | `THIN_STOP` | The stuck detector ended the loop. | `reason` (`all_pass`, `all_disputed` (only without an adjudicator), `no_new_best`, `no_commit_no_dispute`, `no_ruling`), `rounds`, `passed`, `failing`, `disputed` |
 | `THIN_ADJUDICATED` | A fresh adjudicator session ruled on one disputed probe (cost: a `tester` / `thin_tester` `PHASE_ATTEMPT_USAGE`, counted in `tester_usd`). | `probe`, `ruling` (`valid`: back to the builder; `invalid`: dropped from the gate; `null`: no parseable ruling, the lane ends `thin.disputed`), `reason` |
 | `THIN_GATE_RESUME` | The merge gate resumed the same builder session with a probe that is red at the merge head. | `committed`, `new_disputes`, `failing` |
