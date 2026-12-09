@@ -232,6 +232,14 @@ describe("#6765 closeIssue seam needs the PR merged", () => {
     assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "close"));
     assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "comment" && /FORGE:TRACKED[\s\S]*CLOSED/.test(a.at(-1))));
   });
+  it("a row without a PR number falls back to the lane branch's PRs: a CLOSED one keeps the issue open", async () => {
+    const calls = [];
+    const gh = async (a) => { calls.push(a); if (a[0] === "issue" && a[1] === "view") return JSON.stringify({ labels: [], comments: [] }); if (a[0] === "pr" && a[1] === "list") return JSON.stringify([{ number: 9, state: "CLOSED", baseRefName: "staging" }]); return a[0] === "api" ? "{}" : ""; };
+    const r = await makeReconcile({ select: "x", repo: "o/r", leanIo: { gh }, lane: "staging", argv: [] });
+    await r.closeIssue(7, { lane: "staging", row: { pr: null } });
+    assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "close"));
+    assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "comment" && /#9/.test(a.at(-1))));
+  });
   it("a MERGED PR on another base keeps the issue open", async () => {
     const calls = await seam({ state: "MERGED", baseRefName: "main" });
     assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "close"));

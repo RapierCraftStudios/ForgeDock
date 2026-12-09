@@ -1607,9 +1607,15 @@ export async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) 
       const held = await leanIo.gh(["issue", "view", String(n), "-R", repo, "--json", "comments,labels"]).then((o) => JSON.parse(String(o) || "{}"), () => null);
       if (held && (await import("./lean/conformance.mjs")).laneKeptOpen(held)) return;
       // #6765: closed as merged only when the linked PR is MERGED into the lane; otherwise the issue stays open with a TRACKED note naming the PR.
-      const pr = Number.isInteger(row?.pr) ? row.pr : null;
+      let pr = Number.isInteger(row?.pr) ? row.pr : null;
+      let found = null;
+      if (!pr) { // a row without its PR number (e.g. a train event): the lane branch's newest PR decides; a failed read leaves the close as before
+        const prs = await leanIo.gh(["pr", "list", "-R", repo, "--head", `feat/issue-${n}-lean`, "--state", "all", "--json", "number,state,baseRefName"]).then((o) => JSON.parse(String(o) || "[]")).catch(() => []);
+        const mine = Array.isArray(prs) ? prs.filter((x) => Number.isInteger(x?.number)) : [];
+        if (mine.length && !mine.some((x) => x.state === "MERGED" && (!x.baseRefName || x.baseRefName === l))) { found = mine.sort((x, y) => y.number - x.number)[0]; pr = found.number; }
+      }
       if (pr) {
-        const v = await leanIo.gh(["pr", "view", String(pr), "-R", repo, "--json", "state,baseRefName"]).then((o) => JSON.parse(String(o) || "{}"), () => null);
+        const v = found ?? await leanIo.gh(["pr", "view", String(pr), "-R", repo, "--json", "state,baseRefName"]).then((o) => JSON.parse(String(o) || "{}"), () => null);
         if (v?.state && (v.state !== "MERGED" || (v.baseRefName && v.baseRefName !== l))) {
           const mark = `<!-- FORGE:TRACKED -->\n## Left open: PR #${pr} not merged\nThe batch saw this lane as merged, but PR #${pr} is ${v.state}${v.baseRefName ? ` (base \`${v.baseRefName}\`)` : ""}, not merged into \`${l}\`. The issue stays open until it is.`;
           if (!(held?.comments ?? []).some((x) => String(x?.body ?? "").includes(`Left open: PR #${pr} not merged`))) await leanIo.gh(["issue", "comment", String(n), "-R", repo, "--body", mark]);
