@@ -3,7 +3,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { reviewStep, fixStep, missingReviewers, SPEC_PANEL, MAX_DELTA_PASSES, realSeam, withIntegrityMarker, TEST_GATE_SKIP_NO_TESTS, testGatePrompt, integrationTestCount, resolveSkillName, mapLimit, reviewMaxParallel, defaultReviewParallel, REVIEW_NICE } from "./release-review.mjs";
-import { buildFindingBody } from "./release-review.mjs";
+import { buildFindingBody, reviewStopReason } from "./release-review.mjs";
 import { readFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
 import { targetMarker } from "./release-target.mjs";
@@ -77,6 +77,10 @@ describe("#6098 reviewer fan-out is capped and niced", () => {
 });
 
 describe("reviewStep", () => {
+  it("reviewStopReason keeps the last line of the output", () => {
+    assert.match(reviewStopReason(["first", "blocker: x"]), /blocker: x/);
+  });
+
   it("reviewer sessions run the release job's own forgedock build", async () => {
     let seen = null;
     const real = realSeam({ repo: "o/r", def: "main", env: { PATH: "/usr/bin" }, cwd: "/tmp", makeRunner: () => async (a) => { seen = a; return { text: "" }; } });

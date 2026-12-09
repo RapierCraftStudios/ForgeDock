@@ -131,7 +131,7 @@ export function buildFindingBody(item, pr) {
 }
 
 /** #6850: a stopped step's reason: the last line (the reason) first and whole, the line before it clipped, so a long echo cannot push the reason out. */
-export function stopReason(lines) {
+export function reviewStopReason(lines) {
   const ls = (lines ?? []).map((l) => String(l).trim()).filter(Boolean);
   if (!ls.length) return "no output";
   const last = ls[ls.length - 1].slice(0, 300);
@@ -164,7 +164,7 @@ export async function mapLimit(items, cap, fn) {
 async function reviewRound({ seam, pr, def, delta, config = null }) {
   const pre = await seam.pre({ pr, delta });
   const m = pre.data;
-  if (pre.code !== 0 || !m?.headSha) return { fail: `the pre-dispatch stopped (exit ${pre.code}): ${stopReason(pre.lines)}` };
+  if (pre.code !== 0 || !m?.headSha) return { fail: `the pre-dispatch stopped (exit ${pre.code}): ${reviewStopReason(pre.lines)}` };
   m.pr ??= pr;
   // A delta pass credits the spec panel from the earlier pass: only the briefs the delta touches are dispatched.
   const agents = [
@@ -204,7 +204,7 @@ async function reviewRound({ seam, pr, def, delta, config = null }) {
   if (fin.code !== 0 || !fin.data) {
     if (headMoved(fin.lines)) return { moved: m.headSha };
     const missing = missingReviewers(fin.lines).filter((d) => prompts.has(d));
-    if (!missing.length) return { fail: `finalize stopped (exit ${fin.code}): ${stopReason(fin.lines)}${failureNote(failures)}` };
+    if (!missing.length) return { fail: `finalize stopped (exit ${fin.code}): ${reviewStopReason(fin.lines)}${failureNote(failures)}` };
     // once: the same brief with the note the spec prescribes; a second miss is a degraded panel. #6601: no reviewer delivered at all = a backend failure, re-asked up to EMPTY_PANEL_RETRIES more times.
     const reask = (d) => attempt(d, "structured findings block required: post your findings comment again, ending with the REVIEW-FINDINGS-START/END block.");
     await mapLimit(missing, cap, reask);
@@ -261,7 +261,7 @@ async function runReview({ seam, pr, def, delta = null, green = null, blockSet =
   const capNotes = overflowNotes(plan.overflow, { halted: Boolean(guard?.halt), guard, budget: filing?.configured ?? filing?.budget });
   if ((st.notes ?? []).length || capNotes.length) await seam.addNotes(pr, [...(st.notes ?? []), ...capNotes]);
   const sum = await seam.summary({ pr, filed });
-  if (!sum.data) return blocked(`the gate summary was not posted (exit ${sum.code}): ${stopReason(sum.lines)}`);
+  if (!sum.data) return blocked(`the gate summary was not posted (exit ${sum.code}): ${reviewStopReason(sum.lines)}`);
   // #6850: every finding the review raised is filed or recorded here with the reason it was not
   const halted = Boolean(guard?.halt);
   const dropped = [
