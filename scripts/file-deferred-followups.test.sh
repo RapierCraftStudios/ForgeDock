@@ -327,5 +327,26 @@ reset
 OUT=$(FORGE_BATCH_ID=bC bash "$S" --parent 10 --repo o/r --items "$T/ot.tsv"); RC=$?
 check "unset keys: per-batch aggregates are still created (unchanged)" "[ $RC -eq 0 ] && [ \$(grep -c '^issue create' '$GH_LOG') -eq 2 ]"
 
+# #6686: with a declared owner tracker, stale per-batch trackers (every unticked item already in the owner tracker) are closed
+sweep_issue() { printf '{"number":%s,"state":"open","author_association":"OWNER","user":{"type":"User"},"body":"<!-- FORGE:EXTERNAL_BATCH: old%s -->\\n%s"}\n' "$1" "$1" "$2" > "$T/issue.$1.json"; }
+reset; export FORGE_BATCH_ID=bS FORGE_OWNER_TRACKER=41812
+agg_json 41812 open OWNER "owner tracker"; printf -- '- [ ] `buy the domain`\n- [ ] `rotate the key`\n' > "$ISSUE_BODY"
+sweep_issue 50 '- [ ] `Buy the domain!`\n- [x] `done thing`'
+sweep_issue 51 '- [ ] `buy the domain`\n- [ ] `only here`'
+echo '{"items":[{"number":50},{"number":51},{"number":41812}]}' > "$SEARCH_JSON"
+printf -- '-\texternal: [bucket:owner] rotate the key\t\t\tR1: rotate\n' > "$T/sw.tsv"
+OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/sw.tsv"); RC=$?
+check "sweep: stale per-batch tracker is closed with a rolled-into comment" "[ $RC -eq 0 ] && grep -q '^issue comment 50 .*Rolled into #41812' '$GH_LOG' && grep -q '^issue close 50 .*--reason completed' '$GH_LOG'"
+check "sweep: a tracker with an unticked item absent from the owner tracker stays open" "! grep -q '^issue close 51' '$GH_LOG' && ! grep -q '^issue close 41812' '$GH_LOG'"
+check "sweep: stdout telemetry line unchanged" "printf '%s' \"\$OUT\" | grep -q '^DEFERRED_TELEMETRY deferred_items=1'"
+: > "$GH_LOG"; : > "$T/empty.tsv"
+OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/empty.tsv"); RC=$?
+check "sweep: runs when no items are filed" "[ $RC -eq 0 ] && grep -q '^issue close 50' '$GH_LOG'"
+: > "$GH_LOG"; OUT=$(DRY_RUN=1 bash "$S" --parent 10 --repo o/r --items "$T/sw.tsv" 2>/dev/null)
+check "sweep: no close under DRY_RUN" "! grep -q '^issue close' '$GH_LOG'"
+: > "$GH_LOG"; OUT=$(FORGE_OWNER_TRACKER= bash "$S" --parent 10 --repo o/r --items "$T/sw.tsv" 2>/dev/null)
+check "sweep: no close without an owner tracker" "! grep -q '^issue close' '$GH_LOG'"
+unset FORGE_OWNER_TRACKER FORGE_BATCH_ID
+
 echo "passed=$PASS failed=$FAIL"
 [ "$FAIL" -eq 0 ]
