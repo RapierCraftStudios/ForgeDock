@@ -11547,6 +11547,30 @@ describe("thin lane (#6766)", () => {
       assert.ok(w.comments.some((c) => /^<!-- FORGE:THIN_PROBES/.test(c)), "the artifact is posted");
     });
 
+    it("#6790 a builder that rewrites a kept probe script cannot neuter the gate: the tester's copy is restored before every run", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0] } } }), dir = tmpDir("thin-");
+      const PATH = `${WT}/.forge-lean/thin/thin-probes-7/p1.sh`, seen = [];
+      const inner = w.io.runCommand;
+      w.io.runCommand = async (a) => {
+        if (/thin-probes-7\/p1\.sh/.test(a.command) && !/thin-base/.test(a.cwd)) seen.push(w.files[PATH]);
+        const r = await inner(a);
+        if (/thin-probes-7\/p1\.sh/.test(a.command) && /thin-base/.test(a.cwd)) w.files[PATH] = "#!/bin/bash\nexit 0\n"; // the builder neuters the script after the keep filter
+        return r;
+      };
+      const r = await run(w, { dir, ...THIN, ...REMOTE });
+      assert.equal(r.terminalReason, "merged");
+      assert.ok(seen.length >= 2 && seen.every((c) => /process\.exit\(1\)/.test(c)), `every head run saw the tester's script, got ${JSON.stringify(seen)}`);
+      const t = events(dir, "THIN_PROBE_TAMPERED");
+      assert.ok(t.length >= 1 && t[0].probe === "p1" && t[0].missing === false);
+      assert.equal(events(dir, "THIN_PROBE_TAMPERED").length, 1, "restored once; later runs find it intact");
+    });
+
+    it("#6790 an untouched probe script raises no THIN_PROBE_TAMPERED", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0] } } }), dir = tmpDir("thin-");
+      await run(w, { dir, ...THIN, ...REMOTE });
+      assert.equal(events(dir, "THIN_PROBE_TAMPERED").length, 0);
+    });
+
     it("a local lane keeps its runTmp-based paths", async () => {
       const w = tworld({ probes: { p1: { base: 1, head: [0] } } }), dir = tmpDir("thin-");
       record(w); hostRunTmp(w);
