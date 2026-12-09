@@ -1778,8 +1778,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     const labels = new Map((open ?? []).map((o) => [o.number, o.labels ?? []]));
     const ex = open?.excluded; // #6682: surface what the selector dropped; release holds past their FORGE:HOLD expiry (needs reconcile.gh)
     if (ex && (ex.held || ex.waitingDependency || ex.invalid)) {
-      const rel = ex.heldNumbers?.length && typeof reconcile.gh === "function" ? releaseExpired(ex.heldNumbers, reconcile.gh, { now: now() }) : [];
-      if (ex.heldNumbers?.length && typeof reconcile.gh === "function") { const ownerless = (await holdReport(ex.heldNumbers.filter((n) => !rel.includes(n)), reconcile.gh, { now: now() })).filter((h) => h.ownerless && !h.expired); const k = ownerless.map((h) => h.number).join(","); if (k !== lastOwnerless) { lastOwnerless = k; for (const l of holdReportLines(ownerless)) decided({ what: l, why: "an ownerless hold never expires: escalated to the operator" }); } }
+      const rel = ex.heldNumbers?.length && typeof reconcile.gh === "function" ? releaseExpired(ex.heldNumbers, reconcile.gh, { now: now(), repo: reconcile.repo }) : [];
+      if (ex.heldNumbers?.length && typeof reconcile.gh === "function") { const ownerless = (await holdReport(ex.heldNumbers.filter((n) => !rel.includes(n)), reconcile.gh, { now: now(), repo: reconcile.repo })).filter((h) => h.ownerless && !h.expired); const k = ownerless.map((h) => h.number).join(","); if (k !== lastOwnerless) { lastOwnerless = k; for (const l of holdReportLines(ownerless)) decided({ what: l, why: "an ownerless hold never expires: escalated to the operator" }); } }
       const sig = `${ex.held - rel.length}/${ex.waitingDependency}/${ex.invalid}/${rel.join(",")}`;
       if (sig !== lastExcluded) { lastExcluded = sig; decided({ what: `selector excludes ${ex.held - rel.length} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid${rel.length ? `; released expired holds ${rel.map((n) => `#${n}`).join(", ")}` : ""}`, why: "standing selectors must not silently drain" }); }
     }
