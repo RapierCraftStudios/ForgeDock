@@ -240,7 +240,7 @@ function world(o = {}) {
     waitCiGreen: async () => (w.waits.length ? w.waits.shift() : { rc: 0, text: `CI_GATE_HEAD: ${w.head}` }),
     transitionLabel: async (n, s) => { w.labels.push(s); w.seq.push(`label:${s}`); },
     ...(o.procs ? { proc: { inDir: async () => o.procs, alive: (pid) => w.alive.has(pid), kill: (pid, sig) => { w.kills.push([pid, sig]); w.seq.push(`kill-${sig}`); if (sig === "SIGKILL" || !o.stubborn) w.alive.delete(pid); } } } : {}),
-    fs: { ...(o.wtExists ? { exists: async (p) => posix(p).startsWith("/wt/lean-7") || posix(p) === "/repo" } : {}), stat: async (p) => (posix(p) in w.files ? { mtimeMs: w.mtimes[posix(p)] ?? 1 } : null), read: async (p) => { if (!(posix(p) in w.files)) throw new Error("ENOENT"); return w.files[posix(p)]; }, append: async (p, t) => { w.files[posix(p)] = (w.files[posix(p)] ?? "") + t; }, write: async (p, t) => { w.files[posix(p)] = t; }},
+    fs: { ...(o.wtExists ? { exists: async (p) => posix(p).startsWith("/wt/lean-7") || posix(p) === "/repo" } : {}), stat: async (p) => (posix(p) in w.files ? { mtimeMs: w.mtimes[posix(p)] ?? 1 } : null), read: async (p) => { if (!(posix(p) in w.files)) throw new Error("ENOENT"); return w.files[posix(p)]; }, append: async (p, t) => { w.files[posix(p)] = (w.files[posix(p)] ?? "") + t; }, write: async (p, t) => { w.files[posix(p)] = t; }, list: async (d) => { const pre = `${posix(d)}/`; return Object.keys(w.files).filter((k) => k.startsWith(pre) && !k.slice(pre.length).includes("/")).map((k) => k.slice(pre.length)); }, rm: async (p) => { delete w.files[posix(p)]; }},
     fileFollowups: async ({ parent, items, ownerTracker = null, postdeployRollup = null, ledgers = null }) => { w.followups.push({ parent, items, ownerTracker, postdeployRollup, ledgers }); if (o.followupError) throw Object.assign(new Error(o.followupError), { stdout: o.followupStdout ?? "" });
       if (o.followupRet) return o.followupRet(w.followups.length, items);
       if (w.followups.length <= (o.followupFailTimes ?? 0)) throw new Error("DEFERRED_LOOKUP=FAILED"); if (w.followups.length <= (o.followupMissingTimes ?? 0)) return {}; return Object.fromEntries(items.filter((i) => !(o.followupSkip ?? []).some((q) => JSON.stringify(i).includes(q))).map((i) => [i.key, o.followupIssue ?? 900])); },
@@ -11617,6 +11617,25 @@ describe("thin lane (#6766)", () => {
       const t = events(dir, "THIN_PROBE_TAMPERED");
       assert.ok(t.length >= 1 && t[0].probe === "p1" && t[0].missing === false);
       assert.equal(events(dir, "THIN_PROBE_TAMPERED").length, 1, "restored once; later runs find it intact");
+    });
+
+    it("#6796 a helper beside a kept probe is sealed too: a rewritten helper is restored and a stray file removed before every run", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0] } } }), dir = tmpDir("thin-");
+      const D = `${WT}/.forge-lean/thin/thin-probes-7`, seen = [];
+      const orig = w.io.runner;
+      w.io.runner = async (c) => { const r = await orig(c); if (c.role === "tester") w.files[`${D}/lib.sh`] = "echo real\n"; return r; };
+      const inner = w.io.runCommand;
+      w.io.runCommand = async (a) => {
+        if (/thin-probes-7\/p1\.sh/.test(a.command) && !/thin-base/.test(a.cwd)) seen.push([w.files[`${D}/lib.sh`], `${D}/stray.sh` in w.files]);
+        const r = await inner(a);
+        if (/thin-probes-7\/p1\.sh/.test(a.command) && /thin-base/.test(a.cwd)) { w.files[`${D}/lib.sh`] = "exit 0\n"; w.files[`${D}/stray.sh`] = "exit 0\n"; }
+        return r;
+      };
+      const r = await run(w, { dir, ...THIN, ...REMOTE });
+      assert.equal(r.terminalReason, "merged");
+      assert.ok(seen.length >= 2 && seen.every(([lib, stray]) => lib === "echo real\n" && !stray), `head runs saw ${JSON.stringify(seen)}`);
+      const t = events(dir, "THIN_PROBE_TAMPERED");
+      assert.deepEqual(t.map((e) => [e.probe, !!e.extra]).sort(), [["lib.sh", false], ["stray.sh", true]]);
     });
 
     it("#6790 an untouched probe script raises no THIN_PROBE_TAMPERED", async () => {

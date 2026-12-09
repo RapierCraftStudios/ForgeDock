@@ -268,6 +268,37 @@ const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 /** The command that runs one kept probe against the tree in the cwd (the probe reads $TREE). */
 export const probeCommand = ({ file, dir }) => `TREE="$PWD" bash ${shq(`${String(dir).replace(/\/+$/, "")}/${file}`)}`;
 
+/** #6796: the files a tester left next to its probe scripts (helpers a probe sources), held in memory: {fs, dir, keep: names the caller seals itself}. Directories and unreadable entries are not held. */
+export async function snapshotProbeDir({ fs, dir, keep = new Set() }) {
+  const held = new Map();
+  let names = []; try { names = (await fs.list?.(dir)) ?? []; } catch { names = []; }
+  for (const name of names) {
+    if (keep.has(name)) continue;
+    try { held.set(name, String(await fs.read(`${dir}/${name}`))); } catch { /* a directory or unreadable entry: not held, so the seal removes it */ }
+  }
+  return held;
+}
+
+/** #6796: put the held helper files back and remove every other entry from the probe directory; returns [{file, missing, extra}] for each repair. */
+export async function sealProbeDir({ fs, dir, held, keep = new Set() }) {
+  const fixed = [];
+  let names = null; try { names = await fs.list?.(dir); } catch { names = null; }
+  if (!Array.isArray(names)) return fixed; // no list seam: only the manifest scripts are sealed
+  const drop = async (path) => { try { await (fs.rmdir ?? fs.rm)?.(path); } catch { /* the write below still replaces a file */ } }; // a symlink or directory in the way is removed, never followed
+  for (const name of names) {
+    if (keep.has(name) || held.has(name)) continue;
+    await drop(`${dir}/${name}`); fixed.push({ file: name, missing: false, extra: true });
+  }
+  for (const [name, want] of held) {
+    const path = `${dir}/${name}`;
+    let have = null; try { have = String(await fs.read(path)); } catch { have = null; }
+    if (have === want && names.includes(name)) continue;
+    await drop(path); await fs.write(path, want);
+    fixed.push({ file: name, missing: have === null, extra: false });
+  }
+  return fixed;
+}
+
 /** deriveLightContract plus one validate row per kept probe command (after the builder's own). {probes: [{id, command}]}. */
 export function thinContract({ probes = [], ...light } = {}) {
   const c = deriveLightContract(light);
