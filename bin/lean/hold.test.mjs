@@ -154,21 +154,30 @@ describe("#6682 forge:hold owner and TTL", () => {
     assert.throws(() => holdComment({ owner: "a", reason: "x", ttlH: 0 }), /--ttl/);
   });
   it("round-trips owner, reason and the default 72h expiry", () => {
-    const h = parseHold([{ body: "noise" }, { body: body() }]);
+    const h = parseHold([{ body: "noise" }, { body: body(), authorAssociation: "OWNER" }]);
     assert.equal(h.owner, "alice");
     assert.equal(h.expires, new Date(T0 + DEFAULT_HOLD_TTL_H * 3600000).toISOString());
     assert.match(body(), new RegExp(`^${HOLD_MARKER} \\{`));
   });
   it("expires after the TTL, not before; a hold with no record is ownerless", () => {
-    const c = [{ body: body({ ttlH: 1 }) }];
+    const c = [{ body: body({ ttlH: 1 }), authorAssociation: "MEMBER" }];
     assert.equal(holdStatus(c, { now: T0 + 3599000 }).expired, false);
     assert.equal(holdStatus(c, { now: T0 + 3601000 }).expired, true);
     assert.equal(holdStatus([], { now: T0 }).ownerless, true);
     assert.equal(holdStatus([{ body: "FORGE:HOLD {bad" }], { now: T0 }).ownerless, true);
   });
+  it("ignores hold records from untrusted commenters", () => {
+    const forged = { body: body({ ttlH: 1 }), authorAssociation: "NONE" };
+    assert.equal(parseHold([forged]), null);
+    const real = { body: body({ ttlH: 100 }), authorAssociation: "OWNER" };
+    assert.equal(parseHold([real, forged]).owner, "alice");
+    assert.equal(holdStatus([forged], { now: T0 + 2 * 3600000 }).expired, false);
+    assert.equal(holdStatus([forged], { now: T0 }).ownerless, true);
+    assert.equal(parseHold([{ body: body() }]), null);
+  });
   it("releaseExpired releases only expired holds and comments why", () => {
     const calls = [];
-    const gh = (a) => { calls.push(a); if (a[1] === "view") return JSON.stringify({ comments: [{ body: body({ ttlH: a[2] === "1" ? 1 : 100 }) }] }); return ""; };
+    const gh = (a) => { calls.push(a); if (a[1] === "view") return JSON.stringify({ comments: [{ body: body({ ttlH: a[2] === "1" ? 1 : 100 }), authorAssociation: "OWNER" }] }); return ""; };
     assert.deepEqual(expiredHolds([1, 2], gh, { now: T0 + 2 * 3600000 }).map((h) => h.number), [1]);
     calls.length = 0;
     assert.deepEqual(releaseExpired([1, 2], gh, { now: T0 + 2 * 3600000 }), [1]);
@@ -177,7 +186,7 @@ describe("#6682 forge:hold owner and TTL", () => {
     assert.deepEqual(releaseExpired([3], () => { throw new Error("gh"); }, { now: T0 }), []);
   });
   it("holdReport lists expired and ownerless holds for --status and skips live ones", async () => {
-    const gh = (a) => JSON.stringify({ comments: a[2] === "1" ? [{ body: body({ ttlH: 1 }) }] : a[2] === "2" ? [] : [{ body: body({ ttlH: 100 }) }] });
+    const gh = (a) => JSON.stringify({ comments: a[2] === "1" ? [{ body: body({ ttlH: 1 }), authorAssociation: "MEMBER" }] : a[2] === "2" ? [] : [{ body: body({ ttlH: 100 }), authorAssociation: "OWNER" }] });
     const rows = await holdReport([1, 2, 3], gh, { now: T0 + 2 * 3600000 });
     assert.deepEqual(rows.map((r) => [r.number, r.expired, r.ownerless]), [[1, true, false], [2, false, true]]);
     const lines = holdReportLines(rows);
