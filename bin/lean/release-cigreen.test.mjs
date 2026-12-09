@@ -50,6 +50,22 @@ describe("ci-green rerun lag and pagination (#6177)", () => {
   });
 });
 
+describe("ci-green waits for a pending non-required check on a non-reused tree (#6795)", () => {
+  const spec = (bucket) => ({ name: "Spec marker / placeholder check", bucket, link: link(2) });
+  it("keeps waiting while a non-required check is pending, then continues", async () => {
+    const s = seam([[row("pass"), spec("pending")], [row("pass"), spec("pending")], [row("pass"), spec("pass")]]);
+    const r = await ciGreenWait(ctx(s), 7);
+    assert.equal(r.ok, true); assert.equal(s.log.filter((x) => x === "sleep").length, 2);
+  });
+  it("is bounded by the deadline and ignores the release's own statuses", async () => {
+    const s = seam([[row("pass"), spec("pending")]]);
+    const r = await ciGreenWait(ctx(s), 7);
+    assert.equal(r.blocked, true); assert.match(r.reason, /Spec marker/);
+    const g = seam([[row("pass"), { name: "forge/deploy-gate", bucket: "pending", link: "" }]]);
+    assert.equal((await ciGreenWait(ctx(g), 7)).ok, true);
+  });
+});
+
 describe("ci-green step (#6164)", () => {
   it("is a default release step between release-pr and review", () => {
     const i = RELEASE_STEPS.indexOf("ci-green");
