@@ -41,6 +41,7 @@ function fakeIo(env, issues, { closed = new Set(), exit = () => 0, bodies = {}, 
       if (a[0] === "api" && /\/commits\/[0-9a-f]+\/status/.test(a[1])) return "";
       if (a[0] === "api") return issues.filter((i) => !closed.has(i.number)).map((i) => `${i.number}\t${i.authorAssociation}`).join("\n"); // #4859: REST association list
       if (a[0] === "pr" && a[1] === "list" && a.join(" ").includes("closingIssuesReferences")) return JSON.stringify(io.openPrs ?? []); // #5313: open PRs with their closing issues
+      if (a[0] === "pr" && a[1] === "list" && a.includes("--search")) return "[]"; // #6849: closing-reference search finds no extra PR
       if (a[0] === "pr" && a[1] === "list") { const n = +/feat\/issue-(\d+)-lean/.exec(a.join(" "))[1]; return JSON.stringify(n in prs ? prs[n] : [{ number: 1000 + n, baseRefName: "staging", headRefOid: `aa${n}`, mergeCommit: { oid: `bb${n}` }, labels: [] }]); }
       if (a[1] === "list") return JSON.stringify(issues.filter((i) => !closed.has(i.number)).map(({ authorAssociation: _a, ...i }) => i));
       if (a[1] === "view" && a.includes("state")) return JSON.stringify({ state: closed.has(+a[2]) ? "CLOSED" : "OPEN" });
@@ -899,6 +900,8 @@ test("verify: a failed verification of an awaiting-promotion issue waits: no nee
   const dir = tmp();
   const io = fakeIo(dir, [iss(1)], { exit: (n) => (io.closed.add(n), 0), prs: { 1: [{ number: 1001, baseRefName: "release", headRefOid: "aa1", mergeCommit: { oid: "bb1" }, labels: [] }] } });
   io.labels = { 1: ["awaiting-promotion"] };
+  io.git = async () => { throw Object.assign(new Error("exit 1"), { code: 1 }); }; // #6680: the merge commit is not on main
+  io.gh = ((orig) => async (a) => (a[0] === "repo" && a[1] === "view" ? "main" : orig(a)))(io.gh);
   const state = { claimed: [], inflight: [], merged: [], verified: [], failed: [], folded: [], retries: {}, lanes: {}, phase: "running" };
   const handles = new Map(), watch = W({ max_issues: "1" });
   await tick({ watch, repo: "o/r", io, state, handles }); await tick({ watch, repo: "o/r", io, state, handles });
@@ -930,6 +933,8 @@ test("verify: a green upstream-merged PR with the label waits and is re-verified
   const dir = tmp();
   const io = fakeIo(dir, [iss(1)], { exit: (n) => (io.closed.add(n), 0), prs: { 1: [{ number: 1001, baseRefName: "release", headRefOid: "aa1", mergeCommit: { oid: "bb1" }, labels: [] }] } });
   io.labels = { 1: ["awaiting-promotion"] };
+  io.git = async () => { throw Object.assign(new Error("exit 1"), { code: 1 }); }; // #6680: the merge commit is not on main
+  io.gh = ((orig) => async (a) => (a[0] === "repo" && a[1] === "view" ? "main" : orig(a)))(io.gh);
   const state = { claimed: [], inflight: [], merged: [], verified: [], failed: [], folded: [], retries: {}, lanes: {}, phase: "running" };
   const handles = new Map(), watch = W({ max_issues: "1" });
   await tick({ watch, repo: "o/r", io, state, handles }); await tick({ watch, repo: "o/r", io, state, handles }); await tick({ watch, repo: "o/r", io, state, handles });
@@ -957,4 +962,18 @@ test("verify: merged on an upstream branch not yet on the lane (compare ahead) i
   assert.ok(r.io.calls.some((a) => a[1] === "edit" && a.includes("awaiting-promotion")));
   assert.match(r.posted[0], /awaiting promotion/);
   assert.deepEqual(r.state.unverified ?? [], []);
+});
+
+test("#6681: the tick strips a stale workflow:invalid from an issue reopened after the label", async () => {
+  const io = fakeIo(tmp(), [iss(1)]), base = io.gh, edits = [];
+  io.gh = async (a) => {
+    if (a[0] === "api" && /state=open&labels=workflow/.test(a[1])) return JSON.stringify([{ number: 43104, labels: [{ name: "workflow:invalid" }, { name: "source:class-sync" }] }]);
+    if (a[0] === "api" && /issues\/43104\/events/.test(a[1])) return "labeled\t2026-12-07T12:21:00.000Z\tworkflow:invalid\nreopened\t2026-12-08T01:40:00.000Z\t";
+    if (a[0] === "issue" && a[1] === "edit" && a[2] === "43104") { edits.push(a.join(" ")); return ""; }
+    return base(a);
+  };
+  const state = await tick({ watch: validateWatch("w", { mode: "batch" }), repo: "o/r", io, state: mkState() });
+  assert.equal(edits.length, 1);
+  assert.match(edits[0], /--remove-label workflow:invalid/);
+  assert.deepEqual(state.repaired?.map((r) => r.issue), [43104]);
 });

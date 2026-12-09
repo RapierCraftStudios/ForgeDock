@@ -16,7 +16,7 @@ const config = { env: [], timeoutS: 30, sweepDays: 30, enabled: true };
  * A fake gh/git world. `ancestor` says whether the fix is in the live SHA; `liveOut` is the live-release command output (null: it fails);
  * `checks` the checks file on origin/main; `runs` maps a check command to its exit code.
  */
-function world({ body = "Fix.", comments = [traj], labels = ["workflow:merged"], ancestor = true, liveOut = LIVE, checks = null, runs = {}, releaseYaml = RELEASE_YAML } = {}) {
+function world({ body = "Fix.", comments = [traj], labels = ["workflow:merged"], ancestor = true, liveOut = LIVE, checks = null, runs = {}, releaseYaml = RELEASE_YAML, headPrs = [{ number: 5, baseRefName: "staging", mergeCommit: { oid: FIX } }] } = {}) {
   const w = { calls: [], comments: [], closed: [], edits: [], ran: [], state: "open", labels: [...labels], issueComments: [...comments] };
   w.io = {
     async rehearse(cmd) { w.ran.push(cmd); return liveOut == null ? { ok: false, output: "" } : { ok: true, output: `${liveOut}\n` }; },
@@ -36,6 +36,7 @@ function world({ body = "Fix.", comments = [traj], labels = ["workflow:merged"],
         return "";
       }
       if (a[0] === "label") return "";
+      if (a[0] === "pr" && a.includes("--head")) return JSON.stringify(headPrs); // #6680: the issue's own merged PRs
       if (a[0] === "pr") return "[]";
       throw new Error(`unexpected gh ${a.join(" ")}`);
     },
@@ -77,6 +78,13 @@ describe("live reconcile (#5704)", () => {
     }
   });
 
+  it("#6680/#6849: the fix (FORGE:TRAJECTORY) is not on main: the label is evidence-backed even with no lane-branch PR", async () => {
+    const w = world({ ancestor: false, headPrs: [], labels: ["workflow:merged", "awaiting-promotion"] });
+    const r = await reconcile(w);
+    assert.deepEqual(r.rows.map((x) => x.outcome), ["awaiting-promotion"]);
+    assert.ok(w.labels.includes("awaiting-promotion"));
+    assert.ok(w.edits.every((e) => !e.includes("needs-human")));
+  });
   it("a check that fails after going live is never closed: post-deploy-failed added, awaiting-promotion removed, output commented", async () => {
     const w = world({ labels: ["workflow:merged", "awaiting-promotion"], checks: { smoke: "./smoke.sh" }, runs: { "./smoke.sh": 1 }, body: "- [ ] `R1` — post-deploy: [check:smoke]" });
     const r = await reconcile(w);

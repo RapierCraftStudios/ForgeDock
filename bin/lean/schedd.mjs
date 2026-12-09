@@ -721,6 +721,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
         // #6197: an add/requeue left unconsumed past UNRUN_STALE_MS is a stall of its own: re-host an unhosted batch (reported ones too,
         // even when rehostUnrun's one-shot signature already fired; at most once per window), alert on a hosted one that is not draining.
         const unrunAge = !cancelled ? b.unrunInputAgeMs(now) : null;
+        let unrunAlerted = false; // #6696: an unconsumed-input alert standing this tick must not be cleared by the same tick's no-stall branch
         if (unrunAge !== null && unrunAge > unrunStaleMs) {
           const st = b.store.load();
           if (!(st?.breaker && !st.breaker.transport && !st.breaker.environmental)) {
@@ -735,6 +736,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
               }
               continue;
             }
+            unrunAlerted = true;
             if (recordStallAlert(b, { ready: [...adds, ...reqs], code: "unconsumed-input", detail: `add/requeue ${what} unconsumed for ${Math.round(unrunAge / 1000)}s` })) log(`schedd: batch ${id} needs you: unconsumed add/requeue ${what}`);
           }
         }
@@ -756,7 +758,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
           log(`schedd: batch ${id} abandoned (not hosted, ${state.pending.length} pending, no progress for ${Math.round((now - last) / 86400_000)} days)`);
           continue;
         }
-        if (!stall) { if (clearStaleStall(b, { now })) log(`schedd: batch ${id} STALL CLEARED`); continue; } // #5938: re-evaluated every tick; a stored stall that no longer holds is cleared
+        if (!stall) { if (!unrunAlerted && clearStaleStall(b, { now })) log(`schedd: batch ${id} STALL CLEARED`); continue; } // #5938: re-evaluated every tick; a stored stall that no longer holds is cleared
         // #5806: the batch env is probed first (a PATH without gh/git/node stalls every resume the same way); the first stall of a
         // ready set is recovered once (health.json stallRecovery survives a daemon restart), a repeat alerts with the probed cause.
         let probe = null;

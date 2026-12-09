@@ -17,10 +17,12 @@ import { runHostPreflight } from "./release-preflight.mjs";
 import { lowerPriority } from "./hostload.mjs";
 import { reviewStagingJson, reviewStagingIo, CI_EXCLUDED_CHECKS } from "../review-staging.mjs";
 import { pickFixes, recut, revertLast } from "./release-snapshot.mjs";
+import { autoPick } from "./release-pick.mjs";
 import { planFiling, overflowNotes, trailingSelfFiling, DEFAULT_NONBLOCKING_BUDGET } from "./release-subcritical.mjs";
 import { parseFixConfig, collectFindings, blockingOf, compileBrief, roundsAt, recordRound, secondPush, secondPushOf, holdForOwner, jobsToRerun, inputHash, deferredOf } from "./release-fixloop.mjs";
 import { laneEnv } from "./release-credentials.mjs";
 import { ciGreenWait, addTiming, blockSetOf } from "./release-cigreen.mjs";
+import { resolveTarget, checkTargets, targetArgs, HOOK_STUCK_MS } from "./release-target.mjs";
 
 /** Delta passes after a head move: past it the job blocks for the manual path. Fix rounds are `ci.fix.max_rounds` (release-fixloop.mjs, default 1, #5567). */
 export const MAX_DELTA_PASSES = 2;
@@ -80,8 +82,8 @@ const headMoved = (lines) => /head moved since/.test((lines ?? []).join("\n"));
 /** #5516: commands/test-gate.md missing-config guard output, verbatim markers (consumed by review-staging-post.sh test-gate). */
 export const TEST_GATE_SKIP_NO_TESTS = "ADVISORY: verification.integration_tests is not configured in forge.yaml.\nNo tests to run. Emitting SKIP verdict.\n<!-- FORGE:TEST_GATE:SKIP|reason=no-tests-configured -->\n<!-- FORGE:TEST_GATE:RESULT=SKIP -->\n";
 /** #5516: the gate session's prompt names the exact Skill to invoke (prefixed on a plugin install). */
-export const testGatePrompt = (skill, bundle, def) =>
-  `Invoke the Skill "${skill}" with args: --prs "${(bundle ?? []).join(" ")}" --base ${def}\n\nPrint the complete gate output, ending with its FORGE:TEST_GATE:RESULT= marker. If the Skill cannot be invoked, say so and print no marker.`;
+export const testGatePrompt = (skill, bundle, def, target = null) =>
+  `Invoke the Skill "${skill}" with args: --prs "${(bundle ?? []).join(" ")}" --base ${def}${targetArgs(target)}\n\nPrint the complete gate output, ending with its FORGE:TEST_GATE:RESULT= marker. If the Skill cannot be invoked, say so and print no marker.`;
 /** #5516: count of `verification.integration_tests` entries in forge.yaml text; null when it cannot be read (the gate session then runs). */
 export function integrationTestCount(raw) {
   const lines = String(raw ?? "").split("\n");
@@ -114,6 +116,28 @@ export function resolveSkillName(name, { configDir, read = (p) => readFileSync(p
 
 /** #6098: default reviewer fan-out on this host: max(4, cores / 2). Reviewers wait on the model API, not the CPU; 2 at a time made an 11-reviewer panel 6 serial waves. */
 export const defaultReviewParallel = (cores = cpus().length || 1) => Math.max(4, Math.floor(cores / 2));
+/**
+ * #6850: the body of a filed review finding: the finding's own text (evidence, failure scenario, fix) under `## Problem`, so a lane
+ * picking the issue up never starts blind and scripts/issue-create.sh has no section to fill with placeholders.
+ */
+export function buildFindingBody(item, pr) {
+  if (typeof item?.body === "string" && item.body.trim()) return item.body;
+  const meta = [["id", item?.id], ["severity", item?.severity], ["confidence", item?.confidence], ["location", item?.loc ?? (item?.file ? `${item.file}${item.line ? `:${item.line}` : ""}` : null)], ["agent", item?.agent], ["priority", item?.priority]]
+    .filter(([, v]) => v != null && v !== "").map(([k, v]) => `- **${k}**: ${v}`);
+  const text = String(item?.text ?? "").trim();
+  const scen = item?.scenario && !["unknown", "absent", "present"].includes(item.scenario) ? `\n\n**Failure scenario**: ${item.scenario}` : "";
+  const problem = text || `The staging review of PR #${pr} reported this finding without further prose; see the review comments on PR #${pr} (${item?.id ?? "finding"}).`;
+  return [`Found by the staging review of PR #${pr}.`, "", ...meta, "", "## Problem", "", `${problem}${scen}`, "", "## Affected Files", "", item?.file ? `- \`${item.file}\`${item.line ? ` (line ${item.line})` : ""}` : "See the location above.", "", "## Acceptance Criteria", "", `- [ ] The defect described above is fixed and covered by a test (finding ${item?.id ?? ""}).`].join("\n");
+}
+
+/** #6850: a stopped step's reason: the last line (the reason) first and whole, the line before it clipped, so a long echo cannot push the reason out. */
+export function reviewStopReason(lines) {
+  const ls = (lines ?? []).map((l) => String(l).trim()).filter(Boolean);
+  if (!ls.length) return "no output";
+  const last = ls[ls.length - 1].slice(0, 300);
+  return ls.length > 1 ? `${last} | after: ${ls[ls.length - 2].slice(0, 120)}` : last;
+}
+
 /** #6098: forge.yaml `review.max_parallel` (a positive integer) read from raw text; null when absent or invalid. */
 export function reviewMaxParallel(raw) {
   const lines = String(raw ?? "").split("\n");
@@ -137,10 +161,10 @@ export async function mapLimit(items, cap, fn) {
 }
 
 /** One review round at the current head: dispatch, test gate, head check, finalize. @returns {{moved: string}|{fail}|{ok}} */
-async function reviewRound({ seam, pr, def, delta }) {
+async function reviewRound({ seam, pr, def, delta, config = null }) {
   const pre = await seam.pre({ pr, delta });
   const m = pre.data;
-  if (pre.code !== 0 || !m?.headSha) return { fail: `the pre-dispatch stopped (exit ${pre.code}): ${(pre.lines ?? []).slice(-2).join(" | ").slice(0, 300)}` };
+  if (pre.code !== 0 || !m?.headSha) return { fail: `the pre-dispatch stopped (exit ${pre.code}): ${reviewStopReason(pre.lines)}` };
   m.pr ??= pr;
   // A delta pass credits the spec panel from the earlier pass: only the briefs the delta touches are dispatched.
   const agents = [
@@ -162,8 +186,16 @@ async function reviewRound({ seam, pr, def, delta }) {
   // #5516: the missing-config guard of commands/test-gate.md is deterministic, so no session decides it; otherwise the gate
   // session gets a full tool set (Skill, Task, Bash) and the resolved skill name, never a bare `/test-gate`.
   const plan = await seam.testGatePlan();
+  // #6831: the gate verifies the release head (and the release-candidate deployment of it when `verify.deploy` is declared), never the moving staging.
+  let target = null;
+  if (plan.clusters !== 0) {
+    target = await resolveTarget({ config, sha: m.headSha, run: (cmd, o) => (seam.runHook ? seam.runHook(cmd, o) : Promise.reject(new Error("no hook runner"))) });
+    if (target.error) return { fail: `the release verification target could not be resolved: ${target.error}` };
+  }
   const gate = plan.clusters === 0 ? { text: TEST_GATE_SKIP_NO_TESTS }
-    : await seam.runAgent({ role: "release-test-gate", issue: pr, fullSession: true, prompt: testGatePrompt(plan.skill, m.bundle, def) });
+    : await seam.runAgent({ role: "release-test-gate", issue: pr, fullSession: true, prompt: testGatePrompt(plan.skill, m.bundle, def, target) });
+  const tc = target ? checkTargets({ text: gate?.text ?? "", target }) : null;
+  if (tc && !tc.ok) return { fail: `release verification did not run against the release head: ${tc.reasons.join("; ")}` };
   const gateFile = seam.saveTestGate(pr, gate?.text ?? "");
 
   // The head moved while the panel ran: finalize would refuse, and must never run at the moved head. Delta from what was reviewed.
@@ -172,7 +204,7 @@ async function reviewRound({ seam, pr, def, delta }) {
   if (fin.code !== 0 || !fin.data) {
     if (headMoved(fin.lines)) return { moved: m.headSha };
     const missing = missingReviewers(fin.lines).filter((d) => prompts.has(d));
-    if (!missing.length) return { fail: `finalize stopped (exit ${fin.code}): ${(fin.lines ?? []).slice(-2).join(" | ").slice(0, 300)}${failureNote(failures)}` };
+    if (!missing.length) return { fail: `finalize stopped (exit ${fin.code}): ${reviewStopReason(fin.lines)}${failureNote(failures)}` };
     // once: the same brief with the note the spec prescribes; a second miss is a degraded panel. #6601: no reviewer delivered at all = a backend failure, re-asked up to EMPTY_PANEL_RETRIES more times.
     const reask = (d) => attempt(d, "structured findings block required: post your findings comment again, ending with the REVIEW-FINDINGS-START/END block.");
     await mapLimit(missing, cap, reask);
@@ -190,14 +222,14 @@ async function reviewRound({ seam, pr, def, delta }) {
   }
   // #5567: guard failures of this round (a failed test gate), collected into the fix record next to jobs and findings
   const guards = /FORGE:TEST_GATE:RESULT=FAIL/.test(gate?.text ?? "") ? [{ name: "test-gate", why: "the release test gate reported FAIL" }] : [];
-  return { ok: { ...fin.data, guards: [...(fin.data.guards ?? []), ...guards] } };
+  return { ok: { ...fin.data, guards: [...(fin.data.guards ?? []), ...guards], ...(target ? { verifyTarget: { sha: target.sha, url: target.url, source: target.source, checks: tc.targets } } : {}) } };
 }
 
 /** The whole review of PR `pr`: rounds until one finalizes at its own head. @returns the step result or `{blocked}`. */
-async function runReview({ seam, pr, def, delta = null, green = null, blockSet = DEFAULT_BLOCK, maxDelta = 0, filing = null }) {
+async function runReview({ seam, pr, def, delta = null, green = null, blockSet = DEFAULT_BLOCK, maxDelta = 0, filing = null, config = null }) {
   let st = null;
   for (let pass = 0; ; pass++) {
-    const r = await reviewRound({ seam, pr, def, delta });
+    const r = await reviewRound({ seam, pr, def, delta, config });
     if (r.fail) return blocked(r.fail);
     if (r.ok) { st = r.ok; break; }
     // Default flow: ONE review pass on the green head. A head that moves under the review is not reviewed again in place: re-run the release (ci-green re-checks the new head).
@@ -229,8 +261,14 @@ async function runReview({ seam, pr, def, delta = null, green = null, blockSet =
   const capNotes = overflowNotes(plan.overflow, { halted: Boolean(guard?.halt), guard, budget: filing?.configured ?? filing?.budget });
   if ((st.notes ?? []).length || capNotes.length) await seam.addNotes(pr, [...(st.notes ?? []), ...capNotes]);
   const sum = await seam.summary({ pr, filed });
-  if (!sum.data) return blocked(`the gate summary was not posted (exit ${sum.code}): ${(sum.lines ?? []).slice(-1).join("").slice(0, 200)}`);
-  return { pr, head: st.head, verdict: sum.data.verdict, marker: sum.data.marker, ciFailing: sum.data.ciFailing, ciCancelOnly: Boolean(sum.data.ciCancelOnly), ciPendingOnly: Boolean(sum.data.ciPendingOnly), filed, blocking, items: plan.file.map((i) => ({ ...i, blocking: blockingItem(i), filed: true })), notFiled: plan.overflow.length, selfFiling: guard, guards: st.guards ?? [], delta: st.delta?.from ?? null };
+  if (!sum.data) return blocked(`the gate summary was not posted (exit ${sum.code}): ${reviewStopReason(sum.lines)}`);
+  // #6850: every finding the review raised is filed or recorded here with the reason it was not
+  const halted = Boolean(guard?.halt);
+  const dropped = [
+    ...plan.overflow.map((i) => ({ id: i.id ?? null, title: i.title ?? null, severity: i.severity ?? null, reason: halted ? "self-filing halted (trailing m >= 1)" : `over the release self-filing budget (release.max_filed_nonblocking: ${filing?.configured ?? filing?.budget})` })),
+    ...(st.skipped ?? []).map((i) => ({ id: i.id ?? null, title: i.title ?? null, severity: i.severity ?? null, reason: i.action === "skip-dedup" && i.dedup_of ? `skip-dedup: duplicate of #${i.dedup_of}` : String(i.action ?? "skipped") })),
+  ];
+  return { dropped, pr, head: st.head, verdict: sum.data.verdict, marker: sum.data.marker, ciFailing: sum.data.ciFailing, ciCancelOnly: Boolean(sum.data.ciCancelOnly), ciPendingOnly: Boolean(sum.data.ciPendingOnly), filed, blocking, items: plan.file.map((i) => ({ ...i, blocking: blockingItem(i), filed: true })), notFiled: plan.overflow.length, selfFiling: guard, guards: st.guards ?? [], delta: st.delta?.from ?? null, ...(st.verifyTarget ? { verifyTarget: st.verifyTarget } : {}) }; // #6831: the sha/URL each check ran against
 }
 
 /**
@@ -265,7 +303,13 @@ export async function reviewStep(ctx) {
   const prior = ctx.state?.steps?.review?.result;
   if (prior?.pr === pr && prior.marker && prior.head && prior.head === (await seam.headOf(pr))) return prior;
   const filing = filingOf(ctx, seam);
-  return timedReview(ctx, () => runReview({ seam, pr, def: ctx.def, green: () => ciGreenWait(ctx, pr), blockSet: blockSetOf(ctx.config), maxDelta: legacy || fixForwardOn(ctx) ? MAX_DELTA_PASSES : 0, filing }));
+  // #6830: after a cherry-pick of a blocker fix only the pick is reviewed: one delta review from the head the last review covered.
+  const picked = ctx.state?.pick;
+  const delta = picked?.from ?? null; // no reviewed head to start from (null): a full review
+  const res = await timedReview(ctx, () => runReview({ seam, pr, def: ctx.def, delta, green: () => ciGreenWait(ctx, pr), blockSet: blockSetOf(ctx.config), maxDelta: legacy || fixForwardOn(ctx) ? MAX_DELTA_PASSES : 0, filing, config: ctx.config }));
+  if (res.dropped?.length && ctx.state) { ctx.state.reviewDrops = [...(ctx.state.reviewDrops ?? []).filter((d) => d.head !== res.head), ...res.dropped.map((d) => ({ ...d, head: res.head }))]; ctx.save?.(); }
+  if (picked && !res.blocked) { ctx.state.pickReviewed = { ...picked, reviewedHead: res.head }; delete ctx.state.pick; ctx.save?.(); }
+  return res;
 }
 /** Review minutes and passes of this release go to `state.timing` (read by release status and the ledger). */
 async function timedReview(ctx, fn) {
@@ -308,7 +352,7 @@ async function secondRound(ctx, seam, r, cfg) {
   const head = await seam.headOf(r.pr);
   recordRound(ctx.state, { from: r.head, to: head, kind: "revert", failedBefore: rec.ci.map((j) => j.name) });
   ctx.save();
-  const next = await runReview({ seam, pr: r.pr, def: ctx.def, delta: r.head, maxDelta: MAX_DELTA_PASSES, filing: filingOf(ctx, seam) });
+  const next = await runReview({ seam, pr: r.pr, def: ctx.def, delta: r.head, maxDelta: MAX_DELTA_PASSES, filing: filingOf(ctx, seam), config: ctx.config });
   if (next.blocked) return next;
   ctx.state.steps.review = { ...ctx.state.steps.review, result: next };
   ctx.save();
@@ -359,8 +403,10 @@ export async function fixRound(ctx, seam, r) {
   }
   // Snapshot mode (#5276): the fixes are merged on staging; bring exactly those onto release/<id> (or recut it) before the delta review.
   if (ctx.config?.mode === "snapshot") {
-    const moved = ctx.config.fixMode === "recut" ? await recut(ctx) : await pickFixes(ctx, { issues: [issue, ...(r.blocking ?? [])] });
+    // #6829: the release branch is pinned; `fix_mode: recut` no longer moves it to staging, it picks the fixes and takes only a default-branch p0 (main-sync).
+    const moved = await pickFixes(ctx, { issues: [issue, ...(r.blocking ?? [])] });
     if (moved.err) return blocked(moved.err);
+    if (ctx.config.fixMode === "recut") { const m = await recut(ctx); if (m.err) return blocked(m.err); }
   }
   // The host preflight re-runs on the head the fixes produced, before the delta review (the draft PR has no Actions CI yet, #5277).
   const head = await seam.headOf(r.pr);
@@ -383,6 +429,16 @@ export async function fixRound(ctx, seam, r) {
 export async function fixStep(ctx) {
   const r = ctx.state?.steps?.review?.result;
   if (!r?.pr) return blocked("no review result recorded by the review step");
+  // #6830: a blocker whose fix PR merged into staging is cherry-picked onto the pinned release branch (delta review of the pick only); the job
+  // re-runs from ci-green. The first visit only records the blockers (their fix cannot be merged yet); a resume looks for merged fixes.
+  if (ctx.state.release && r.marker !== "FORGE:GATE_PASS") {
+    const blockers = [...new Set([...(ctx.state.blockersSeen ?? []), ...(ctx.state.reviewBlocked?.blockers ?? []), ...(r.blocking ?? [])])];
+    if (ctx.state.blockersSeen?.length) {
+      const auto = await autoPick(ctx, blockers);
+      if (auto?.blocked) return blocked(auto.reason);
+      if (auto?.rewound) return { rewound: true, reason: `picked ${auto.picked.map((n) => `#${n}`).join(" ")} onto ${ctx.state.release.branch}` };
+    } else if (blockers.length) { ctx.state.blockersSeen = blockers; ctx.save?.(); }
+  }
   if (ctx.config?.reviewFixes) return legacyFixStep(ctx);
   const seam = seamOf(ctx);
   if (ctx.state.reviewBlocked?.head === r.head) return { blocked: true, reason: ctx.state.reviewBlocked.reason }; // a resume of a stopped release says the same thing, queues nothing twice
@@ -399,8 +455,9 @@ export async function fixStep(ctx) {
     if (fixForwardOn(ctx)) { ctx.state.steps.review = { ...ctx.state.steps.review, result: res }; return legacyFixStep(ctx); }
     const names = res.blocking?.length ? res.blocking.map((n) => `#${n}`).join(" ") : (res.guards ?? []).map((g) => g.name).join(", ");
     const queued = res.blocking?.length ? await seam.queueBlockers?.({ pr: res.pr, blockers: res.blocking }) : null;
-    const closed = await seam.holdReleasePr?.({ pr: res.pr, blockers: res.blocking ?? [], guards: res.guards ?? [], queued, verdict: res.verdict });
-    const reason = `review blockers ${names}${queued?.batch ? ` (queued in batch ${queued.batch})` : ""}; release PR #${res.pr} ${closed?.closed ? "closed" : "held"}; the next release starts fresh after they merge`;
+    // #6830: a snapshot release keeps its PR open: the fix goes to staging and is cherry-picked (forgedock release fix <id> --pr N, or at the next resume)
+    const closed = ctx.state.release ? null : await seam.holdReleasePr?.({ pr: res.pr, blockers: res.blocking ?? [], guards: res.guards ?? [], queued, verdict: res.verdict });
+    const reason = `review blockers ${names}${queued?.batch ? ` (queued in batch ${queued.batch})` : ""}; release PR #${res.pr} ${ctx.state.release ? `stays open: merge the fix into ${ctx.staging}, then \`forgedock release fix ${ctx.state.id} --pr <N>\` (or resume) cherry-picks it onto ${ctx.state.release.branch} for a delta review of the pick only` : `${closed?.closed ? "closed" : "held"}; the next release starts fresh after they merge`}`;
     ctx.state.reviewBlocked = { head: res.head, blockers: res.blocking ?? [], batch: queued?.batch ?? null, reason };
     ctx.save();
     return { blocked: true, held: true, reason };
@@ -458,7 +515,7 @@ async function legacyFixStep(ctx) {
     // The fix moved the head: ci-green first (it never starts a second fix), then ONE delta review limited to what the fix touched.
     const g = await ciGreenWait(ctx, r.pr, { noFix: true });
     if (g.blocked || g.red) return g.blocked ? g : blocked(`required checks of #${r.pr} are still red after the fix round (${g.failing.join(", ")})`);
-    const next = await timedReview(ctx, () => runReview({ seam, pr: r.pr, def: ctx.def, delta: r.head, green: () => ciGreenWait(ctx, r.pr, { noFix: true }), blockSet: blockSetOf(ctx.config), maxDelta: MAX_DELTA_PASSES, filing: filingOf(ctx, seam) }));
+    const next = await timedReview(ctx, () => runReview({ seam, pr: r.pr, def: ctx.def, delta: r.head, green: () => ciGreenWait(ctx, r.pr, { noFix: true }), blockSet: blockSetOf(ctx.config), maxDelta: MAX_DELTA_PASSES, filing: filingOf(ctx, seam), config: ctx.config }));
     if (next.blocked) return next;
     if (next.head && next.head !== head) { recordRound(ctx.state, { from: r.head, to: next.head, failedBefore: rec.ci.map((j) => j.name) }); ctx.save(); } // the reviewed head is the one the budget is keyed on
     r = next;
@@ -505,6 +562,21 @@ export function realSeam({ repo, def, env = process.env, laneStrip = [], cwd = p
       return runner({ role, issue, cwd, env: pinnedEnv(), prompt, fullSession, system: "You are an isolated reviewer of one release PR. Do only what the prompt asks.", maxMs: REVIEW_MS, idleMs: 10 * 60_000,
         onSpawn: (child) => lowerPriority(child?.pid, { level: REVIEW_NICE }) }); // #6098: reviewers run at nice 19 / ionice idle on the orchestrator host
     },
+    // #6831: the `verify.deploy` hook (default-branch policy only) gets the release sha as $1 and FORGE_RELEASE_SHA; it runs in the sandbox env, never with the driver token
+    runHook: (cmd, { sha, env: extra = {} }) => new Promise((res) => {
+      // #6859: own process group, so the timeout kills grandchildren too (they would hold the pipes open)
+      const child = spawnIn("sh", ["-c", cmd, "sh", sha], { cwd, env: { ...sandboxEnv, ...extra }, stdio: ["ignore", "pipe", "pipe"], detached: true, windowsHide: true });
+      let out = "", err = "", done = false, t = null;
+      const finish = (r) => { if (done) return; done = true; clearTimeout(t); res(r); };
+      t = setTimeout(() => {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+        child.stdout?.destroy(); child.stderr?.destroy();
+        finish({ code: 124, stdout: out, stderr: err });
+      }, io?.hookMs ?? HOOK_STUCK_MS);
+      child.stdout?.on("data", (d) => { out += d; }); child.stderr?.on("data", (d) => { err += d; });
+      child.on("error", (e) => finish({ code: 127, stdout: out, stderr: String(e?.message ?? e) }));
+      child.on("close", (code) => finish({ code: code ?? 1, stdout: out, stderr: err }));
+    }),
     testGatePlan: async () => {
       let raw = null;
       try { raw = readFileSync(env.FORGE_CONFIG || join(cwd, "forge.yaml"), "utf8"); } catch { raw = null; }
@@ -603,7 +675,7 @@ export function realSeam({ repo, def, env = process.env, laneStrip = [], cwd = p
     fileIssue: async ({ item, pr }) => {
       const dir = mkdtempSync(join(tmpdir(), "release-finding-"));
       try {
-        const body = item.body ?? [`Found by the staging review of PR #${pr}.`, ...Object.entries(item).filter(([k, v]) => k !== "title" && ["string", "number"].includes(typeof v)).map(([k, v]) => `- **${k}**: ${v}`)].join("\n");
+        const body = buildFindingBody(item, pr);
         const bodyFile = join(dir, "body.md");
         writeFileSync(bodyFile, withIntegrityMarker(body, `release-${pr}-${item.id ?? item.title ?? "finding"}`));
         let out = "";

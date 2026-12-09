@@ -404,7 +404,8 @@ export function readOrchestrateTargets(cwd = process.cwd()) {
   let o = {};
   try { o = parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.orchestrate ?? {}; } catch { o = {}; }
   const num = (v) => { const n = Number(String(v ?? "").trim().replace(/^#/, "")); return Number.isInteger(n) && n > 0 ? n : undefined; };
-  return { ...(num(o.owner_tracker) ? { ownerTracker: num(o.owner_tracker) } : {}), ...(num(o.postdeploy_rollup) ? { postdeployRollup: num(o.postdeploy_rollup) } : {}) };
+  return { ...(num(o.owner_tracker) ? { ownerTracker: num(o.owner_tracker) } : {}), ...(num(o.postdeploy_rollup) ? { postdeployRollup: num(o.postdeploy_rollup) } : {}),
+    ...(() => { const l = o.ledgers && typeof o.ledgers === "object" ? o.ledgers : {}; const g = { ...(num(l.host) ? { host: num(l.host) } : {}), ...(num(l.owner) ? { owner: num(l.owner) } : {}), ...(num(l["post-deploy"]) ? { postDeploy: num(l["post-deploy"]) } : {}) }; return Object.keys(g).length ? { ledgers: g } : {}; })() };
 }
 /** #5692: forge.yaml `ci.fail_fast` (`deterministic` cancels a CI run on a downstream-class failure; anything else is off), or undefined. */
 export function readCiFailFast(cwd = process.cwd()) {
@@ -1550,13 +1551,14 @@ const checkpointMarker = (projector, batchId) => async (n) => {
   await projector.writeState(n, { ...cur, checkpoint: { reason: "dispatcher stop", batch: batchId, at: new Date().toISOString() } });
 };
 async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
-  const batchMod = await import("./lean/batch.mjs"), { selectArgs, parseSelected } = await import("./lean/reconcile.mjs");
+  const batchMod = await import("./lean/batch.mjs"), { selectArgs, parseSelected, allOpenArgs, eligibility } = await import("./lean/reconcile.mjs");
   if (!id || String(id).startsWith("--")) throw new Error(ORCH_USAGE);
   const b = batchMod.openBatch(root, id), plan = b.readPlan(), st = b.store.load();
   if (!plan || !st) throw new Error(`no batch ${id} in ${root}`);
   const kept = b.keptSandboxes(!b.readReport() && b.lastProgressMs() !== null && Date.now() - b.lastProgressMs() <= 10 * 60000); // #6008: a batch with no progress for 10 min has no dispatcher
   const showKept = () => { if (kept.length) print(`kept sandboxes (${kept.length}): ${kept.map((k) => `#${k.issue} age ${Math.round((k.ageMs ?? 0) / 60000)}m phase ${k.phase ?? "?"}`).join(", ")}`); };
   showKept();
+  { const { pauseIdleLines } = await import("./lean/batch-health.mjs"); for (const l of pauseIdleLines(b)) print(l); } // #6696: PAUSED / runner idle since, explicitly
   { const { failedUpgradeLines } = await import("./lean/engine-skew.mjs"); for (const l of failedUpgradeLines(st.staleAgents)) print(l); const all = allStaleLine(st.staleAgents, st.agentsTotal); if (all) print(all); } // #6399, #6537
   const { laneStageLines, quietMinOf } = await import("./lean/stage.mjs");
   const stageLines = () => { for (const l of laneStageLines(st, { quietMin: quietMinOf() })) print(`  ${l}`); }; // #6245: per running lane `#N <sub-phase> for Xm (last activity Ys ago)`
@@ -1566,25 +1568,64 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   if (!open) throw new Error(`cannot read the issues matching '${select}'`);
   const c = batchMod.coverage({ state: st, open });
   const n = (k) => c[k].length;
-  print(`batch ${id} selector '${select}': ${open.length} matching open = ${n("running")} running + ${n("queued")} queued + ${n("backingOff")} backing-off + ${n("waitingDeps")} waiting on deps + ${n("humanBlocked")} human-blocked + ${n("unscheduled")} unscheduled`);
+  if (open.excluded?.heldNumbers?.length) { const { holdReport, holdReportLines } = await import("./lean/hold.mjs"); for (const l of holdReportLines(await holdReport(open.excluded.heldNumbers, (a) => io.gh(a[0] === "api" ? a : [...a, "-R", plan.repo]), { repo: plan.repo }))) print(l); } // #6682: expired / ownerless holds
+  const ex = open.excluded; if (ex && (ex.held || ex.waitingDependency || ex.invalid)) print(`excluded by the selector: ${ex.held} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid`); // #6682
+  print(`batch ${id} selector '${select}': ${open.length} matching open = ${n("running")} running + ${n("claimed")} claimed + ${n("queued")} queued + ${n("backingOff")} backing-off + ${n("waitingDeps")} waiting on deps + ${n("humanBlocked")} human-blocked + ${n("unscheduled")} unscheduled`);
   if (c.humanBlocked.length) print(`human-blocked: ${c.humanBlocked.map((x) => `#${x} (${c.reasons?.[x] ?? "needs a human"})`).join(", ")}; \`--requeue\` or \`--release\` lifts it`);
+  for (const x of c.claimed) print(`  #${x}: ${c.reasons[x]}`); // #6799
   stageLines();
   print(c.unscheduled.length ? `UNSCHEDULED (${c.unscheduled.length}): ${c.unscheduled.map((x) => `#${x}`).join(", ")}` : "unscheduled: 0 (healthy)");
   for (const x of c.unscheduled) print(`  #${x}: ${c.reasons?.[x] ?? "unscheduled"}`);
-  return { ok: true, batch: id, coverage: c, unscheduled: c.unscheduled, kept };
+  // #6666: DRAINED (nothing workable left, distinct from a stall) and why the other open issues are not eligible
+  const workable = n("running") + n("queued") + n("backingOff") + n("waitingDeps") + n("unscheduled");
+  let elig = null;
+  try { elig = eligibility(await io.gh(allOpenArgs(plan.repo)), open.map((o) => o.number)); } catch { elig = null; }
+  const drained = workable === 0;
+  if (drained) {
+    const at = b.lastProgressMs();
+    print(`DRAINED${at ? ` at ${new Date(at).toISOString()}` : ""}: 0 eligible remain in the batch (not a stall)${elig?.total ? `; ${elig.total} open issues excluded by the selector` : ""}`);
+  }
+  if (elig?.total) {
+    const parts = Object.entries(elig.groups).sort((a, z) => z[1].length - a[1].length).map(([k, v]) => `${k} ${v.length}`);
+    print(`open outside the batch (${elig.total}): ${parts.join(", ")}`);
+    for (const e of elig.epicHints) print(`  epic #${e}: all children closed, close or verify?`);
+    if (elig.promotion.length) print(`  ${elig.promotion.length} awaiting-promotion issue(s) close on next promotion`);
+  }
+  return { ok: true, batch: id, coverage: c, unscheduled: c.unscheduled, kept, drained, eligibility: elig };
 }
 /** #5978: the runner's reconcile seam for a `--select` batch: the gh search, the agent/lane-image version, the base sha, close-on-lane-merge. */
-async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
+export async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
   const { selectArgs, parseSelected, RECONCILE_MS } = await import("./lean/reconcile.mjs");
   const rollup = Number.parseInt(process.env.FORGE_POSTDEPLOY_ROLLUP ?? "", 10) > 0 ? Number.parseInt(process.env.FORGE_POSTDEPLOY_ROLLUP, 10) : null;
   return {
     everyMs: RECONCILE_MS,
+    repo, // #6843: hold records are checked against the forge:hold label time (gh api path)
     list: async () => parseSelected(await leanIo.gh(selectArgs(repo, select))),
+    gh: (args) => execFileSync("gh", args[0] === "api" ? args : [...args, "-R", repo], { encoding: "utf-8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }), // #6682: sync gh for releasing expired holds
     version: () => `${ENGINE_VERSION}|${process.env.FORGE_LANE_IMAGE ?? ""}`,
     base: async () => { try { return String(await leanIo.gh(["api", `repos/${repo}/commits/${lane || flag(argv, "--lane") || "staging"}`, "--jq", ".sha"])).trim() || null; } catch { return null; } },
-    closeIssue: async (n, { lane: l }) => {
+    closeIssue: async (n, { lane: l, row }) => {
       const acc = await (await import("./lean/acceptance.mjs")).closeGuard({ io: leanIo, repo, issue: n }); // #6493
       if (!acc.ok) throw new Error(`feature acceptance holds epic #${n} open: ${acc.reasons.join("; ")}`);
+      // #6764: the lane already decided to keep this issue open (FORGE:TRACKED "Left open", or an awaiting label); closing it here would contradict that comment. Resolves, so closeOnce does not retry.
+      const held = await leanIo.gh(["issue", "view", String(n), "-R", repo, "--json", "comments,labels"]).then((o) => JSON.parse(String(o) || "{}"), () => null);
+      if (held && (await import("./lean/conformance.mjs")).laneKeptOpen(held)) return;
+      // #6765: closed as merged only when the linked PR is MERGED into the lane; otherwise the issue stays open with a TRACKED note naming the PR.
+      let pr = Number.isInteger(row?.pr) ? row.pr : null;
+      let found = null;
+      if (!pr) { // a row without its PR number (e.g. a train event): the lane branch's newest PR decides; a failed read leaves the close as before
+        const prs = await leanIo.gh(["pr", "list", "-R", repo, "--head", `feat/issue-${n}-lean`, "--state", "all", "--json", "number,state,baseRefName"]).then((o) => JSON.parse(String(o) || "[]")).catch(() => []);
+        const mine = Array.isArray(prs) ? prs.filter((x) => Number.isInteger(x?.number)) : [];
+        if (mine.length && !mine.some((x) => x.state === "MERGED" && (!x.baseRefName || x.baseRefName === l))) { found = mine.sort((x, y) => y.number - x.number)[0]; pr = found.number; }
+      }
+      if (pr) {
+        const v = found ?? await leanIo.gh(["pr", "view", String(pr), "-R", repo, "--json", "state,baseRefName"]).then((o) => JSON.parse(String(o) || "{}"), () => null);
+        if (v?.state && (v.state !== "MERGED" || (v.baseRefName && v.baseRefName !== l))) {
+          const mark = `<!-- FORGE:TRACKED -->\n## Left open: PR #${pr} not merged\nThe batch saw this lane as merged, but PR #${pr} is ${v.state}${v.baseRefName ? ` (base \`${v.baseRefName}\`)` : ""}, not merged into \`${l}\`. The issue stays open until it is.`;
+          if (!(held?.comments ?? []).some((x) => String(x?.body ?? "").includes(`Left open: PR #${pr} not merged`))) await leanIo.gh(["issue", "comment", String(n), "-R", repo, "--body", mark]);
+          return;
+        }
+      }
       await leanIo.gh(["issue", "close", String(n), "-R", repo, "--comment", `Merged into \`${l}\`; closed by the batch (\`Closes\` does not fire on a lane branch).`]);
       if (rollup) await leanIo.gh(["issue", "comment", String(rollup), "-R", repo, "--body", `#${n} merged into \`${l}\`: its post-deploy checks are folded into this release checklist.`]);
     },
@@ -1642,6 +1683,13 @@ const unhostedFailure = (id, res, requireHost, result) => {
   if (requireHost && !res.hosted && !res.reopened) throw Object.assign(new Error(`batch ${id}: the issues are queued in the batch but NOTHING is scheduled: no schedd hosts it. Start the runner: forgedock orchestrate --resume ${id}`), { code: "batch.not-hosted", result });
 };
 
+/** #6765: a schedd that answers "hosted" while the batch's runner is dead (no progress for RUNNER_DEAD_MS and no lane running) must not read as success. `b` is read BEFORE the add/requeue file is written. */
+const RUNNER_DEAD_MS = 30 * 60_000;
+export const runnerSilence = (b, now = Date.now()) => { try { const p = b.lastProgressMs?.(); const running = Object.keys(b.store?.peek?.()?.running ?? {}).length; return p != null && running === 0 && now - p > RUNNER_DEAD_MS ? Math.round((now - p) / 60_000) : null; } catch { return null; } };
+export const deadRunnerFailure = (id, res, requireHost, silentMin, result) => {
+  if (requireHost && silentMin !== null && res.hosted && !res.reopened) throw Object.assign(new Error(`batch ${id}: the issues are queued but the runner looks dead (no progress for ${silentMin} min, no lane running). Resume it: forgedock orchestrate --resume ${id}`), { code: "batch.runner-dead", result });
+};
+
 async function addToBatch({ id, tokens, root, io, viaDaemon = null, requireHost = false, force = null, print = (l) => console.log(l) }) {
   const batchMod = await import("./lean/batch.mjs");
   const b = batchMod.openBatch(root, id);
@@ -1672,7 +1720,7 @@ async function addToBatch({ id, tokens, root, io, viaDaemon = null, requireHost 
       if (c && await recordOverride({ gh: io.gh, repo, issue: n, pr: c.pr, reason: force })) print(`forced: #${n} admitted although open PR #${c.pr} links it`);
     }
   }
-  let res = { added: [], skipped: [], requeued: [] };
+  let silent = null, res = { added: [], skipped: [], requeued: [] };
   if (open.length) { // #6658: an edge set that closes a cycle is refused before anything is stored
     const bodies = new Map(), planned = await addedEdges({ added: open, records, io, repo, deps: bodies }), g = new Map();
     for (const e of planned) { g.set(e.from, [...(g.get(e.from) ?? []), e.to]); if (!g.has(e.to)) g.set(e.to, parseDependsOn(bodies.get(e.to) ?? "", e.to)); }
@@ -1680,6 +1728,7 @@ async function addToBatch({ id, tokens, root, io, viaDaemon = null, requireHost 
     if (cyc.length) throw new Error(`batch ${id}: refused: the dependency edges form a cycle (${cyc.map((n) => `#${n}`).join(" -> ")} -> #${cyc[0]}); nothing was added`);
   }
   if (open.length) {
+    silent = runnerSilence(b);
     res = (viaDaemon ? await viaDaemon(open) : null) ?? b.addIssues(open);
     if (res.reopened === undefined && (res.added?.length || res.requeued?.length) && b.readReport()) b.clearReport(); // #4687/#5000: no daemon: the next --resume reruns it
   }
@@ -1689,7 +1738,7 @@ async function addToBatch({ id, tokens, root, io, viaDaemon = null, requireHost 
   print(`batch ${id}: added ${out.added.map((n) => `#${n}`).join(" ") || (out.requeued.length ? "" : "(none)")}${out.requeued.length ? `${out.added.length ? " " : ""}${out.requeued.map((n) => `requeued #${n}`).join(" ")}` : ""}${out.skipped.length ? `; skipped ${out.skipped.map((x) => `${/^\d+$/.test(String(x.issue)) ? "#" : ""}${x.issue} (${x.reason})`).join(", ")}` : ""}`);
   if (out.added.length || out.requeued.length) print(hostedLine(id, res));
   if (out.edges.length) print(`batch ${id}: edges ${out.edges.map((e) => `#${e.from} blocked by #${e.to}`).join(", ")}`);
-  if (out.added.length || out.requeued.length) unhostedFailure(id, res, requireHost, out);
+  if (out.added.length || out.requeued.length) { unhostedFailure(id, res, requireHost, out); deadRunnerFailure(id, res, requireHost, silent, out); }
   return out;
 }
 
@@ -1759,6 +1808,10 @@ async function gcOrphans({ root, viaDaemon = null, print = (l) => console.log(l)
  * null when none runs) or directly. Admission stops for every issue, later re-admissions, requeues and adds included; running lanes
  * are untouched. @returns {{ok, batch, pause}}
  */
+/** #6829: a pause "for release" is never needed (releases are cut from a pinned commit while batches keep running); the pause still applies, this only warns. */
+export const RELEASE_FREEZE_NOTE = "WARNING: releases do not need a freeze. A release is cut from the newest green staging commit onto its own pinned branch, so batches keep running and merging to staging during a release; consider --unpause.";
+export const mentionsRelease = (reason) => /\brelease/i.test(String(reason ?? ""));
+
 async function pauseBatch({ op, id, root, viaDaemon = null, meta = null, projectorFor = null, print = (l) => console.log(l) }) {
   if (!id || String(id).startsWith("--")) throw new Error(ORCH_USAGE);
   if (op === "pause" && !meta?.reason) throw new Error("--pause needs --reason <text>");
@@ -1775,6 +1828,7 @@ async function pauseBatch({ op, id, root, viaDaemon = null, meta = null, project
       if (projector) for (const n of b.pendingIssues()) await suspendMarker(projector, id)(n, false);
     } catch { /* best effort: the lane guard ignores a foreign marker */ }
   }
+  if (op === "pause" && mentionsRelease(meta?.reason)) print(RELEASE_FREEZE_NOTE);
   print(op === "pause" ? `batch ${id}: paused (${meta.reason}, until ${res.pause?.expiresAt ?? "unpause"}); running lanes continue; forgedock orchestrate --unpause ${id} re-admits`
     : res.changed === false ? `batch ${id}: not paused` : `batch ${id}: unpaused`);
   return { ok: true, batch: id, pause: res.pause ?? null };
@@ -1848,15 +1902,16 @@ async function requeueBatch({ id, tokens, reason, root, io, viaDaemon = null, re
     try { await clearLease({ projector: makeProjector(io, { repo: repo ?? undefined }), issue: n }); } catch { /* the lease expires */ }
   }
   const why = reason || "operator decision", by = "operator";
-  let res = { requeued: [], refused: [] };
+  let silent = null, res = { requeued: [], refused: [] };
   if (open.length) {
+    silent = runnerSilence(b);
     res = (viaDaemon ? await viaDaemon(open, why, by) : null) ?? b.requeue(open, { reason: why, by });
     if (res.reopened === undefined && res.requeued?.length && b.readReport()) b.clearReport(); // no daemon: the next --resume reruns it
   }
   const out = { ok: true, batch: id, requeued: res.requeued ?? [], refused: [...(res.refused ?? []), ...refused] };
   if (res.hosted !== undefined) { out.hosted = !!res.hosted; out.reopened = !!res.reopened; }
   print(`batch ${id}: ${out.requeued.map((n) => `requeued #${n}`).join(" ") || "requeued (none)"}${out.refused.length ? `; refused ${out.refused.map((x) => `${/^\d+$/.test(String(x.issue)) ? "#" : ""}${x.issue} (${x.reason})`).join(", ")}` : ""}`);
-  if (out.requeued.length) { print(hostedLine(id, res)); unhostedFailure(id, res, requireHost, out); }
+  if (out.requeued.length) { print(hostedLine(id, res)); unhostedFailure(id, res, requireHost, out); deadRunnerFailure(id, res, requireHost, silent, out); }
   return out;
 }
 
@@ -2621,6 +2676,14 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   const healthCheck = (checkpoint) => batchHealth.runCheck({ batch, checkpoint, config: healthConf, repo, now: healthNow,
     resolve: (cands) => batchHealth.resolvedOnGithub(cands, (a) => leanIo.gh(a), repo),
     statelessOf: (st) => batchHealth.statelessOnGithub(st, (a) => leanIo.gh(a), repo),
+    drainedOf: async () => { // #6666: a standing --select batch with nothing workable, while other open issues remain
+      const sel = flag(argv, "--select"); if (!sel) return null;
+      const { selectArgs, parseSelected, allOpenArgs, eligibility } = await import("./lean/reconcile.mjs");
+      const open = parseSelected(await leanIo.gh(selectArgs(repo, sel)));
+      if (!open || open.length) return null;
+      const e = eligibility(await leanIo.gh(allOpenArgs(repo)), []);
+      return e?.total ? { excluded: e.total, summary: Object.entries(e.groups).sort((a, z) => z[1].length - a[1].length).slice(0, 6).map(([k, v]) => `${k} ${v.length}`).join(", ") } : null;
+    },
     alert: (text, health) => batchHealth.deliverAlert({ text, batchId: batch.id, health, sink, gh: (a) => leanIo.gh(a), repo, config: healthConf, epics: epicsOf(argv), ...(deps.notify ? { notify: deps.notify } : {}) }) });
   let healthTimers = { cancel: () => {} };
   try { healthTimers = batchHealth.scheduleChecks({ batch, created: healthCreated, config: healthConf, now: healthNow, ...(deps.healthTimer ? { setTimer: deps.healthTimer.set, clearTimer: deps.healthTimer.clear } : {}), check: healthCheck }); } catch { /* health is advisory */ }
@@ -3057,6 +3120,11 @@ async function sweepParkedFollowups({ repo, io, dryRun = false }) {
     const branches = readBranches();
     return await sweepParked({ repo, cwd: process.cwd(), io, dryRun, defaultBranch: (await import("./lean/prefilter.mjs")).lazyDefaultBranch({ io, repo, cwd: process.cwd(), configured: branches.default }), preconditionCmd: readPreconditionCmd(), minAge: await readPostDeployMinAge() });
   } catch { return []; }
+}
+
+/** #6802: tick/strike ledger lines whose source issue closed; never throws. */
+async function sweepLedgerFollowups({ repo, io, dryRun = false }) {
+  try { const m = await import("./lean/ledger-sweep.mjs"); return await m.sweepLedgers({ repo, io, dryRun }); } catch { return []; }
 }
 
 /**
@@ -3769,6 +3837,8 @@ export async function probeFromCli(argv, deps = {}) {
     console.log(formatParkedSweepSummary(parkedRows) || "parked: nothing released");
     const orphanRows = await sweepOrphanPrFollowups({ repo, io: leanIo, dryRun: argv.includes("--dry-run") }); // #5505
     console.log((await import("./lean/orphan-pr.mjs")).formatOrphanSummary(orphanRows) || "orphan PRs: none");
+    const ledgerRows = await sweepLedgerFollowups({ repo, io: leanIo, dryRun: argv.includes("--dry-run") }); // #6802
+    console.log((await import("./lean/ledger-sweep.mjs")).formatLedgerSweepSummary(ledgerRows) || "ledgers: nothing to tick");
     try { // #6716: the post-release pass: due rollup items are measured, ticked, filed or marked stale
       const rr = await import("./lean/rollup-runner.mjs");
       console.log(`rollups: ${rr.formatRollupSummary(await rr.sweepRollups({ repo, cwd: process.cwd(), io: leanIo, dryRun: argv.includes("--dry-run"), ...(deps.spawn ? { spawn: deps.spawn } : {}) })) || "none"}`);

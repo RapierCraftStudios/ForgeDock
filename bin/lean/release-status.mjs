@@ -8,11 +8,13 @@
  * `explain #N` traces the rules that exist today (classification record, skip labels, risk/forces, priority, theme_map, `Depends on`
  * closure, recorded release set, lane); the wave planner (#5559) registers into PLANNER_RULES, until then `planner: not installed`. Effects (`io`, `gateState`, local cache) are injected, so it is unit-testable.
  */
+import { noComments } from "./render.mjs";
 import { readLedger, readActiveView as readActive } from "./release-ledger.mjs";
 import { parseForgeYaml } from "../forge-utils.mjs";
 import { VERBS, LANES } from "./release-control.mjs";
 import { priorityOf, classifyTheme, closure } from "./issuewatch-release.mjs";
 import { parkedText } from "./parked.mjs";
+import { isPartialHandOff } from "./promotion-evidence.mjs";
 
 export const STATUS_SCHEMA = "forgedock.release.status/v1";
 export const EXPLAIN_SCHEMA = "forgedock.release.explain/v1";
@@ -164,7 +166,7 @@ const res = (ok) => (ok === null ? "n/a" : ok ? "pass" : "fail");
 function classificationOf(comments) {
   const c = (comments ?? []).map((x) => String(x?.body ?? "")).filter((b) => b.includes("FORGE:CLASSIFY")).at(-1);
   if (!c) return null;
-  const body = c.replace(/<!--[^>]*-->/g, "");
+  const body = noComments(c);
   let rec = null;
   try { rec = JSON.parse(body.slice(body.indexOf("{"), body.lastIndexOf("}") + 1)); } catch { /* key: value lines */ }
   if (!rec) { rec = {}; for (const m of body.matchAll(/^\s*([a-z_]+):\s*(.+)$/gm)) rec[m[1]] = m[2].trim(); if (typeof rec.files === "string") rec.files = rec.files.split(/\s*,\s*/); }
@@ -182,7 +184,7 @@ export async function explainIssue({ io, repo, number, state, watch = {}, policy
   const trace = [];
   const cls = classificationOf(issue.comments);
   trace.push(item("classification", "FORGE:CLASSIFY", cls ? "pass" : "n/a", cls ? `files ${show(cls.files)}; confidence ${cls.confidence}; source ${cls.source}; set by ${cls.set_by}` : "classification: absent"));
-  const skipList = policy.skip_labels ?? SKIP_LABELS, skip = names.filter((l) => skipList.includes(l));
+  const skipList = policy.skip_labels ?? SKIP_LABELS, skip = names.filter((l) => skipList.includes(l) && !(l === "awaiting-promotion" && isPartialHandOff(issue.comments))); // #6680: partial hand-off stays admitted
   trace.push(item("skip_labels", "plan.skip_labels", res(skip.length === 0), skip.length ? `labelled ${skip.join(", ")}` : "no skip label", skip.length ? [`remove label ${skip.join(", ")}`] : []));
   const min = policy.min_confidence, conf = Number(cls?.confidence);
   trace.push(item("min_confidence", "classify.min_confidence", min === undefined || !cls || Number.isNaN(conf) ? "n/a" : res(conf >= min), min === undefined ? "no minimum configured" : cls ? `confidence ${cls.confidence} vs minimum ${min}` : "no classification to compare", conf < min ? ["raise confidence or lower classify.min_confidence"] : []));

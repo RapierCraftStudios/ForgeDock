@@ -567,7 +567,7 @@ describe("deploy engine: release CLI wiring and docs (#5712)", () => {
     assert.match(out.at(-1), /deploy.engine.enabled is not on/);
     w.git.length = 0;
     assert.equal(await releaseFromCli(["--resume", ID, "--repo", "o/r"], deps), 0); // the deploy step is skipped as before
-    assert.deepEqual(cmds(w), []); assert.equal(w.git.length, 0);
+    assert.deepEqual(cmds(w), []); assert.deepEqual(w.git, ["show origin/main:.forge/release.yaml"]); // #6831: only the default-branch policy read for the candidate-deploy hook
   });
   it("the docs/CONFIG.md example is a valid engine block and passes the forge.yaml schema check", () => {
     const doc = readFileSync(new URL("../../docs/CONFIG.md", import.meta.url), "utf8");

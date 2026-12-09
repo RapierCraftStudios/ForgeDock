@@ -63,10 +63,11 @@ function pickTree(git, onto, orig) {
 }
 
 /**
- * Cut `branch` from the staging tip. One release in flight: any branch under the pattern prefix refuses.
+ * Cut `branch` from a staging commit: `at` (the newest green commit, #6829) or, with no `at`, the staging tip. One release in flight:
+ * any branch under the pattern prefix refuses. `at` must be a `staging` commit; the bundle is cut to the PRs whose merge commit is in it.
  * @returns {{refused: string}|{branch, record}}
  */
-export async function cutSnapshot({ io, git, repo, staging, def, pattern = DEFAULT_PATTERN, id, bundle = [], credential }) {
+export async function cutSnapshot({ io, git, repo, staging, def, pattern = DEFAULT_PATTERN, id, bundle = [], credential, at }) {
   const prefix = patternPrefix(pattern);
   const live = git(["ls-remote", "--heads", REMOTE, `${prefix}*`]).trim().split("\n").filter(Boolean).map((l) => l.split(/\s+/)[1]?.replace("refs/heads/", ""));
   if (live.length) return { refused: `a release branch is already in flight (${live.join(", ")}); one release per repo: finish it with forgedock release --resume <id> or delete the branch` };
@@ -74,9 +75,11 @@ export async function cutSnapshot({ io, git, repo, staging, def, pattern = DEFAU
   const prior = (json(await io.gh(["pr", "list", "--repo", repo, "--base", def, "--state", "all", "--limit", "100", "--json", "headRefName"])) ?? []).filter((p) => String(p.headRefName).startsWith(day)).length;
   const branch = branchName(pattern, io.now(), prior + 1);
   fetchRef(git, staging); fetchRef(git, def);
-  const snapshot = tipOf(git, staging);
+  const snapshot = at ? git(["rev-parse", "--verify", `${at}^{commit}`]).trim() : tipOf(git, staging);
+  if (at && !isAncestor(git, snapshot, tipOf(git, staging))) return { refused: `cut commit ${snapshot} is not on ${staging}` };
   const noPush = pushRefusal(credential, branch); if (noPush) return { refused: noPush };
   git(["push", "--quiet", REMOTE, `${snapshot}:refs/heads/${branch}`]);
+  if (at) bundle = bundle.filter((p) => !p.mergeCommit?.oid || isAncestor(git, p.mergeCommit.oid, snapshot)); // PRs merged after the cut ride the next release
   const issues = [...new Set(bundle.flatMap((p) => (p.closingIssuesReferences ?? []).map((i) => i.number)))].sort((a, b) => a - b);
   return { branch, record: { v: 1, id, branch, snapshot, range: { base: tipOf(git, def), head: snapshot }, bundle: bundle.map((p) => p.number), issues, picks: [] } };
 }
@@ -99,12 +102,27 @@ async function blockerPrs({ io, repo, staging, issues }) {
     .sort((a, b) => String(a.mergedAt).localeCompare(String(b.mergedAt)));
 }
 
+/** The named merged PRs (`forgedock release fix <id> --pr N`), oldest merge first; throws a reason for a PR that cannot be picked. */
+async function namedPrs({ io, repo, staging, nums }) {
+  const out = [];
+  for (const n of nums) {
+    const v = json(await io.gh(["pr", "view", String(n), "--repo", repo, "--json", "number,state,baseRefName,mergeCommit,mergedAt"]));
+    if (!v) throw new Error(`PR #${n} not found`);
+    if (v.state !== "MERGED" || !v.mergeCommit?.oid) throw new Error(`PR #${n} is ${String(v.state ?? "unknown").toLowerCase()}, not merged: merge the fix into ${staging} first`);
+    if (v.baseRefName !== staging) throw new Error(`PR #${n} was merged into ${v.baseRefName}, not ${staging}`);
+    out.push(v);
+  }
+  return out.sort((a, b) => String(a.mergedAt).localeCompare(String(b.mergedAt)));
+}
+
 /**
- * Cherry-pick the merged blocker fixes (not yet on the branch) onto `release/<id>`, fast-forward the branch and record the picks.
- * The new picks are saved in the state before the push, so a kill in between is repaired by the push of the last pick at the next call.
+ * Cherry-pick merged fixes (not yet on the branch) onto `release/<id>`, fast-forward the branch and record the picks. Default: the merged
+ * blocker fixes (see `blockerPrs`); with `prs` (#6830) exactly those merged staging PRs. A pick that does not apply cleanly stops with
+ * that reason: no conflict resolution, nothing of this call is recorded or pushed (the fallback is a fresh cut). The new picks are saved
+ * in the state before the push, so a kill in between is repaired by the push of the last pick at the next call.
  * @returns {{picked: number[]}|{err: string}}
  */
-export async function pickFixes(ctx, { issues = [] } = {}) {
+export async function pickFixes(ctx, { issues = [], prs = null } = {}) {
   const { io, git, repo, staging, state } = ctx;
   const rec = state.release;
   if (!rec) return { err: "no FORGE:RELEASE record in the release state" };
@@ -113,14 +131,20 @@ export async function pickFixes(ctx, { issues = [] } = {}) {
   if (rec.picks.length) { try { push(rec.picks.at(-1).sha); } catch { /* already there, or the objects are gone: the checks below decide */ } }
   fetchRef(git, staging);
   const stagingTip = tipOf(git, staging);
-  let head = rec.picks.at(-1)?.sha ?? rec.snapshot;
+  const from = rec.picks.at(-1)?.sha ?? rec.snapshot;
+  let head = from;
+  const had = rec.picks.length;
   const picked = [];
-  for (const p of await blockerPrs({ io, repo, staging, issues })) {
+  let list;
+  if (prs) { try { list = await namedPrs({ io, repo, staging, nums: prs }); } catch (e) { return { err: String(e?.message ?? e) }; } }
+  else list = await blockerPrs({ io, repo, staging, issues });
+  for (const p of list) {
     const orig = p.mergeCommit.oid;
     if (rec.picks.some((k) => k.orig === orig) || isAncestor(git, orig, head)) continue;
-    if (!isAncestor(git, orig, stagingTip)) return { err: `fix #${p.number} (${orig}) is not on ${staging}` };
+    const undo = (err) => { rec.picks.length = had; return { err }; };
+    if (!isAncestor(git, orig, stagingTip)) return undo(`fix #${p.number} (${orig}) is not on ${staging}`);
     let tree;
-    try { tree = pickTree(git, head, orig); } catch (e) { return { err: `cherry-pick of #${p.number} (${orig}) onto ${rec.branch} conflicts: resolve it by hand or use release.fix_mode: recut` }; }
+    try { tree = pickTree(git, head, orig); } catch { return undo(`cherry-pick of #${p.number} (${orig}) onto ${rec.branch} conflicts: it does not apply cleanly, nothing was picked and conflicts are never resolved automatically. Fall back to a fresh cut: close this release and run forgedock release again`); }
     const [an, ae, ad] = git(["log", "-1", "--format=%an%n%ae%n%aI", orig]).trim().split("\n");
     const msg = `${git(["log", "-1", "--format=%B", orig]).trimEnd()}\n\n(cherry picked from commit ${orig})\n`;
     const sha = git(["commit-tree", tree, "-p", head, "-F", "-"], { input: msg, env: { GIT_AUTHOR_NAME: an, GIT_AUTHOR_EMAIL: ae, GIT_AUTHOR_DATE: ad, ...committer(git) } }).trim();
@@ -156,28 +180,25 @@ export async function revertLast(ctx) {
   return { reverted: last.sha };
 }
 
-/** `fix_mode: recut`: move the (unmerged) release branch to the current staging tip and start the record's picks over. */
+/**
+ * `fix_mode: recut` (#6829: the release branch is PINNED). The branch never moves to the staging tip and never receives staging commits;
+ * what is left is the one non-staging movement, #5565: a p0 that landed on the default branch after the cut comes in as one recorded
+ * `main-sync` merge pick. Fast-forward only (no force push). Nothing to bring in: `{recut: false}`.
+ */
 export async function recut(ctx) {
-  const { git, staging, state } = ctx;
+  const { git, state } = ctx;
   const rec = state.release;
-  fetchRef(git, staging);
-  const tip = tipOf(git, staging);
   const noPush = pushRefusal(ctx.fence?.lctx?.credential ?? ctx.credential, rec.branch); if (noPush) return { recut: false, refused: noPush };
-  const unchanged = tip === (rec.picks.at(-1)?.sha ?? rec.snapshot) && !rec.picks.length;
-  let head = unchanged ? tip : null;
-  if (!unchanged) {
-    rec.recuts = (rec.recuts ?? 0) + 1;
-    rec.snapshot = tip; rec.picks = []; rec.range = { ...rec.range, head: tip };
-    head = tip;
-  }
-  const sync = ctx.def ? syncDefault(ctx, head) : null; // #5565: a p0 that landed on the default branch after the cut comes in as one main-sync pick
+  const head = rec.picks.at(-1)?.sha ?? rec.snapshot;
+  const sync = ctx.def ? syncDefault(ctx, head) : null;
   if (sync?.err) return { recut: false, err: sync.err };
-  if (sync) { head = sync.sha; rec.picks.push({ sha: sync.sha, orig: sync.orig, kind: "main-sync", merge: true }); rec.range = { ...rec.range, head }; }
-  if (unchanged && !sync) return { recut: false };
+  if (!sync) return { recut: false };
+  rec.picks.push({ sha: sync.sha, orig: sync.orig, kind: "main-sync", merge: true });
+  rec.range = { ...rec.range, head: sync.sha };
   ctx.save();
-  git(["push", "--quiet", "--force", REMOTE, `${head}:refs/heads/${rec.branch}`]);
+  git(["push", "--quiet", REMOTE, `${sync.sha}:refs/heads/${rec.branch}`]);
   await writeRecord(ctx);
-  return { recut: true, snapshot: tip, ...(sync ? { mainSync: sync.orig } : {}) };
+  return { recut: true, mainSync: sync.orig };
 }
 
 /** #5565: true when the default branch has commits the release head does not contain (a p0 landed after the cut); the release merge refuses then. */

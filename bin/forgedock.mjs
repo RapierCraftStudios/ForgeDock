@@ -16,7 +16,7 @@ import {
   unlinkSync,
 } from "fs";
 import { gitignoreAdditions } from "./lean/toolstate.mjs";
-import { HOLD_LABEL, ensureHoldLabel, closingRefs, releaseHeld, staleHolds, STALE_HOLD_DAYS } from "./lean/hold.mjs";
+import { HOLD_LABEL, ensureHoldLabel, closingRefs, releaseHeld, staleHolds, STALE_HOLD_DAYS, holdComment, holdStatus, releaseExpired, holdEventsArgs, latestLabeledAt, DEFAULT_HOLD_TTL_H } from "./lean/hold.mjs";
 import { execSync, execFileSync, spawnSync } from "child_process";
 import { homedir } from "os";
 import https from "https";
@@ -3453,6 +3453,16 @@ async function doctor(fix = false, verbose = false) {
     } catch { /* no systemd here: nothing to report */ }
   }
 
+  // ── Check 15: repo release instructions vs the ForgeDock release guide (#6833) ──────────────────────────────
+  // CLAUDE.md / AGENTS.md / devdocs/WORKFLOW.md with their own release or promotion procedure (freeze staging, hand promotion,
+  // pause batches) contradict `forgedock release`. Warning only; never edits the repo.
+  try {
+    const { scanInstructionFiles, conflictDetail, RELEASE_GUIDE } = await import("./lean/release-guide.mjs");
+    const found = scanInstructionFiles(process.cwd());
+    if (found.length) warn("Release instructions", conflictDetail(found));
+    else pass("Release instructions", `no repo-local release procedure found (guide: ${RELEASE_GUIDE})`);
+  } catch { /* advisory: never fail doctor */ }
+
   // ── Outcome loop status (#6645): informational line, absent when all four features are configured ──
   try {
     const { readOutcomeLoop, outcomeLoopLine } = await import("./lean/outcome-loop.mjs");
@@ -4031,7 +4041,7 @@ async function watch() {
 const SPLASH_COMMANDS = new Set(["run", "bootstrap", "run-issue", "orchestrate", "triage", "probe", "gc", "resume-stalled", "demo", "first-run", "doctor", "watch", "help", "--help", "-h"]);
 const KNOWN_COMMANDS = new Set([
   "install", "init", "enable", "disable", "status", "uninstall", "update",
-  "run", "bootstrap", "backend-check", "run-issue", "orchestrate", "milestone", "milestone-sync", "fix-close-reasons", "guards", "triage", "probe", "close", "acceptance", "interfaces", "docs", "review-staging", "release", "intake", "gc", "env", "sandbox", "resume-stalled", "demo", "first-run", "doctor", "auth", "watch", "issue-watch", "prod-watch", "selftest", "labels", "config", "stats", "audit", "scorecard", "limits", "decisions", "audits", "sched", "schedd", "pool", "check", "conformance", "guide", "help", "--help", "-h",
+  "run", "bootstrap", "backend-check", "run-issue", "orchestrate", "milestone", "milestone-sync", "fix-close-reasons", "guards", "triage", "probe", "close", "acceptance", "interfaces", "docs", "review-staging", "release", "intake", "gc", "env", "sandbox", "resume-stalled", "demo", "first-run", "doctor", "auth", "watch", "issue-watch", "prod-watch", "selftest", "labels", "config", "stats", "audit", "scorecard", "limits", "decisions", "audits", "sched", "schedd", "followups", "pool", "check", "conformance", "guide", "help", "--help", "-h",
   "ci-step", "ci-hook", "tests",
   "version", "--version", "-v",
 ]);
@@ -4414,6 +4424,17 @@ switch (command) {
     }
     break;
   }
+  case "followups": {
+    // #6803: `followups fold` rolls the per-batch trackers into the living ledgers
+    const { followupsFromCli } = await import("./lean/ledger-fold.mjs");
+    try {
+      await followupsFromCli(restArgs);
+    } catch (err) {
+      process.stderr.write(`${RED}${err.message}${RESET}\n`);
+      exitCode = 1;
+    }
+    break;
+  }
   case "schedd": {
     // #4192: the host scheduler daemon; runs until idle or SIGTERM. Lanes are detached and survive it.
     const { scheddFromCli } = await import("./engine-cli.mjs");
@@ -4603,12 +4624,20 @@ switch (command) {
     const [, sub, num] = positional;
     const ri = restArgs.indexOf("--repo");
     const repoArgs = ri !== -1 && restArgs[ri + 1] ? ["-R", restArgs[ri + 1]] : [];
-    const gh = (args) => execFileSync("gh", [...args, ...repoArgs], { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] });
+    const gh = (args) => execFileSync("gh", args[0] === "api" ? args : [...args, ...repoArgs], { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] });
     const ok = Number.isInteger(Number(num)) && Number(num) > 0;
     try {
       if ((sub === "hold" || sub === "release") && ok) {
-        if (sub === "hold") ensureHoldLabel(gh); // #6524: a repo that never re-ran `labels setup` lacks the label
+        const opt = (f) => { const i = restArgs.indexOf(f); return i !== -1 ? restArgs[i + 1] : undefined; };
+        let body = null;
+        if (sub === "hold") { // #6682: the hold comment (owner, reason, expiry) is required; validated before any label change
+          let owner = opt("--owner");
+          if (!owner) { try { owner = gh(["api", "user", "--jq", ".login"]).trim(); } catch { owner = ""; } }
+          body = holdComment({ owner, reason: opt("--reason"), ttlH: opt("--ttl") ?? DEFAULT_HOLD_TTL_H });
+          ensureHoldLabel(gh); // #6524: a repo that never re-ran `labels setup` lacks the label
+        }
         gh(["issue", "edit", num, sub === "hold" ? "--add-label" : "--remove-label", HOLD_LABEL]);
+        if (body) gh(["issue", "comment", num, "--body", body]);
         console.log(`#${num}: ${sub === "hold" ? `held (${HOLD_LABEL}); ForgeDock will not claim it` : "hold released; eligible on the next poll"}`);
       } else if (sub === "pr-check" && ok) {
         const pr = JSON.parse(gh(["pr", "view", num, "--json", "body,title"]));
@@ -4618,12 +4647,24 @@ switch (command) {
         const linkedPrIssues = prs.flatMap((p) => closingRefs(`${p.title}\n${p.body}`));
         const held = JSON.parse(gh(["issue", "list", "--state", "open", "--label", HOLD_LABEL, "--limit", "100", "--json", "number,title,labels,updatedAt"]));
         const stale = staleHolds(held, { now: new Date().getTime(), linkedPrIssues });
+        const nowMs = new Date().getTime(); // #6682: expired or ownerless holds (FORGE:HOLD comment), released with --release
+        const bad = [];
+        const repo = ri !== -1 && restArgs[ri + 1] ? restArgs[ri + 1] : null; // #6843: records older than the latest forge:hold label event are stale
+        const holdSince = (n) => { const ev = holdEventsArgs(n, repo); return ev ? latestLabeledAt(gh(ev)) : null; };
+        for (const i of held) {
+          try { const st = holdStatus(JSON.parse(gh(["issue", "view", String(i.number), "--json", "comments"])).comments ?? [], { now: nowMs, since: holdSince(i.number) }); if (st.expired || st.ownerless) bad.push({ i, st }); } catch { /* unreadable: skip */ }
+        }
+        if (bad.length) {
+          console.log(`\n  ${HOLD_LABEL} expired or ownerless (record one with: forgedock issue hold <n> --reason "...")`);
+          for (const { i, st } of bad) console.log(`    #${i.number} ${st.expired ? `expired ${st.expires}` : "no owner/expiry recorded"}`);
+          if (restArgs.includes("--release")) for (const n of releaseExpired(bad.filter((b) => b.st.expired).map((b) => b.i.number), gh, { now: nowMs, repo })) console.log(`    #${n}: released`);
+        }
         if (stale.length) {
           console.log(`\n  stale ${HOLD_LABEL} (older than ${STALE_HOLD_DAYS} days, no open PR) - release with: forgedock issue release <n>`);
           for (const i of stale) console.log(`    #${i.number} ${String(i.title).slice(0, 70)}`);
         }
       } else {
-        console.log(`Usage: ${CYAN}npx forgedock issue hold|release <n> [--repo owner/repo]${RESET} | ${CYAN}issue pr-check <pr>${RESET}`);
+        console.log(`Usage: ${CYAN}npx forgedock issue hold <n> --reason "..." [--owner u] [--ttl hours] | release <n> | stale-holds [--release] [--repo owner/repo]${RESET} | ${CYAN}issue pr-check <pr>${RESET}`);
         exitCode = 1;
       }
     } catch (err) {
