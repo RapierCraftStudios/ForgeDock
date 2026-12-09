@@ -537,9 +537,9 @@ export function realSeam({ repo, def, env = process.env, laneStrip = [], cwd = p
     runHook: (cmd, { sha, env: extra = {} }) => new Promise((res) => {
       // #6859: own process group, so the timeout kills grandchildren too (they would hold the pipes open)
       const child = spawnIn("sh", ["-c", cmd, "sh", sha], { cwd, env: { ...sandboxEnv, ...extra }, stdio: ["ignore", "pipe", "pipe"], detached: true });
-      let out = "", err = "", done = false;
+      let out = "", err = "", done = false, t = null;
       const finish = (r) => { if (done) return; done = true; clearTimeout(t); res(r); };
-      const t = setTimeout(() => {
+      t = setTimeout(() => {
         try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
         child.stdout?.destroy(); child.stderr?.destroy();
         finish({ code: 124, stdout: out, stderr: err });
