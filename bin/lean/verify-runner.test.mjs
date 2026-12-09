@@ -97,6 +97,10 @@ describe("verify runner (#6714)", () => {
     const body = renderVerify({ mode: "enforce", results: [{ requirement: "R1", verdict: "pass", action: "a", head: { ran: "a\\|b", observed: "o", output: "" } }] });
     assert.ok(body.includes("| a\\\\\\|b |"), body);
   });
+  it("renderVerify escapes backslash before pipe in the Observed cell", () => {
+    const body = renderVerify({ mode: "enforce", results: [{ requirement: "R1", verdict: "pass", action: "a", head: { ran: "r", observed: "a\\|b\nc", output: "" } }] });
+    assert.ok(body.includes("| r | a\\\\\\|b c |"), body);
+  });
   it("verify.budget parses with safe defaults and is omitted at the default", () => {
     assert.deepEqual(parseBudget(undefined), DEFAULT_BUDGET); assert.equal(parseBudget({ probes: "-3", turns: "x" }).probes, DEFAULT_BUDGET.probes);
     assert.equal("budget" in parseVerify({}), false); assert.equal(parseVerify({ budget: { probes: 5 } }).budget.probes, 5);

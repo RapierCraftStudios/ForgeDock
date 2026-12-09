@@ -66,9 +66,12 @@ export function consolidatedReport(results) {
     + fails.map((r) => `- ${r.requirement}: ran ${r.head?.ran ?? r.action}; expected ${r.expected}; got ${r.head?.observed ?? "no observation"}${r.retried ? " (failed twice)" : ""}`).join("\n");
 }
 
+/** Table-cell text: backslashes first, then pipes escaped and line breaks flattened. */
+const cell = (x) => String(x).replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+
 /** The FORGE:VERIFY annotation body: verdicts with truncated evidence; no_delta is flagged for the reviewer. */
 export function renderVerify({ results, mode, env }) {
-  const rows = results.map((r) => `| ${r.requirement} | ${r.verdict}${r.verdict === "no_delta" ? " (passes on base too: reviewer, check)" : ""} | ${cut(r.head?.ran ?? r.action, 120).replace(/\\/g, "\\\\").replace(/\|/g, "\\|")} | ${cut(r.head?.observed ?? "", 160).replace(/[|\n]/g, " ")} |`);
+  const rows = results.map((r) => `| ${r.requirement} | ${r.verdict}${r.verdict === "no_delta" ? " (passes on base too: reviewer, check)" : ""} | ${cell(cut(r.head?.ran ?? r.action, 120))} | ${cell(cut(r.head?.observed ?? "", 160))} |`);
   const ev = results.filter((r) => r.head).map((r) => `#### ${r.requirement}\nhead: \`${cut(r.head.ran, 200)}\`\n\n\`\`\`\n${cut(r.head.output)}\n\`\`\`\n${r.base ? `base:\n\n\`\`\`\n${cut(r.base.output)}\n\`\`\`\n` : ""}`);
   return `<!-- ${VerifyRunnerVERIFY_MARKER} ${mode} -->\n## Acceptance verification (${mode})\n\n${env && env.ok === false ? `Environment: ${env.code}\n\n` : ""}| Requirement | Verdict | Ran | Observed |\n|---|---|---|---|\n${rows.join("\n")}\n\n${ev.join("\n")}`;
 }

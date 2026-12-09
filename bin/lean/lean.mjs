@@ -170,7 +170,7 @@ import { makeGapAuditor, parseGapConfig } from "./lane-audit-gap.mjs"; // #6078
 import { parseForgeYaml } from "../forge-utils.mjs";
 import { planStale, stackedBaseBlock, validStackedOn, cascadeDecision, invalidatedChecks } from "./stacking.mjs";
 import { runLightStep, runLightTests, lightBuildPrompt, upgradeNote, renderLiteReceipt } from "./lightlane.mjs";
-import { parseThinConfig, runThinStep, thinBuildPrompt, thinContract, probeCommand, issueClass, testerPrompt, parseManifest, trustedIssueText, THIN_TESTER_SYSTEM, runThinGate, readThinArtifact, renderThinArtifactParts, adjudicatePrompt, parseRuling, makeStuckDetector } from "./thin.mjs"; // #6767: lean.lane_mode / thin_*; #6768: the thin lane step; #6769: merge gate, adjudicator, FORGE:THIN_PROBES
+import { parseThinConfig, runThinStep, thinBuildPrompt, thinContract, probeCommand, snapshotProbeDir, sealProbeDir, issueClass, testerPrompt, parseManifest, trustedIssueText, THIN_TESTER_SYSTEM, runThinGate, readThinArtifact, renderThinArtifactParts, adjudicatePrompt, parseRuling, makeStuckDetector } from "./thin.mjs"; // #6767: lean.lane_mode / thin_*; #6768: the thin lane step; #6769: merge gate, adjudicator, FORGE:THIN_PROBES
 
 import { stampBody } from "./origin-stamp.mjs";
 import { bindOutcome, bindDeclared } from "./outcomestate.mjs"; // #6654
@@ -2948,6 +2948,7 @@ export async function runCore(o) {
         const probeMs = thinCfg.probeTimeoutS * 1000;
         const issueHash = createHash("sha256").update(`${iss.title ?? ""}\n${iss.body ?? ""}`).digest("hex").slice(0, 12); // #6776: ties the FORGE:THIN_PROBES artifact to the issue text it was written for
         const probeCode = new Map(); // #6790: the probe text the tester wrote (or the artifact restored), held in memory: the merge-gating script on disk is never trusted over it
+        const helperCode = new Map(), probeKeep = new Set(["manifest.json"]); // #6796: the helper files the tester left beside its scripts, held like probeCode; probeKeep: names probeSeal restores itself
         const probeSeal = async (m) => { // a remote lane keeps probeDir inside the builder's worktree, so the builder could rewrite a probe: compare the on-disk script with the held copy and put the held copy back
           const want = probeCode.get(m.id) ?? (typeof m.code === "string" ? m.code : null);
           if (want == null) return;
@@ -2961,6 +2962,7 @@ export async function runCore(o) {
         };
         const probeRun = ({ where, entries }) => phaseLedger.during("thin_probe", async () => { // sequential: a probe is one script; the lane's own heavy slots stay free for the builder
           const out = {};
+          try { for (const f of await sealProbeDir({ fs: io.fs, dir: probeDir, held: helperCode, keep: probeKeep })) { ev({ event: "THIN_PROBE_TAMPERED", probe: f.file, missing: f.missing, extra: f.extra }); T.anomalies.push(`Thin lane: ${f.file} under the probe directory ${f.extra ? "was not the tester's" : f.missing ? "was missing" : "differed from the tester's copy"}; the tester's state was restored before the probes ran`); } } catch (e) { for (const m of entries) out[m.id] = { rc: 127, output: `probe directory restore failed: ${String(e?.message ?? e)}` }; return out; }
           for (const m of entries) {
             if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(m.file)) { out[m.id] = { rc: 127, output: `unsafe probe file name ${JSON.stringify(m.file)}` }; continue; }
             try { await probeSeal(m); } catch (e) { out[m.id] = { rc: 127, output: `probe integrity restore failed: ${String(e?.message ?? e)}` }; continue; }
@@ -3025,7 +3027,7 @@ export async function runCore(o) {
               const art = readThinArtifact(allComments(), { trusted: trustedC }); // a probe is executed code: only a trusted author's comment counts
               if (!art?.probes?.length) return null;
               if (art.issue !== issueHash) { ev({ event: "THIN_RESTORE_DISCARDED", reason: "issue_text_changed", artifact_issue: art.issue ?? null, issue: issueHash }); T.decisions.push("Thin lane: the FORGE:THIN_PROBES artifact was written for different issue text (or carries no issue hash); it is discarded and the tester runs again"); return null; } // #6776
-              for (const m of art.probes) if (/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(m.file)) { probeCode.set(m.id, m.code ?? ""); await io.fs.write(`${probeDir}/${m.file}`, m.code ?? ""); }
+              for (const m of art.probes) if (/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(m.file)) { probeKeep.add(m.file); probeCode.set(m.id, m.code ?? ""); await io.fs.write(`${probeDir}/${m.file}`, m.code ?? ""); }
               T.decisions.push(`Thin lane: ${art.probes.length} probe(s) restored from the FORGE:THIN_PROBES comment; the tester was not run again`);
               return art;
             },
@@ -3043,6 +3045,8 @@ export async function runCore(o) {
               let manifest = []; try { manifest = JSON.parse(await io.fs.read(`${probeDir}/manifest.json`)); } catch { manifest = []; }
               const code = {};
               for (const m of parseManifest(manifest)) { if (/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(m.file)) { try { code[m.id] = String(await io.fs.read(`${probeDir}/${m.file}`)); probeCode.set(m.id, code[m.id]); } catch { /* the keep filter drops a probe that is not there */ } } }
+              for (const m of parseManifest(manifest)) probeKeep.add(m.file);
+              for (const [n, t] of await snapshotProbeDir({ fs: io.fs, dir: probeDir, keep: probeKeep })) helperCode.set(n, t);
               return { manifest, code, costUsd: Number.isFinite(usd) ? usd : 0, ms: Number(rr?.durationMs) || (now() - t0t) };
             },
             build: () => builder(++attemptN, buildText, null, true, () => buildText, { trigger: "build", noCeiling: true, noTurnBudget: true }),

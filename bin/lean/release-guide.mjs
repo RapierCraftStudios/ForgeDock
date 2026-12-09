@@ -30,6 +30,7 @@ export function renderReleasesSection(forgeYaml, { guide = RELEASE_GUIDE } = {})
   const staging = val(forgeYaml?.branches?.staging, "staging"), def = val(forgeYaml?.branches?.default, "main");
   const mode = promotionMode(forgeYaml?.release);
   const snapshot = String(forgeYaml?.release?.mode ?? "").trim().toLowerCase() === "snapshot";
+  const managed = forgeYaml?.release?.managed !== undefined && truthy(forgeYaml.release.managed); // same off-values as release.mjs
   const promo = {
     auto: `\`release.promotion: auto\`: the tool merges the release PR into \`${def}\` itself once the gate passes (GATE_PASS).`,
     owner: `\`release.promotion: owner\`: the tool stops at GATE_PASS and asks the owner to merge into \`${def}\`; never merge it yourself.`,
@@ -43,7 +44,9 @@ export function renderReleasesSection(forgeYaml, { guide = RELEASE_GUIDE } = {})
       ? `- Rolling staging: lanes keep merging into \`${staging}\` during a release. Never pause or freeze batches or merges for a release.`
       : `- Never pause batches or freeze \`${staging}\` yourself for a release; the tool holds what it needs (set \`release.mode: snapshot\` to stop freezing at all).`,
     `- Order: CI green first, then one review; findings are filed, only blockers stop the release.`,
-    snapshot
+    snapshot && managed
+      ? `- A blocker is fixed with a normal PR into \`${staging}\`; the managed release keeps its state in the ledger and picks the fix up automatically when you use \`forgedock release --resume <id>\`.`
+      : snapshot
       ? `- A blocker is fixed with a normal PR into \`${staging}\` and brought in with \`forgedock release fix <id> --pr <N>\` (cherry-pick, delta review of the pick), not by a fresh cut.`
       : `- A blocker closes the release PR: fix it with a normal PR into \`${staging}\`, then the operator starts a fresh \`forgedock release\` once it has merged. Cherry-picking blockers onto a pinned release branch needs \`release.mode: snapshot\`.`,
     `- Promotion to \`${def}\`: ${promo} Merge only on GATE_PASS.`,
@@ -65,6 +68,8 @@ const RULES = [
 ];
 /** A line that already defers to ForgeDock is not folklore. */
 const DEFERS = /\bforgedock (?:release|doctor)\b|RELEASES\.md/i;
+/** Lines longer than this are not prose; the regex scan skips them. */
+const MAX_LINE = 2000;
 const SUGGEST = `replace it with a pointer to the ForgeDock release guide (${RELEASE_GUIDE}); \`forgedock release\` owns the flow`;
 
 /**
@@ -74,7 +79,7 @@ const SUGGEST = `replace it with a pointer to the ForgeDock release guide (${REL
 export function scanText(text, file) {
   const out = [];
   String(text ?? "").split(/\r?\n/).forEach((l, i) => {
-    if (DEFERS.test(l)) return;
+    if (l.length > MAX_LINE || DEFERS.test(l)) return; // #6857: minified-looking lines backtrack quadratically in RULES
     const hit = RULES.find((r) => r.re.test(l));
     if (hit) out.push({ file, line: i + 1, kind: hit.kind, text: l.trim().slice(0, 160), suggestion: SUGGEST });
   });

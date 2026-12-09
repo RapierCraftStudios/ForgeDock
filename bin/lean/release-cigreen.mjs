@@ -12,7 +12,7 @@
  * a CI fix in the release PR), then CI is awaited again. Timings (`ci_green_min`, `review_min`, `fix_rounds`, `review_passes`) go to `state.timing`,
  * which release status prints and the ledger mirrors. There is no switch to turn the step off.
  */
-import { ciState, requiredSet, reviewStagingJson, reviewStagingIo } from "../review-staging.mjs";
+import { ciState, pendingCheckNames, requiredSet, reviewStagingJson, reviewStagingIo } from "../review-staging.mjs";
 import { requiredChecksRead } from "./effects.mjs";
 import { attemptGuard, classifyFailure } from "./release-flakes.mjs";
 
@@ -204,8 +204,8 @@ async function waitGreen(ctx, pr, seam) {
       if (!rec.reuseNoted) { rec.reuseNoted = true; ctx.io.print?.(`release: ci-green: tree of ${String(head).slice(0, 7)} equals green staging ${String(rec.reusedFrom).slice(0, 7)}; awaiting only base-relative and PR-only checks (${required.join(", ") || "none"})`); ctx.save?.(); }
     }
     const st = ciState(checks, required);
-    if (rec.reusedFrom) { // a PR-only check that is still running is waited for even when it is not a required one (review's pre-dispatch blocks on it)
-      const pend = checks.filter((k) => k?.bucket === "pending" && !RELEASE_OWN_CHECKS.includes(String(k.name)) && !checks.some((o) => o.name === k.name && o.bucket === "pass")).map((k) => String(k.name));
+    { // #6795: any running check is waited for, required or not, as review's pre-dispatch does (one shared definition)
+      const pend = pendingCheckNames(checks);
       st.pending = [...new Set([...st.pending, ...pend])]; st.green = st.green && !pend.length;
     }
     if (st.green) {

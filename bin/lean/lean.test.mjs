@@ -11467,6 +11467,7 @@ describe("thin lane (#6766)", () => {
     const w = world({ labels: [{ name: "bug" }, { name: "type:bug" }], body: BODY, result: { ...RESULT, test_plan: TEST_PLAN }, contract: { ...CONTRACT, test_plan: TEST_PLAN, repro_test: RT }, ghApi: o.untrusted ? undefined : (a) => (a.some((x) => /author_association/.test(x)) ? "OWNER" : null), ...o });
     w.numstat = "5\t1\tsrc/foo.js\n20\t0\ttest/foo.test.js\n";
     w.probeRuns = []; w.ran = []; w.testerPrompts = []; w.headRuns = {};
+    w.io.fs.list = async (d) => { if (!/thin-probes/.test(d)) return []; const pre = `${posix(d)}/`; return Object.keys(w.files).filter((k) => k.startsWith(pre) && !k.slice(pre.length).includes("/")).map((k) => k.slice(pre.length)); }; w.io.fs.rm = async (p) => { delete w.files[posix(p)]; }; // #6796: the probe directory seal lists and removes
     w.io.redGreen = async () => ({ base: "FAILED", head: "RAN" });
     w.io.apiShape = async () => ({ status: "none", changes: [], unknown: [] });
     w.io.runCommand = async (a) => {
@@ -11572,7 +11573,7 @@ describe("thin lane (#6766)", () => {
       assert.deepEqual(events(dir, "THIN_MERGE_GATE").map((e) => [e.reran, e.result]), [[true, "green"]]);
       const probeCmds = w.all.filter((c) => /thin-probes-7\//.test(c.command));
       assert.ok(probeCmds.length >= 5, "every probe execution went through runCommand");
-      for (const c of w.all) {
+      for (const c of w.all.filter((x) => !/^chmod \+x .*\/hooks'\/\*$/.test(x.command))) { // the sign-off hook install (#5437) runs under the run tmp once the fake fs can list (#6796)
         assert.ok(!c.command.includes(HOST_TMP) && !(c.cwd ?? "").includes(HOST_TMP), `host tmp path in a command: ${c.command} (${c.cwd})`);
         if (/thin-probes-7\//.test(c.command)) assert.ok(c.command.includes(`${WT}/.forge-lean/thin/thin-probes-7/`), `probe path is inside the lane worktree: ${c.command}`);
       }
@@ -11617,6 +11618,25 @@ describe("thin lane (#6766)", () => {
       const t = events(dir, "THIN_PROBE_TAMPERED");
       assert.ok(t.length >= 1 && t[0].probe === "p1" && t[0].missing === false);
       assert.equal(events(dir, "THIN_PROBE_TAMPERED").length, 1, "restored once; later runs find it intact");
+    });
+
+    it("#6796 a helper beside a kept probe is sealed too: a rewritten helper is restored and a stray file removed before every run", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0] } } }), dir = tmpDir("thin-");
+      const D = `${WT}/.forge-lean/thin/thin-probes-7`, seen = [];
+      const orig = w.io.runner;
+      w.io.runner = async (c) => { const r = await orig(c); if (c.role === "tester") w.files[`${D}/lib.sh`] = "echo real\n"; return r; };
+      const inner = w.io.runCommand;
+      w.io.runCommand = async (a) => {
+        if (/thin-probes-7\/p1\.sh/.test(a.command) && !/thin-base/.test(a.cwd)) seen.push([w.files[`${D}/lib.sh`], `${D}/stray.sh` in w.files]);
+        const r = await inner(a);
+        if (/thin-probes-7\/p1\.sh/.test(a.command) && /thin-base/.test(a.cwd)) { w.files[`${D}/lib.sh`] = "exit 0\n"; w.files[`${D}/stray.sh`] = "exit 0\n"; }
+        return r;
+      };
+      const r = await run(w, { dir, ...THIN, ...REMOTE });
+      assert.equal(r.terminalReason, "merged");
+      assert.ok(seen.length >= 2 && seen.every(([lib, stray]) => lib === "echo real\n" && !stray), `head runs saw ${JSON.stringify(seen)}`);
+      const t = events(dir, "THIN_PROBE_TAMPERED");
+      assert.deepEqual(t.map((e) => [e.probe, !!e.extra]).sort(), [["lib.sh", false], ["stray.sh", true]]);
     });
 
     it("#6790 an untouched probe script raises no THIN_PROBE_TAMPERED", async () => {
