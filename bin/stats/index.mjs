@@ -556,7 +556,7 @@ export async function buildReport(opts, deps = {}) {
         const cached = real ? esc.readEscapeRecords({ home, repo }) : null;
         const got = await (deps.gatherEscapes ?? esc.gatherEscapes)({ repo, days: Math.max(days, lookback), windowDays: days, gh: deps.gh ?? defaultGh, now, cached });
         const { records } = got;
-        if (real) { try { esc.writeEscapeRecords({ home, repo, records }); } catch { /* the cache is an optimisation */ } }
+        if (real && days === esc.WINDOW_DAYS) { try { esc.writeEscapeRecords({ home, repo, records }); } catch { /* the cache is an optimisation */ } }
         escapes = new Map(); // a PR whose events could not be read is unknown (absent), not "no escape"
         for (const r of records) if (r.issue != null && !r.unchecked) escapes.set(r.issue, escapes.get(r.issue) === true || r.escaped === true);
         escapeUnchecked = { prs: records.filter((r) => r.unchecked).length, truncated: got.unchecked?.truncated === true };
