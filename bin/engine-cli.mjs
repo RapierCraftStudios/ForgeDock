@@ -1807,6 +1807,10 @@ async function gcOrphans({ root, viaDaemon = null, print = (l) => console.log(l)
  * null when none runs) or directly. Admission stops for every issue, later re-admissions, requeues and adds included; running lanes
  * are untouched. @returns {{ok, batch, pause}}
  */
+/** #6829: a pause "for release" is never needed (releases are cut from a pinned commit while batches keep running); the pause still applies, this only warns. */
+export const RELEASE_FREEZE_NOTE = "WARNING: releases do not need a freeze. A release is cut from the newest green staging commit onto its own pinned branch, so batches keep running and merging to staging during a release; consider --unpause.";
+export const mentionsRelease = (reason) => /\brelease/i.test(String(reason ?? ""));
+
 async function pauseBatch({ op, id, root, viaDaemon = null, meta = null, projectorFor = null, print = (l) => console.log(l) }) {
   if (!id || String(id).startsWith("--")) throw new Error(ORCH_USAGE);
   if (op === "pause" && !meta?.reason) throw new Error("--pause needs --reason <text>");
@@ -1823,6 +1827,7 @@ async function pauseBatch({ op, id, root, viaDaemon = null, meta = null, project
       if (projector) for (const n of b.pendingIssues()) await suspendMarker(projector, id)(n, false);
     } catch { /* best effort: the lane guard ignores a foreign marker */ }
   }
+  if (op === "pause" && mentionsRelease(meta?.reason)) print(RELEASE_FREEZE_NOTE);
   print(op === "pause" ? `batch ${id}: paused (${meta.reason}, until ${res.pause?.expiresAt ?? "unpause"}); running lanes continue; forgedock orchestrate --unpause ${id} re-admits`
     : res.changed === false ? `batch ${id}: not paused` : `batch ${id}: unpaused`);
   return { ok: true, batch: id, pause: res.pause ?? null };

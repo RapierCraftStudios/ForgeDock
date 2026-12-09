@@ -584,13 +584,14 @@ describe("fixStep in snapshot mode (#5276)", () => {
     assert.ok(!s.log.some((e) => e[0] === "pre"));
   });
 
-  it("fix_mode recut moves the branch to the staging tip instead of picking", async () => {
+  it("#6829: fix_mode recut no longer moves the pinned branch to the staging tip", async () => {
     const s = fakeSeam({ heads: [H2] }), w = world();
     const c = snapCtx(s, w, "recut");
+    const snapshot = c.state.release.snapshot;
     await fixStep(c);
-    assert.ok(w.git.some((a) => a[0] === "push" && a.includes("--force") && a.includes(`${TIP}:refs/heads/release/x`)));
-    assert.equal(c.state.release.snapshot, TIP);
-    assert.deepEqual(c.state.release.picks, []);
+    assert.ok(!w.git.some((a) => a[0] === "push" && a.includes("--force")));
+    assert.ok(!w.git.some((a) => a[0] === "push" && a.some((x) => String(x).startsWith(`${TIP}:`))));
+    assert.equal(c.state.release.snapshot, snapshot);
   });
 
   it("freeze mode (no mode) never touches git", async () => {

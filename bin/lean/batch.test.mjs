@@ -2280,6 +2280,23 @@ describe("#5975: batch pause", () => {
     assert.ok(!summaryLines(root).some((l) => /paused/.test(l)));
   });
 
+  it("#6829: a pause whose reason mentions a release warns that releases need no freeze (the pause still applies); other reasons print no warning", async () => {
+    const root = tmpDir("batch-pause6829-");
+    const b = openBatch(root, "b1");
+    b.writePlan({ argv: [], repo: "o/r" });
+    b.store.save({ order: [1], pending: [1] });
+    const io = { gh: async () => JSON.stringify({ state: "OPEN" }) };
+    const lines = [];
+    const grab = async (fn) => { const l = console.log; console.log = (x) => lines.push(String(x)); try { return await fn(); } finally { console.log = l; } };
+    await grab(() => orchestrateFromCli(["--pause", "b1", "--reason", "release freeze until unpause"], { batchRoot: root, io }));
+    assert.ok(lines.some((l) => /WARNING: releases do not need a freeze/.test(l)));
+    assert.equal(b.readPause().reason, "release freeze until unpause", "warning only: the pause is recorded");
+    await quiet(() => orchestrateFromCli(["--unpause", "b1"], { batchRoot: root, io }));
+    lines.length = 0;
+    await grab(() => orchestrateFromCli(["--pause", "b1", "--reason", "rate limit"], { batchRoot: root, io }));
+    assert.ok(!lines.some((l) => /WARNING/.test(l)));
+  });
+
   it("--hold <id> --all is sugar for --pause; --hold <id> N still holds one issue (#5975)", async () => {
     const root = tmpDir("batch-pause5975-all-");
     const b = openBatch(root, "b1");
