@@ -79,7 +79,7 @@ const expiredAt = (until, now) => { const t = Date.parse(until ?? ""); return Nu
  * escape_rate; `now` is the clock for `expired`. The `exit_metric` is a target text (`thin.merge_rate>=0.9xcurrent`); an unreadable
  * one is not met. #6770: `expired` is set past `until`; `exit_metric_met` is true/false/null (null: undeclared, unreadable or n/a).
  */
-export function experimentReport(runs, exp, { byClass = false, escapes = null, days = 14, now = Date.now() } = {}) {
+export function experimentReport(runs, exp, { byClass = false, escapes = null, days = 14, now = Date.now(), escapeUnchecked = null } = {}) {
   const mine = runs.filter((r) => r.finished && r.experiment === exp.id);
   const arms = {}, byArm = {}, all = {}, o = { escapes, days, now };
   for (const arm of exp.arms) {
@@ -101,6 +101,7 @@ export function experimentReport(runs, exp, { byClass = false, escapes = null, d
   const expired = expiredAt(exp.until, now);
   return { id: exp.id, minN: exp.minN, ...benchRecord({ source: "stats", arms, targets }), ...extra,
     until: exp.until ?? null, expired, exit_metric: exp.exitMetric ?? null, exit_metric_met: ev?.pass ?? null, exit_metric_value: ev?.value ?? null, exit_metric_limit: ev?.limit ?? null,
+    ...(escapeUnchecked ? { escape_unchecked: escapeUnchecked } : {}),
     targets_met: verdicts.length > 0 && verdicts.every((v) => v.pass === true) };
 }
 
@@ -115,5 +116,6 @@ export function renderExperiment(r) {
   const tg = Object.entries(r.targets).map(([t, v]) => `${t}: ${v.pass == null ? "n/a" : v.pass ? "met" : "missed"} (${fmt(v.value)} vs ${fmt(v.limit)})`);
   const cls = Object.entries(r.by_class ?? {}).flatMap(([c, byArm]) => [`class ${c}`, line(["arm", "n", ...CLASS_METRICS]), ...Object.entries(byArm).map(([a, v]) => line([a, String(v.n), ...CLASS_METRICS.map((k) => fmt(v[k]))]))]);
   const life = [...(r.until ? [`until ${r.until}${r.expired ? ": EXPIRED" : ""}`] : []), ...(r.exit_metric ? [`exit metric ${r.exit_metric}: ${r.exit_metric_met == null ? "n/a" : r.exit_metric_met ? "met" : "missed"} (${fmt(r.exit_metric_value)} vs ${fmt(r.exit_metric_limit)})`] : [])];
-  return [`Experiment ${r.id} (min n ${r.minN}; n/a below it)${r.expired ? " [expired]" : ""}`, line(["arm", "n", "applied", ...keys]), line(["---", "---", "---", ...keys.map(() => "---")]), ...rows, ...cls, ...tg, ...life, `targets met: ${r.targets_met}`].join("\n");
+  const unc = r.escape_unchecked, note = [...(unc?.prs ? [`escape rate: ${unc.prs} lane PR(s) not checked (reopen events unreadable)`] : []), ...(unc?.truncated ? ["escape rate: merged-PR list truncated, older lane PRs not checked"] : [])];
+  return [`Experiment ${r.id} (min n ${r.minN}; n/a below it)${r.expired ? " [expired]" : ""}`, line(["arm", "n", "applied", ...keys]), line(["---", "---", "---", ...keys.map(() => "---")]), ...rows, ...cls, ...tg, ...life, ...note, `targets met: ${r.targets_met}`].join("\n");
 }
