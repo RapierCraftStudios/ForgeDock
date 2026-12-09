@@ -347,6 +347,10 @@ check "ledger: two batch ids, same label-found ledger, no issue created" "[ $RC 
 cp "$ISSUE_BODY.edited" "$ISSUE_BODY"; sed -i.bak 's/capture the page on the host/reworded by a human/' "$ISSUE_BODY"; rm -f "$ISSUE_BODY.bak" "$ISSUE_BODY.edited"; : > "$GH_LOG"
 OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/h1.tsv"); RC=$?
 check "ledger: rerun after the line text was changed adds no duplicate (key idempotent)" "[ $RC -eq 0 ] && ! grep -qE '^issue (edit|create)' '$GH_LOG'"
+# a human moved the line under another heading: still no duplicate
+printf '## Blocked\n### #999\n- [ ] `somebody reworded` <!-- FORGE:KEY: 10#R2 -->\n' > "$ISSUE_BODY"; : > "$GH_LOG"
+OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/h1.tsv"); RC=$?
+check "ledger: rerun after a human regrouped the sections adds no duplicate" "[ $RC -eq 0 ] && ! grep -qE '^issue (edit|create)' '$GH_LOG'"
 # several open ledgers: lowest wins, the rest are flagged
 reset
 for n in 80 81; do printf '{"number":%s,"state":"open","author_association":"OWNER","user":{"type":"User"},"labels":[{"name":"ledger:host"}],"body":"x"}\n' $n > "$T/issue.$n.json"; done
