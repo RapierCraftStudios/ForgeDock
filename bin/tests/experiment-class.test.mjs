@@ -75,7 +75,7 @@ test("#6770 a past until reports expired; --require-met exits 1 unless the exit 
   const noExit = experimentReport(rs, parseExperiment({ ...SEC, exit_metric: "" }), { now: NOW });
   assert.equal(noExit.exit_metric_met, null); assert.equal(exitMetricFails(noExit), true, "expired with no met exit metric");
   assert.equal(exitMetricFails(experimentReport(rs, parseExperiment({ ...SEC, exit_metric: "", until: "" }), { now: NOW })), false, "no until, no exit metric: today's behaviour");
-  assert.equal(experimentReport(rs, parseExperiment({ ...SEC, exit_metric: "see the doc" }), { now: NOW }).exit_metric_met, null, "an unreadable exit metric is not met");
+  assert.equal(parseExperiment({ ...SEC, exit_metric: "see the doc" }), null, "#6778: an unreadable exit metric is rejected at load");
 });
 
 test("#6770 the seam and the github source carry issue_class, lane_mode and the thin fields to the report", () => {
@@ -106,6 +106,12 @@ test("#6770 forgedock stats --experiment --by class --json end to end; --require
     assert.equal(q.expired, true);
     assert.equal(q.by_class.bug.thin.escape_rate, 0.25); assert.equal(q.by_class.bug.current.escape_rate, null, "no escape record for current-lane issues");
     assert.equal(q.by_class.feature.thin.merge_rate, null);
+    out = "";
+    const unread = { ...deps, gatherEscapes: async () => ({ records: rs.filter((x) => x.arm === "thin").map((x, i) => ({ pr: i, issue: x.issue, escaped: false, unchecked: i < 2 })), unchecked: { prs: 2, truncated: true } }) };
+    assert.equal(await runStats(base, unread), 0); // #6778: unread PRs are counted, not folded into "no escape"
+    const qu = JSON.parse(out).query.experiment;
+    assert.deepEqual(qu.escape_unchecked, { prs: 2, truncated: true });
+    assert.match(renderExperiment(qu), /2 lane PR\(s\) not checked/);
     out = "";
     assert.equal(await runStats([...base, "--require-met"], { ...deps, localRuns: local.map((x) => (x.arm === "thin" ? { ...x, reason: "needs-human" } : x)) }), 1);
     out = "";

@@ -344,7 +344,7 @@ Further metrics a declaration may name and a target may bound: `merge_rate`, `ze
 
 `forgedock stats --experiment thin-vs-current --by class [--days N] [--json]` adds, per issue class (the `type:` label of the issue, else `unclassified`, recorded as `issue_class` on `run_terminal`) and arm: `n`, `merge_rate`, `usd_median`, `wall_p50_ms`, `zero_rework_rate`, `escape_rate` and the three thin rates. A cell under min n prints `n/a` (null in JSON).
 
-`until:` and `exit_metric:` end the calibration period. `exit_metric` is a target text (`thin.merge_rate>=0.9xcurrent`). Past `until` (a bare date runs to the end of that UTC day) the report has `expired: true`; `exit_metric_met` is true, false or null (undeclared, unreadable or n/a). `--require-met` then also exits 1 when the `exit_metric` is declared and not met, and when the experiment is expired with no met `exit_metric`.
+`until:` and `exit_metric:` end the calibration period. `exit_metric` is a target text (`thin.merge_rate>=0.9xcurrent`); any other text voids the declaration at load (#6778). The report's `escape_unchecked` {prs, truncated} counts lane PRs the escape rate could not check. Past `until` (a bare date runs to the end of that UTC day) the report has `expired: true`; `exit_metric_met` is true, false or null (undeclared, unreadable or n/a). `--require-met` then also exits 1 when the `exit_metric` is declared and not met, and when the experiment is expired with no met `exit_metric`.
 
 ## Per-release scorecard (`forgedock scorecard`, forge#6084)
 
