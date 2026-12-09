@@ -73,7 +73,7 @@ describe("dark merge (#6739)", () => {
 describe("awaiting outcome (#6739)", () => {
   it("R3 R4: binds a pending record and workflow:awaiting-outcome, leaving the issue open", async () => {
     const w = world();
-    const rec = await bindDeclared({ gh: w.io.gh, repo: "o/r", issue: 9, decl, pr: 11, now: () => T0 });
+    const rec = await bindDeclared({ gh: w.io.gh, repo: "o/r", issue: 9, decl, pr: 11, authorTrusted: true, now: () => T0 });
     assert.equal(rec.pr, 11);
     assert.equal(outcomeRecord(bodyOf(calls(w, "issue comment")[0])).state, "pending");
     assert.ok(calls(w, "issue edit")[0].includes(AWAITING_OUTCOME_LABEL));
@@ -81,7 +81,7 @@ describe("awaiting outcome (#6739)", () => {
   });
   it("a still-pending issue is not bound twice", async () => {
     const w = world({ comments: [pending()] });
-    assert.equal(await bindDeclared({ gh: w.io.gh, repo: "o/r", issue: 9, decl }), null);
+    assert.equal(await bindDeclared({ gh: w.io.gh, repo: "o/r", issue: 9, decl, authorTrusted: true }), null);
     assert.equal(calls(w, "issue comment").length, 0);
   });
   it("pendingOutcomes lists the open awaiting-outcome issues", async () => {
@@ -115,7 +115,7 @@ describe("awaiting outcome (#6739)", () => {
   it("a rebind after a miss carries the prior attempts", async () => {
     const missed = trusted(`<!-- FORGE:OUTCOME -->\n## Outcome: missed\n${JSON.stringify({ state: "missed", check: "declared", declared: true, observed: 0.6, pr: 11, attempts: [{ pr: 5, observed: 0.5 }] })}\n`);
     const w = world({ comments: [pending(), missed] });
-    const rec = await bindDeclared({ gh: w.io.gh, repo: "o/r", issue: 9, decl, pr: 12 });
+    const rec = await bindDeclared({ gh: w.io.gh, repo: "o/r", issue: 9, decl, pr: 12, authorTrusted: true });
     assert.deepEqual(rec.attempts, [{ pr: 5, observed: 0.5 }, { pr: 11, observed: 0.6 }]);
   });
   it("no data after the window is unknown, not met", async () => {

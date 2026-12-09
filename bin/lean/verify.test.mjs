@@ -68,6 +68,10 @@ describe("verify-by-CI config (#4167)", () => {
     const out = capLogs([{ job: "a", log: "x".repeat(50000) + "END-A" }, { job: "b", log: "short" }]);
     assert.ok(out[0].log.endsWith("END-A")); assert.ok(out[0].log.length <= LOG_CAP / 2 + 1); assert.equal(out[1].log, "short");
   });
+  it("capLogs reports dropped_chars only for a log it cut (#6734)", () => {
+    const out = capLogs([{ job: "a", log: "x".repeat(1000) }, { job: "b", log: "short" }], 1000);
+    assert.equal(out[0].dropped_chars, 500); assert.equal(out[1].dropped_chars, undefined);
+  });
   it("precheck: a CI-verified head covers validate ids left to CI; a recorded failure still fails", () => {
     const contract = { requirements: [], deliverables: [{ id: "D1", path: "src/a.ts", change: "x", requirements: [] }], validate: [{ id: "V1", command: "tsc" }, { id: "V2", command: "lint" }] };
     const result = { validation: [{ id: "V1", command: "tsc", ci: true }, { id: "V2", command: "lint", exit: 0 }] };

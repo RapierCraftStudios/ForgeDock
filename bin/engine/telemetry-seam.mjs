@@ -79,7 +79,8 @@ export function mapRecord(rec, wallMs) {
       milestone: rec.milestone, verified: typeof rec.verified === "boolean" ? Number(rec.verified) : undefined, conformance_mode: rec.conformance_mode, shadow_would: rec.shadow_would,
       builder_tier: rec.builder_tier, builder_class: rec.builder_class, builder_model: rec.builder_model, // #4394: the model per merge
       builder_escalated: typeof rec.builder_escalated === "boolean" ? Number(rec.builder_escalated) : undefined,
-      experiment: rec.experiment, arm: rec.arm, arm_overrides: armOv(rec.arm_overrides), experiment_p: experimentP(rec.decisions), ...firstReviewFlat(rec.first_review) }) }; // #4629, #5206, #5345, #6442
+      experiment: rec.experiment, arm: rec.arm, arm_overrides: armOv(rec.arm_overrides), experiment_p: experimentP(rec.decisions), ...firstReviewFlat(rec.first_review), // #4629, #5206, #5345, #6442
+      issue_class: rec.issue_class, lane_mode: rec.lane_mode, thin_fallback: rec.thin_fallback, thin_stop: rec.thin_stop, thin_disputes: rec.thin_disputes, thin_probes_kept: rec.thin_probes_kept, thin_rounds: rec.thin_rounds }) }; // #6770: issue class and the thin-lane outcome fields, read by `stats --experiment --by class`
   }
   if (rec.event === "SANDBOX_USAGE") {
     return { event: "sandbox_usage", phase: null, payload: compact({ provider: rec.provider, sandbox_id: rec.sandbox_id, minutes: rec.minutes,

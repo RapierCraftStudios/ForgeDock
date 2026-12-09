@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { bindOutcome, evaluateOutcomes, pendingOutcomes, outcomeRecord, observedOf, OUTCOME_MARKER } from "./outcomestate.mjs";
+import { bindDeclared, bindOutcome, evaluateOutcomes, pendingOutcomes, outcomeRecord, observedOf, OUTCOME_MARKER } from "./outcomestate.mjs";
 import { closeMergedIssue } from "./lean.mjs";
 import { formatDueSummary } from "./postdeploy-monitor.mjs";
 
@@ -104,5 +104,17 @@ describe("outcome state (#6654)", () => {
     const w2 = world();
     await closeMergedIssue({ gh: w2.io.gh, repo: "o/r", issue: 9, outcome: { git: w2.io.git, def: "main" } });
     assert.ok(calls(w2, "issue close").length === 1 && calls(w2, "issue edit").some((a) => a.includes("outcome:pending")));
+  });
+
+  it("bindDeclared refuses an untrusted issue author (#6756)", async () => {
+    const decl = { run: "echo 80", threshold: { op: "<", value: 90 }, windowMs: D };
+    for (const authorTrusted of [false, undefined, "true"]) {
+      const w = world();
+      assert.equal(await bindDeclared({ gh: w.io.gh, repo: "o/r", issue: 9, decl, authorTrusted, now: () => T0 }), null);
+      assert.equal(calls(w, "issue comment").length, 0); assert.equal(calls(w, "issue edit").length, 0);
+    }
+    const w = world();
+    const rec = await bindDeclared({ gh: w.io.gh, repo: "o/r", issue: 9, decl, authorTrusted: true, now: () => T0 });
+    assert.equal(rec.run, "echo 80"); assert.equal(calls(w, "issue comment").length, 1);
   });
 });

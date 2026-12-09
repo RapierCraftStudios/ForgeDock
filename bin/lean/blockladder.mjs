@@ -37,5 +37,5 @@ export function blockAction({ kind, route = null, escalated = false } = {}) {
 /** The task a fresh top-tier session gets after a mid-tier builder blocked. */
 export function blockEscalationTask(problem, stat = "") {
   const work = String(stat ?? "").trim();
-  return `The previous builder session on a smaller model reported blocked: ${String(problem).slice(0, 1000)}.\nThat is not a block that needs a human. Continue the task: do the work (fix, commit, update the stage notes and the result file) or write a valid typed "block". Do not push or touch GitHub.${work ? `\n\nWork so far on this branch (git diff --stat):\n${work.slice(0, 3000)}` : "\n\nNo commits exist on this branch yet."}`;
+  return `The previous builder session on a smaller model reported blocked: ${String(problem)}.\nThat is not a block that needs a human. Continue the task: do the work (fix, commit, update the stage notes and the result file) or write a valid typed "block". Do not push or touch GitHub.${work ? `\n\nWork so far on this branch (git diff --stat):\n${work}` : "\n\nNo commits exist on this branch yet."}`;
 }

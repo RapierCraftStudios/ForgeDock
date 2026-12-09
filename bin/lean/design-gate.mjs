@@ -97,7 +97,7 @@ export function designGate({ files = [], cfg = null, comments = [], labels = [],
 export const designGateNote = (g) => (g?.route ? `\n\nDesign gate: ${g.reason}. Do not build a user-visible page straight from a functional spec; ${g.blocked ? "stop with a block asking for /design (design.gate: blocking)" : "reference a /design spec in the contract and in implementation.md's Visual Check"}.` : "");
 
 // ---- #6335: a later FORGE:DESIGN_SPEC / FORGE:DECISION binds the contract, and the spec's route list binds the diff ----
-const BIND_MAX = 4000;
+const BIND_MAX = 100000; // safety ceiling (#6734: was 4000); the newest decisions are kept when it is hit
 const isDecisionComment = (c) => /^<!-- FORGE:DECISION\b/.test(asText(c)) && !/^##\s*Decision: recovery pass/m.test(asText(c));
 const lastContractAt = (list) => list.map((c) => asText(c).startsWith("<!-- FORGE:CONTRACT")).lastIndexOf(true);
 

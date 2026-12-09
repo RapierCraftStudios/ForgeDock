@@ -56,7 +56,7 @@ describe("phase ledger (#4908)", () => {
     assert.match(line, /largest: implement/);
     assert.equal(formatLedgerSummary([{ issue: 1 }]), "phases (wall time): n/a");
     assert.equal(formatLedgerSummary(null), "phases (wall time): n/a");
-    assert.equal(LANE_PHASES.length, 13);
+    assert.equal(LANE_PHASES.length, 15); // #6767: + thin_tester, thin_probe
   });
 
   it("the batch row adds queue_wait to the lane ledger and stays null without one (#4908)", () => {

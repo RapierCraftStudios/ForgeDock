@@ -28,10 +28,10 @@ describe("classifyWithLlm", () => {
     assert.equal(await classifyWithLlm(bundle, { runner: () => new Promise(() => {}), maxMs: 20 }), null);
     assert.equal(await classifyWithLlm(bundle, {}), null);
   });
-  it("truncates oversized evidence", async () => {
+  it("cuts runaway evidence at the safety ceiling, keeping the tail", async () => {
     const s = stub(good);
-    await classifyWithLlm({ ...bundle, text: "x".repeat(100000) }, { runner: s.runner });
-    assert.ok(s.calls[0].prompt.length < 7000);
+    await classifyWithLlm({ ...bundle, text: "x".repeat(400000) + " END-TAIL" }, { runner: s.runner });
+    assert.ok(s.calls[0].prompt.length < 400000 && s.calls[0].prompt.endsWith("END-TAIL"), "the ceiling cuts runaway evidence and keeps the tail");
   });
 });
 

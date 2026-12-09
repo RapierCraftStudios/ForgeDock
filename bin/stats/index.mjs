@@ -19,7 +19,7 @@ import { readAbState } from "../lean/abscale.mjs";
 import { edgeQuery, parseEdge, verdictMix, contextPackAb, renderContextAb, builderTierReport, renderTiers, exploreAb, renderExploreAb, laneProfileReport, renderLaneProfiles } from "./query.mjs";
 import { batchEfficiency, windowEfficiency, compareEfficiency, formatEfficiencyLines, formatCompareLines, parseWindows } from "./efficiency.mjs";
 import { releaseMetrics, renderReleaseMetrics, metricsComment, postMetrics, runReleaseLedger, parseLedgerConfig, ledgerSince } from "./release.mjs";
-import { experimentReport, renderExperiment } from "./experiment.mjs";
+import { experimentReport, renderExperiment, exitMetricFails } from "./experiment.mjs";
 import { readExperiment } from "../experiment.mjs";
 import { BUILDER_TIER_EXPERIMENT, builderTierPolicyReport, renderBuilderTier } from "./builder-tier.mjs"; // #6423
 import { readOutcomes } from "../lean/contextual.mjs";
@@ -47,7 +47,7 @@ export const HELP = `Usage: forgedock stats escapes [--days 14] [--repo <owner/r
        forgedock stats scorecard --weekly [--repo <owner/repo>] [--json]   (by week and engine version)
        forgedock stats [--since <version|date>] [--repo <owner/repo>] [--json] [--refresh]
                       [--compact] [--no-local] [--no-cache] [--min-n N] [--release-times FILE]
-       forgedock stats --experiment <id> [--require-met] [--min-n N] [--repo <owner/repo>] [--json]
+       forgedock stats --experiment <id> [--by class] [--days N] [--require-met] [--min-n N] [--repo <owner/repo>] [--json]
        forgedock stats --by version [--post-metrics <pr>] [--min-n N] [--repo <owner/repo>] [--json]
        forgedock stats --pool [--window 7d,30d] [--repo <owner/repo>] [--json]
        forgedock stats --chains [--window 7d,30d] [--repo <owner/repo>] [--json]
@@ -87,7 +87,9 @@ delta against the previous version and a low-n flag for samples under 10. Missin
                         (default: git tags v* of the ForgeDock checkout)
 
 Per-release regression rule (forge#4628):
-  --require-met         with --experiment: exit 1 unless every target is met (#4634; for a named post-deploy check)
+  --require-met         with --experiment: exit 1 unless every target is met (#4634; for a named post-deploy check), the exit_metric is met if declared, and the experiment is not past its until: with an unmet exit_metric (#6770)
+  --by class            with --experiment: per issue class (type: label) and arm: merge rate, median cost, wall p50, zero-rework rate, escape rate and the thin-lane rates; n/a below min n (#6770)
+  --days N              with --experiment: the escape window of escape_rate (default 14; stats escapes linker, merges younger than N days not counted)
   --experiment <id>     arms of the forge.yaml experiment: section (arms, ratio, metrics, targets, min_n) against its targets; n/a below min n
   --emit-event          with --experiment: emit one experiment.verdict event (met or missed; docs/EVENTS.md)
   --by version          median cost per run, wall p50, first-pass rate and needs-human rate of each release against the
@@ -186,10 +188,10 @@ ${DATASET_HELP}
 `;
 
 /** #4634: 0, or 1 when --require-met and the experiment's targets are not all met (a named post-deploy check gates on it). */
-export function experimentExit(opts, report) { return opts.requireMet && report.targets_met !== true ? 1 : 0; }
+export function experimentExit(opts, report) { return opts.requireMet && (report.targets_met !== true || exitMetricFails(report)) ? 1 : 0; } // #6770: and its exit_metric, once declared or expired
 
 export function parseArgs(argv) {
-  const o = { exportDataset: null, card: false, week: false, month: false, includeRepoNames: false, publicRepo: false, out: null, depth: false, conformanceOutcomes: false, windowDays: null, since: null, repo: null, edge: null, milestone: null, contextAb: false, exploreAb: false, tiers: false, compounding: false, selfFiled: false, origin: false, firstMerge: false, bucket: null, laneProfile: false, issues: null, efficiency: false, pool: false, chains: false, attempts: false, ciAwareness: false, batch: null, windows: null, compare: null, by: null, experiment: null, emitEvent: false, requireMet: false, postMetrics: null, offline: false, json: false, refresh: false, compact: false, local: true, cache: true, minN: DEFAULT_MIN_N, releaseTimes: null, help: false };
+  const o = { exportDataset: null, card: false, week: false, month: false, includeRepoNames: false, publicRepo: false, out: null, depth: false, conformanceOutcomes: false, windowDays: null, since: null, repo: null, edge: null, milestone: null, contextAb: false, exploreAb: false, tiers: false, compounding: false, selfFiled: false, origin: false, firstMerge: false, bucket: null, laneProfile: false, issues: null, efficiency: false, pool: false, chains: false, attempts: false, ciAwareness: false, batch: null, windows: null, compare: null, by: null, days: null, experiment: null, emitEvent: false, requireMet: false, postMetrics: null, offline: false, json: false, refresh: false, compact: false, local: true, cache: true, minN: DEFAULT_MIN_N, releaseTimes: null, help: false };
   const val = (i, name) => {
     const v = argv[i + 1];
     if (v == null || v.startsWith("--")) throw new Error(`${name} needs a value`);
@@ -240,7 +242,8 @@ export function parseArgs(argv) {
       try { if (!v || !Object.keys(parseSince(v)).length) throw bad(); } catch { throw bad(); }
       o.compare = v;
     }
-    else if (name === "--by") { const v = take(); if (v !== "version") throw new Error("--by must be version"); o.by = v; }
+    else if (name === "--by") { const v = take(); if (v !== "version" && v !== "class") throw new Error("--by must be version or class"); o.by = v; }
+    else if (name === "--days") { const v = take(); if (!/^[1-9]\d*$/.test(v)) throw new Error("--days must be a positive integer"); o.days = Number(v); }
     else if (name === "--experiment") { const v = take(); if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v)) throw new Error("--experiment must be an experiment id"); o.experiment = v; }
     else if (name === "--emit-event") o.emitEvent = true;
     else if (name === "--post-metrics") { const v = take(); if (!/^[1-9]\d*$/.test(v)) throw new Error("--post-metrics must be a PR number"); o.postMetrics = Number(v); }
@@ -273,7 +276,9 @@ export function parseArgs(argv) {
   if (o.windowDays != null && !o.conformanceOutcomes) throw new Error("--window-days needs --conformance-outcomes");
   if ((o.replay || o.enforceDomains || o.riskPaths) && !o.conformanceOutcomes) throw new Error("--replay, --enforce-domains and --risk-paths need --conformance-outcomes");
   if ((o.enforceDomains || o.riskPaths) && !o.replay) throw new Error("--enforce-domains and --risk-paths need --replay");
-  if (o.postMetrics && !o.by) throw new Error("--post-metrics needs --by version");
+  if (o.postMetrics && o.by !== "version") throw new Error("--post-metrics needs --by version");
+  if (o.by === "class" && !o.experiment) throw new Error("--by class needs --experiment <id>"); // #6770
+  if (o.days != null && !o.experiment) throw new Error("--days needs --experiment (the escape window of escape_rate)");
   if ((o.baseline || o.baselineFile || o.deployWorkflow || o.releaseHead) && !o.releaseLedger) throw new Error("--baseline, --baseline-file, --deploy-workflow and --release-head need --release-ledger");
   return o;
 }
@@ -541,9 +546,19 @@ export async function buildReport(opts, deps = {}) {
   if (opts.experiment) { // forge#4629
     const exp = deps.experiment ?? readExperiment();
     if (!exp || exp.id !== opts.experiment) throw new Error(`experiment ${opts.experiment} is not declared in forge.yaml (experiment: id, arms, ...)`);
-    return { repo, sources: { github: { items: gh.items.length, records: gh.records.length, cached: gh.fromCache }, local: { runs: local.length } }, query: { experiment: experimentReport([...model.runs, ...local], { ...exp, minN: opts.minNSet ? opts.minN : exp.minN }) } };
+    const runs = [...model.runs, ...local], days = opts.days ?? 14, now = deps.now?.() ?? Date.now();
+    let escapes = null; // #6770: issue -> escaped, from the escape linker; unreadable = null, so escape_rate is n/a rather than a guess
+    if (opts.by === "class" || exp.metrics.includes("escape_rate") || exp.exitMetric?.includes("escape_rate")) {
+      try {
+        const first = Math.min(...runs.filter((r) => r.experiment === exp.id && Date.parse(r.endTs ?? "")).map((r) => Date.parse(r.endTs)));
+        const lookback = Number.isFinite(first) ? Math.ceil((now - first) / 86400000) + 1 : days;
+        const { records } = await (deps.gatherEscapes ?? (await import("./escapes.mjs")).gatherEscapes)({ repo, days: Math.max(days, lookback), windowDays: days, gh: deps.gh ?? defaultGh, now });
+        escapes = new Map(); for (const r of records) if (r.issue != null) escapes.set(r.issue, escapes.get(r.issue) === true || r.escaped === true);
+      } catch (err) { process.stderr.write(`forgedock stats: escape rate unavailable (${String(err.message).split("\n")[0]})\n`); }
+    }
+    return { repo, sources: { github: { items: gh.items.length, records: gh.records.length, cached: gh.fromCache }, local: { runs: local.length } }, query: { experiment: experimentReport(runs, { ...exp, minN: opts.minNSet ? opts.minN : exp.minN }, { byClass: opts.by === "class", escapes, days, now }) } };
   }
-  if (opts.by) return { repo, sources: { github: { items: gh.items.length, records: gh.records.length, cached: gh.fromCache }, local: { runs: local.length } }, query: { release_metrics: releaseMetrics(report.groups, { minN: opts.minN, repo }) } };
+  if (opts.by === "version") return { repo, sources: { github: { items: gh.items.length, records: gh.records.length, cached: gh.fromCache }, local: { runs: local.length } }, query: { release_metrics: releaseMetrics(report.groups, { minN: opts.minN, repo }) } };
   // forge#4354: fail-soft alerts from the local run logs only (no gh call)
   const alertConfig = deps.alertConfig ?? readAlertConfig();
   const alerts = opts.local ? computeAlerts(deps.localLanes ?? readLanes(runsDir(env)), { repo, ...alertConfig }) : [];

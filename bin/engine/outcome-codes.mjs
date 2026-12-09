@@ -108,6 +108,8 @@ export const OUTCOME_CODES = Object.freeze({
   REVIEW_COVERAGE_LOW: "review.coverage_low", // #6516: an adopted large PR whose review read too few of the changed files
   CONFORMANCE_OMISSION: "conformance.omission",
   CONFORMANCE_UNIMPLEMENTED: "conformance.unimplemented",
+  THIN_PROBE_RED: "thin.probe_red", // #6769: thin lane (lean.lane_mode thin): a kept independent probe is still red at the merge head after the base moved; never merged
+  THIN_DISPUTED: "thin.disputed", // #6769: thin lane: the builder disputed a probe and the fresh adjudicator gave no parseable ruling; never merged
   CONFORMANCE_E2E_UNVERIFIED: "conformance.e2e_unverified",
   CONFORMANCE_SCOPE_CREEP: "conformance.scope_creep",
   FAILURE_REPEATED: "failure.repeated", // #5979: the same failure twice; parked, never recovered (kept out of RECOVERABLE_CODES)

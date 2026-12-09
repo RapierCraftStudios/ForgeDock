@@ -511,7 +511,7 @@ const packFiles = (facts) => [...new Set((facts.ledger ?? []).flatMap((p) => p.f
  * prior attempts, recurring pitfalls of the repo (#4375, in the engine's selected order), the symbol ledger (newest first), repo-fact pointers. One line per item; a parent or dependency also
  * carries its full body when it fits. Items that do not fit `budgetBytes` are dropped whole and counted in `truncated`.
  * `pitfalls` lists the kept pitfalls ({sig, match}) for the run log (#4375).
- * @returns {{text:string, bytes:number, items:number, truncated:number, sources:object, found:object, hash:string|null, pitfalls:object[]}}
+ * @returns {{text:string, bytes:number, items:number, truncated:number, dropped_bytes:number, sources:object, found:object, hash:string|null, pitfalls:object[]}}
  */
 export function compileContextPack(facts, { budgetBytes = DEFAULT_CONTEXT_BYTES, sources = CONTEXT_SOURCES } = {}) {
   const on = new Set(sources);
@@ -537,22 +537,22 @@ export function compileContextPack(facts, { budgetBytes = DEFAULT_CONTEXT_BYTES,
   const head = `Context pack for #${facts.issue}`;
   const size = (s) => Buffer.byteLength(s, "utf8");
   const kept = [];
-  let used = size(head) + 1, truncated = 0;
+  let used = size(head) + 1, truncated = 0, droppedBytes = 0;
   for (const c of cand) {
     const secCost = kept.some((k) => k.src === c.src) ? 0 : size(`\n${titles[c.src]}:`) + 1;
     const pick = [c.full, c.line].find((t) => t && used + secCost + size(t) + 1 <= budgetBytes);
-    if (!pick) { truncated++; continue; }
+    if (!pick) { truncated++; droppedBytes += size(c.line ?? c.full ?? ""); continue; }
     kept.push({ src: c.src, text: pick, pit: c.pit });
     used += secCost + size(pick) + 1;
   }
-  if (!kept.length) return { ...empty, truncated };
+  if (!kept.length) return { ...empty, truncated, dropped_bytes: droppedBytes };
   const parts = [head];
   for (const s of CONTEXT_SOURCES) {
     const rows = kept.filter((k) => k.src === s);
     if (rows.length) parts.push(`\n${titles[s]}:`, ...rows.map((r) => r.text));
   }
   const text = parts.join("\n");
-  return { text, bytes: size(text), items: kept.length, truncated, sources: Object.fromEntries(CONTEXT_SOURCES.map((s) => [s, kept.filter((k) => k.src === s).length])), found, hash: hash12(text), pitfalls: kept.filter((k) => k.pit).map((k) => k.pit), recall, files: packFiles(facts) };
+  return { text, bytes: size(text), items: kept.length, truncated, dropped_bytes: droppedBytes, sources: Object.fromEntries(CONTEXT_SOURCES.map((s) => [s, kept.filter((k) => k.src === s).length])), found, hash: hash12(text), pitfalls: kept.filter((k) => k.pit).map((k) => k.pit), recall, files: packFiles(facts) };
 }
 
 /** The pack text without its pitfalls section (#4375: pitfalls are local only and never posted). */
