@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { reviewStep, fixStep, missingReviewers, SPEC_PANEL, MAX_DELTA_PASSES, realSeam, withIntegrityMarker, TEST_GATE_SKIP_NO_TESTS, testGatePrompt, integrationTestCount, resolveSkillName, mapLimit, reviewMaxParallel, defaultReviewParallel, REVIEW_NICE } from "./release-review.mjs";
 import { readFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
+import { targetMarker } from "./release-target.mjs";
 import { reviewStagingJson, classifyChecks, cancelOnlyChecks } from "../review-staging.mjs";
 
 const H1 = "a".repeat(40), H2 = "b".repeat(40);
@@ -25,6 +26,7 @@ function fakeSeam({ heads = [H1], fins = [fin()], summary, lanes = [], jobs = []
     markLaunched: (file, domains) => log.push(["launched", domains]),
     saveTestGate: (pr, text) => { gateSaved.push(text); return "/sd/7_test_gate_output.txt"; },
     testGatePlan: async () => gatePlan,
+    runHook: async () => ({ code: 1, stdout: "", stderr: "no hook expected" }),
     maxParallel: () => maxParallel,
     runAgent: async (a) => { agentCalls.push(a); agents.push(a.role + (a.prompt.includes("findings block required") ? ":reask" : "")); return { text: "ok" }; },
     fileIssue: async ({ item }) => { log.push(["file", item.title]); return n++; },
@@ -662,6 +664,81 @@ describe("#5516 release test gate", () => {
   });
   it("testGatePrompt", () => {
     assert.match(testGatePrompt("test-gate", [5, 6], "main"), /Skill "test-gate" with args: --prs "5 6" --base main/);
+  });
+});
+
+describe("#6831 release verification targets the release head, never the moving staging", () => {
+  const STG = "c".repeat(40);
+  const gateText = (sha, url = null, verdict = "PASS") => `${targetMarker({ check: "api", sha, url })}\nFORGE:TEST_GATE:RESULT=${verdict}`;
+  /** The gate agent echoes the sha its prompt names, as commands/test-gate.md does; `onGate` runs while it works (staging moves). */
+  const gateSeam = (over = {}, onGate = () => {}) => {
+    const s = fakeSeam({ gatePlan: { clusters: 1, skill: "test-gate" }, fins: [fin()] });
+    const base = s.runAgent;
+    s.runAgent = async (a) => {
+      if (a.role !== "release-test-gate") return base(a);
+      s.agentCalls.push(a); onGate();
+      const head = /--head (\w+)/.exec(a.prompt)?.[1], url = /--target-url (\S+)/.exec(a.prompt)?.[1] ?? null;
+      return { text: over.text ? over.text(head, url) : gateText(head, url) };
+    };
+    return s;
+  };
+  it("staging moves while the gate runs: the gate is still asked for, and records, the release sha", async () => {
+    let staging = H1;
+    const s = gateSeam({}, () => { staging = STG; });
+    const r = await reviewStep(ctx(s));
+    assert.equal(staging, STG, "staging moved during verification");
+    assert.equal(r.blocked, undefined);
+    const g = s.agentCalls.find((a) => a.role === "release-test-gate");
+    assert.ok(g.prompt.includes(`--head ${H1}`) && !g.prompt.includes(STG), g.prompt);
+    assert.deepEqual(r.verifyTarget, { sha: H1, url: null, source: "release-head", checks: [{ check: "api", sha: H1, url: null }] });
+  });
+  it("a check that ran against a different sha fails the gate and nothing is finalized", async () => {
+    const s = gateSeam({ text: () => gateText(STG) });
+    const r = await reviewStep(ctx(s));
+    assert.equal(r.blocked, true);
+    assert.match(r.reason, /did not run against the release head: check api ran against cccccccc, not the release head aaaaaaaa/);
+    assert.ok(!s.log.some((l) => l[0] === "finalize"));
+  });
+  it("a PASS that records no target fails closed", async () => {
+    const r = await reviewStep(ctx(gateSeam({ text: () => "FORGE:TEST_GATE:RESULT=PASS" })));
+    assert.match(r.reason, /without recording the sha/);
+  });
+  it("the candidate-deploy hook gets the release sha; its URL is passed to the gate and recorded", async () => {
+    const hooks = [];
+    const s = gateSeam();
+    s.runHook = async (cmd, o) => { hooks.push([cmd, o.sha]); return { code: 0, stdout: "building\nhttps://rc.example.test/\n", stderr: "" }; };
+    const r = await reviewStep({ ...ctx(s), config: { reviewFixes: true, verify: { deploy: "./deploy-rc.sh" } } });
+    assert.deepEqual(hooks, [["./deploy-rc.sh", H1]]);
+    assert.match(s.agentCalls.find((a) => a.role === "release-test-gate").prompt, new RegExp(`--head ${H1} --target-url https://rc.example.test/`));
+    assert.equal(r.verifyTarget.url, "https://rc.example.test/");
+    assert.equal(r.verifyTarget.source, "candidate-deploy");
+  });
+  it("with a hook, a check that ran against the staging URL fails the gate", async () => {
+    const s = gateSeam({ text: (h) => gateText(h, "https://staging.example.test") });
+    s.runHook = async () => ({ code: 0, stdout: "https://rc.example.test\n", stderr: "" });
+    const r = await reviewStep({ ...ctx(s), config: { reviewFixes: true, verifyDeploy: "./deploy-rc.sh" } });
+    assert.match(r.reason, /staging\.example\.test, not https:\/\/rc\.example\.test/);
+  });
+  it("a failing hook blocks before the gate runs (no silent fallback)", async () => {
+    const s = gateSeam();
+    s.runHook = async () => ({ code: 2, stdout: "", stderr: "no capacity" });
+    const r = await reviewStep({ ...ctx(s), config: { reviewFixes: true, verifyDeploy: "./deploy-rc.sh" } });
+    assert.match(r.reason, /target could not be resolved: verify\.deploy hook failed.*no capacity/);
+    assert.ok(!s.agents.includes("release-test-gate"));
+  });
+  it("no clusters configured: no target is needed for the deterministic SKIP", async () => {
+    const s = fakeSeam({ gatePlan: { clusters: 0, skill: "test-gate" } });
+    s.runHook = async () => assert.fail("no hook run for a SKIP");
+    const r = await reviewStep({ ...ctx(s), config: { reviewFixes: true, verifyDeploy: "./deploy-rc.sh" } });
+    assert.equal(r.blocked, undefined);
+    assert.equal(r.verifyTarget, undefined);
+  });
+  it("realSeam.runHook runs the command with the sha as $1 and FORGE_RELEASE_SHA, in the sandbox env", async () => {
+    const real = realSeam({ repo: "o/r", def: "main", env: { PATH: process.env.PATH, GH_TOKEN: "driver", KEEP: "1" }, laneStrip: ["GH_TOKEN"], cwd: process.cwd() });
+    const r = await real.runHook('printf "https://rc.test/%s/%s/%s\\n" "$1" "$FORGE_RELEASE_SHA" "${GH_TOKEN:-none}"', { sha: H1, env: { FORGE_RELEASE_SHA: H1 } });
+    assert.equal(r.code, 0);
+    assert.equal(r.stdout.trim(), `https://rc.test/${H1}/${H1}/none`);
+    assert.equal((await real.runHook("exit 4", { sha: H1 })).code, 4);
   });
 });
 

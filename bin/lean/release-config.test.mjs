@@ -32,6 +32,10 @@ describe("validate", () => {
     assert.deepEqual(check(OK), []);
     assert.deepEqual(check(INIT_PROFILE), []);
   });
+  it("verify.deploy (the release-candidate deploy hook, #6831) is a string", () => {
+    assert.deepEqual(check(OK + "verify:\n  deploy: ./scripts/deploy-rc.sh\n"), []);
+    assert.match(check(OK + "verify:\n  deploy: [a]\n").join(), /deploy/);
+  });
   it("fails closed: unknown key, wrong type, duplicate key, bad schema", () => {
     assert.match(check(OK + "bogus: 1\n").join(), /bogus: unknown key/);
     assert.match(check(OK.replace("criticality: high", "criticality: extreme")).join(), /criticality/);

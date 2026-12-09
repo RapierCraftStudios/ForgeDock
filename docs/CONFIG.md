@@ -928,6 +928,23 @@ In `release.mode: snapshot` a confirmed blocker costs only its fix, not a new re
 
 Unchanged: review findings are never fixed inside the release PR by hand, and non-blocking findings are only filed. `mode: freeze` (the default) keeps the stop-and-cut-fresh verdict below. A managed release picks only through the automatic path on resume.
 
+### Verification targets the release head (#6831)
+
+A release is verified at its own head sha, never at the moving `branches.staging` or a live staging environment, so a staging merge during the release cannot change a result (the last reason to freeze staging).
+
+- **Default:** the release test gate (`/test-gate`, run by the review step) gets `--head <release head sha>`: the bundle diff is `origin/<base>...<sha>`, clusters run in a detached worktree of that sha, and every cluster run records `<!-- FORGE:TEST_GATE:TARGET|check=<cluster>|sha=<sha>|url=<url or -> -->`.
+- **Needs a running deployment:** a cluster mapped in `verification.test_services` talks to a running container. Declare a release-candidate deploy hook in `.forge/release.yaml` (read from the default branch only, so a PR cannot add one):
+
+  ```yaml
+  verify:
+    deploy: ./scripts/deploy-rc.sh   # receives the release sha as $1 (and FORGE_RELEASE_SHA); prints the candidate URL on its last line
+  ```
+
+  The hook runs once per review round at the release head (in the sandbox environment, without the driver token). The URL goes to the gate as `--target-url` and to each cluster as `FORGE_VERIFY_URL` / `FORGE_VERIFY_SHA`. A hook that fails or prints no URL stops the review (`the release verification target could not be resolved`); it never falls back to staging.
+- **No hook declared:** a cluster that needs a running deployment is reported `NOT RUN (needs a running deployment; none declared: set verify.deploy in .forge/release.yaml)` and is not run against the staging environment; when no cluster could run the gate says SKIP with that reason.
+- **The gate records and the release tool checks:** the review step fails (`release verification did not run against the release head`) when any recorded check ran against another sha than the release head, against another URL than the candidate deployment (or any URL when none is declared), or when the gate PASSed without recording a target. The sha and URL each check ran against are kept in the review result (`verifyTarget`).
+- `mode: freeze` and repos without `verification.integration_tests` are unaffected: no clusters, no target.
+
 ### Default release flow: the v1.0 contract (#6164)
 
 `forgedock release` and `forgedock review-staging` follow the original release contract of `commands/review-pr-staging.md` (commit dcfb86bf, 2026-06-05), restored as the default for every repo. There is no switch to turn it off.
@@ -1187,6 +1204,7 @@ One row per key path of `POLICY_SCHEMA` (`bin/lean/release-config.mjs`). `<name>
 | `deploy.pipelines.<name>.inputs` | map | none | String inputs passed on dispatch. |
 | `deploy.pipelines.<name>.wait` | boolean | none | Wait for the run to finish. |
 | `verify` | object | - | Deploy verification (#5562). |
+| `verify.deploy` | string | none | Release-candidate deploy hook (#6831): a command run (`sh -c`, from the default-branch policy only) with the release head sha as `$1` and `FORGE_RELEASE_SHA`; its last stdout line is the URL of a deployment of that sha, and the release test gate verifies that URL. See [Verification targets the release head](#verification-targets-the-release-head-6831). |
 | `verify.workflow` | string | none | Verification workflow. |
 | `verify.results` | array | none | Result workflows to read. |
 | `verify.results[].workflow` | string | none | Workflow file. |
