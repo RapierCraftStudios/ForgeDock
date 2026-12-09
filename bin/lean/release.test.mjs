@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { releaseFromCli, readReleaseConfig, openRelease, newReleaseId, withStubs, RELEASE_STEPS } from "./release.mjs";
@@ -801,5 +801,35 @@ describe("awaiting-ci-request (#6519)", () => {
     assert.equal(code, 1);
     assert.ok(io.printed.some((l) => /ci\.on_request is not enabled/.test(l)));
     assert.ok(!gh.some((a) => a[0] === "pr"));
+  });
+});
+
+describe("one job holds a release (#6860)", () => {
+  const lockOf = (root, id, pid) => { const rel = openRelease(root, id); rel.save({ v: 1, id, repo: REPO, steps: {}, held: [] }); writeFileSync(join(root, id, "job.lock"), JSON.stringify({ pid }) + "\n"); };
+  it("R12/R13: a --resume while a live job holds the release is refused and leaves state.json alone", async () => {
+    const root = tmp(), io = fakeIo(), id = newReleaseId(1_700_000_000_000);
+    lockOf(root, id, process.ppid);
+    const before = readFileSync(join(root, id, "state.json"), "utf8");
+    const code = await releaseFromCli(["--resume", id, "--repo", REPO], { io, env: { FORGEDOCK_RELEASE_DIR: root }, cwd: root, mounts: DISK, steps: withStubs({}) });
+    assert.equal(code, 1);
+    assert.ok(io.printed.some((l) => /another job .* holds release/.test(l)));
+    assert.equal(readFileSync(join(root, id, "state.json"), "utf8"), before);
+  });
+  it("a stale lock (dead pid) is taken over, and the lock is released when the job ends", async () => {
+    const root = tmp(), io = fakeIo(), id = newReleaseId(1_700_000_000_000);
+    lockOf(root, id, 2 ** 22 + 12345);
+    const steps = Object.fromEntries(RELEASE_STEPS.map((n) => [n, async () => ({})]));
+    steps["release-pr"] = async () => ({ pr: 9 });
+    const code = await releaseFromCli(["--resume", id, "--repo", REPO], { io, env: { FORGEDOCK_RELEASE_DIR: root }, cwd: root, mounts: DISK, steps: withStubs(steps) });
+    assert.equal(code, 0);
+    assert.equal(existsSync(join(root, id, "job.lock")), false);
+  });
+  it("R18: release fix refuses while another job holds the release", async () => {
+    const root = tmp(), io = fakeIo(), id = newReleaseId(1_700_000_000_000);
+    lockOf(root, id, process.ppid);
+    const code = await releaseFromCli(["fix", id, "--pr", "5", "--repo", REPO], { io, env: { FORGEDOCK_RELEASE_DIR: root }, cwd: root, mounts: DISK });
+    assert.equal(code, 1);
+    assert.ok(io.printed.some((l) => /release fix: refused: another job .* holds release/.test(l)));
+    assert.equal(io.calls.length, 0);
   });
 });

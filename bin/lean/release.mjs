@@ -8,7 +8,7 @@
  * live in release-review.mjs / release-postmerge.mjs (stubs that block until their parts land). Promotion is opt-in: without
  * `--merge` or forge.yaml `release.auto_merge: true` the job stops at GATE_PASS and prints the merge command.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -61,6 +61,32 @@ export function openRelease(root, id, mounts) {
     load: () => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; } },
     save: (state) => { assertDiskPath(root, mounts); mkdirSync(join(root, id), { recursive: true }); writeAtomic(file, JSON.stringify(state, null, 2) + "\n", { private: true }); },
   };
+}
+
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+/** Who holds the release job lock (`<id>/job.lock`, #6860): `{pid}` of a live local job, else null (a dead holder's lock is stale). */
+export function jobHolder(root, id) {
+  try {
+    const l = JSON.parse(readFileSync(join(root, id, "job.lock"), "utf8"));
+    return Number.isInteger(l?.pid) && pidAlive(l.pid) ? { pid: l.pid } : null;
+  } catch { return null; }
+}
+/** Take the job lock exclusively (wx create, so two concurrent `--resume` runs cannot both win state.json); @returns {{release}|{held: {pid}}} */
+export function acquireJobLock(root, id) {
+  const file = join(root, id, "job.lock");
+  mkdirSync(join(root, id), { recursive: true });
+  for (let i = 0; i < 2; i++) {
+    try {
+      writeFileSync(file, JSON.stringify({ pid: process.pid }) + "\n", { flag: "wx", mode: 0o600 });
+      return { release: () => { try { unlinkSync(file); } catch { /* already gone */ } } };
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      const h = jobHolder(root, id);
+      if (h) return { held: h };
+      try { unlinkSync(file); } catch { /* raced with another cleaner: retry */ }
+    }
+  }
+  return { held: { pid: 0 } };
 }
 
 /** #6833: `release.promotion`: `auto` (the tool merges on GATE_PASS) or `owner` (it stops at GATE_PASS and the owner merges); anything else is unset (today's `auto_merge`/`--merge` behaviour). */
@@ -421,6 +447,12 @@ export const withStubs = (over = {}) => ({ ...STEP_FNS, ...over });
  */
 export async function runRelease({ io, repo, opts = {}, config = {}, branches = {}, root, id, steps = STEP_FNS, mounts }) {
   const rel = openRelease(root, id, mounts);
+  const lock = acquireJobLock(root, id); // #6860: one job per release; a concurrent --resume must not race on state.json
+  if (lock.held) return { id, status: "refused", step: "lock", reason: `another job (pid ${lock.held.pid}) holds release ${id}` };
+  try { return await runReleaseLocked({ io, repo, opts, config, branches, root, id, steps, mounts, rel }); } finally { lock.release(); }
+}
+
+async function runReleaseLocked({ io, repo, opts, config, branches, root, id, steps, mounts, rel }) {
   // #5550: managed releases read the ledger first (it is authoritative; the local file is a cache); off = no ledger call at all.
   const lctx = config.managed && io.api ? { io, repo, credential: "driver" } : null;
   const led = lctx ? await readLedger(lctx, id) : null;
@@ -691,6 +723,8 @@ export async function releaseFromCli(argv, deps = {}) {
     const id = argv[1], pr = Number(flag(argv, "--pr"));
     if (!ID_RE.test(String(id ?? "")) || !Number.isSafeInteger(pr) || pr < 1) throw new Error(`release fix needs a release id and --pr <N>; ${RELEASE_USAGE}`);
     const root = releaseRoot(env), rel = openRelease(root, id), st = rel.load();
+    const holder = jobHolder(root, id); // #6860: a running job owns state.json and the release branch
+    if (holder) { io.print(`release fix: refused: another job (pid ${holder.pid}) holds release ${id}; wait for it to stop, then retry`); return 1; }
     let rawFix = ""; try { rawFix = readFileSync(join(cwd, "forge.yaml"), "utf8"); } catch { /* defaults */ }
     if (readReleaseConfig(rawFix).managed && io.api) { io.print(`release fix: release ${id} is managed (its state lives in the ledger); the blocker fix is picked automatically when you resume it: forgedock release --resume ${id}`); return 1; }
     const repo = flag(argv, "--repo") ?? st?.repo ?? JSON.parse(String(await io.gh(["repo", "view", "--json", "nameWithOwner"]))).nameWithOwner;
