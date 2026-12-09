@@ -11617,6 +11617,26 @@ describe("thin lane (#6766)", () => {
       assert.match(traj(w)[0], /Thin merge gate: the head moved/);
     });
 
+    it("#6776 merge train on: a thin-gated lane is never handed to the train; the moved head is probed again and the lane merges itself", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
+      syncing(w);
+      const r = await run(w, { dir, ...THIN, mergeTrain: "on" });
+      assert.equal(r.terminalReason, "merged", "no pr-ready hand-over");
+      assert.ok(!events(dir, "PR_READY").length);
+      assert.deepEqual(events(dir, "THIN_MERGE_GATE").map((e) => [e.reran, e.result]), [[true, "green"]], "the kept probes ran at the merge head");
+      assert.deepEqual(w.merges[0].slice(-2), ["--match-head-commit", w.head]);
+    });
+
+    it("#6776 merge train on, a conflicting PR and a probe red at the synced head: needs-human thin.probe_red, never handed to the train", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0, 1] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
+      syncing(w);
+      const orig = w.io.runner; let builds = 0;
+      w.io.runner = async (c) => { const before = w.head, x = await orig(c); if (c.role === "builder" && c.resume && ++builds > 1) { w.head = before; return { ...x, text: "changed nothing" }; } return x; };
+      const r = await run(w, { dir, ...THIN, mergeTrain: "on" });
+      assert.equal(r.code, "thin.probe_red");
+      assert.equal(w.merges.length, 0);
+    });
+
     it("a head the probes already ran on is not rerun: the gate is a no-op", async () => {
       const w = tworld({ probes: { p1: { base: 1, head: [0] } } }), dir = tmpDir("thin-");
       const r = await run(w, { dir, ...THIN });
@@ -11739,6 +11759,42 @@ describe("thin lane (#6766)", () => {
       assert.equal(events(dir, "RUN_TERMINAL")[0].tester_usd, 0);
     });
 
+    it("#6776 an issue edited since the artifact was written discards it: the tester runs again and the new artifact carries the new hash", async () => {
+      const first = tworld(), d1 = tmpDir("thin-");
+      await run(first, { dir: d1, ...THIN });
+      const comment = first.comments.find((c) => /^<!-- FORGE:THIN_PROBES\b/.test(c));
+      const w = tworld({ body: `${BODY}\n\n- an added requirement written after the first run.`, viewComments: [{ body: comment, author: { login: "owner" }, authorAssociation: "OWNER" }] }), dir = tmpDir("thin-");
+      await run(w, { dir, ...THIN });
+      assert.equal(w.calls.filter((c) => c[1] === "tester").length, 1, "the stale artifact was not reused");
+      assert.equal(events(dir, "THIN_RESTORE_DISCARDED")[0].reason, "issue_text_changed");
+      const hash = (c) => readThinArtifact([{ body: c }], { trusted: () => true }).issue;
+      assert.ok(hash(comment));
+      assert.notEqual(hash(w.comments.find((c) => /^<!-- FORGE:THIN_PROBES\b/.test(c))), hash(comment));
+    });
+
+    it("#6776 an unchanged issue still restores (the hash matches)", async () => {
+      const first = tworld(), d1 = tmpDir("thin-");
+      await run(first, { dir: d1, ...THIN });
+      const comment = first.comments.find((c) => /^<!-- FORGE:THIN_PROBES\b/.test(c));
+      const w = tworld({ viewComments: [{ body: comment, author: { login: "owner" }, authorAssociation: "OWNER" }] }), dir = tmpDir("thin-");
+      await run(w, { dir, ...THIN });
+      assert.equal(w.calls.filter((c) => c[1] === "tester").length, 0);
+      assert.equal(events(dir, "THIN_RESTORE_DISCARDED").length, 0);
+    });
+
+    it("#6776 zero kept probes (all ruled invalid): the verify row is not a pass of thin.probes; it says the lane fell back to declared checks", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1] } } }), dir = tmpDir("thin-");
+      w.checkRuns = []; w.io.createCheckRun = async (c) => { w.checkRuns.push(c); return { id: w.checkRuns.length, html_url: "https://github.com/o/r/runs/1" }; };
+      disputing(w, ["p1"], () => "RULING invalid: the issue states no such behaviour");
+      const r = await run(w, { dir, ...THIN, verify: { mode: "local", checkRun: true } });
+      assert.equal(r.terminalReason, "merged");
+      const last = w.checkRuns.at(-1);
+      const row = JSON.parse(/```json\n([\s\S]*)\n```/.exec(last.text)[1]).gates.find((g) => g.id === "thin.probes");
+      assert.equal(row.ran, false, "not a pass");
+      assert.match(row.note, /fell back to its declared checks/);
+      assert.match(last.summary ?? last.output?.summary ?? JSON.stringify(last), /not run: no kept probe remains/);
+    });
+
     it("an artifact comment from an untrusted author is never executed: the tester runs", async () => {
       const first = tworld(), d1 = tmpDir("thin-");
       await run(first, { dir: d1, ...THIN });
@@ -11749,7 +11805,7 @@ describe("thin lane (#6766)", () => {
     });
   });
 
-  it("a resumed lane takes the current path", async () => {
+  it("a resumed lane takes the current path and records THIN_SKIPPED reason resumed (#6776)", async () => {
     const w = tworld({ prList: [], remote: "abc\trefs/heads/feat/issue-7-lean" }), dir = tmpDir("thin-");
     await run(w, { dir, ...THIN });
     const log = readLog(dir, 7);

@@ -73,10 +73,18 @@ export function parseThinArtifact(text) {
       base: str(j.base), probes: (Array.isArray(j.probes) ? j.probes : []).map(entryOf).filter(Boolean),
       kept: Array.isArray(j.kept) ? j.kept.map(String) : [], dropped: j.dropped && typeof j.dropped === "object" ? { ...j.dropped } : {},
       disputes: j.disputes && typeof j.disputes === "object" ? { ...j.disputes } : {}, rulings: j.rulings && typeof j.rulings === "object" ? { ...j.rulings } : {},
-      rounds: Number.isInteger(j.rounds) ? j.rounds : null, stop: str(j.stop) || null, gated: str(j.gated) || null,
+      rounds: Number.isInteger(j.rounds) ? j.rounds : null, stop: str(j.stop) || null, gated: str(j.gated) || null, issue: str(j.issue) || null,
       part: pm ? { i: Number(pm[1]), n: Number(pm[2]) } : { i: 1, n: 1 }, codes,
     };
   } catch { return null; }
+}
+
+const PIECE = "@@"; // #6776: a probe too large for one comment is stored as `<id>@@<k>/<m>` pieces, joined back losslessly
+function joinCode(codes, p) {
+  if (typeof codes[p.id] === "string") return codes[p.id];
+  const pieces = Object.keys(codes).filter((k) => k.startsWith(`${p.id}${PIECE}`)).map((k) => { const m = /^(\d+)\/(\d+)$/.exec(k.slice(p.id.length + PIECE.length)); return m ? { k: Number(m[1]), m: Number(m[2]), v: codes[k] } : null; }).filter(Boolean);
+  if (pieces.length) { const m = pieces[0].m; const by = new Map(pieces.filter((x) => x.m === m).map((x) => [x.k, x.v])); if (by.size === m && [...by.keys()].every((k) => k >= 1 && k <= m)) return Array.from({ length: m }, (_, i) => by.get(i + 1)).join(""); }
+  return p.code ?? "";
 }
 
 /**
@@ -93,7 +101,7 @@ export function readThinArtifact(comments, { trusted = () => false } = {}) {
   for (let i = 1; i <= n; i++) if (!byIdx.has(i)) return null;
   const head = byIdx.get(1), codes = {};
   for (let i = 1; i <= n; i++) Object.assign(codes, byIdx.get(i).codes);
-  return { ...head, part: { i: 1, n }, probes: head.probes.map((p) => ({ ...p, code: typeof codes[p.id] === "string" ? codes[p.id] : (p.code ?? "") })) };
+  return { ...head, part: { i: 1, n }, probes: head.probes.map((p) => ({ ...p, code: joinCode(codes, p) })) };
 }
 
 /** A tester's manifest.json (a JSON list, its text, or a FORGE:THIN_PROBES comment) -> normalized entries; unusable input is []. Duplicate ids keep the first. */
@@ -279,9 +287,9 @@ const PART_BUDGET = 58000; // below MAX_COMMENT_CHARS (render.mjs): a part is on
  * (manifest entry plus its code), the kept ids, the dropped ids with reasons, disputes and rulings, and once the lane ends its rounds
  * and stop reason. parseManifest / parseThinArtifact read it back.
  */
-export function renderThinArtifact({ base = "", manifest = [], code = {}, kept = [], dropped = {}, disputes = {}, rulings = {}, rounds = null, stop = null, gated = null } = {}) {
+export function renderThinArtifact({ base = "", manifest = [], code = {}, kept = [], dropped = {}, disputes = {}, rulings = {}, rounds = null, stop = null, gated = null, issueHash = null } = {}) {
   const probes = parseManifest(manifest).map((m) => ({ ...m, code: typeof code?.[m.id] === "string" ? code[m.id] : (m.code ?? "") }));
-  return renderPart(probes, { base: String(base ?? ""), probes, kept: kept.map(String), dropped, disputes, rulings, ...(rounds != null ? { rounds } : {}), ...(stop ? { stop } : {}), ...(gated ? { gated: String(gated) } : {}) }, { kept, dropped, disputes, rulings, rounds, stop }, "");
+  return renderPart(probes, { base: String(base ?? ""), probes, kept: kept.map(String), dropped, disputes, rulings, ...(rounds != null ? { rounds } : {}), ...(stop ? { stop } : {}), ...(gated ? { gated: String(gated) } : {}), ...(issueHash ? { issue: String(issueHash) } : {}) }, { kept, dropped, disputes, rulings, rounds, stop }, "");
 }
 
 function renderPart(probes, json, { kept, dropped, disputes, rulings, rounds, stop }, partAttr, title = "Thin-path acceptance probes") {
@@ -292,22 +300,27 @@ function renderPart(probes, json, { kept, dropped, disputes, rulings, rounds, st
 
 /**
  * renderThinArtifact as one or more comments, each within `max` chars (GitHub's comment limit, #6769): part 1 holds the summary and the
- * probes without their code, the following parts pack the code. Nothing is cut except one probe whose own code alone exceeds a comment
- * (then its tail is dropped and the part says so). readThinArtifact joins them again.
+ * probes without their code, the following parts pack the code. Nothing is cut: one probe whose own code exceeds a comment is split into pieces across parts (#6776). readThinArtifact joins them again.
  */
 export function renderThinArtifactParts({ max = PART_BUDGET, ...a } = {}) {
   const whole = renderThinArtifact(a);
   if (whole.length <= max) return [whole];
   const probes = parseManifest(a.manifest).map((m) => ({ ...m, code: typeof a.code?.[m.id] === "string" ? a.code[m.id] : (m.code ?? "") }));
   const rest = { kept: (a.kept ?? []).map(String), dropped: a.dropped ?? {}, disputes: a.disputes ?? {}, rulings: a.rulings ?? {}, rounds: a.rounds ?? null, stop: a.stop ?? null };
-  const meta = { base: String(a.base ?? ""), probes: probes.map(({ code, ...p }) => p), kept: rest.kept, dropped: rest.dropped, disputes: rest.disputes, rulings: rest.rulings, ...(a.rounds != null ? { rounds: a.rounds } : {}), ...(a.stop ? { stop: a.stop } : {}), ...(a.gated ? { gated: String(a.gated) } : {}) };
+  const meta = { base: String(a.base ?? ""), probes: probes.map(({ code, ...p }) => p), kept: rest.kept, dropped: rest.dropped, disputes: rest.disputes, rulings: rest.rulings, ...(a.rounds != null ? { rounds: a.rounds } : {}), ...(a.stop ? { stop: a.stop } : {}), ...(a.gated ? { gated: String(a.gated) } : {}), ...(a.issueHash ? { issue: String(a.issueHash) } : {}) };
   const chunks = [{}];
+  const room = max - 900, fits = (o) => safeJson({ code: o }).length <= room;
+  const add = (key, c) => { const cur = chunks[chunks.length - 1]; if (Object.keys(cur).length && !fits({ ...cur, [key]: c })) chunks.push({ [key]: c }); else cur[key] = c; };
   for (const p of probes) {
-    let c = p.code;
-    const room = max - 900;
-    if (safeJson({ code: { [p.id]: c } }).length > room) { c = `${c.slice(0, Math.max(0, room - 400))}\n# [truncated: this probe exceeds one comment]`; }
-    const cur = chunks[chunks.length - 1];
-    if (Object.keys(cur).length && safeJson({ code: { ...cur, [p.id]: c } }).length > room) chunks.push({ [p.id]: c }); else cur[p.id] = c;
+    if (fits({ [p.id]: p.code })) { add(p.id, p.code); continue; }
+    // #6776: lossless split of one oversize probe into pieces that each fit one comment (never a silent cut)
+    const pieces = []; let rest = p.code;
+    while (rest.length) {
+      let len = Math.min(rest.length, Math.max(1, room)); // shrink until the escaped piece fits
+      while (len > 1 && !fits({ [`${p.id}${PIECE}${pieces.length + 1}/999`]: rest.slice(0, len) })) len = Math.floor(len * 0.8);
+      pieces.push(rest.slice(0, len)); rest = rest.slice(len);
+    }
+    pieces.forEach((c, k) => { if (Object.keys(chunks[chunks.length - 1]).length) chunks.push({}); add(`${p.id}${PIECE}${k + 1}/${pieces.length}`, c); });
   }
   const n = 1 + chunks.filter((c) => Object.keys(c).length).length;
   const out = [renderPart(probes, meta, rest, ` part=1/${n}`)];
