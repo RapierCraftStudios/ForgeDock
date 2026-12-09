@@ -1600,12 +1600,22 @@ export async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) 
     gh: (args) => execFileSync("gh", [...args, "-R", repo], { encoding: "utf-8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }), // #6682: sync gh for releasing expired holds
     version: () => `${ENGINE_VERSION}|${process.env.FORGE_LANE_IMAGE ?? ""}`,
     base: async () => { try { return String(await leanIo.gh(["api", `repos/${repo}/commits/${lane || flag(argv, "--lane") || "staging"}`, "--jq", ".sha"])).trim() || null; } catch { return null; } },
-    closeIssue: async (n, { lane: l }) => {
+    closeIssue: async (n, { lane: l, row }) => {
       const acc = await (await import("./lean/acceptance.mjs")).closeGuard({ io: leanIo, repo, issue: n }); // #6493
       if (!acc.ok) throw new Error(`feature acceptance holds epic #${n} open: ${acc.reasons.join("; ")}`);
       // #6764: the lane already decided to keep this issue open (FORGE:TRACKED "Left open", or an awaiting label); closing it here would contradict that comment. Resolves, so closeOnce does not retry.
       const held = await leanIo.gh(["issue", "view", String(n), "-R", repo, "--json", "comments,labels"]).then((o) => JSON.parse(String(o) || "{}"), () => null);
       if (held && (await import("./lean/conformance.mjs")).laneKeptOpen(held)) return;
+      // #6765: closed as merged only when the linked PR is MERGED into the lane; otherwise the issue stays open with a TRACKED note naming the PR.
+      const pr = Number.isInteger(row?.pr) ? row.pr : null;
+      if (pr) {
+        const v = await leanIo.gh(["pr", "view", String(pr), "-R", repo, "--json", "state,baseRefName"]).then((o) => JSON.parse(String(o) || "{}"), () => null);
+        if (v?.state && (v.state !== "MERGED" || (v.baseRefName && v.baseRefName !== l))) {
+          const mark = `<!-- FORGE:TRACKED -->\n## Left open: PR #${pr} not merged\nThe batch saw this lane as merged, but PR #${pr} is ${v.state}${v.baseRefName ? ` (base \`${v.baseRefName}\`)` : ""}, not merged into \`${l}\`. The issue stays open until it is.`;
+          if (!(held?.comments ?? []).some((x) => String(x?.body ?? "").includes(`Left open: PR #${pr} not merged`))) await leanIo.gh(["issue", "comment", String(n), "-R", repo, "--body", mark]);
+          return;
+        }
+      }
       await leanIo.gh(["issue", "close", String(n), "-R", repo, "--comment", `Merged into \`${l}\`; closed by the batch (\`Closes\` does not fire on a lane branch).`]);
       if (rollup) await leanIo.gh(["issue", "comment", String(rollup), "-R", repo, "--body", `#${n} merged into \`${l}\`: its post-deploy checks are folded into this release checklist.`]);
     },

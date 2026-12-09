@@ -197,11 +197,11 @@ describe("#6676 selector joins and freezes are not operator commands", () => {
 });
 
 describe("#6764 closeIssue seam honours the lane's keep-open decision", () => {
-  const seam = async (view) => {
+  const seam = async (view, pr, row) => {
     const calls = [];
-    const gh = async (a) => { calls.push(a); if (a[0] === "issue" && a[1] === "view") return JSON.stringify(view); return a[0] === "api" ? "{}" : ""; };
+    const gh = async (a) => { calls.push(a); if (a[0] === "issue" && a[1] === "view") return JSON.stringify(view); if (a[0] === "pr") return JSON.stringify(pr); return a[0] === "api" ? "{}" : ""; };
     const r = await makeReconcile({ select: "x", repo: "o/r", leanIo: { gh }, lane: "staging", argv: [] });
-    await r.closeIssue(7, { lane: "staging" });
+    await r.closeIssue(7, { lane: "staging", row });
     return calls;
   };
   it("closeIssue seam leaves a Left-open issue open", async () => {
@@ -210,6 +210,25 @@ describe("#6764 closeIssue seam honours the lane's keep-open decision", () => {
   });
   it("closeIssue seam still closes when nothing held it open", async () => {
     const calls = await seam({ labels: [], comments: [] });
+    assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "close"));
+  });
+});
+
+describe("#6765 closeIssue seam needs the PR merged", () => {
+  const seam = async (pr) => {
+    const calls = [];
+    const gh = async (a) => { calls.push(a); if (a[0] === "issue" && a[1] === "view") return JSON.stringify({ labels: [], comments: [] }); if (a[0] === "pr") return JSON.stringify(pr); return a[0] === "api" ? "{}" : ""; };
+    const r = await makeReconcile({ select: "x", repo: "o/r", leanIo: { gh }, lane: "staging", argv: [] });
+    await r.closeIssue(7, { lane: "staging", row: { pr: 9 } });
+    return calls;
+  };
+  it("an OPEN PR keeps the issue open with a TRACKED note", async () => {
+    const calls = await seam({ state: "OPEN", baseRefName: "staging" });
+    assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "close"));
+    assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "comment" && /FORGE:TRACKED[\s\S]*#9/.test(a.at(-1))));
+  });
+  it("a MERGED PR on the lane closes", async () => {
+    const calls = await seam({ state: "MERGED", baseRefName: "staging" });
     assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "close"));
   });
 });
