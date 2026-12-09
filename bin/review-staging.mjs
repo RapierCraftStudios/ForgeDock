@@ -512,7 +512,7 @@ async function finalize(a, io) {
   const state = {
     pr, head, bundle, codeBranch, scopeMode, delta, testGate: { verdict: tg.verdict, reason: tg.reason }, counts, notes,
     confirmedCritical: confirmed("CRITICAL"), confirmedHigh: confirmed("HIGH"), confirmedMedium: confirmed("MEDIUM"), confirmedIds: findings.filter((f) => !resolvedBy.has(f.id) && upper(f.confidence) === "CONFIRMED").map((f) => f.id), resolved,
-    toFile: items.filter((i) => i.action === "file"), skipped: items.filter((i) => String(i.action).startsWith("skip-")),
+    toFile: items.filter((i) => i.action === "file").map((i) => { const f = findings.find((x) => x.id === i.id); return f ? { ...i, text: f.text ?? "", scenario: f.scenario ?? "", loc: f.loc ?? "", confidence: f.confidence ?? "" } : i; }), // #6850: the finding's own prose rides along to the filer skipped: items.filter((i) => String(i.action).startsWith("skip-")),
   };
   io.writeFile(join(sd, `${pr}_finalize.json`), JSON.stringify(state));
   if (a.json) { io.out(JSON.stringify(state)); return 0; }

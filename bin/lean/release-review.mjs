@@ -117,6 +117,28 @@ export function resolveSkillName(name, { configDir, read = (p) => readFileSync(p
 /** #6098: default reviewer fan-out on this host: max(4, cores / 2). Reviewers wait on the model API, not the CPU; 2 at a time made an 11-reviewer panel 6 serial waves. */
 export const defaultReviewParallel = (cores = cpus().length || 1) => Math.max(4, Math.floor(cores / 2));
 /** #6098: forge.yaml `review.max_parallel` (a positive integer) read from raw text; null when absent or invalid. */
+/**
+ * #6850: the body of a filed review finding: the finding's own text (evidence, failure scenario, fix) under `## Problem`, so a lane
+ * picking the issue up never starts blind and scripts/issue-create.sh has no section to fill with placeholders.
+ */
+export function buildFindingBody(item, pr) {
+  if (typeof item?.body === "string" && item.body.trim()) return item.body;
+  const meta = [["id", item?.id], ["severity", item?.severity], ["confidence", item?.confidence], ["location", item?.loc ?? (item?.file ? `${item.file}${item.line ? `:${item.line}` : ""}` : null)], ["agent", item?.agent], ["priority", item?.priority]]
+    .filter(([, v]) => v != null && v !== "").map(([k, v]) => `- **${k}**: ${v}`);
+  const text = String(item?.text ?? "").trim();
+  const scen = item?.scenario && !["unknown", "absent", "present"].includes(item.scenario) ? `\n\n**Failure scenario**: ${item.scenario}` : "";
+  const problem = text || `The staging review of PR #${pr} reported this finding without further prose; see the review comments on PR #${pr} (${item?.id ?? "finding"}).`;
+  return [`Found by the staging review of PR #${pr}.`, "", ...meta, "", "## Problem", "", `${problem}${scen}`, "", "## Affected Files", "", item?.file ? `- \`${item.file}\`${item.line ? ` (line ${item.line})` : ""}` : "See the location above.", "", "## Acceptance Criteria", "", `- [ ] The defect described above is fixed and covered by a test (finding ${item?.id ?? ""}).`].join("\n");
+}
+
+/** #6850: a stopped step's reason: the last line (the reason) first and whole, the line before it clipped, so a long echo cannot push the reason out. */
+export function stopReason(lines) {
+  const ls = (lines ?? []).map((l) => String(l).trim()).filter(Boolean);
+  if (!ls.length) return "no output";
+  const last = ls[ls.length - 1].slice(0, 300);
+  return ls.length > 1 ? `${last} | after: ${ls[ls.length - 2].slice(0, 120)}` : last;
+}
+
 export function reviewMaxParallel(raw) {
   const lines = String(raw ?? "").split("\n");
   const at = lines.findIndex((l) => /^review:\s*(#.*)?$/.test(l));
@@ -142,7 +164,7 @@ export async function mapLimit(items, cap, fn) {
 async function reviewRound({ seam, pr, def, delta, config = null }) {
   const pre = await seam.pre({ pr, delta });
   const m = pre.data;
-  if (pre.code !== 0 || !m?.headSha) return { fail: `the pre-dispatch stopped (exit ${pre.code}): ${(pre.lines ?? []).slice(-2).join(" | ").slice(0, 300)}` };
+  if (pre.code !== 0 || !m?.headSha) return { fail: `the pre-dispatch stopped (exit ${pre.code}): ${stopReason(pre.lines)}` };
   m.pr ??= pr;
   // A delta pass credits the spec panel from the earlier pass: only the briefs the delta touches are dispatched.
   const agents = [
@@ -182,7 +204,7 @@ async function reviewRound({ seam, pr, def, delta, config = null }) {
   if (fin.code !== 0 || !fin.data) {
     if (headMoved(fin.lines)) return { moved: m.headSha };
     const missing = missingReviewers(fin.lines).filter((d) => prompts.has(d));
-    if (!missing.length) return { fail: `finalize stopped (exit ${fin.code}): ${(fin.lines ?? []).slice(-2).join(" | ").slice(0, 300)}${failureNote(failures)}` };
+    if (!missing.length) return { fail: `finalize stopped (exit ${fin.code}): ${stopReason(fin.lines)}${failureNote(failures)}` };
     // once: the same brief with the note the spec prescribes; a second miss is a degraded panel. #6601: no reviewer delivered at all = a backend failure, re-asked up to EMPTY_PANEL_RETRIES more times.
     const reask = (d) => attempt(d, "structured findings block required: post your findings comment again, ending with the REVIEW-FINDINGS-START/END block.");
     await mapLimit(missing, cap, reask);
@@ -239,8 +261,14 @@ async function runReview({ seam, pr, def, delta = null, green = null, blockSet =
   const capNotes = overflowNotes(plan.overflow, { halted: Boolean(guard?.halt), guard, budget: filing?.configured ?? filing?.budget });
   if ((st.notes ?? []).length || capNotes.length) await seam.addNotes(pr, [...(st.notes ?? []), ...capNotes]);
   const sum = await seam.summary({ pr, filed });
-  if (!sum.data) return blocked(`the gate summary was not posted (exit ${sum.code}): ${(sum.lines ?? []).slice(-1).join("").slice(0, 200)}`);
-  return { pr, head: st.head, verdict: sum.data.verdict, marker: sum.data.marker, ciFailing: sum.data.ciFailing, ciCancelOnly: Boolean(sum.data.ciCancelOnly), ciPendingOnly: Boolean(sum.data.ciPendingOnly), filed, blocking, items: plan.file.map((i) => ({ ...i, blocking: blockingItem(i), filed: true })), notFiled: plan.overflow.length, selfFiling: guard, guards: st.guards ?? [], delta: st.delta?.from ?? null, ...(st.verifyTarget ? { verifyTarget: st.verifyTarget } : {}) }; // #6831: the sha/URL each check ran against
+  if (!sum.data) return blocked(`the gate summary was not posted (exit ${sum.code}): ${stopReason(sum.lines)}`);
+  // #6850: every finding the review raised is filed or recorded here with the reason it was not
+  const halted = Boolean(guard?.halt);
+  const dropped = [
+    ...plan.overflow.map((i) => ({ id: i.id ?? null, title: i.title ?? null, severity: i.severity ?? null, reason: halted ? "self-filing halted (trailing m >= 1)" : `over the release self-filing budget (release.max_filed_nonblocking: ${filing?.configured ?? filing?.budget})` })),
+    ...(st.skipped ?? []).map((i) => ({ id: i.id ?? null, title: i.title ?? null, severity: i.severity ?? null, reason: i.action === "skip-dedup" && i.dedup_of ? `skip-dedup: duplicate of #${i.dedup_of}` : String(i.action ?? "skipped") })),
+  ];
+  return { dropped, pr, head: st.head, verdict: sum.data.verdict, marker: sum.data.marker, ciFailing: sum.data.ciFailing, ciCancelOnly: Boolean(sum.data.ciCancelOnly), ciPendingOnly: Boolean(sum.data.ciPendingOnly), filed, blocking, items: plan.file.map((i) => ({ ...i, blocking: blockingItem(i), filed: true })), notFiled: plan.overflow.length, selfFiling: guard, guards: st.guards ?? [], delta: st.delta?.from ?? null, ...(st.verifyTarget ? { verifyTarget: st.verifyTarget } : {}) }; // #6831: the sha/URL each check ran against
 }
 
 /**
@@ -279,6 +307,7 @@ export async function reviewStep(ctx) {
   const picked = ctx.state?.pick;
   const delta = picked?.from ?? null; // no reviewed head to start from (null): a full review
   const res = await timedReview(ctx, () => runReview({ seam, pr, def: ctx.def, delta, green: () => ciGreenWait(ctx, pr), blockSet: blockSetOf(ctx.config), maxDelta: legacy || fixForwardOn(ctx) ? MAX_DELTA_PASSES : 0, filing, config: ctx.config }));
+  if (res.dropped?.length && ctx.state) { ctx.state.reviewDrops = [...(ctx.state.reviewDrops ?? []).filter((d) => d.head !== res.head), ...res.dropped.map((d) => ({ ...d, head: res.head }))]; ctx.save?.(); }
   if (picked && !res.blocked) { ctx.state.pickReviewed = { ...picked, reviewedHead: res.head }; delete ctx.state.pick; ctx.save?.(); }
   return res;
 }
@@ -640,7 +669,7 @@ export function realSeam({ repo, def, env = process.env, laneStrip = [], cwd = p
     fileIssue: async ({ item, pr }) => {
       const dir = mkdtempSync(join(tmpdir(), "release-finding-"));
       try {
-        const body = item.body ?? [`Found by the staging review of PR #${pr}.`, ...Object.entries(item).filter(([k, v]) => k !== "title" && ["string", "number"].includes(typeof v)).map(([k, v]) => `- **${k}**: ${v}`)].join("\n");
+        const body = buildFindingBody(item, pr);
         const bodyFile = join(dir, "body.md");
         writeFileSync(bodyFile, withIntegrityMarker(body, `release-${pr}-${item.id ?? item.title ?? "finding"}`));
         let out = "";

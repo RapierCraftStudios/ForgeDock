@@ -3,6 +3,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { reviewStep, fixStep, missingReviewers, SPEC_PANEL, MAX_DELTA_PASSES, realSeam, withIntegrityMarker, TEST_GATE_SKIP_NO_TESTS, testGatePrompt, integrationTestCount, resolveSkillName, mapLimit, reviewMaxParallel, defaultReviewParallel, REVIEW_NICE } from "./release-review.mjs";
+import { buildFindingBody } from "./release-review.mjs";
 import { readFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
 import { targetMarker } from "./release-target.mjs";
@@ -1015,5 +1016,33 @@ describe("fix-forward (#6601)", () => {
     const r = await reviewStep(dflt(s));
     assert.ok(!/moved during the review/.test(r.reason ?? ""), "not the one-pass block");
     assert.ok(s.log.filter((e) => e[0] === "pre").length >= 2, "a delta review ran");
+  });
+});
+
+describe("#6850 release review keeps finding content and records drops", () => {
+  it("finding body carries the finding text under ## Problem, never placeholders", () => {
+    const b = buildFindingBody({ id: "BUG-2", title: "t", severity: "HIGH", file: "a.mjs", line: 4, text: "findGreenCut walks merge parents.", scenario: "a merge on staging picks a side branch" }, 7);
+    assert.match(b, /## Problem\n\nfindGreenCut walks merge parents\./);
+    assert.match(b, /side branch/);
+    assert.doesNotMatch(b, /Root cause unknown/);
+    assert.match(b, /## Affected Files/); assert.match(b, /## Acceptance Criteria/);
+  });
+  it("every unfiled finding is recorded with a reason in release state", async () => {
+    const items = ["a", "b", "c"].map((id) => ({ id, title: `t${id}`, severity: "MEDIUM" }));
+    const s = fakeSeam({ fins: [fin({ toFile: items, skipped: [{ id: "d", title: "td", action: "skip-dedup", dedup_of: 5 }], confirmedIds: ["a", "b", "c"] })] });
+    const c = ctx(s, {}, { save: () => {} });
+    const r = await reviewStep({ ...c, config: {} });
+    assert.equal(r.blocked, undefined);
+    const ids = c.state.reviewDrops.map((d) => d.id).sort();
+    assert.deepEqual(ids, ["b", "c", "d"]);
+    assert.ok(c.state.reviewDrops.every((d) => d.reason));
+    assert.equal(c.state.reviewDrops.length + r.filed.length, 4);
+  });
+  it("pre-dispatch failure prints stderr reason", async () => {
+    const s = fakeSeam();
+    s.pre = async () => ({ code: 1, data: null, lines: ["PRs in staging→main bundle: " + "1 ".repeat(400), "review-staging-pre: git fetch origin main staging failed (fail closed)"] });
+    const r = await reviewStep(ctx(s));
+    assert.equal(r.blocked, true);
+    assert.match(r.reason, /git fetch origin main staging failed/);
   });
 });
