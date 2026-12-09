@@ -2292,6 +2292,7 @@ export async function runCore(o) {
       T.decisions.push(`Issue edited during the run (${old} -> ${now}); ${stage} uses the current text`);
     }
     // Declared before endIfBlocked, which reads `frozen` (#6425); it is first assigned in the plan step below.
+    let thinGated = false; // #6768: set by the thin lane once its probes gate the merge; every guard below is a no-op while false
     let frozen = null, hash = null, planned = false, files = [], split = null, planMisses = null; // planMisses (#5331): validate preflight misses from this run
     /** A typed block ends the run; an untyped one climbs the #6425 ladder (env end, contract recovery, one fresh top session, else one corrective resume). `freshBase`: the plan prompt when no contract is frozen yet. */
     async function endIfBlocked(freshBase = null) {
@@ -3326,6 +3327,7 @@ export async function runCore(o) {
           try { await io.fs.write(`${wt}/${RESULT_FILE}`, `${JSON.stringify(result)}\n`); T.decisions.push(`Validate result(s) ${carry.map((x) => x.id).join(", ")} carried from an earlier run: passed on this same head`); } catch { /* the gate reads what is on disk */ }
         }
       }
+      if (!thinGated) { // #6768: the thin lane's probe loop already ran the checks below; its builder wrote no matrix
       { // #4374: the builder's self-review against the shared rubric, log only
         const sr = readSelfReview(result);
         if (sr) ev(sr.state === "present" ? { event: "SELF_REVIEW", answers: sr.items.length, no: sr.no } : { event: "SELF_REVIEW_MISSING", state: sr.state });
@@ -3420,6 +3422,7 @@ export async function runCore(o) {
         }
         if (rows.length) return await needsHuman(`The builder reported done with ${rows.length} empty requirement row(s) after a resume; the engine refuses the hand-off.\n\n${rows.map((f) => `- ${f.detail}`).join("\n")}`, OUTCOME_CODES.CONFORMANCE_OMISSION);
       }
+      } // end !thinGated
       {
         const blocked = await endIfBlocked();
         if (blocked) return blocked;
@@ -3506,7 +3509,7 @@ export async function runCore(o) {
     if ((recover?.code === OUTCOME_CODES.CI_RED || recover?.code === OUTCOME_CODES.ENV_TOOL_MISSING) && !isSplit && io.runCommand) {
       const sy = await syncBaseForChecks("before the recovery's first check run", { parkOnConflict: true }); if (sy.ended) return sy.ended;
     }
-    let ciCommands = await ciPrecheckPlan(0);
+    let ciCommands = thinGated ? [] : await ciPrecheckPlan(0); // #6768: a thin lane runs no pre-PR check rounds
     // #6558: the tests that import a changed file ride the same round (budget, timeout, builder fix round); cached per changed-file set
     let affectedKey = null, affected = { commands: [] };
     const affectedNow = () => {
@@ -3523,7 +3526,7 @@ export async function runCore(o) {
     // #4270: the last result of each deterministic gate, as computed below; only reportVerify (verify.check_run) reads it
     const verifyFacts = { commands: null, structure: null, undeclaredEdges: [], docs: null, precheck: null, amendments: [], hotspots: false };
     if (picked.source !== "learned") T.decisions.push(`Pre-PR checks selected from ${TEST_MAP_FILE}: ${picked.selected} of ${testMap.entries.length} entries${learnedCommands.length ? `, plus ${learnedCommands.length - picked.dropped.length} learned` : ""}${picked.dropped.length ? `; ${picked.dropped.length} mapped learned command(s) not matching the changed files left to CI` : ""}`);
-    if (picked.commands.length && io.runCommand) {
+    if (picked.commands.length && io.runCommand && !thinGated) {
       precheckRan = true;
       // #6106: dependencies for every package the checks touch are prepared before the checks run; a missing tool afterwards is env, not ci.red
       let depsReprovisioned = false;
@@ -3690,7 +3693,7 @@ export async function runCore(o) {
       return d && typeof d === "object" && Array.isArray(d.package_edges_added) ? d : null; // `{}`: no workspace packages
     };
     let structure = await structureOf(); // #4502: a light lane gets the same structure gate
-    if (structure) {
+    if (structure && !thinGated) {
       const pairs = structure.import_pairs ?? [], sum = (k) => pairs.reduce((n, p) => n + (Number(p?.[k]) || 0), 0);
       const rec = { event: "STRUCTURE_DELTA", edges_added: structure.package_edges_added.length, edges_removed: (structure.package_edges_removed ?? []).length,
         import_files_added: sum("files_added"), import_files_removed: sum("files_removed"), boundary_changed: Boolean(structure.boundary_config_changed?.changed), boundary_loosened: Boolean(structure.boundary_config_changed?.loosens) };
@@ -3713,7 +3716,7 @@ export async function runCore(o) {
     }
     // ---- 3d. enumerating tests (#4322): new symbols that tests listing their siblings do not name; one resume, then an
     // anomaly (CI stays the gate). Sequence numbers the base already uses: renumbered at hand-off, still colliding = base.conflict.
-    if (io.enumeratingMissing && !isSplit) {
+    if (io.enumeratingMissing && !isSplit && !thinGated) {
       const nmCache = (await io.nonMembers?.load?.(repo).catch(() => null)) ?? [], nmAudit = {}, nmSeen = []; // #6656: learned exclusions; recorded as annotations, no repo commit
       const missingNow = async () => { const raw = (await io.enumeratingMissing({ cwd: wt, base, excluded: nmCache, audit: nmAudit }).catch(() => null)) ?? []; nmSeen.push(...raw); return unjustified(raw, result?.not_members); };
       let missing = await missingNow();
@@ -3810,7 +3813,7 @@ export async function runCore(o) {
       await revalidateRenumbered(trigger);
       return { renumbered: true };
     }
-    { const sq = await sequenceHandoff("hand-off"); if (sq?.done) return sq.done; }
+    if (!thinGated) { const sq = await sequenceHandoff("hand-off"); if (sq?.done) return sq.done; }
     /** #4406: same-app duplicate exports (verify.duplicate_exports): one "rename or reuse" round, then an anomaly. True when a fix round ran. */
     let engineWhy = null; // the reason an amendment gets when the engine demanded the change (a blank builder why is not its fault)
     async function duplicateGate(trigger) {
@@ -3835,7 +3838,7 @@ export async function runCore(o) {
       else if (mech) await gatePassed("duplicate");
       return mech;
     }
-    await duplicateGate("hand-off");
+    if (!thinGated) await duplicateGate("hand-off");
     /** #6239: 100644 shebang / directly-invoked *.sh files and dropped +x: the engine's `git update-index --chmod=+x` first, then one builder round, then an anomaly. Never blocks. */
     async function execBitGate(trigger) {
       if (!io.execBits || isSplit || vcfg.execBits === false) return;
@@ -3858,7 +3861,7 @@ export async function runCore(o) {
       }
       if (bad.length) T.anomalies.push(`Exec-bit problem(s) remain (${trigger}): ${bad.slice(0, 5).map((f) => `${f.path} (${f.why})`).join("; ")}`);
     }
-    await execBitGate("hand-off");
+    if (!thinGated) await execBitGate("hand-off");
     /** #6496: string literals outside a CHECK-constrained column's allowed set in changed files: one builder round, then an anomaly. Never blocks. */
     async function enumLiteralGate(trigger) {
       if (isSplit || vcfg.enumLiterals === false) return;
@@ -3875,7 +3878,7 @@ export async function runCore(o) {
       }
       if (bad.length) T.anomalies.push(`Enum literal problem(s) remain (${trigger}): ${bad.slice(0, 5).map((f) => describeViolation(f)).join("; ")}`);
     }
-    await enumLiteralGate("hand-off");
+    if (!thinGated) await enumLiteralGate("hand-off");
     /** #4591: lane-added migrations the repo's generator did not produce: one builder round (stage "sequence"), then an anomaly. */
     async function migrationGate(trigger) {
       if (!io.migrationGenerator || isSplit) return;
@@ -3893,7 +3896,7 @@ export async function runCore(o) {
       if (bad.length) T.anomalies.push(`Hand-named migration(s) remain (${trigger}): ${bad.slice(0, 5).join("; ")}`);
       else await gatePassed("sequence");
     }
-    await migrationGate("hand-off");
+    if (!thinGated) await migrationGate("hand-off");
     /** #4596: keys added to a non-en locale catalog as English copies: one translate round, then an anomaly. True when a fix round ran. */
     async function i18nGate(trigger) {
       if (!io.englishCopies || isSplit) return false;
@@ -3915,7 +3918,7 @@ export async function runCore(o) {
       if (cp.length) T.anomalies.push(`English copies in locale catalogs (${trigger}): ${brief()}`);
       return false;
     }
-    await i18nGate("hand-off");
+    if (!thinGated) await i18nGate("hand-off");
     /** #4406: verify.post_merge (else the scoped typecheck) on the merged tree before the base-sync push; fix rounds up to verify.max_rounds. */
     async function postMergeGate(trigger) {
       let commands = io.runCommand && !isSplit ? [...new Set([...postMergeCommands({ configured: vcfg.postMerge, scoped: (await io.postMergeChecks?.({ cwd: wt, base }).catch(() => [])) ?? [], mode: vcfg.mode }), ...(guardOn() ? vcfg.invariants : [])])] : [];
@@ -4729,10 +4732,11 @@ export async function runCore(o) {
       return await doReview();
     }
     let degradedReq = null;
-    if (isSplit) {
+    if (isSplit || thinGated) {
       // #4211: location-only change proved by refactor-verify; no conformance reviewer (the optional review is not spent)
+      // #6768: a thin lane is gated by its independent probes (thin.mjs), not by the conformance review
       if (remoteVerify) { const v = await ciVerify("build"); if (v.done) return v.done; }
-      T.review = "skipped (refactor-verify passed: location-only change)";
+      T.review = isSplit ? "skipped (refactor-verify passed: location-only change)" : "skipped (thin lane: gated by independent probes)";
     } else {
       for (;;) {
         if (remoteVerify) { const v = await ciVerify("build"); if (v.done) return v.done; }
