@@ -18,6 +18,7 @@ import { join } from "node:path";
 import os from "node:os";
 import { syncBuiltinESMExports } from "node:module";
 import { diffTouchesGuard } from "./basered.mjs";
+import { parseManifest, readThinArtifact } from "./thin.mjs";
 import { runCore, contractHash, isProtectedLaneBranch, classifyBlock, builderFixable } from "./lean.mjs";
 import { parseFactsComment, normaliseFacts, renderFactsRecord, FACTS_MARKER } from "./facts.mjs";
 import { makeLedger } from "./ledger.mjs";
@@ -11424,6 +11425,14 @@ describe("thin lane (#6766)", () => {
       w.probeRuns.push({ id, where: onBase ? "base" : "head", rc, cwd: a.cwd });
       return { rc, output: rc ? `AssertionError: ${id} expected null` : "" };
     };
+    const gh0 = w.io.gh; // an in-place edit of a posted FORGE:THIN_PROBES comment updates it in w.comments (the fake only records PATCH calls)
+    w.io.gh = async (a, opts) => {
+      if (a[0] === "api" && a.includes("PATCH")) {
+        const body = String(a[a.indexOf("-f") + 1] ?? "").replace(/^body=/, ""), id = Number(/comments\/(\d+)$/.exec(a.find((x) => /comments\/\d+$/.test(x)) ?? "")?.[1]);
+        if (/^<!-- FORGE:THIN_PROBES/.test(body) && id > 0 && id <= w.comments.length) w.comments[id - 1] = body;
+      }
+      return gh0(a, opts);
+    };
     const orig = w.io.runner;
     w.io.runner = async (c) => {
       if (c.role !== "tester") return orig(c);
@@ -11526,14 +11535,218 @@ describe("thin lane (#6766)", () => {
     assert.match(w.comments.find((c) => c.includes("<!-- FORGE:NEEDS_HUMAN -->")), /probe p1/);
   });
 
-  it("a builder that disputes the only failing probe stops the lane all_disputed (needs-human until an adjudicator exists)", async () => {
-    const w = tworld({ probes: { p1: { base: 1, head: [1] } }, builder: async (ww, put, kind, n) => { if (kind === "work") put("result.json", JSON.stringify(RESULT)); } }), dir = tmpDir("thin-");
+  /** The builder disputes `ids` on every resume (and commits nothing unless `commit`); the adjudicator answers `ruling` (a function of the probe id) or says nothing parseable. */
+  const disputing = (w, ids, ruling, { commit = true } = {}) => {
+    const orig = w.io.runner; w.adjudicated = [];
+    w.io.runner = async (c) => {
+      if (c.role === "adjudicator") { const id = /=== PROBE (p\d+)/.exec(c.prompt)?.[1]; w.adjudicated.push({ id, prompt: c.prompt, noTools: c.noTools, cwd: c.cwd }); return { text: ruling(id), sessionId: "adj", usage: { input_tokens: 3, output_tokens: 1 }, costUsd: 0.07, durationMs: 300, turns: 1, model: c.model }; }
+      const before = w.head; const x = await orig(c);
+      if (c.role !== "builder" || !c.resume) return x;
+      if (!commit) w.head = before;
+      return { ...x, text: ids.map((id) => `DISPUTE ${id}: the issue never states this for that input`).join("\n") };
+    };
+  };
+  const NO_COMMIT = { commit: false };
+  const BUILD_ONLY = (w, put, kind) => { if (kind === "work") put("result.json", JSON.stringify(RESULT)); };
+
+  it("a disputed probe goes to one fresh adjudicator (issue, probe and reason only, no tools); an invalid ruling drops it and the lane merges on the remaining probe", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [1] }, p2: { base: 1, head: [1, 0] } } }), dir = tmpDir("thin-");
+    disputing(w, ["p1"], () => "RULING invalid: the issue states no such behaviour");
+    const r = await run(w, { dir, ...THIN });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(w.merges.length, 1);
+    assert.equal(w.adjudicated.length, 1, "one adjudicator session for the one dispute");
+    assert.equal(w.adjudicated[0].noTools, true);
+    assert.match(w.adjudicated[0].prompt, /foo crashes on null input/);
+    assert.match(w.adjudicated[0].prompt, /the issue never states this for that input/);
+    assert.doesNotMatch(w.adjudicated[0].prompt, /src\/foo\.js:3|diff --git/, "no diff, no plan, no tree");
+    const adj = events(dir, "THIN_ADJUDICATED");
+    assert.deepEqual(adj.map((e) => [e.probe, e.ruling]), [["p1", "invalid"]]);
+    assert.equal(events(dir, "THIN_STOP")[0].reason, "all_pass");
+    assert.match(w.comments.find((c) => c.includes("<!-- FORGE:TRAJECTORY -->")), /THIN_ADJUDICATED: probe\(s\) p1 ruled invalid/);
+    const art = readThinArtifact(w.comments.map((body) => ({ body, __mine: true })), { trusted: () => true });
+    assert.deepEqual(art.kept, ["p2"]);
+    assert.equal(art.dropped.p1, "adjudicated_invalid");
+    assert.equal(art.rulings.p1, "invalid");
+    assert.ok(art.disputes.p1, "the dispute and its reason are in the artifact");
+    const term = events(dir, "RUN_TERMINAL")[0];
+    assert.equal(term.thin_disputes, 1);
+    assert.ok(term.tester_usd > 0.2, "the adjudicator's cost is on the independent-session total");
+  });
+
+  it("a valid ruling sends the probe back to the builder as a failure; a builder that then fixes it merges", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [1, 1, 0] } } }), dir = tmpDir("thin-");
+    let n = 0; disputing(w, ["p1"], () => "RULING valid: the issue says foo returns null");
     const orig = w.io.runner;
-    w.io.runner = async (c) => { const x = await orig(c); return c.role === "builder" && c.resume ? { ...x, text: "DISPUTE p1: the issue never says null is returned for that input" } : x; };
+    w.io.runner = async (c) => { const x = await orig(c); return c.role === "builder" && c.resume && ++n > 1 ? { ...x, text: "fixed" } : x; }; // only the first resume disputes
+    const r = await run(w, { dir, ...THIN });
+    assert.equal(r.terminalReason, "merged");
+    assert.deepEqual(events(dir, "THIN_ADJUDICATED").map((e) => e.ruling), ["valid"]);
+    assert.equal(w.adjudicated.length, 1, "a probe ruled valid is not adjudicated again");
+    assert.match(builders(w)[2][4], /neutral adjudicator ruled this probe valid/);
+  });
+
+  it("a disputed probe with no parseable ruling does not merge: needs-human thin.disputed", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [1] } }, builder: BUILD_ONLY }), dir = tmpDir("thin-");
+    disputing(w, ["p1"], () => "I am not sure, both readings are plausible");
     const r = await run(w, { dir, ...THIN });
     assert.equal(r.terminalReason, "needs-human");
-    assert.equal(events(dir, "THIN_STOP")[0].reason, "all_disputed");
-    assert.match(w.comments.find((c) => c.includes("<!-- FORGE:NEEDS_HUMAN -->")), /disputed by the builder/);
+    assert.equal(r.code, OUTCOME_CODES.THIN_DISPUTED);
+    assert.equal(r.code, "thin.disputed");
+    assert.equal(w.merges.length, 0);
+    assert.equal(events(dir, "THIN_STOP")[0].reason, "no_ruling");
+    assert.match(w.comments.find((c) => c.includes("<!-- FORGE:NEEDS_HUMAN -->")), /no parseable ruling/);
+  });
+
+  describe("merge-time probe gate (#6769)", () => {
+    const OKSTATE = { mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" }, CONFLICTING = { mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" };
+    const syncCount = (w) => w.calls.filter((c) => c[0] === "git" && c[1] === "merge" && c[2] === "--no-edit").length;
+    /** CI is pending until a base-sync merged, then green: the sync happens while the PR waits (the existing #4266 setup). */
+    const syncing = (w) => { w.io.requiredChecks = async () => ["build"]; w.io.checkStates = async () => (w.calls.some((c) => c[1] === "merge" && c[2] === "--no-edit") ? [{ name: "build", state: "success" }] : []); };
+    const headRuns = (w) => w.probeRuns.filter((p) => p.where === "head");
+
+    it("a base-sync that moves HEAD reruns the kept probes before the merge, and the lane merges at the synced head", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
+      syncing(w);
+      const r = await run(w, { dir, ...THIN });
+      assert.equal(r.terminalReason, "merged");
+      const gate = events(dir, "THIN_MERGE_GATE");
+      assert.deepEqual(gate.map((e) => [e.reran, e.result]), [[true, "green"]], "the head moved after the probes last ran, so they ran again");
+      assert.equal(headRuns(w).length, 3, "two thin rounds, then the merge gate run");
+      assert.deepEqual(w.merges[0].slice(-2), ["--match-head-commit", w.head]);
+      assert.match(traj(w)[0], /Thin merge gate: the head moved/);
+    });
+
+    it("a head the probes already ran on is not rerun: the gate is a no-op", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [0] } } }), dir = tmpDir("thin-");
+      const r = await run(w, { dir, ...THIN });
+      assert.equal(r.terminalReason, "merged");
+      assert.deepEqual(events(dir, "THIN_MERGE_GATE").map((e) => [e.reran, e.result]), [[false, "unchanged"]]);
+      assert.equal(headRuns(w).length, 1);
+    });
+
+    it("a probe still red after the sync (and no fix from the builder) ends needs-human thin.probe_red with no merge", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0, 1] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
+      syncing(w);
+      const orig = w.io.runner; let builds = 0;
+      w.io.runner = async (c) => { const before = w.head, x = await orig(c); if (c.role === "builder" && c.resume && ++builds > 1) { w.head = before; return { ...x, text: "I looked and changed nothing" }; } return x; }; // the gate resume: no commit, no dispute
+      const r = await run(w, { dir, ...THIN });
+      assert.equal(r.terminalReason, "needs-human");
+      assert.equal(r.code, OUTCOME_CODES.THIN_PROBE_RED);
+      assert.equal(r.code, "thin.probe_red");
+      assert.equal(w.merges.length, 0);
+      assert.equal(events(dir, "THIN_MERGE_GATE")[0].result, "red");
+      assert.match(builders(w).at(-1)[4], /probe p1/, "the same session got the red probe");
+      assert.equal(builders(w).at(-1)[2], "sess-1");
+      assert.match(w.comments.find((c) => c.includes("<!-- FORGE:NEEDS_HUMAN -->")), /still red at the merge head/);
+    });
+
+    it("a probe red after the sync goes back to the same session; its fix is pushed, CI runs again and the lane merges once the probe passes", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0, 1, 0] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
+      syncing(w);
+      const pushesBefore = () => w.calls.filter((c) => c[0] === "git" && c[1] === "push").length;
+      const r = await run(w, { dir, ...THIN });
+      assert.equal(r.terminalReason, "merged");
+      assert.deepEqual(events(dir, "THIN_MERGE_GATE").map((e) => e.result), ["fixed", "green"], "the fix head is probed again before it merges");
+      assert.ok(pushesBefore() >= 2, "the fix commit was pushed");
+      assert.deepEqual(w.merges[0].slice(-2), ["--match-head-commit", w.head]);
+    });
+
+    it("a dispute ruled invalid at the merge gate drops the probe from the artifact's kept list too (no self-contradicting record)", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [0, 1, 0] }, p2: { base: 1, head: [0] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
+      syncing(w);
+      disputing(w, ["p1"], () => "RULING invalid: the issue states no such behaviour");
+      const r = await run(w, { dir, ...THIN });
+      assert.equal(r.terminalReason, "merged");
+      assert.equal(events(dir, "THIN_ADJUDICATED").length, 1, "the dispute was adjudicated at the gate");
+      const art = readThinArtifact(w.comments.map((body) => ({ body, __mine: true })), { trusted: () => true });
+      assert.deepEqual(art.kept, ["p2"]);
+      assert.equal(art.dropped.p1, "adjudicated_invalid");
+      assert.equal(art.rulings.p1, "invalid");
+    });
+
+    it("the gate reports through the forgedock/verify check run: a thin.probes gate row", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
+      w.checkRuns = []; w.io.createCheckRun = async (c) => { w.checkRuns.push(c); return { id: w.checkRuns.length, html_url: "https://github.com/o/r/runs/1" }; };
+      syncing(w);
+      const r = await run(w, { dir, ...THIN, verify: { mode: "local", checkRun: true } });
+      assert.equal(r.terminalReason, "merged");
+      const rows = w.checkRuns.map((c) => JSON.parse(/```json\n([\s\S]*)\n```/.exec(c.text)[1]).gates.find((g) => g.id === "thin.probes"));
+      assert.ok(rows.length && rows.every((g) => g?.ran && g.ok), "every check run of a thin lane carries a passing thin.probes row");
+    });
+    it("a red merge gate is reported red on the forgedock/verify check run, never a stale green at the same head", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0, 1] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
+      w.checkRuns = []; w.io.createCheckRun = async (c) => { w.checkRuns.push(c); return { id: w.checkRuns.length, html_url: "https://github.com/o/r/runs/1" }; };
+      syncing(w);
+      const orig = w.io.runner; let builds = 0;
+      w.io.runner = async (c) => { const before = w.head, x = await orig(c); if (c.role === "builder" && c.resume && ++builds > 1) { w.head = before; return { ...x, text: "changed nothing" }; } return x; };
+      const r = await run(w, { dir, ...THIN, verify: { mode: "local", checkRun: true } });
+      assert.equal(r.code, "thin.probe_red");
+      const last = w.checkRuns.at(-1);
+      assert.notEqual(last.conclusion, "success", "the head that failed its probes is not reported green");
+      const row = JSON.parse(/```json\n([\s\S]*)\n```/.exec(last.text)[1]).gates.find((g) => g.id === "thin.probes");
+      assert.equal(row.ok, false);
+    });
+
+    it("a failing FORGE:THIN_PROBES artifact write after the step never fails the lane", async () => {
+      const w = tworld(), dir = tmpDir("thin-");
+      const gh0 = w.io.gh; let n = 0;
+      w.io.gh = async (a, opts) => {
+        const isArt = a.some((x) => /FORGE:THIN_PROBES/.test(String(x)));
+        if (isArt && ++n > 1) throw new Error("HTTP 422 body rejected");
+        return gh0(a, opts);
+      };
+      const r = await run(w, { dir, ...THIN });
+      assert.equal(r.terminalReason, "merged");
+    });
+  });
+
+  describe("FORGE:THIN_PROBES artifact and resume (#6769)", () => {
+    const art = (w) => w.comments.filter((c) => /^<!-- FORGE:THIN_PROBES\b/.test(c));
+
+    it("the kept and dropped probes are posted once, edited in place, and the comment round-trips through parseManifest", async () => {
+      const w = tworld(), dir = tmpDir("thin-");
+      const r = await run(w, { dir, ...THIN });
+      assert.equal(r.terminalReason, "merged");
+      const posted = w.comments.filter((c) => /^<!-- FORGE:THIN_PROBES\b/.test(c));
+      assert.equal(posted.length, 1, "one comment is created; later states edit it");
+      const a = readThinArtifact(w.comments.map((body) => ({ body, __mine: true })), { trusted: (c) => c.__mine });
+      assert.deepEqual(parseManifest(posted[0]).map((m) => m.id), ["p1", "p2"]);
+      assert.match(parseManifest(posted[0])[0].code, /process\.exit\(1\)/, "the probe code round-trips");
+      assert.deepEqual([a.kept, a.dropped], [["p1"], { p2: "passes_on_base" }]);
+      assert.equal(a.stop, "all_pass");
+      assert.equal(a.rounds, 2);
+      assert.ok(a.gated, "the artifact names the contract hash the probes gate");
+      assert.ok(w.patches.some((p) => p.some((x) => /^body=<!-- FORGE:THIN_PROBES/.test(x))), "the later states were PATCHed into the one comment");
+      const prBody = w.prs[0][w.prs[0].indexOf("--body") + 1];
+      assert.match(prBody, /## Thin-path acceptance probes\n[^\n]*https:\/\/github\.com\/o\/r\/issues\/7#issuecomment-\d+/, "the PR body links the artifact comment");
+      assert.ok(!w.files[`${WT}/p1.sh`] && !Object.keys(w.files).some((f) => f.startsWith(`${WT}/`) && /thin-probes/.test(f)), "probes are never written into the worktree (not committed)");
+    });
+
+    it("a relaunched lane rebuilds its probes from the FORGE:THIN_PROBES comment: no tester call, the same keep decision, the probes run from the restored files", async () => {
+      const first = tworld(), d1 = tmpDir("thin-");
+      await run(first, { dir: d1, ...THIN });
+      const comment = first.comments.find((c) => /^<!-- FORGE:THIN_PROBES\b/.test(c));
+      assert.ok(comment);
+      const w = tworld({ viewComments: [{ body: comment, author: { login: "rapiercraft-forgedock[bot]" }, authorAssociation: "OWNER" }] }), dir = tmpDir("thin-");
+      const r = await run(w, { dir, ...THIN });
+      assert.equal(r.terminalReason, "merged");
+      assert.equal(w.calls.filter((c) => c[1] === "tester").length, 0, "the tester is not called again");
+      assert.equal(w.probeRuns.filter((p) => p.where === "base").length, 0, "the base tree is not run again either");
+      assert.deepEqual(events(dir, "THIN_TESTER").map((e) => [e.probes, e.restored, e.cost_usd]), [[2, true, 0]]);
+      assert.deepEqual(events(dir, "THIN_PROBES_FILTERED")[0].kept, ["p1"]);
+      assert.ok(events(dir, "THIN_ROUND").length >= 1);
+      assert.equal(events(dir, "RUN_TERMINAL")[0].tester_usd, 0);
+    });
+
+    it("an artifact comment from an untrusted author is never executed: the tester runs", async () => {
+      const first = tworld(), d1 = tmpDir("thin-");
+      await run(first, { dir: d1, ...THIN });
+      const comment = first.comments.find((c) => /^<!-- FORGE:THIN_PROBES\b/.test(c));
+      const w = tworld({ viewComments: [{ body: comment, author: { login: "stranger" }, authorAssociation: "NONE" }] }), dir = tmpDir("thin-");
+      await run(w, { dir, ...THIN });
+      assert.equal(w.calls.filter((c) => c[1] === "tester").length, 1);
+    });
   });
 
   it("a resumed lane takes the current path", async () => {
@@ -11587,6 +11800,8 @@ describe("thin lane (#6766)", () => {
     assert.equal(term.lane_mode, "current");
     assert.equal(term.thin_fallback, undefined);
     assert.equal(term.issue_class, "bug");
+    assert.doesNotMatch(w.prs[0][w.prs[0].indexOf("--body") + 1], /Thin-path/, "no thin text in the PR body of a current lane");
+    assert.ok(!w.comments.some((c) => c.includes("FORGE:THIN_PROBES")), "no artifact comment");
   });
 
   it("verify.probes and thin together: the lane warns and the thin lane wins", async () => {

@@ -12,6 +12,7 @@
 import { deriveLightContract, isTypedBuilderError } from "./lightlane.mjs";
 import { ENV_UNRUNNABLE } from "./precheck.mjs";
 import { hostRules, RESULT_FILE, IMPLEMENTATION_FILE } from "./prompts.mjs";
+import { sanitizeMd } from "./render.mjs";
 
 export const LANE_MODES = Object.freeze(["current", "thin"]);
 export const THIN_PROBES_MARKER = "FORGE:THIN_PROBES";
@@ -19,7 +20,9 @@ export const DEFAULT_PROBE_TIMEOUT_S = 300; // the precheck timeout (DEFAULT_PRE
 export const PROBE_TIMEOUT_REASON = "per-probe runaway guard: a probe that never returns would hold the lane; it defaults to the precheck timeout";
 /** Why a probe is dropped by the keep filter. A probe is kept only when it fails (assertion, rc 1) on the base tree. */
 export const DROP_REASONS = Object.freeze(["passes_on_base", "timeout", "harness_error", "missing", "tester_reported_error", "env_unrunnable"]);
-export const STOP_REASONS = Object.freeze(["all_pass", "all_disputed", "no_new_best", "no_commit_no_dispute"]);
+export const STOP_REASONS = Object.freeze(["all_pass", "all_disputed", "no_new_best", "no_commit_no_dispute", "no_ruling"]);
+/** Why a kept probe leaves the kept set after the keep filter: the fresh adjudicator ruled it invalid (#6769). Kept out of DROP_REASONS, which are the keep filter's. */
+export const ADJUDICATED_INVALID = "adjudicated_invalid";
 export const STUCK_ROUNDS = 3;
 
 /** `lean.lane_mode`: anything but "thin" is the current lane. */
@@ -53,21 +56,44 @@ function entryOf(m) {
   return { id, file, checks: str(m.checks).trim(), base_result: ["fail", "pass", "error"].includes(base) ? base : "", base_reason: str(m.base_reason).trim(), ...(typeof m.code === "string" ? { code: m.code } : {}) };
 }
 
-/** The decoded THIN_PROBES artifact: {probes, kept, dropped, disputes, rulings, base}, or null when `text` carries no artifact. */
+/** The decoded THIN_PROBES artifact (one comment): {probes, kept, dropped, disputes, rulings, base, rounds, stop, gated, part, codes}, or null when `text` carries no artifact. `part` is {i, n} (1/1 for a single comment); `codes` maps id to code for a part that carries only code. */
 export function parseThinArtifact(text) {
   const s = String(text ?? "");
   if (!s.includes(THIN_PROBES_MARKER)) return null;
-  const m = /```json\n([\s\S]*?)\n```/.exec(s.slice(s.indexOf(THIN_PROBES_MARKER)));
+  const from = s.slice(s.indexOf(THIN_PROBES_MARKER));
+  const m = /```json\n([\s\S]*?)\n```/.exec(from);
   if (!m) return null;
   try {
     const j = JSON.parse(m[1]);
     if (!j || typeof j !== "object") return null;
+    const pm = /^[^>]*?\bpart=(\d+)\/(\d+)/.exec(from);
+    const codes = {};
+    if (j.code && typeof j.code === "object") for (const [k, v] of Object.entries(j.code)) if (typeof v === "string") codes[k] = v;
     return {
       base: str(j.base), probes: (Array.isArray(j.probes) ? j.probes : []).map(entryOf).filter(Boolean),
       kept: Array.isArray(j.kept) ? j.kept.map(String) : [], dropped: j.dropped && typeof j.dropped === "object" ? { ...j.dropped } : {},
       disputes: j.disputes && typeof j.disputes === "object" ? { ...j.disputes } : {}, rulings: j.rulings && typeof j.rulings === "object" ? { ...j.rulings } : {},
+      rounds: Number.isInteger(j.rounds) ? j.rounds : null, stop: str(j.stop) || null, gated: str(j.gated) || null,
+      part: pm ? { i: Number(pm[1]), n: Number(pm[2]) } : { i: 1, n: 1 }, codes,
     };
   } catch { return null; }
+}
+
+/**
+ * The newest complete THIN_PROBES artifact of an issue's comments, or null: a relaunched lane rebuilds its probes from it instead of
+ * running the tester again. Only a comment `trusted(c)` accepts counts (a probe is executed code, #6756). A multi-part artifact is joined
+ * by part index (a later comment replaces an earlier one of the same part) and is returned only when every part is present. -> the
+ * parseThinArtifact shape with `probes[].code` filled from the parts.
+ */
+export function readThinArtifact(comments, { trusted = () => false } = {}) {
+  const parts = (Array.isArray(comments) ? comments : []).filter((c) => /^\s*<!--\s*FORGE:THIN_PROBES\b/.test(String(c?.body ?? "")) && trusted(c)).map((c) => parseThinArtifact(c.body)).filter(Boolean);
+  if (!parts.length) return null;
+  const n = parts[parts.length - 1].part.n, byIdx = new Map();
+  for (const p of parts) if (p.part.n === n) byIdx.set(p.part.i, p);
+  for (let i = 1; i <= n; i++) if (!byIdx.has(i)) return null;
+  const head = byIdx.get(1), codes = {};
+  for (let i = 1; i <= n; i++) Object.assign(codes, byIdx.get(i).codes);
+  return { ...head, part: { i: 1, n }, probes: head.probes.map((p) => ({ ...p, code: typeof codes[p.id] === "string" ? codes[p.id] : (p.code ?? "") })) };
 }
 
 /** A tester's manifest.json (a JSON list, its text, or a FORGE:THIN_PROBES comment) -> normalized entries; unusable input is []. Duplicate ids keep the first. */
@@ -245,16 +271,48 @@ export function thinContract({ probes = [], ...light } = {}) {
 /** JSON that is safe inside a markdown fence and an HTML comment body: backticks and angle brackets become \u escapes. */
 const safeJson = (v) => JSON.stringify(v, null, 1).replace(/`/g, "\\u0060").replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 
+const safeLine = (t) => sanitizeMd(t).replace(/[<>`\n]/g, " ");
+const PART_BUDGET = 58000; // below MAX_COMMENT_CHARS (render.mjs): a part is one GitHub comment
+
 /**
  * The FORGE:THIN_PROBES comment: a run artifact, rebuildable from GitHub, never committed to the target repo. Carries every probe
- * (manifest entry plus its code), the kept ids, the dropped ids with reasons, disputes and rulings. parseManifest /
- * parseThinArtifact read it back.
+ * (manifest entry plus its code), the kept ids, the dropped ids with reasons, disputes and rulings, and once the lane ends its rounds
+ * and stop reason. parseManifest / parseThinArtifact read it back.
  */
-export function renderThinArtifact({ base = "", manifest = [], code = {}, kept = [], dropped = {}, disputes = {}, rulings = {} } = {}) {
+export function renderThinArtifact({ base = "", manifest = [], code = {}, kept = [], dropped = {}, disputes = {}, rulings = {}, rounds = null, stop = null, gated = null } = {}) {
   const probes = parseManifest(manifest).map((m) => ({ ...m, code: typeof code?.[m.id] === "string" ? code[m.id] : (m.code ?? "") }));
-  const body = safeJson({ base: String(base ?? ""), probes, kept: kept.map(String), dropped, disputes, rulings });
-  const lines = probes.map((p) => `- ${p.id}: ${p.checks || p.file}: ${kept.includes(p.id) ? "kept" : `dropped (${dropped[p.id] ?? "unknown"})`}${disputes[p.id] ? `, disputed${rulings[p.id] ? ` (ruled ${rulings[p.id]})` : ""}` : ""}`.replace(/[<>`]/g, " "));
-  return `<!-- ${THIN_PROBES_MARKER} v1 -->\n## Thin-path acceptance probes\nIndependent probes written from the issue text and the base tree only. A run artifact: not committed to the repository.\n${lines.join("\n")}\n\n\`\`\`json\n${body}\n\`\`\`\n`;
+  return renderPart(probes, { base: String(base ?? ""), probes, kept: kept.map(String), dropped, disputes, rulings, ...(rounds != null ? { rounds } : {}), ...(stop ? { stop } : {}), ...(gated ? { gated: String(gated) } : {}) }, { kept, dropped, disputes, rulings, rounds, stop }, "");
+}
+
+function renderPart(probes, json, { kept, dropped, disputes, rulings, rounds, stop }, partAttr, title = "Thin-path acceptance probes") {
+  const lines = probes.map((p) => safeLine(`- ${p.id}: ${p.checks || p.file}: ${kept.includes(p.id) ? "kept" : `dropped (${dropped[p.id] ?? "unknown"})`}${disputes[p.id] ? `, disputed${rulings[p.id] ? ` (ruled ${rulings[p.id]})` : ""}` : ""}`));
+  const tail = stop ? `\nStopped: ${safeLine(stop)}${rounds != null ? ` after ${Number(rounds) || 0} round(s)` : ""}.` : "";
+  return `<!-- ${THIN_PROBES_MARKER} v1${partAttr} -->\n## ${title}\nIndependent probes written from the issue text and the base tree only. A run artifact: not committed to the repository.\n${lines.join("\n")}${tail}\n\n\`\`\`json\n${safeJson(json)}\n\`\`\`\n`;
+}
+
+/**
+ * renderThinArtifact as one or more comments, each within `max` chars (GitHub's comment limit, #6769): part 1 holds the summary and the
+ * probes without their code, the following parts pack the code. Nothing is cut except one probe whose own code alone exceeds a comment
+ * (then its tail is dropped and the part says so). readThinArtifact joins them again.
+ */
+export function renderThinArtifactParts({ max = PART_BUDGET, ...a } = {}) {
+  const whole = renderThinArtifact(a);
+  if (whole.length <= max) return [whole];
+  const probes = parseManifest(a.manifest).map((m) => ({ ...m, code: typeof a.code?.[m.id] === "string" ? a.code[m.id] : (m.code ?? "") }));
+  const rest = { kept: (a.kept ?? []).map(String), dropped: a.dropped ?? {}, disputes: a.disputes ?? {}, rulings: a.rulings ?? {}, rounds: a.rounds ?? null, stop: a.stop ?? null };
+  const meta = { base: String(a.base ?? ""), probes: probes.map(({ code, ...p }) => p), kept: rest.kept, dropped: rest.dropped, disputes: rest.disputes, rulings: rest.rulings, ...(a.rounds != null ? { rounds: a.rounds } : {}), ...(a.stop ? { stop: a.stop } : {}), ...(a.gated ? { gated: String(a.gated) } : {}) };
+  const chunks = [{}];
+  for (const p of probes) {
+    let c = p.code;
+    const room = max - 900;
+    if (safeJson({ code: { [p.id]: c } }).length > room) { c = `${c.slice(0, Math.max(0, room - 400))}\n# [truncated: this probe exceeds one comment]`; }
+    const cur = chunks[chunks.length - 1];
+    if (Object.keys(cur).length && safeJson({ code: { ...cur, [p.id]: c } }).length > room) chunks.push({ [p.id]: c }); else cur[p.id] = c;
+  }
+  const n = 1 + chunks.filter((c) => Object.keys(c).length).length;
+  const out = [renderPart(probes, meta, rest, ` part=1/${n}`)];
+  chunks.filter((c) => Object.keys(c).length).forEach((c, k) => out.push(renderPart([], { code: c }, { ...rest, kept: [] }, ` part=${k + 2}/${n}`, `Thin-path acceptance probes (code, part ${k + 2} of ${n})`)));
+  return out;
 }
 
 /** The issue class of a lane: the first `type:<x>` label (lower-cased), else "unclassified". No title or body guessing: labels only. */
@@ -292,39 +350,87 @@ export const THIN_TESTER_SYSTEM = "You are an independent acceptance tester. Wri
 const ids = (xs) => xs.map((x) => x.id);
 
 /**
+ * Adjudicate the builder's fresh disputes (#6769). `st` is the lane's probe state {kept (mutated in place), dropped, rulings, ruledValid (Set),
+ * disputeLog}; `ctx.adjudicate({probe, code, output, reason}) -> {ruling, reason}|null` is one fresh session per dispute. `invalid` removes the
+ * probe from `kept` (recorded as adjudicated_invalid), `valid` leaves it kept and failing so it goes back to the builder, no ruling is `unruled`.
+ * Without ctx.adjudicate nothing is adjudicated and every dispute stands (the slice-2 behaviour). -> {unruled, invalid, valid, standing}.
+ */
+export async function adjudicateDisputes(ctx, st, fresh, outputs = {}) {
+  const ev = typeof ctx?.ev === "function" ? ctx.ev : () => {};
+  const out = { unruled: [], invalid: [], valid: [], standing: { ...fresh } };
+  for (const [id, reason] of Object.entries(fresh)) {
+    st.disputeLog[id] = reason;
+    if (typeof ctx?.adjudicate !== "function") continue;
+    const probe = st.kept.find((m) => m.id === id);
+    if (!probe) continue;
+    let a = null;
+    try { a = await ctx.adjudicate({ probe, code: probe.code ?? "", output: String(outputs?.[id]?.output ?? ""), reason }); } catch (e) { if (isTypedBuilderError(e)) throw e; a = null; }
+    const ruling = a?.ruling === "valid" || a?.ruling === "invalid" ? a.ruling : null;
+    ev({ event: "THIN_ADJUDICATED", probe: id, ruling, reason: String(a?.reason ?? "").slice(0, 300) });
+    if (ruling === "invalid") { delete out.standing[id]; st.rulings[id] = "invalid"; st.dropped[id] = ADJUDICATED_INVALID; st.kept.splice(st.kept.findIndex((m) => m.id === id), 1); out.invalid.push(id); }
+    else if (ruling === "valid") { delete out.standing[id]; st.rulings[id] = "valid"; st.ruledValid.add(id); out.valid.push(id); }
+    else out.unruled.push(id);
+  }
+  return out;
+}
+
+const failFeedback = (open, checkFail, pr, ruledValid) => feedbackPrompt({ failing: [
+  ...open.map((m) => ({ id: m.id, checks: `${m.checks ?? ""}${ruledValid.has(m.id) ? " (a neutral adjudicator ruled this probe valid: fix the code)" : ""}`.trim(), code: m.code, rc: pr[m.id]?.rc, output: pr[m.id]?.output })),
+  ...checkFail.map((c) => ({ id: c.id, checks: "a check the repo declares", code: c.command, rc: c.rc, output: c.output })),
+] });
+
+/**
  * One thin lane (#6766 slice 2): tester and builder in parallel, the keep filter on base, then the probe loop on the builder's
  * tree until the stuck detector stops it. Every effect is injected (no I/O here):
  *   ev(rec); tester() -> {manifest, code: {id: text}, costUsd?, ms?}; build() -> the first builder session;
  *   afterBuild() -> {ok, reason?} (the builder committed a fixed result); runProbes({where: "base"|"head", entries}) -> {id: {rc, output, timedOut?, envUnrunnable?}};
  *   runChecks() -> {ran, failing: [{command, rc, output}]} (declared checks, base-red already excluded); resume(prompt) -> {text};
  *   checkpoint(); head() -> sha; dispose() (the base tree); testerModel.
+ * Slice 3 (#6769), all optional: restore() -> a readThinArtifact result (a relaunched lane reuses the probes of the earlier run: the
+ * tester and the base-tree run are skipped); adjudicate({probe, code, output, reason}) -> {ruling, reason}|null (see adjudicateDisputes);
+ * persist(snapshot) posts the artifact (best effort, after the keep filter, after a ruling and at the end).
  * -> {fallback: reason|null, ...}. A fallback (no oracle, the builder left no fixed commit) means the caller runs today's gates;
  * a typed builder error (budget, deferral, usage limit) from either session is rethrown. Never throws for a tester failure alone.
  */
 export async function runThinStep(ctx) {
   const ev = typeof ctx?.ev === "function" ? ctx.ev : () => {};
   ev({ event: "THIN_START", tester_model: ctx.testerModel ?? null });
-  const [t, b] = await Promise.allSettled([Promise.resolve().then(() => ctx.tester()), Promise.resolve().then(() => ctx.build())]);
+  let restored = null;
+  try { restored = typeof ctx.restore === "function" ? await ctx.restore() : null; } catch { restored = null; }
+  if (restored && !restored.probes?.length) restored = null;
+  const [t, b] = await Promise.allSettled([restored ? Promise.resolve({ manifest: restored.probes, code: Object.fromEntries(restored.probes.map((p) => [p.id, p.code ?? ""])), restored: true }) : Promise.resolve().then(() => ctx.tester()), Promise.resolve().then(() => ctx.build())]);
   try {
     if (b.status === "rejected") throw b.reason;
     let testerError = null;
     if (t.status === "rejected") { if (isTypedBuilderError(t.reason)) throw t.reason; testerError = String(t.reason?.message ?? t.reason).slice(0, 200); }
     const tv = t.status === "fulfilled" && t.value ? t.value : {};
     const manifest = parseManifest(tv.manifest), code = tv.code && typeof tv.code === "object" ? tv.code : {};
-    ev({ event: "THIN_TESTER", probes: manifest.length, cost_usd: Number.isFinite(tv.costUsd) ? tv.costUsd : 0, ms: Number.isFinite(tv.ms) ? tv.ms : 0, ...(testerError ? { error: testerError } : {}) });
+    ev({ event: "THIN_TESTER", probes: manifest.length, cost_usd: Number.isFinite(tv.costUsd) ? tv.costUsd : 0, ms: Number.isFinite(tv.ms) ? tv.ms : 0, ...(restored ? { restored: true } : {}), ...(testerError ? { error: testerError } : {}) });
     const built = await ctx.afterBuild();
     if (!built?.ok) return { fallback: built?.reason ?? "no_commit", tester: tv };
-    const baseRes = manifest.length ? await ctx.runProbes({ where: "base", entries: manifest }) : {};
-    const kf = keepRedOnBase({ manifest, results: baseRes });
-    ev({ event: "THIN_PROBES_FILTERED", written: manifest.length, kept: kf.kept, dropped: kf.dropped });
+    let kf;
+    if (restored) { // the earlier run's keep filter result: a probe that failed on that base tree is still the oracle
+      const have = new Set(manifest.map((m) => m.id));
+      const kept0 = restored.kept.filter((id) => have.has(id));
+      kf = { kept: kept0, dropped: { ...restored.dropped }, noOracle: kept0.length === 0 };
+    } else {
+      const baseRes = manifest.length ? await ctx.runProbes({ where: "base", entries: manifest }) : {};
+      kf = keepRedOnBase({ manifest, results: baseRes });
+    }
+    ev({ event: "THIN_PROBES_FILTERED", written: manifest.length, kept: kf.kept, dropped: kf.dropped, ...(restored ? { restored: true } : {}) });
+    const st = { kept: manifest.filter((m) => kf.kept.includes(m.id)).map((m) => ({ ...m, code: typeof code[m.id] === "string" ? code[m.id] : (m.code ?? "") })), dropped: { ...kf.dropped },
+      rulings: { ...(restored?.rulings ?? {}) }, ruledValid: new Set(Object.entries(restored?.rulings ?? {}).filter(([, v]) => v === "valid").map(([k]) => k)), disputeLog: { ...(restored?.disputes ?? {}) } };
+    const snapshot = (extra = {}) => ({ manifest: manifest.map((m) => ({ ...m, code: typeof code[m.id] === "string" ? code[m.id] : (m.code ?? "") })), code, kept: st.kept.map((m) => m.id), dropped: st.dropped, disputes: st.disputeLog, rulings: st.rulings, ...extra });
+    const persist = async (extra) => { try { await ctx.persist?.(snapshot(extra)); } catch { /* the artifact is best effort: the lane never fails for a comment */ } };
+    if (!restored && manifest.length) await persist();
     if (kf.noOracle) {
       const reason = testerError ? "tester_error" : typeof tv.note === "string" && tv.note ? tv.note : manifest.length ? "none_failed_on_base" : "no_probes";
       ev({ event: "THIN_NO_ORACLE", reason, dropped: kf.dropped });
       return { fallback: "no_oracle", reason, dropped: kf.dropped, tester: tv };
     }
-    const kept = manifest.filter((m) => kf.kept.includes(m.id)).map((m) => ({ ...m, code: typeof code[m.id] === "string" ? code[m.id] : (m.code ?? "") }));
+    const kept = st.kept; // mutated in place by an `invalid` ruling: the merge gate reads the same array
     const det = makeStuckDetector(), disputes = {};
-    let round = 0, stop = null, passed = 0, probeFail = [], checkFail = [], pr = {};
+    let round = 0, stop = null, passed = 0, probeFail = [], checkFail = [], pr = {}, unruled = [];
     for (;;) {
       round++;
       pr = await ctx.runProbes({ where: "head", entries: kept });
@@ -337,21 +443,57 @@ export async function runThinStep(ctx) {
       const g = det.gate({ passed, failing, disputed: Object.keys(disputes) });
       if (g.stop) { stop = g.reason; break; }
       const open = probeFail.filter((m) => !disputes[m.id]);
-      const prompt = feedbackPrompt({ failing: [
-        ...open.map((m) => ({ id: m.id, checks: m.checks, code: m.code, rc: pr[m.id]?.rc, output: pr[m.id]?.output })),
-        ...checkFail.map((c) => ({ id: c.id, checks: "a check the repo declares", code: c.command, rc: c.rc, output: c.output })),
-      ] });
+      const prompt = failFeedback(open, checkFail, pr, st.ruledValid);
       const before = await ctx.head();
       const rr = await ctx.resume(prompt);
       await ctx.checkpoint();
       const after = await ctx.head();
-      const fresh = parseDisputes(rr?.text, ids(open));
-      Object.assign(disputes, fresh);
+      const fresh = parseDisputes(rr?.text, ids(open).filter((id) => !st.ruledValid.has(id)));
+      const adj = await adjudicateDisputes(ctx, st, fresh, pr);
+      Object.assign(disputes, adj.standing);
+      if (adj.invalid.length || adj.valid.length) await persist();
       ev({ event: "THIN_RESUME", round, committed: after !== before, new_disputes: Object.keys(fresh) });
+      if (adj.unruled.length) { unruled = adj.unruled; stop = "no_ruling"; break; }
       const br = det.builderRound({ committed: after !== before, disputes: fresh });
       if (br.stop) { stop = br.reason; break; }
     }
     ev({ event: "THIN_STOP", reason: stop, rounds: round, passed, failing: [...ids(probeFail), ...ids(checkFail)], disputed: Object.keys(disputes) });
-    return { fallback: null, stop, rounds: round, kept, probeFail, checkFail, disputes, probeResults: pr, tester: tv };
+    await persist({ rounds: round, stop });
+    return { fallback: null, stop, rounds: round, kept, probeFail, checkFail, disputes, probeResults: pr, tester: tv, unruled, probeState: st };
   } finally { try { await ctx.dispose?.(); } catch { /* the base tree is scratch */ } }
+}
+
+/**
+ * The merge-time probe gate (#6769): the kept probes and the declared checks run on the head that is about to merge, and a red one goes
+ * back to the SAME builder session, still under a stuck detector (`det`, a makeStuckDetector the caller keeps across calls). Effects:
+ *   recheck() -> {probeFail: [kept entries], checkFail: [{id, command, rc, output}], passed, results: {id: {rc, output}}}
+ *   resume(prompt) -> {text}; checkpoint(); head() -> sha; ev(rec); adjudicate (see adjudicateDisputes); persist(extra) best effort.
+ * -> {status: "green"} | {status: "fixed", head} (the builder committed: the caller pushes and waits for CI again, then calls again)
+ *    | {status: "red", stop, failing} (stuck: needs-human thin.probe_red) | {status: "no_ruling", unruled} (needs-human thin.disputed).
+ * `st` is runThinStep's `probeState`.
+ */
+export async function runThinGate(ctx, st, det) {
+  const ev = typeof ctx?.ev === "function" ? ctx.ev : () => {};
+  const disputes = {};
+  for (;;) {
+    const r = await ctx.recheck();
+    const failing = [...ids(r.probeFail), ...ids(r.checkFail)];
+    if (!failing.length) return { status: "green" };
+    const g = det.gate({ passed: r.passed, failing, disputed: Object.keys(disputes) });
+    if (g.stop) return { status: "red", stop: g.reason, failing, probeFail: r.probeFail, checkFail: r.checkFail };
+    const open = r.probeFail.filter((m) => !disputes[m.id]);
+    const before = await ctx.head();
+    const rr = await ctx.resume(failFeedback(open, r.checkFail, r.results ?? {}, st.ruledValid));
+    await ctx.checkpoint();
+    const after = await ctx.head();
+    const fresh = parseDisputes(rr?.text, ids(open).filter((id) => !st.ruledValid.has(id)));
+    const adj = await adjudicateDisputes(ctx, st, fresh, r.results ?? {});
+    Object.assign(disputes, adj.standing);
+    if (adj.invalid.length || adj.valid.length) { try { await ctx.persist?.(); } catch { /* best effort */ } }
+    ev({ event: "THIN_GATE_RESUME", committed: after !== before, new_disputes: Object.keys(fresh), failing });
+    if (adj.unruled.length) return { status: "no_ruling", unruled: adj.unruled };
+    if (after !== before) return { status: "fixed", head: after };
+    const br = det.builderRound({ committed: false, disputes: fresh });
+    if (br.stop) return { status: "red", stop: br.reason, failing, probeFail: r.probeFail, checkFail: r.checkFail };
+  }
 }

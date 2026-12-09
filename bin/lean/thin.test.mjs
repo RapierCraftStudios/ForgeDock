@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseLaneMode, parseThinConfig, parseManifest, parseThinArtifact, keepRedOnBase, trustedIssueText, testerPrompt, feedbackPrompt, parseDisputes, adjudicatePrompt, parseRuling, makeStuckDetector, probeCommand, thinContract, renderThinArtifact, DROP_REASONS, DEFAULT_PROBE_TIMEOUT_S, THIN_PROBES_MARKER, issueClass, thinBuildPrompt, runThinStep, THIN_TESTER_SYSTEM } from "./thin.mjs";
+import { parseLaneMode, parseThinConfig, parseManifest, parseThinArtifact, keepRedOnBase, trustedIssueText, testerPrompt, feedbackPrompt, parseDisputes, adjudicatePrompt, parseRuling, makeStuckDetector, probeCommand, thinContract, renderThinArtifact, DROP_REASONS, DEFAULT_PROBE_TIMEOUT_S, THIN_PROBES_MARKER, issueClass, thinBuildPrompt, runThinStep, THIN_TESTER_SYSTEM, runThinGate, adjudicateDisputes, readThinArtifact, renderThinArtifactParts, ADJUDICATED_INVALID, STOP_REASONS } from "./thin.mjs";
 import { validateContract } from "./conformance.mjs";
 import { ENV_UNRUNNABLE } from "./precheck.mjs";
 
@@ -286,5 +286,181 @@ describe("runThinStep: effects injected, stuck detector decides", () => {
     assert.equal(r.stop, "all_pass");
     const sent = calls.find((c) => Array.isArray(c))[1];
     assert.match(sent, /npm run lint/); assert.match(sent, /lint error/);
+  });
+});
+
+describe("FORGE:THIN_PROBES parts and readThinArtifact (#6769)", () => {
+  const ok = () => true;
+  const big = (id, n) => `#!/bin/bash\n# ${id}\n${"echo line of probe code that is fairly long to fill a comment up\n".repeat(n)}exit 1\n`;
+  const manifest = ["p1", "p2", "p3"].map((id) => man(id));
+  const code = { p1: big("p1", 100), p2: big("p2", 100), p3: "exit 1" };
+  const base = { base: "abc", manifest, code, kept: ["p1", "p3"], dropped: { p2: "passes_on_base" }, disputes: { p1: "reason" }, rulings: { p1: "valid" }, rounds: 3, stop: "all_pass", gated: "h1" };
+
+  it("a small artifact is one comment, and the stop reason, rounds and gated hash round-trip", () => {
+    const parts = renderThinArtifactParts({ ...base, code: { p1: "exit 1", p2: "exit 1", p3: "exit 1" } });
+    assert.equal(parts.length, 1);
+    const a = readThinArtifact([{ body: parts[0] }], { trusted: ok });
+    assert.deepEqual([a.stop, a.rounds, a.gated, a.kept], ["all_pass", 3, "h1", ["p1", "p3"]]);
+    assert.deepEqual(parseManifest(parts[0]).map((m) => m.code), ["exit 1", "exit 1", "exit 1"]);
+  });
+
+  it("an artifact over the comment size is chunked into parts that each fit, with every probe's code intact and nothing dropped", () => {
+    const max = 12000;
+    const parts = renderThinArtifactParts({ ...base, max });
+    assert.ok(parts.length > 1);
+    assert.ok(parts.every((x) => x.length <= max), `every part within the size: ${parts.map((x) => x.length)}`);
+    assert.ok(parts.every((x, i) => new RegExp(`part=${i + 1}/${parts.length}`).test(x)));
+    assert.equal(parts.filter((x) => (x.match(/<!--/g) ?? []).length !== 1).length, 0, "no stray comment opener from probe code");
+    const a = readThinArtifact(parts.map((body) => ({ body })), { trusted: ok });
+    assert.deepEqual(a.probes.map((m) => [m.id, m.code]), manifest.map((m) => [m.id, code[m.id]]));
+    assert.deepEqual([a.kept, a.dropped, a.rulings, a.disputes, a.stop], [["p1", "p3"], { p2: "passes_on_base" }, { p1: "valid" }, { p1: "reason" }, "all_pass"]);
+  });
+
+  it("a part that is missing gives no artifact; a later comment replaces an earlier one of the same part; only trusted comments count", () => {
+    const parts = renderThinArtifactParts({ ...base, max: 12000 });
+    assert.equal(readThinArtifact(parts.slice(1).map((body) => ({ body })), { trusted: ok }), null, "part 1 missing");
+    assert.equal(readThinArtifact(parts.slice(0, -1).map((body) => ({ body })), { trusted: ok }), null, "the last part missing");
+    const newer = renderThinArtifactParts({ ...base, max: 12000, stop: "no_new_best" });
+    const a = readThinArtifact([...parts, newer[0]].map((body) => ({ body })), { trusted: ok });
+    assert.equal(a.stop, "no_new_best");
+    assert.equal(readThinArtifact(parts.map((body) => ({ body })), { trusted: () => false }), null, "a probe is executed code: an untrusted comment is not read");
+    assert.equal(readThinArtifact([{ body: "no marker" }, null], { trusted: ok }), null);
+  });
+
+  it("a single probe larger than one comment is cut with a visible note, never silently", () => {
+    const parts = renderThinArtifactParts({ base: "x", manifest: [man("p1")], code: { p1: big("p1", 2000) }, kept: ["p1"], max: 6000 });
+    assert.ok(parts.every((x) => x.length <= 6000));
+    assert.match(readThinArtifact(parts.map((body) => ({ body })), { trusted: ok }).probes[0].code, /\[truncated: this probe exceeds one comment\]/);
+  });
+
+  it("no_ruling is a stop reason", () => assert.ok(STOP_REASONS.includes("no_ruling")));
+});
+
+describe("adjudicateDisputes and runThinStep with an adjudicator (#6769)", () => {
+  const mk = (ids) => ({ kept: ids.map((id) => ({ ...man(id), code: `exit ${id}` })), dropped: {}, rulings: {}, ruledValid: new Set(), disputeLog: {} });
+  it("invalid drops the probe from kept (in place), valid keeps it and marks it ruled, no ruling is unruled; the dispute is logged", async () => {
+    const st = mk(["p1", "p2", "p3"]), kept = st.kept;
+    const seen = [];
+    const ruling = { p1: { ruling: "invalid", reason: "no" }, p2: { ruling: "valid", reason: "yes" }, p3: null };
+    const ctx = { ev: (e) => seen.push(e), adjudicate: async ({ probe, code, output, reason }) => { assert.equal(code, `exit ${probe.id}`); assert.equal(output, `out ${probe.id}`); assert.ok(reason); return ruling[probe.id]; } };
+    const r = await adjudicateDisputes(ctx, st, { p1: "r1", p2: "r2", p3: "r3" }, { p1: { output: "out p1" }, p2: { output: "out p2" }, p3: { output: "out p3" } });
+    assert.deepEqual([r.invalid, r.valid, r.unruled], [["p1"], ["p2"], ["p3"]]);
+    assert.strictEqual(st.kept, kept, "the same array");
+    assert.deepEqual(st.kept.map((m) => m.id), ["p2", "p3"]);
+    assert.deepEqual([st.dropped, st.rulings, [...st.ruledValid], Object.keys(st.disputeLog)], [{ p1: ADJUDICATED_INVALID }, { p1: "invalid", p2: "valid" }, ["p2"], ["p1", "p2", "p3"]]);
+    assert.deepEqual(r.standing, { p3: "r3" }, "only an unruled dispute stands");
+    assert.deepEqual(seen.map((e) => [e.event, e.probe, e.ruling]), [["THIN_ADJUDICATED", "p1", "invalid"], ["THIN_ADJUDICATED", "p2", "valid"], ["THIN_ADJUDICATED", "p3", null]]);
+  });
+  it("an adjudicator that throws is no ruling, but a typed deferral is rethrown; without an adjudicator every dispute stands", async () => {
+    const st = mk(["p1"]);
+    const r = await adjudicateDisputes({ adjudicate: async () => { throw new Error("boom"); } }, st, { p1: "x" });
+    assert.deepEqual(r.unruled, ["p1"]);
+    await assert.rejects(adjudicateDisputes({ adjudicate: async () => { throw Object.assign(new Error("limit"), { usageLimit: true }); } }, mk(["p1"]), { p1: "x" }), /limit/);
+    const none = await adjudicateDisputes({}, mk(["p1"]), { p1: "x" });
+    assert.deepEqual([none.unruled, none.invalid, none.standing], [[], [], { p1: "x" }]);
+  });
+
+  const fx2 = (o = {}) => {
+    const evs = [], persisted = [], rcs = o.rcs ?? { p1: [1], p2: [1, 0] }, n = {}; let head = 0;
+    const ctx = {
+      ev: (e) => evs.push(e),
+      tester: async () => ({ manifest: Object.keys(rcs).map((id) => man(id)), code: Object.fromEntries(Object.keys(rcs).map((id) => [id, `exit ${id}`])) }),
+      build: async () => ({}), afterBuild: async () => ({ ok: true }),
+      runProbes: async ({ where, entries }) => Object.fromEntries(entries.map((m) => [m.id, where === "base" ? { rc: 1 } : { rc: rcs[m.id][Math.min((n[m.id] = (n[m.id] ?? 0) + 1) - 1, rcs[m.id].length - 1)], output: `out ${m.id}` }])),
+      runChecks: async () => ({ ran: 0, failing: [] }),
+      resume: async () => { head++; return { text: o.reply ?? "DISPUTE p1: wrong" }; }, checkpoint: async () => {}, head: async () => String(head),
+      adjudicate: o.adjudicate, persist: async (snap) => { persisted.push(snap); }, restore: o.restore,
+    };
+    return { ctx, evs, persisted };
+  };
+  it("an invalid ruling drops the probe and the loop goes on without it; every state change is persisted", async () => {
+    const { ctx, evs, persisted } = fx2({ adjudicate: async () => ({ ruling: "invalid", reason: "r" }) });
+    const r = await runThinStep(ctx);
+    assert.equal(r.stop, "all_pass");
+    assert.deepEqual(r.kept.map((m) => m.id), ["p2"]);
+    assert.deepEqual(evs.map((e) => e.event), ["THIN_START", "THIN_TESTER", "THIN_PROBES_FILTERED", "THIN_ROUND", "THIN_ADJUDICATED", "THIN_RESUME", "THIN_ROUND", "THIN_STOP"]);
+    assert.equal(persisted.length, 3, "after the keep filter, after the ruling, at the end");
+    assert.deepEqual(persisted.at(-1).kept, ["p2"]);
+    assert.deepEqual([persisted.at(-1).stop, persisted.at(-1).rounds, persisted.at(-1).rulings], ["all_pass", 2, { p1: "invalid" }]);
+    assert.equal(persisted[0].manifest.length, 2);
+  });
+  it("no parseable ruling stops the loop no_ruling and names the disputed probe", async () => {
+    const { ctx } = fx2({ adjudicate: async () => ({ ruling: null, reason: "" }) });
+    const r = await runThinStep(ctx);
+    assert.deepEqual([r.stop, r.unruled], ["no_ruling", ["p1"]]);
+  });
+  it("a failing persist never fails the lane", async () => {
+    const { ctx } = fx2({ adjudicate: async () => ({ ruling: "invalid" }) });
+    ctx.persist = async () => { throw new Error("gh down"); };
+    assert.equal((await runThinStep(ctx)).stop, "all_pass");
+  });
+  it("restore: the tester and the base-tree run are skipped, the earlier keep decision and rulings are used", async () => {
+    const restored = { probes: [{ ...man("p1"), code: "exit p1" }, { ...man("p2"), code: "exit p2" }], kept: ["p2"], dropped: { p1: "passes_on_base" }, rulings: {}, disputes: {} };
+    const { ctx, evs } = fx2({ rcs: { p2: [0] }, restore: async () => restored });
+    ctx.tester = async () => { throw new Error("the tester must not run"); };
+    const bases = []; const rp = ctx.runProbes; ctx.runProbes = async (a) => { bases.push(a.where); return rp(a); };
+    const r = await runThinStep(ctx);
+    assert.deepEqual(bases, ["head"], "no base run");
+    assert.deepEqual([r.stop, r.kept.map((m) => m.id)], ["all_pass", ["p2"]]);
+    assert.equal(evs.find((e) => e.event === "THIN_TESTER").restored, true);
+    assert.equal(evs.find((e) => e.event === "THIN_TESTER").cost_usd, 0);
+    assert.deepEqual(evs.find((e) => e.event === "THIN_PROBES_FILTERED").dropped, { p1: "passes_on_base" });
+  });
+  it("restore with nothing kept is no oracle, still without a tester", async () => {
+    const { ctx } = fx2({ restore: async () => ({ probes: [{ ...man("p1"), code: "x" }], kept: [], dropped: { p1: "passes_on_base" }, rulings: {}, disputes: {} }) });
+    ctx.tester = async () => { throw new Error("no tester"); };
+    assert.equal((await runThinStep(ctx)).fallback, "no_oracle");
+  });
+  it("a restore that throws or has no probes falls back to the tester", async () => {
+    const a = fx2({ rcs: { p1: [1, 0] }, reply: "fixed", restore: async () => { throw new Error("x"); } });
+    assert.equal((await runThinStep(a.ctx)).stop, "all_pass");
+    const b = fx2({ rcs: { p1: [1, 0] }, reply: "fixed", restore: async () => ({ probes: [], kept: [] }) });
+    assert.equal((await runThinStep(b.ctx)).stop, "all_pass");
+  });
+});
+
+describe("runThinGate: the merge-time gate (#6769)", () => {
+  const st = (ids) => ({ kept: ids.map((id) => ({ ...man(id), code: `exit ${id}` })), dropped: {}, rulings: {}, ruledValid: new Set(), disputeLog: {} });
+  const gate = (o = {}) => {
+    const evs = [], sent = []; let head = 0, k = 0;
+    const script = o.script ?? [["p1"], []];
+    const ctx = {
+      ev: (e) => evs.push(e),
+      recheck: async () => { const f = script[Math.min(k++, script.length - 1)]; return { probeFail: f.map((id) => ({ ...man(id), code: `exit ${id}` })), checkFail: [], passed: 3 - f.length, results: Object.fromEntries(f.map((id) => [id, { rc: 1, output: `out ${id}` }])) }; },
+      resume: async (prompt) => { sent.push(prompt); if (o.commit !== false) head++; return { text: o.reply ?? "" }; },
+      checkpoint: async () => {}, head: async () => String(head), adjudicate: o.adjudicate, persist: async () => {},
+    };
+    return { ctx, evs, sent };
+  };
+  it("green: nothing is sent to the builder", async () => {
+    const { ctx, sent } = gate({ script: [[]] });
+    assert.deepEqual(await runThinGate(ctx, st(["p1"]), makeStuckDetector()), { status: "green" });
+    assert.equal(sent.length, 0);
+  });
+  it("a red probe goes to the same session with its code and output; a commit returns fixed for the caller to push and re-verify", async () => {
+    const { ctx, sent } = gate();
+    const r = await runThinGate(ctx, st(["p1"]), makeStuckDetector());
+    assert.deepEqual([r.status, r.head], ["fixed", "1"]);
+    assert.match(sent[0], /### probe p1/); assert.match(sent[0], /exit p1/); assert.match(sent[0], /out p1/);
+  });
+  it("red with no commit and no dispute is stuck: red / no_commit_no_dispute", async () => {
+    const { ctx } = gate({ commit: false });
+    const r = await runThinGate(ctx, st(["p1"]), makeStuckDetector());
+    assert.deepEqual([r.status, r.stop, r.failing], ["red", "no_commit_no_dispute", ["p1"]]);
+  });
+  it("the stuck detector is kept across calls: three red gates with no new best pass count stop it", async () => {
+    const det = makeStuckDetector(), s = st(["p1"]);
+    const out = [];
+    for (let i = 0; i < 4; i++) { const { ctx } = gate({ script: [["p1"]] }); out.push((await runThinGate(ctx, s, det)).status); }
+    assert.deepEqual(out, ["fixed", "fixed", "fixed", "red"]);
+  });
+  it("a disputed red probe is adjudicated: invalid drops it and the gate reruns to green; no ruling is no_ruling", async () => {
+    const s = st(["p1", "p2"]);
+    const g1 = gate({ commit: false, reply: "DISPUTE p1: wrong", script: [["p1"], []], adjudicate: async () => ({ ruling: "invalid", reason: "r" }) });
+    assert.equal((await runThinGate(g1.ctx, s, makeStuckDetector())).status, "green");
+    assert.deepEqual(s.kept.map((m) => m.id), ["p2"]);
+    const g2 = gate({ commit: false, reply: "DISPUTE p1: wrong", adjudicate: async () => null });
+    const r = await runThinGate(g2.ctx, st(["p1"]), makeStuckDetector());
+    assert.deepEqual([r.status, r.unruled], ["no_ruling", ["p1"]]);
   });
 });

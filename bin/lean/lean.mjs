@@ -169,7 +169,7 @@ import { makeGapAuditor, parseGapConfig } from "./lane-audit-gap.mjs"; // #6078
 import { parseForgeYaml } from "../forge-utils.mjs";
 import { planStale, stackedBaseBlock, validStackedOn, cascadeDecision, invalidatedChecks } from "./stacking.mjs";
 import { runLightStep, runLightTests, lightBuildPrompt, upgradeNote, renderLiteReceipt } from "./lightlane.mjs";
-import { parseThinConfig, runThinStep, thinBuildPrompt, thinContract, probeCommand, issueClass, testerPrompt, parseManifest, trustedIssueText, THIN_TESTER_SYSTEM } from "./thin.mjs"; // #6767: lean.lane_mode / thin_*; #6768: the thin lane step
+import { parseThinConfig, runThinStep, thinBuildPrompt, thinContract, probeCommand, issueClass, testerPrompt, parseManifest, trustedIssueText, THIN_TESTER_SYSTEM, runThinGate, readThinArtifact, renderThinArtifactParts, adjudicatePrompt, parseRuling, makeStuckDetector } from "./thin.mjs"; // #6767: lean.lane_mode / thin_*; #6768: the thin lane step; #6769: merge gate, adjudicator, FORGE:THIN_PROBES
 
 import { stampBody } from "./origin-stamp.mjs";
 import { bindOutcome, bindDeclared } from "./outcomestate.mjs"; // #6654
@@ -452,7 +452,8 @@ export async function runCore(o) {
   let stackedOn = planOnly ? null : validStackedOn(o.stackedOn);
   const cascadeLog = { kinds: [], costUsd: 0, ms: 0 }; // #5833: cascades of this stacked lane and what the rework cost
   let stackInvalidation = null; // #5833: {changedPaths} narrows postMergeGate to the checks the dependency's final diff invalidates
-  const withLink = (body) => `${issuePrMarker(issue)}\n${body}`; // #5505: the issue → PR link GitHub does not record for a staging PR
+  let thinArtifactUrl = null; // #6769: the FORGE:THIN_PROBES comment of a thin lane; linked from its PR body
+  const withLink = (body) => `${issuePrMarker(issue)}\n${body}${thinArtifactUrl ? `\n\n## Thin-path acceptance probes\nThe independent probes that gated this change, kept and dropped with their reasons: ${thinArtifactUrl}` : ""}`; // #5505: the issue → PR link GitHub does not record for a staging PR
   const closeBlockers = (reason, exceptPr = null) => openPrBlockingClose({ repo, io: { gh: ghw }, issue, reason, exceptPr }).catch(() => []); // #5505: fail open
   let branch = `feat/issue-${issue}-lean`; // #5469: an adopted PR's own head branch replaces it
   const wt = join(o.worktreeRoot ?? join(cwd, ".claude", "worktrees"), `lean-${issue}`);
@@ -650,8 +651,8 @@ export async function runCore(o) {
   let adequacy = null, adequacyIn = {}, adequacyTel = null; // #5449: the Test adequacy rows of the last gate and the facts they were computed from
   let riskEnforced = null, gateRan = false; // #4398: declared risk paths that made a shadow lane enforce (sticky); the gate ran
   let done = null, finishing = null, wtCreated = false, salvagedRef = null;
-  let thinTried = false, thinFallback = null, thinKept = null, thinRounds = null, thinStop = null, thinTesterUsd = 0, thinTesterMs = 0; // #6768: the thin lane (lean.lane_mode thin) ran a thin step; the rest is what RUN_TERMINAL and MERGE_LEDGER carry
-  const thinFields = () => ({ issue_class: issueClass(iss?.labels), ...(thinTried ? { thin_fallback: thinFallback, thin_probes_kept: thinKept ?? 0, thin_rounds: thinRounds ?? 0, thin_stop: thinStop, tester_usd: Math.round(thinTesterUsd * 1e6) / 1e6, tester_ms: Math.round(thinTesterMs) } : {}) });
+  let thinTried = false, thinFallback = null, thinKept = null, thinRounds = null, thinStop = null, thinTesterUsd = 0, thinTesterMs = 0, thinDisputes = 0, thinGateResult = null; // #6769: disputes raised and the merge gate result; #6768: the thin lane (lean.lane_mode thin) ran a thin step; the rest is what RUN_TERMINAL and MERGE_LEDGER carry
+  const thinFields = () => ({ issue_class: issueClass(iss?.labels), ...(thinTried ? { thin_fallback: thinFallback, thin_probes_kept: thinKept ?? 0, thin_rounds: thinRounds ?? 0, thin_stop: thinStop, tester_usd: Math.round(thinTesterUsd * 1e6) / 1e6, tester_ms: Math.round(thinTesterMs), thin_disputes: thinDisputes, thin_merge_gate: thinGateResult } : {}) });
   let light = false, modelMs = 0; // #4451: the light lane finished without an upgrade (the same structure/hotspot gates as the full lane, #4502); summed session time
   let lightVerdict = null, lightUpgrade = null; // #4453: the eligibility verdict and the upgrade reason codes, on the run result for the bench
   let recoverUnlabelled = false; // #4297: the recovery lane removed needs-human; a final ci-pending (or needsHuman()) puts it back
@@ -2293,7 +2294,8 @@ export async function runCore(o) {
       T.decisions.push(`Issue edited during the run (${old} -> ${now}); ${stage} uses the current text`);
     }
     // Declared before endIfBlocked, which reads `frozen` (#6425); it is first assigned in the plan step below.
-    let thinGated = false, thinRecheck = null; // #6768: set by the thin lane once its probes gate the merge; every guard below is a no-op while false; thinRecheck re-runs them at a moved head
+    let thinRound = null, thinTr = null, thinBuildText = "", thinHead = null, thinVerify = null, thinAdjudicate = null, thinPersist = null, thinSnap = null, thinGatedHash = null, thinState = null, thinProbedHead = null, thinGateDet = null; // #6769: adjudicator effect, artifact writer, the artifact snapshot, the contract hash the probes gate, the probe state, the head the probes last ran on, the merge gate stuck detector
+    let thinGated = false, thinRecheck = null, thinGate = null; // #6769: thinGate is the merge-time probe gate (thinMergeGate, below); #6768: set by the thin lane once its probes gate the merge; every guard below is a no-op while false; thinRecheck re-runs them at a moved head
     let frozen = null, hash = null, planned = false, files = [], split = null, planMisses = null; // planMisses (#5331): validate preflight misses from this run
     /** A typed block ends the run; an untyped one climbs the #6425 ladder (env end, contract recovery, one fresh top session, else one corrective resume). `freshBase`: the plan prompt when no contract is frozen yet. */
     async function endIfBlocked(freshBase = null) {
@@ -2961,12 +2963,50 @@ export async function runCore(o) {
           return { ran: commands.length, failing };
         });
         const sessionHead = async () => String(await git(["rev-parse", "HEAD"]).catch(() => "")).trim();
+        const trustedC = (c) => c?.__mine === true || isTrustedIssueComment(c);
+        const issueTrusted = trustedIssueText({ title: iss.title, body: iss.body ?? "", authorTrusted, comments: trustedComments, trusted: (c) => !/<!--\s*FORGE:/.test(String(c?.body ?? "")) });
+        const adjDir = `${tmpRoot}/thin-adj-${issue}`;
+        thinAdjudicate = async ({ probe, code, output, reason }) => { // #6769: one fresh session per dispute; it sees the issue text, the probe and the builder's reason, no tools and no tree
+          if (!issueTrusted.ok) return null; // #6756: no trusted issue text, no ruling
+          const t0a = now();
+          await io.fs.write(`${adjDir}/ADJUDICATOR_SCRATCH.txt`, "empty scratch folder: the adjudicator reads nothing from the repository\n");
+          const rr = await callRunner({ role: "adjudicator", issue, cwd: adjDir, model: thinCfg.testerModel ?? reviewerModel, resume: null, noTools: true, system: "You are a neutral adjudicator of one acceptance probe. Reply in one line.", idleMs: Math.round(cliIdleMinutes * 60000), maxMs: Math.round(cliMaxMinutes * 60000),
+            prompt: adjudicatePrompt({ issueText: issueTrusted.text, probe, code, output, reason }) });
+          await attempt("tester", ++attemptN, { ...rr, sessionId: null }, null, "thin_tester"); // the adjudicator is an independent session like the tester: same phase and trigger
+          const usd = Number(rr?.costUsd); thinTesterUsd += Number.isFinite(usd) ? usd : 0; thinTesterMs += Number(rr?.durationMs) || (now() - t0a);
+          return parseRuling(rr?.text);
+        };
+        thinPersist = async (snap) => { // #6769: the FORGE:THIN_PROBES artifact: edited in place, one comment per part; best effort
+          if (snap) thinSnap = { ...thinSnap, ...snap };
+          if (!thinSnap) return;
+          if (thinState?.kept) thinSnap = { ...thinSnap, kept: thinState.kept.map((m) => m.id) }; // the keep list is a copy: a merge-gate ruling can drop a probe after the snapshot
+          const parts = renderThinArtifactParts({ base, ...thinSnap, ...(thinGatedHash ? { gated: thinGatedHash } : {}) });
+          const mine = allComments().filter((c) => /^\s*<!--\s*FORGE:THIN_PROBES\b/.test(String(c?.body ?? "")) && trustedC(c));
+          for (let i = 0; i < parts.length; i++) {
+            const body = capComment(parts[i]);
+            const prior = mine.find((c) => (c.__part ?? (/part=(\d+)\//.exec(String(c.body))?.[1] ?? "1")) == String(i + 1) && commentId(c));
+            const id = prior ? commentId(prior) : null;
+            if (id) { try { await ghw(["api", "-X", "PATCH", `repos/${repo}/issues/comments/${id}`, "-f", `body=${body}`]); prior.body = body; if (i === 0) thinArtifactUrl = prior.url ?? thinArtifactUrl; continue; } catch { /* deleted or not ours: a new comment */ } }
+            const out = String(await ghw(["issue", "comment", String(issue), "-R", repo, "--body", body])).trim();
+            const url = /https?:\/\/\S+/.exec(out)?.[0] ?? null;
+            localPosts.push({ body, url, __mine: true, __part: String(i + 1) });
+            if (i === 0 && url) thinArtifactUrl = url;
+          }
+        };
         const buildText = thinBuildPrompt(issue, tcOpts()) + invariantsBuildRule(vcfg.invariants) + (ctxCfg.mode === "on" ? contextPackNote(ctxPack) : "");
         let tr;
         try {
           tr = await runThinStep({ ev, testerModel: thinCfg.testerModel ?? reviewerModel,
+            restore: async () => { // #6769: a relaunched lane rebuilds its probes from the FORGE:THIN_PROBES comment of the earlier run and never reruns the tester
+              const art = readThinArtifact(allComments(), { trusted: trustedC }); // a probe is executed code: only a trusted author's comment counts
+              if (!art?.probes?.length) return null;
+              for (const m of art.probes) if (/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(m.file)) await io.fs.write(`${probeDir}/${m.file}`, m.code ?? "");
+              T.decisions.push(`Thin lane: ${art.probes.length} probe(s) restored from the FORGE:THIN_PROBES comment; the tester was not run again`);
+              return art;
+            },
+            adjudicate: thinAdjudicate, persist: thinPersist,
             tester: async () => {
-              const ti = trustedIssueText({ title: iss.title, body: iss.body ?? "", authorTrusted, comments: trustedComments, trusted: (c) => !/<!--\s*FORGE:/.test(String(c?.body ?? "")) }); // engine comments carry the builder's side of the story
+              const ti = issueTrusted; // engine comments carry the builder's side of the story: filtered out above
               if (!ti.ok) return { manifest: [], code: {}, note: "untrusted_author" };
               const t0t = now();
               const prepared = await prepareEnv({ git, baseRef: base, baseDir, prepareDeps: io.deps?.prepare ? (d) => io.deps.prepare({ wt: d, repoKey: depcacheNamespace({ repo, fallback: repoKey(cwd) }), env: toolchain?.env ?? undefined }) : null });
@@ -2991,7 +3031,11 @@ export async function runCore(o) {
             dispose: async () => { await git(["worktree", "remove", "--force", baseDir]).catch(() => {}); } });
         } catch (e) { if (e?.thinEnd) return e.thinEnd; throw e; }
         thinKept = tr.kept?.length ?? 0; thinRounds = tr.rounds ?? null; thinStop = tr.stop ?? null;
+        thinDisputes = Object.keys(tr.probeState?.disputeLog ?? {}).length;
         let fallback = tr.fallback ?? null;
+        if (!fallback && tr.stop === "no_ruling") { // #6769: a dispute the adjudicator gave no parseable ruling on is neither dropped nor sent back: a human decides
+          return await needsHuman(`The thin lane's builder disputed probe(s) ${tr.unruled.join(", ")} and the adjudicator gave no parseable ruling; nothing merged. The branch holds the builder's work:\n${tr.unruled.map((id) => `- probe ${id}: ${String(tr.probeState.disputeLog[id] ?? "").split("\n")[0].slice(0, 200)}`).join("\n")}`, OUTCOME_CODES.THIN_DISPUTED);
+        }
         if (!fallback && tr.stop !== "all_pass") {
           const list = [...tr.probeFail.map((m) => `- probe ${m.id}${m.checks ? `: ${m.checks}` : ""}${tr.disputes[m.id] ? ` (disputed by the builder: ${String(tr.disputes[m.id]).split("\n")[0].slice(0, 200)})` : ""}`), ...tr.checkFail.map((c) => `- declared check \`${c.command}\` (exit ${c.rc})`)].join("\n");
           return await needsHuman(`The thin lane could not satisfy its independent acceptance probes (stopped: ${tr.stop} after ${tr.rounds} round(s)); nothing merged. The branch holds the builder's work:\n${list}`, OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED);
@@ -3017,14 +3061,29 @@ export async function runCore(o) {
           await claimSurfaceSlots(frozen);
           ev({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: 0, derived: "thin", named_files: namedPaths(iss.body ?? "").length });
           await emit({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: 0, derived: "thin", named_files: namedPaths(iss.body ?? "").length });
-          T.decisions.push(`Thin lane: one builder session${tr.rounds > 1 ? ` and ${tr.rounds - 1} probe feedback round(s)` : ""}, ${tr.kept.length} independent probe(s) all passing, contract ${hash} derived from the diff; gated by the probes, no conformance review`);
+          T.decisions.push(`Thin lane: one builder session${tr.rounds > 1 ? ` and ${tr.rounds - 1} probe feedback round(s)` : ""}, ${tr.kept.length} independent probe(s) all passing${Object.keys(tr.probeState?.rulings ?? {}).length ? " (after adjudication)" : ""}, contract ${hash} derived from the diff; gated by the probes, no conformance review`);
+          thinState = tr.probeState; thinProbedHead = await sessionHead(); thinVerify = { probes: tr.kept.length, failing: [] }; thinGatedHash = hash; thinGateDet = makeStuckDetector();
+          const droppedInvalid = Object.keys(tr.probeState?.rulings ?? {}).filter((id) => tr.probeState.rulings[id] === "invalid");
+          if (droppedInvalid.length) T.decisions.push(`FORGE:DECISION: THIN_ADJUDICATED: probe(s) ${droppedInvalid.join(", ")} ruled invalid by a fresh adjudicator and dropped from the gate (the ruling is in the FORGE:THIN_PROBES comment)`);
+          try { await thinPersist?.({ rounds: tr.rounds, stop: tr.stop }); } catch (e) { T.anomalies.push(`FORGE:THIN_PROBES artifact not written: ${String(e?.message ?? e).split("\n")[0].slice(0, 160)}`); } // best effort: the lane never fails for the comment; the artifact now also names the contract the probes gate
+          /** One run of the kept probes and the declared checks on the lane worktree's head. -> {probeFail, checkFail, passed, results} or {done} when a base-red guard already ended the lane. */
+          const thinProbeRound = async () => {
+            let results, ck;
+            try { results = await probeRun({ where: "head", entries: tr.kept }); ck = await checkRun(); } catch (e) { if (e?.thinEnd) return { done: e.thinEnd }; throw e; }
+            const probeFail = tr.kept.filter((m) => results[m.id]?.rc !== 0);
+            const checkFail = ck.failing.map((c, i) => ({ id: `check${i + 1}`, command: c.command, rc: c.rc, output: c.output }));
+            thinProbedHead = await sessionHead();
+            thinVerify = { probes: tr.kept.length, failing: [...probeFail.map((m) => m.id), ...checkFail.map((c) => c.id)] }; // the forgedock/verify check-run (reportVerify) carries the thin gate
+            return { probeFail, checkFail, passed: tr.kept.length - probeFail.length + Math.max(0, (Number(ck.ran) || 0) - checkFail.length), results };
+          };
           thinRecheck = async () => { // a moved head (base-sync, CI fix): the kept probes and the declared checks run again
-            let pr, ck;
-            try { pr = await probeRun({ where: "head", entries: tr.kept }); ck = await checkRun(); } catch (e) { if (e?.thinEnd) return { done: e.thinEnd }; throw e; } // a base-red guard already finished the lane: hand its result to the caller
-            const failures = [...tr.kept.filter((m) => pr[m.id]?.rc !== 0).map((m) => ({ code: "thin.probe_failed", detail: `probe ${m.id}${m.checks ? ` (${m.checks})` : ""} exit ${pr[m.id]?.rc}. Probe code:\n${m.code ?? ""}\nFull output (nothing cut, #6734):\n${String(pr[m.id]?.output ?? "")}` })), ...ck.failing.map((c) => ({ code: "thin.check_failed", detail: `declared check ${c.command} exit ${c.rc}. Full output (nothing cut, #6734):\n${String(c.output ?? "")}` }))];
+            const r = await thinProbeRound();
+            if (r.done) return { done: r.done }; // a base-red guard already finished the lane: hand its result to the caller
+            const failures = [...r.probeFail.map((m) => ({ code: "thin.probe_failed", detail: `probe ${m.id}${m.checks ? ` (${m.checks})` : ""} exit ${r.results[m.id]?.rc}. Probe code:\n${m.code ?? ""}\nFull output (nothing cut, #6734):\n${String(r.results[m.id]?.output ?? "")}` })), ...r.checkFail.map((c) => ({ code: "thin.check_failed", detail: `declared check ${c.command} exit ${c.rc}. Full output (nothing cut, #6734):\n${String(c.output ?? "")}` }))];
             ev({ event: "THIN_RECHECK", probes: tr.kept.length, failing: failures.length });
             return { fail: failures.length > 0, verdict: failures.length ? "NONCONFORMING" : "CONFORMS", reason: failures.map((f) => `${f.code}: ${f.detail}`).join("; "), failures };
           };
+          thinRound = thinProbeRound; thinTr = tr; thinBuildText = buildText; thinHead = sessionHead; // the merge gate (thinGate, defined with the merge phase below) reuses these
           stage = "plan"; liveKeys = ["investigation"]; result = (await readResult()) ?? result;
         }
       }
@@ -4776,9 +4835,12 @@ export async function runCore(o) {
       if (vcfg.checkRun !== true) return;
       let head = "";
       try { head = String(await git(["rev-parse", "HEAD"])).trim(); } catch { return; }
-      if (!head || verifyReported.has(head)) return;
-      verifyReported.add(head);
-      const r = verifyReport({ head, ...verifyFacts, contract: effective, result });
+      if (!head) return;
+      if (thinGated && thinProbedHead && head !== thinProbedHead) return; // #6769: the thin probes have not run at this head yet: thinGate reports it with the real result, never a stale step-time one
+      const vkey = `${head}|${thinGated && thinVerify ? JSON.stringify(thinVerify) : ""}`; // a changed thin result at the same head is reported again
+      if (verifyReported.has(vkey)) return;
+      verifyReported.add(vkey);
+      const r = verifyReport({ head, ...verifyFacts, ...(thinGated && thinVerify ? { thin: thinVerify } : {}), contract: effective, result });
       let posted = false, url = null, error = null;
       try {
         if (!io.createCheckRun) throw new Error("no Checks API seam");
@@ -5045,6 +5107,34 @@ export async function runCore(o) {
     let syncs = 0, sameBaseSyncs = 0, lastSyncBase = null, mergeRetries = 0;
     const MAX_SYNCS = 2;
     const gitOut = async (args) => { try { return String(await git(args)).trim(); } catch { return ""; } };
+    /**
+     * #6769: the merge-time probe gate. Null: the probes already ran on exactly this head (or are green now). {again: true}: the builder
+     * fixed a red probe and the new head goes back through CI. Else a terminal result (thin.probe_red / thin.disputed / a base-red end).
+     */
+    thinGate = async () => {
+      const head = String(await git(["rev-parse", "HEAD"]).catch(() => "")).trim();
+      if (head && head === thinProbedHead) { ev({ event: "THIN_MERGE_GATE", head, reran: false, result: "unchanged" }); thinGateResult ??= "unchanged"; return null; }
+      let ended = null;
+      const g = await runThinGate({ ev, adjudicate: thinAdjudicate, persist: () => thinPersist?.(),
+        recheck: async () => { const r = await thinRound(); if (r.done) { ended = r.done; return { probeFail: [], checkFail: [], passed: 0, results: {} }; } return r; },
+        resume: (prompt) => phaseLedger.during("thin_probe", () => builder(++attemptN, sessionId ? prompt : `${thinBuildText}\n\n${prompt}`, sessionId, false, () => `${thinBuildText}\n\n${prompt}`, { mode: "resume", trigger: "thin_probe", noCeiling: true, noTurnBudget: true })),
+        checkpoint: () => checkpoint("thin merge gate"), head: thinHead }, thinState, thinGateDet);
+      if (ended) return ended;
+      thinDisputes = Object.keys(thinState.disputeLog).length;
+      ev({ event: "THIN_MERGE_GATE", head, reran: true, result: g.status, ...(g.stop ? { stop: g.stop } : {}), failing: g.failing ?? [] });
+      thinGateResult = g.status;
+      if (g.status === "green") { T.decisions.push(`Thin merge gate: the head moved after the probes last ran (${head.slice(0, 12)}); the kept probes and declared checks ran again and pass`); await reportVerify(); return null; }
+      if (g.status === "fixed") {
+        await gitPush(["push", "origin", branch]); // plain push of the builder's fix commit: never force
+        localHead = await gitOut(["rev-parse", "HEAD"]); revokeAttest("head moved by a thin merge-gate fix round");
+        T.decisions.push(`Thin merge gate: a probe was red after the head moved; the same builder session fixed it (${localHead.slice(0, 12)}); CI runs again`);
+        return { again: true };
+      }
+      await reportVerify();
+      if (g.status === "no_ruling") return await needsHuman(`The thin lane's builder disputed probe(s) ${g.unruled.join(", ")} at the merge gate and the adjudicator gave no parseable ruling; nothing merged.`, OUTCOME_CODES.THIN_DISPUTED);
+      const list = [...(g.probeFail ?? []).map((m) => `- probe ${m.id}${m.checks ? `: ${m.checks}` : ""}`), ...(g.checkFail ?? []).map((c) => `- declared check \`${c.command}\` (exit ${c.rc})`)].join("\n");
+      return await needsHuman(`The thin lane's independent probes are still red at the merge head ${head.slice(0, 12)} after the base moved (stopped: ${g.stop}); nothing merged:\n${list}`, OUTCOME_CODES.THIN_PROBE_RED);
+    };
     /** CONFLICTING / DIRTY, or UNKNOWN after one short re-poll. Unreadable state counts as not conflicting. */
     const prConflicting = async () => {
       for (let i = 0; i < 2; i++) {
@@ -5169,6 +5259,7 @@ export async function runCore(o) {
       const engineOnly = !ciFixes && !pm.fixed && !dupFixed && (clean || detResolved) && (!sq?.renumbered || sq.deterministic); // #4386: no builder touched the delta
       if (!isSplit && engineOnly && (detResolved || sq?.deterministic)) rereview = "not required (deterministic renumber + base merge)";
       else if (!isSplit && docsOnlySync && !ciFixes && !pm.fixed && !dupFixed && !sq?.renumbered) rereview = "not required (documentation-only conflicts; lane code diff unchanged)";
+      else if (thinGated && after !== before) rereview = "deferred to the thin merge gate (#6769): the kept probes and declared checks run again at the merge head";
       else if (!isSplit && (!clean || sq?.renumbered || ciFixes || pm.fixed || dupFixed)) {
         let rv = await doReview();
         if (rv.done) return rv.done;
@@ -5262,7 +5353,7 @@ export async function runCore(o) {
         lost = lost.filter((id) => !ran?.[id]);
       }
       if (lost.length) T.anomalies.push(`Validate result(s) ${lost.join(", ")} missing after a CI fix round on PR #${pr}: recorded, the lane continues (CI is the judge; #6083)`);
-      let rv = await doReview(); // never merge an unreviewed head
+      let rv = thinGated ? { fail: false, verdict: "CONFORMS", reason: "thin lane: the kept probes run again at the merge gate (#6769)" } : await doReview(); // never merge an unreviewed head; a thin lane's head is judged by thinGate
       if (!rv) return await needsHuman("Reviewer returned no parseable verdict after a CI fix round.", OUTCOME_CODES.REVIEW_NO_VERDICT);
       if (rv.done) return rv.done;
       if (rv.env) return await envNeedsHuman(rv.env);
@@ -5588,6 +5679,9 @@ export async function runCore(o) {
       if (attested.size && await baseMovedPastHead()) { // #6109: a concurrent lane moved the base after the attestation: re-sync, re-verify on real CI
         const rs = await baseSync("base moved after the CI attestation"); if (rs) return rs;
         localHead = await gitOut(["rev-parse", "HEAD"]); revokeAttest("base moved after the attestation"); continue;
+      }
+      if (thinGated && thinGate) { // #6769: a thin lane never merges on stale or contested evidence: a head the probes did not run on is judged again first
+        const tg = await thinGate(); if (tg?.again) continue; if (tg) return tg;
       }
       T.merge = [policyText, `merged at ${localHead.slice(0, 12)}`];
       laneGuard(resumed?.base ?? lane, "merge");
