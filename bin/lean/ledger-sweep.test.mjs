@@ -136,4 +136,11 @@ exit 0
     const out = applyLedgerUpdate("- [ ] R1 one <!-- FORGE:KEY: 11#R1 -->", 11, { reason: "not_planned", why: "dup <!-- FORGE:KEY: 9#R9 --!> then y" });
     assert.match(out, /not planned: dup then y <!-- FORGE:KEY: 11#R1 -->$/);
   });
+  it("SEC-3: a reason with --!>, --> or an unclosed comment leaves no angle brackets or comment closers", () => {
+    for (const why of ["a --!> b", "a --> b", "a <!-- unclosed --!", "x <!-- y --!> z <!-- w"]) {
+      const out = applyLedgerUpdate("- [ ] R1 one <!-- FORGE:KEY: 11#R1 -->", 11, { reason: "not_planned", why });
+      const body = out.replace(/ <!-- FORGE:KEY: 11#R1 -->$/, "");
+      assert.ok(!/[<>]|--!>/.test(body), out);
+    }
+  });
 });

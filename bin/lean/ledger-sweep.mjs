@@ -37,7 +37,7 @@ export function applyLedgerUpdate(line, source, src) {
   const link = new RegExp(`(^|[^\\w/])#${source}\\b`).test(text) ? "" : ` (#${source})`;
   if (src.reason === "not_planned") {
     // #6848: the reason is text from an issue comment: it never carries an HTML comment or marker into the ledger line (a `FORGE:KEY` there could spoof a dedupe key)
-    const why = String(src.why ?? "").replace(/<!--[\s\S]*?(?:--!?>|$)/g, "").replace(/-->|[<>]/g, "").replace(/\s+/g, " ").trim();
+    const why = String(src.why ?? "").replace(/<!--[\s\S]*?(?:--!?>|$)/g, "").replace(/--!?>|[<>]/g, "").replace(/\s+/g, " ").trim();
     return `${m[1]}[x] ~~${text}~~${link} not planned${why ? `: ${why}` : ""} ${marker}`;
   }
   return `${m[1]}[x] ${text}${link}${src.pr ? ` closed by #${src.pr}` : " closed"} ${marker}`;
