@@ -2393,6 +2393,12 @@ describe("#6764 lane keep-open and post-promotion routing", () => {
     assert.equal(laneKeptOpen({ comments: [c("<!-- FORGE:TRACKED -->\n## Left open: partial"), c("<!-- FORGE:TRACKED -->\n## Remaining work tracked")] }), false);
     assert.equal(laneKeptOpen({}), false);
   });
+  it("production-after-promotion check with a write verb routes to post-deploy; resource needs and bare write items stay off", () => {
+    assert.equal(hostRoute({ bucket: "host", why: "TripAdvisor page actually retrieved: can only be checked on production after promotion, once the fetcher is updated" }), "post-deploy");
+    assert.equal(hostRoute({ bucket: "host", why: "update the rows after promotion" }), "host");
+    assert.equal(hostRoute({ bucket: "host", why: "log in with the account on production after promotion" }), "host");
+    assert.equal(hostRoute({ bucket: "host", why: "write the row on production before promotion" }), "host");
+  });
   it("post-promotion deferral routes to post-deploy, not host", () => {
     assert.equal(followupClass({ disposition: "defer", bucket: "host", why: "TripAdvisor page actually retrieved: checkable on production after promotion" }), "post-deploy");
     assert.equal(hostRoute({ bucket: "host", why: "read-only prod query before promotion" }), "host");

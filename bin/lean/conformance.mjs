@@ -1878,11 +1878,18 @@ export function intakeHostWork(body) {
   const host = items.length > 0 && items.every((t) => (LIVE_EVIDENCE_RE.test(t) || READONLY_PROD_RE.test(t)) && !EXTERNAL_NEED_RE.test(t));
   return { host, items: host ? items : [] };
 }
+/** #6764: EXTERNAL_NEED_RE without its trailing write-verb group (credentials, spend, an account, a third party, a customer). */
+const EXTERNAL_RESOURCE_RE = new RegExp(EXTERNAL_NEED_RE.source.replace(/\|\\b\(\?:delete\|.*$/, ""), "i");
+/** #6764: text saying the check happens on production after promotion. */
+const PROD_AFTER_PROMOTION_RE = /\b(?:on|in) (?:the )?(?:live )?prod(?:uction)? after (?:promotion|release|deploy)|only (?:be )?(?:checked|verified|observed) (?:on|in) prod(?:uction)?/i;
 const PRE_PROMOTION_RE = /(?:before|pre)[- ]?(?:promotion|release|deploy)/i;
 /** #5186: an explicit host deferral that is post-promotion text (and needs nothing external) joins the release rollup; work needed before promotion stays host. Single source for scripts/file-deferred-followups.sh host_route (#5197). */
 export function hostRoute(r) {
   const text = `${r?.bucket ?? ""} ${r?.why ?? ""}`;
-  return POST_PROMOTION_RE.test(text) && !PRE_PROMOTION_RE.test(text) && !EXTERNAL_NEED_RE.test(text) ? "post-deploy" : "host";
+  if (PRE_PROMOTION_RE.test(text)) return "host";
+  if (POST_PROMOTION_RE.test(text) && !EXTERNAL_NEED_RE.test(text)) return "post-deploy";
+  // #6764: an item that can only be observed on production after promotion belongs on the rollup even when its text names a write verb (the verb describes the thing observed); only a resource need keeps it off.
+  return PROD_AFTER_PROMOTION_RE.test(text) && !EXTERNAL_RESOURCE_RE.test(text) ? "post-deploy" : "host";
 }
 /** #6764: true when the lane's newest FORGE:TRACKED / FORGE:FOLLOWUP_PENDING comment says "Left open", or the issue awaits an outcome or measurement: the batch must not close it. `issue` is `gh issue view --json comments,labels`. */
 export function laneKeptOpen(issue) {
