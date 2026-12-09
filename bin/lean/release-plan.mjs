@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { resolvePath } from "./release-unitmap.mjs";
 import { deriveFacts, riskOf } from "./release-classify.mjs";
 import { priorityOf } from "./issuewatch-release.mjs";
+import { isPartialHandOff } from "./promotion-evidence.mjs";
 import { trailingMedian, applyOnExceed, parseBudgetConfig } from "./release-minutes.mjs";
 
 export const PLAN_SCHEMA = "forgedock.release.plan/v1";
@@ -109,7 +110,8 @@ export function buildPlan({ issues, policy, policySha, liveSha, lanes = {}, now 
   for (const i of pool) {
     const n = i.number, ls = names(i);
     if (ls.includes("epic")) { exclude(n, "epic", "epics are not built"); continue; }
-    const hit = ls.filter((l) => skip.includes(l) || l.startsWith("parked:"));
+    const partial = isPartialHandOff(i.comments); // #6680: a partly merged issue keeps its label but its deferred requirements stay workable
+    const hit = ls.filter((l) => (skip.includes(l) && !(partial && l === "awaiting-promotion")) || l.startsWith("parked:"));
     if (hit.length) { exclude(n, "plan.skip_labels", `labelled ${hit.join(", ")}`); continue; }
     if (policy?.plan?.require_design_gate !== false && ls.includes("design:needed") && !ls.includes("design:approved")) { exclude(n, "design_gate", "design:needed without design:approved"); continue; }
     let rec = recordOf(i.comments);

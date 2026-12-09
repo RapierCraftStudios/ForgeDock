@@ -564,6 +564,24 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
     } finally { await d.close(); }
   });
 
+  it("#6696: an unconsumed-input stall on a hosted batch persists across ticks (not raised then cleared in the same tick)", async () => {
+    const dir = tmpDir("schedd-unrun6696-"), root = join(dir, "batches"), id = "b20261206-042735-6696", lines = [];
+    const b = openBatch(root, id);
+    b.writePlan({ daemon: true, repo: "o/r", created: new Date().toISOString() });
+    b.store.save({ v: 1, order: [1], results: {}, running: { 1: {} }, pending: [], parallel: 2 });
+    writeFileSync(join(b.dir, "add"), "[5]\n");
+    const old = new Date(Date.now() - 60000);
+    utimesSync(join(b.dir, "add"), old, old);
+    const runBatch = async ({ sink }) => { sink.batch({ id, dir: b.dir }); return await new Promise(() => {}); }; // a hosted runner that never consumes the add
+    const d = await startDaemon({ dir, root, runBatch, log: (m) => lines.push(m), resumeOnStart: false, stallCheckMs: 50, unrunStaleMs: 1 });
+    try {
+      await until(() => existsSync(join(b.dir, "health.json")) && readFileSync(join(b.dir, "health.json"), "utf8").includes("unconsumed"), 8000);
+      await new Promise((r) => setTimeout(r, 400)); // several more ticks
+      assert.ok(readFileSync(join(b.dir, "health.json"), "utf8").includes("unconsumed"), "the stall is still recorded");
+      assert.ok(!lines.some((l) => /STALL CLEARED/.test(l)), "no raise/clear flap");
+    } finally { await d.close(); }
+  });
+
   it("R3: efficiencyTick reads forge.yaml from plan.cwd (not the daemon cwd) and spawns introspect there", async () => {
     const dir = tmpDir("schedd-slo-cwd-"), root = join(dir, "batches"), repo = join(dir, "repo"), id = "b20261126-000000-6025", ghCalls = [], spawned = [];
     mkdirSync(repo, { recursive: true });

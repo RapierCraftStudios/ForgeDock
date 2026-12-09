@@ -26,6 +26,7 @@ import { checksAt, runNamedChecks, tickItems, addMonitoringLabel, CHECKS_FILE } 
 import { fixSha, readProbeConfig, resolveDefaultBranch, spawnProbe, clearAwaitingPromotion, markPostDeployFailed, POST_DEPLOY_FAILED_LABEL, OUTPUT_TAIL } from "./probe.mjs";
 import { REMEDIATION_TRACKED_MARKER } from "./issuewatch-reconcile.mjs";
 import { AWAITING_PROMOTION_LABEL } from "./prefilter.mjs";
+import { evaluateHold, WAITING_DEPENDENCY_LABEL } from "./promotion-evidence.mjs";
 
 export const MERGED_LABELS = ["workflow:merged", "workflow:merged-unverified"];
 const CHECK_RE = /\[check:\s*([a-z0-9][a-z0-9._-]{0,63})\s*\]/g;
@@ -126,8 +127,15 @@ async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, li
   const fix = await fixSha(iss, io, repo);
   if (!fix || !(await hasCommit(io, fix, cwd))) return row("unresolved", fix ? `fix ${short(fix)} is not in this clone` : "no fix commit found (FORGE:TRAJECTORY or a merged closing PR)");
   if (!(await isAncestor(io, fix, live, cwd))) {
-    if (!dryRun && !labels.includes(AWAITING_PROMOTION_LABEL)) await ensureAwaiting({ io, repo, issue: n });
-    return row("awaiting-promotion", `fix ${short(fix)} is not in live ${short(live)}`);
+    // #6680: the label needs evidence (a PR merged off the default branch and not on it); without one the issue stays workable
+    const hold = await evaluateHold({ n, repo, io, cwd, def, comments: iss.comments });
+    if (hold.evidence) {
+      if (!dryRun && !labels.includes(AWAITING_PROMOTION_LABEL)) await ensureAwaiting({ io, repo, issue: n });
+    } else if (!dryRun && hold.action !== "keep") {
+      if (labels.includes(AWAITING_PROMOTION_LABEL)) await clearAwaitingPromotion({ io, repo, issue: n });
+      if (hold.action === "waiting-dependency" && !labels.includes(WAITING_DEPENDENCY_LABEL)) { try { await io.gh(["issue", "edit", String(n), "-R", repo, "--add-label", WAITING_DEPENDENCY_LABEL]); } catch { /* best effort */ } }
+    }
+    return row("awaiting-promotion", `fix ${short(fix)} is not in live ${short(live)}${hold.evidence ? "" : ` (no label: ${hold.reason})`}`);
   }
   if (labels.includes(POST_DEPLOY_FAILED_LABEL)) return row("failed-earlier", `labelled ${POST_DEPLOY_FAILED_LABEL}: cleared by a person or a new fix`);
   if (!dryRun && labels.includes(AWAITING_PROMOTION_LABEL)) await clearAwaitingPromotion({ io, repo, issue: n });

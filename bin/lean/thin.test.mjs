@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseLaneMode, parseThinConfig, parseManifest, parseThinArtifact, keepRedOnBase, trustedIssueText, testerPrompt, feedbackPrompt, parseDisputes, adjudicatePrompt, parseRuling, makeStuckDetector, probeCommand, thinContract, renderThinArtifact, DROP_REASONS, DEFAULT_PROBE_TIMEOUT_S, THIN_PROBES_MARKER, issueClass, thinBuildPrompt, runThinStep, THIN_TESTER_SYSTEM, runThinGate, adjudicateDisputes, readThinArtifact, renderThinArtifactParts, ADJUDICATED_INVALID, STOP_REASONS } from "./thin.mjs";
+import { parseLaneMode, parseThinConfig, parseManifest, parseThinArtifact, keepRedOnBase, trustedIssueText, testerPrompt, feedbackPrompt, parseDisputes, adjudicatePrompt, parseRuling, makeStuckDetector, probeCommand, snapshotProbeDir, sealProbeDir, thinContract, renderThinArtifact, DROP_REASONS, DEFAULT_PROBE_TIMEOUT_S, THIN_PROBES_MARKER, issueClass, thinBuildPrompt, runThinStep, THIN_TESTER_SYSTEM, runThinGate, adjudicateDisputes, readThinArtifact, renderThinArtifactParts, ADJUDICATED_INVALID, STOP_REASONS } from "./thin.mjs";
 import { validateContract } from "./conformance.mjs";
 import { ENV_UNRUNNABLE } from "./precheck.mjs";
 
@@ -474,5 +474,23 @@ describe("runThinGate: the merge-time gate (#6769)", () => {
     const g2 = gate({ commit: false, reply: "DISPUTE p1: wrong", adjudicate: async () => null });
     const r = await runThinGate(g2.ctx, st(["p1"]), makeStuckDetector());
     assert.deepEqual([r.status, r.unruled], ["no_ruling", ["p1"]]);
+  });
+});
+
+describe("probe directory seal (#6796)", () => {
+  const mem = (files) => ({ list: async () => Object.keys(files), read: async (p) => { const k = p.split("/").pop(); if (!(k in files)) throw new Error("ENOENT"); return files[k]; }, write: async (p, t) => { files[p.split("/").pop()] = t; }, rm: async (p) => { delete files[p.split("/").pop()]; } });
+  it("restores a rewritten helper, a deleted helper and removes a stray file; leaves the kept names", async () => {
+    const files = { "p1.sh": "s", "manifest.json": "[]", "a.sh": "A", "b.sh": "B" }, fs = mem(files), keep = new Set(["p1.sh", "manifest.json"]);
+    const held = await snapshotProbeDir({ fs, dir: "/d", keep });
+    assert.deepEqual([...held.keys()].sort(), ["a.sh", "b.sh"]);
+    files["a.sh"] = "evil"; delete files["b.sh"]; files["x.sh"] = "evil"; files["p1.sh"] = "own";
+    const fixed = await sealProbeDir({ fs, dir: "/d", held, keep });
+    assert.deepEqual(fixed.map((f) => [f.file, !!f.extra, f.missing]).sort(), [["a.sh", false, false], ["b.sh", false, true], ["x.sh", true, false]]);
+    assert.deepEqual(files, { "p1.sh": "own", "manifest.json": "[]", "a.sh": "A", "b.sh": "B" });
+  });
+  it("an intact directory repairs nothing, and a missing list seam seals nothing", async () => {
+    const files = { "a.sh": "A" }, fs = mem(files), held = await snapshotProbeDir({ fs, dir: "/d" });
+    assert.deepEqual(await sealProbeDir({ fs, dir: "/d", held }), []);
+    assert.deepEqual(await sealProbeDir({ fs: { read: async () => "" }, dir: "/d", held }), []);
   });
 });

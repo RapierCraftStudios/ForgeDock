@@ -105,11 +105,13 @@ export function httpTransport({ endpoint, token = null, fetchFn = globalThis.fet
   const placedImage = new Map(); // #6476: sandbox id -> {image_version, image_source} the router reported at launch
   const goneIds = new Set(); // #6662: sandboxes the router no longer knows (status 404): typed as an agent restart, never an untyped ending
   const endReasons = new Map(); // #6538: sandbox id -> why the agent says it ended (status or result), for the engine-error detail of an untyped ending
+  // #6772: a re-placed lane reuses its sandbox id: the stale 404 of the lost one must not type the new sandbox's early result 404 as an agent restart
+  const forgetEnd = (id) => { if (typeof id === "string") { goneIds.delete(id); endReasons.delete(id); } };
   const placedEngine = new Map(); // sandbox id -> lane-engine version of the agent the router placed it on (R3: the ran version is recorded even when the lane reports none)
   return {
-    async launch(spec) { const r = await call("POST", "/sandboxes", spec); if (!r.ok) throw fail("launch", r); if (typeof r.data?.engine_version === "string" && typeof spec?.id === "string") placedEngine.set(spec.id, r.data.engine_version); if (typeof spec?.id === "string" && (typeof r.data?.image_version === "string" || typeof r.data?.image_source === "string")) placedImage.set(spec.id, { version: typeof r.data.image_version === "string" ? r.data.image_version : null, source: typeof r.data.image_source === "string" ? r.data.image_source : null }); return r.data ?? {}; },
+    async launch(spec) { forgetEnd(spec?.id); /* #6772 */ const r = await call("POST", "/sandboxes", spec); if (!r.ok) throw fail("launch", r); if (typeof r.data?.engine_version === "string" && typeof spec?.id === "string") placedEngine.set(spec.id, r.data.engine_version); if (typeof spec?.id === "string" && (typeof r.data?.image_version === "string" || typeof r.data?.image_source === "string")) placedImage.set(spec.id, { version: typeof r.data.image_version === "string" ? r.data.image_version : null, source: typeof r.data.image_source === "string" ? r.data.image_source : null }); return r.data ?? {}; },
     /** #4912: hand the lane to a ready warm sandbox. 200/201 = claimed; 204/404/405 (none ready, or a pool without warm sandboxes) = null. */
-    async claim(spec) { const r = await call("POST", "/sandboxes/claim", spec); if (r.status === 200 || r.status === 201) return r.data ?? {}; if (r.status === 204 || r.status === 404 || r.status === 405) return null; throw fail("claim", r); },
+    async claim(spec) { forgetEnd(spec?.id); /* #6772 */ const r = await call("POST", "/sandboxes/claim", spec); if (r.status === 200 || r.status === 201) return r.data ?? {}; if (r.status === 204 || r.status === 404 || r.status === 405) return null; throw fail("claim", r); },
     async status(id) {
       const r = await call("GET", p(id));
       if (r.status === 404) { endReasons.set(id, classifySandboxEnd({ gone: true }).reason); goneIds.add(id); return "gone"; } // #6662

@@ -512,7 +512,9 @@ async function finalize(a, io) {
   const state = {
     pr, head, bundle, codeBranch, scopeMode, delta, testGate: { verdict: tg.verdict, reason: tg.reason }, counts, notes,
     confirmedCritical: confirmed("CRITICAL"), confirmedHigh: confirmed("HIGH"), confirmedMedium: confirmed("MEDIUM"), confirmedIds: findings.filter((f) => !resolvedBy.has(f.id) && upper(f.confidence) === "CONFIRMED").map((f) => f.id), resolved,
-    toFile: items.filter((i) => i.action === "file"), skipped: items.filter((i) => String(i.action).startsWith("skip-")),
+    // #6850: the finding's own prose rides along to the filer
+    toFile: items.filter((i) => i.action === "file").map((i) => { const f = findings.find((x) => x.id === i.id); return f ? { ...i, text: f.text ?? "", scenario: f.scenario ?? "", loc: f.loc ?? "", confidence: f.confidence ?? "" } : i; }),
+    skipped: items.filter((i) => String(i.action).startsWith("skip-")),
   };
   io.writeFile(join(sd, `${pr}_finalize.json`), JSON.stringify(state));
   if (a.json) { io.out(JSON.stringify(state)); return 0; }
@@ -597,6 +599,11 @@ export function ciState(checks, required = []) {
   return { pending, failing: names((k) => k.bucket === "fail" || k.bucket === "cancel").filter((n) => !pending.includes(n)), green: !pending.length && !rows.length };
 }
 
+/** Names of checks still running (any, required or not) outside CI_EXCLUDED_CHECKS and not already passed under the same name: what both ci-green and the pre-dispatch read wait for (#6795). */
+export function pendingCheckNames(checks) {
+  return [...new Set(checks.filter((k) => k?.bucket === "pending" && !CI_EXCLUDED_CHECKS.includes(String(k.name)) && !checks.some((o) => o.name === k.name && o.bucket === "pass")).map((k) => String(k.name)))];
+}
+
 /** Pre-dispatch CI read: `null` when green (or no checks are required), else `{pending, failing}`. An unreadable read fails closed. */
 export async function ciNotGreen(io, c, pr, env) {
   const r = await io.run("gh", ["pr", "checks", String(pr), "-R", c.ghRepo, "--json", "name,bucket,link"], { env, cwd: io.cwd });
@@ -608,6 +615,8 @@ export async function ciNotGreen(io, c, pr, env) {
   }
   const read = await requiredChecksRead({ gh: io.gh, repo: c.ghRepo, lane: c.defaultBranch });
   const st = ciState(checks, requiredSet(read, c.extraRequiredChecks));
+  const pend = pendingCheckNames(checks);
+  st.pending = [...new Set([...st.pending, ...pend])]; st.green = st.green && !pend.length;
   return st.green ? null : st;
 }
 

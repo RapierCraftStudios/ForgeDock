@@ -72,6 +72,9 @@ domains:
       - path: decisions/5564-release-conductor.md
         authority: recommended
         token_cost: 450
+      - path: decisions/6830-release-blocker-cherry-pick.md
+        authority: recommended
+        token_cost: 450
       - path: decisions/5584-release-regate.md
         authority: recommended
         token_cost: 400

@@ -206,6 +206,8 @@ export const dispatchOwner = (root, repo, issue, exceptId, opts = {}) => {
 };
 
 const humanReason = (row, labels) => labels.find((l) => humanCode(null, [l])) ? `label ${labels.find((l) => humanCode(null, [l]))}` : String(row?.detail ?? "needs a human decision").slice(0, 120);
+/** #6799: the open PR claiming issue `n` (persisted `claimed`, else a claimed.open_pr row), or null. */
+const claimPr = (st, n) => st.claimed?.[n]?.pr ?? (st.results?.[n]?.code === "claimed.open_pr" ? st.results[n].claimed?.open_pr ?? null : null);
 /**
  * #5978: coverage of a selector batch: every open issue the selector matches is exactly one of running, queued, backing-off (a
  * deferral or re-admission wait), waiting on deps, human-blocked (the only reason to stay unscheduled), or `unscheduled`
@@ -214,13 +216,14 @@ const humanReason = (row, labels) => labels.find((l) => humanCode(null, [l])) ? 
  */
 export function coverage({ state, open, now = Date.now() }) {
   const st = state ?? {}, pending = new Set(st.pending ?? []), res = st.results ?? {}, readmit = st.readmit ?? {};
-  const out = { running: [], queued: [], backingOff: [], waitingDeps: [], humanBlocked: [], unscheduled: [], reasons: {} };
+  const out = { running: [], claimed: [], queued: [], backingOff: [], waitingDeps: [], humanBlocked: [], unscheduled: [], reasons: {} };
   for (const { number: n, labels = [], state: gh } of open ?? []) {
     if (/^closed$/i.test(String(gh ?? ""))) continue; // #6633: a closed issue is no longer a match anybody must run
     const row = res[n], deps = (st.deps?.[n] ?? []).filter((d) => res[d]?.outcome !== "merged" && res[d]?.outcome !== "invalid");
     if (st.running && Object.hasOwn(st.running, String(n))) out.running.push(n);
     else if (row && humanCode(row, labels)) { out.humanBlocked.push(n); out.reasons[n] = humanReason(row, labels); }
     else if (!row && labels.some((l) => humanCode(null, [l]))) { out.humanBlocked.push(n); out.reasons[n] = humanReason(null, labels); }
+    else if (pending.has(n) && claimPr(st, n)) { out.claimed.push(n); out.reasons[n] = `CLAIMED by PR #${claimPr(st, n)}`; } // #6799: refused for claimed.open_pr, not a generic queued
     else if (pending.has(n) && (st.notBefore?.[n] ?? 0) > now) out.backingOff.push(n);
     else if (pending.has(n) && deps.length) out.waitingDeps.push(n);
     else if (pending.has(n)) out.queued.push(n);
@@ -306,8 +309,8 @@ export function openBatch(root, id) {
       for (const x of Array.isArray(list) ? list : []) {
         const n = typeof x === "number" ? x : typeof x === "string" && /^#?\d+$/.test(x.trim()) ? parseInt(x.trim().replace("#", ""), 10) : NaN;
         if (!Number.isSafeInteger(n) || n < 1) { skipped.push({ issue: x, reason: "not an integer" }); continue; }
-        // #4687/#4791: an issue skipped (a dependency ended) or lane-refused in the batch is re-queued, not refused; any other row is "already in batch"
-        if (have.has(n) && ["skipped", "lane-refused"].includes(st.results?.[n]?.outcome) && !requeued.includes(n) && self.requeue([n], { reason: "--add", by: "operator" }).requeued.length) { requeued.push(n); continue; }
+        // #6763: a merged row is a reopened issue (the CLI checked it is open). #4687/#4791: an issue skipped (a dependency ended) or lane-refused in the batch is re-queued, not refused; any other row is "already in batch"
+        if (have.has(n) && ["skipped", "lane-refused", "merged"].includes(st.results?.[n]?.outcome) && !requeued.includes(n) && self.requeue([n], { reason: "--add", by: "operator" }).requeued.length) { requeued.push(n); continue; }
         if (have.has(n)) { skipped.push({ issue: n, reason: "already in batch" }); continue; }
         have.add(n); added.push(n);
       }
@@ -397,7 +400,7 @@ export function openBatch(root, id) {
     /** #5975: the pause record, or null when missing or invalid. */
     readPause: () => { const v = readJson(f("pause")); return v && typeof v === "object" && !Array.isArray(v) && typeof v.since === "string" ? v : null; },
     /** #5975: lift the pause. @returns {boolean} whether one was set */
-    clearPause: () => { const had = !!self.readPause(); try { rmSync(f("pause"), { force: true }); } catch { /* already gone */ } if (had) try { put(f("pause-cleared"), new Date().toISOString() + "\n"); } catch { /* advisory: the stall clock marker */ } return had; },
+    clearPause: () => { const had = !!self.readPause(); try { rmSync(f("pause"), { force: true }); } catch { /* already gone */ } if (had) { try { put(f("pause-cleared"), new Date().toISOString() + "\n"); } catch { /* advisory: the stall clock marker */ } self.store.log({ issue: null, outcome: "unpause", detail: "admission resumed" }); } return had; }, // #6696: the log ends on `unpause`, so a replay does not read the last `pause` as current
     /** #5975: lift the pause when its `expiresAt` has passed. @returns {object|null} the expired record (with `ownerGone`) */
     expirePause: (now = Date.now()) => {
       const p = self.readPause();

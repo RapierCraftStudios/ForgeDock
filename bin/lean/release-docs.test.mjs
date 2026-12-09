@@ -104,3 +104,15 @@ describe("ci.on_request docs (#6519)", () => {
     assert.match(cmd("fix-ci.md"), /not_requested_marker/);
   });
 });
+
+describe("release docs wording (#6858)", () => {
+  const rd = (f) => readFileSync(new URL(`../../${f}`, import.meta.url), "utf8");
+  it("rule 6 has no budget wording and NOT RUN is one string in CONFIG.md and test-gate.md", () => {
+    const rule6 = rd("docs/RELEASES.md").split("\n").find((l) => l.startsWith("6. "));
+    assert.ok(rule6 && !/budget/i.test(rule6));
+    const S = "NOT RUN (needs a running deployment; none declared: set verify.deploy in .forge/release.yaml)";
+    assert.ok(rd("docs/CONFIG.md").includes(S));
+    assert.ok(rd("commands/test-gate.md").includes(S));
+    assert.ok(!rd("commands/test-gate.md").includes("NOT RUN: '"));
+  });
+});

@@ -4576,3 +4576,15 @@ describe("runCliBackendAsync context ceiling never stops mid-edit (#5346)", () =
     await assert.rejects(run([asst("m1", 120, "Edit"), asst("m2", 126, "Edit")], 100), (e) => { assert.equal(e.context, 126); return true; });
   });
 });
+
+describe("#6765 a hosted batch whose runner is dead fails --add/--requeue loudly", () => {
+  it("silent 45 min with no lane running is dead; recent progress or a running lane is not", async () => {
+    const { runnerSilence, deadRunnerFailure } = await import("../engine-cli.mjs");
+    const now = 10_000_000_000, mk = (p, running) => ({ lastProgressMs: () => p, store: { peek: () => ({ running }) } });
+    assert.equal(runnerSilence(mk(now - 45 * 60_000, {}), now), 45);
+    assert.equal(runnerSilence(mk(now - 60_000, {}), now), null);
+    assert.equal(runnerSilence(mk(now - 45 * 60_000, { 5: {} }), now), null);
+    assert.throws(() => deadRunnerFailure("b1", { hosted: true }, true, 45, {}), /runner looks dead.*--resume b1/);
+    assert.doesNotThrow(() => deadRunnerFailure("b1", { hosted: true }, true, null, {}));
+  });
+});

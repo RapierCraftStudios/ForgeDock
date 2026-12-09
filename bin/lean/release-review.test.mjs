@@ -3,8 +3,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { reviewStep, fixStep, missingReviewers, SPEC_PANEL, MAX_DELTA_PASSES, realSeam, withIntegrityMarker, TEST_GATE_SKIP_NO_TESTS, testGatePrompt, integrationTestCount, resolveSkillName, mapLimit, reviewMaxParallel, defaultReviewParallel, REVIEW_NICE } from "./release-review.mjs";
+import { buildFindingBody, reviewStopReason } from "./release-review.mjs";
 import { readFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
+import { targetMarker } from "./release-target.mjs";
 import { reviewStagingJson, classifyChecks, cancelOnlyChecks } from "../review-staging.mjs";
 
 const H1 = "a".repeat(40), H2 = "b".repeat(40);
@@ -25,6 +27,7 @@ function fakeSeam({ heads = [H1], fins = [fin()], summary, lanes = [], jobs = []
     markLaunched: (file, domains) => log.push(["launched", domains]),
     saveTestGate: (pr, text) => { gateSaved.push(text); return "/sd/7_test_gate_output.txt"; },
     testGatePlan: async () => gatePlan,
+    runHook: async () => ({ code: 1, stdout: "", stderr: "no hook expected" }),
     maxParallel: () => maxParallel,
     runAgent: async (a) => { agentCalls.push(a); agents.push(a.role + (a.prompt.includes("findings block required") ? ":reask" : "")); return { text: "ok" }; },
     fileIssue: async ({ item }) => { log.push(["file", item.title]); return n++; },
@@ -74,6 +77,10 @@ describe("#6098 reviewer fan-out is capped and niced", () => {
 });
 
 describe("reviewStep", () => {
+  it("reviewStopReason keeps the last line of the output", () => {
+    assert.match(reviewStopReason(["first", "blocker: x"]), /blocker: x/);
+  });
+
   it("reviewer sessions run the release job's own forgedock build", async () => {
     let seen = null;
     const real = realSeam({ repo: "o/r", def: "main", env: { PATH: "/usr/bin" }, cwd: "/tmp", makeRunner: () => async (a) => { seen = a; return { text: "" }; } });
@@ -584,13 +591,14 @@ describe("fixStep in snapshot mode (#5276)", () => {
     assert.ok(!s.log.some((e) => e[0] === "pre"));
   });
 
-  it("fix_mode recut moves the branch to the staging tip instead of picking", async () => {
+  it("#6829: fix_mode recut no longer moves the pinned branch to the staging tip", async () => {
     const s = fakeSeam({ heads: [H2] }), w = world();
     const c = snapCtx(s, w, "recut");
+    const snapshot = c.state.release.snapshot;
     await fixStep(c);
-    assert.ok(w.git.some((a) => a[0] === "push" && a.includes("--force") && a.includes(`${TIP}:refs/heads/release/x`)));
-    assert.equal(c.state.release.snapshot, TIP);
-    assert.deepEqual(c.state.release.picks, []);
+    assert.ok(!w.git.some((a) => a[0] === "push" && a.includes("--force")));
+    assert.ok(!w.git.some((a) => a[0] === "push" && a.some((x) => String(x).startsWith(`${TIP}:`))));
+    assert.equal(c.state.release.snapshot, snapshot);
   });
 
   it("freeze mode (no mode) never touches git", async () => {
@@ -661,6 +669,95 @@ describe("#5516 release test gate", () => {
   });
   it("testGatePrompt", () => {
     assert.match(testGatePrompt("test-gate", [5, 6], "main"), /Skill "test-gate" with args: --prs "5 6" --base main/);
+  });
+});
+
+describe("#6831 release verification targets the release head, never the moving staging", () => {
+  const STG = "c".repeat(40);
+  const gateText = (sha, url = null, verdict = "PASS") => `${targetMarker({ check: "api", sha, url })}\nFORGE:TEST_GATE:RESULT=${verdict}`;
+  /** The gate agent echoes the sha its prompt names, as commands/test-gate.md does; `onGate` runs while it works (staging moves). */
+  const gateSeam = (over = {}, onGate = () => {}) => {
+    const s = fakeSeam({ gatePlan: { clusters: 1, skill: "test-gate" }, fins: [fin()] });
+    const base = s.runAgent;
+    s.runAgent = async (a) => {
+      if (a.role !== "release-test-gate") return base(a);
+      s.agentCalls.push(a); onGate();
+      const head = /--head (\w+)/.exec(a.prompt)?.[1], url = /--target-url (\S+)/.exec(a.prompt)?.[1] ?? null;
+      return { text: over.text ? over.text(head, url) : gateText(head, url) };
+    };
+    return s;
+  };
+  it("staging moves while the gate runs: the gate is still asked for, and records, the release sha", async () => {
+    let staging = H1;
+    const s = gateSeam({}, () => { staging = STG; });
+    const r = await reviewStep(ctx(s));
+    assert.equal(staging, STG, "staging moved during verification");
+    assert.equal(r.blocked, undefined);
+    const g = s.agentCalls.find((a) => a.role === "release-test-gate");
+    assert.ok(g.prompt.includes(`--head ${H1}`) && !g.prompt.includes(STG), g.prompt);
+    assert.deepEqual(r.verifyTarget, { sha: H1, url: null, source: "release-head", checks: [{ check: "api", sha: H1, url: null }] });
+  });
+  it("a check that ran against a different sha fails the gate and nothing is finalized", async () => {
+    const s = gateSeam({ text: () => gateText(STG) });
+    const r = await reviewStep(ctx(s));
+    assert.equal(r.blocked, true);
+    assert.match(r.reason, /did not run against the release head: check api ran against cccccccc, not the release head aaaaaaaa/);
+    assert.ok(!s.log.some((l) => l[0] === "finalize"));
+  });
+  it("a PASS that records no target fails closed", async () => {
+    const r = await reviewStep(ctx(gateSeam({ text: () => "FORGE:TEST_GATE:RESULT=PASS" })));
+    assert.match(r.reason, /without recording the sha/);
+  });
+  it("the candidate-deploy hook gets the release sha; its URL is passed to the gate and recorded", async () => {
+    const hooks = [];
+    const s = gateSeam();
+    s.runHook = async (cmd, o) => { hooks.push([cmd, o.sha]); return { code: 0, stdout: "building\nhttps://rc.example.test/\n", stderr: "" }; };
+    const r = await reviewStep({ ...ctx(s), config: { reviewFixes: true, verify: { deploy: "./deploy-rc.sh" } } });
+    assert.deepEqual(hooks, [["./deploy-rc.sh", H1]]);
+    assert.match(s.agentCalls.find((a) => a.role === "release-test-gate").prompt, new RegExp(`--head ${H1} --target-url https://rc.example.test/`));
+    assert.equal(r.verifyTarget.url, "https://rc.example.test/");
+    assert.equal(r.verifyTarget.source, "candidate-deploy");
+  });
+  it("with a hook, a check that ran against the staging URL fails the gate", async () => {
+    const s = gateSeam({ text: (h) => gateText(h, "https://staging.example.test") });
+    s.runHook = async () => ({ code: 0, stdout: "https://rc.example.test\n", stderr: "" });
+    const r = await reviewStep({ ...ctx(s), config: { reviewFixes: true, verifyDeploy: "./deploy-rc.sh" } });
+    assert.match(r.reason, /staging\.example\.test, not https:\/\/rc\.example\.test/);
+  });
+  it("a failing hook blocks before the gate runs (no silent fallback)", async () => {
+    const s = gateSeam();
+    s.runHook = async () => ({ code: 2, stdout: "", stderr: "no capacity" });
+    const r = await reviewStep({ ...ctx(s), config: { reviewFixes: true, verifyDeploy: "./deploy-rc.sh" } });
+    assert.match(r.reason, /target could not be resolved: verify\.deploy hook failed.*no capacity/);
+    assert.ok(!s.agents.includes("release-test-gate"));
+  });
+  it("no clusters configured: no target is needed for the deterministic SKIP", async () => {
+    const s = fakeSeam({ gatePlan: { clusters: 0, skill: "test-gate" } });
+    s.runHook = async () => assert.fail("no hook run for a SKIP");
+    const r = await reviewStep({ ...ctx(s), config: { reviewFixes: true, verifyDeploy: "./deploy-rc.sh" } });
+    assert.equal(r.blocked, undefined);
+    assert.equal(r.verifyTarget, undefined);
+  });
+  it("realSeam.runHook runs the command with the sha as $1 and FORGE_RELEASE_SHA, in the sandbox env", async () => {
+    const real = realSeam({ repo: "o/r", def: "main", env: { PATH: process.env.PATH, GH_TOKEN: "driver", KEEP: "1" }, laneStrip: ["GH_TOKEN"], cwd: process.cwd() });
+    const r = await real.runHook('printf "https://rc.test/%s/%s/%s\\n" "$1" "$FORGE_RELEASE_SHA" "${GH_TOKEN:-none}"', { sha: H1, env: { FORGE_RELEASE_SHA: H1 } });
+    assert.equal(r.code, 0);
+    assert.equal(r.stdout.trim(), `https://rc.test/${H1}/${H1}/none`);
+    assert.equal((await real.runHook("exit 4", { sha: H1 })).code, 4);
+  });
+  it("realSeam.runHook timeout kills the process group", async () => {
+    const real = realSeam({ repo: "o/r", def: "main", env: { PATH: process.env.PATH }, cwd: process.cwd(), io: { hookMs: 300 } });
+    const t0 = Date.now();
+    const r = await Promise.race([
+      real.runHook("sleep 30 & echo $! ; wait", { sha: H1 }),
+      new Promise((res) => setTimeout(() => res("HUNG"), 5000)),
+    ]);
+    assert.notEqual(r, "HUNG", "a grandchild holding stdout must not hang the hook");
+    assert.equal(r.code, 124);
+    assert.ok(Date.now() - t0 < 4000);
+    const pid = Number(r.stdout.trim().split("\n")[0]);
+    await new Promise((res) => setTimeout(res, 200));
+    assert.throws(() => process.kill(pid, 0), "grandchild is dead");
   });
 });
 
@@ -937,5 +1034,33 @@ describe("fix-forward (#6601)", () => {
     const r = await reviewStep(dflt(s));
     assert.ok(!/moved during the review/.test(r.reason ?? ""), "not the one-pass block");
     assert.ok(s.log.filter((e) => e[0] === "pre").length >= 2, "a delta review ran");
+  });
+});
+
+describe("#6850 release review keeps finding content and records drops", () => {
+  it("finding body carries the finding text under ## Problem, never placeholders", () => {
+    const b = buildFindingBody({ id: "BUG-2", title: "t", severity: "HIGH", file: "a.mjs", line: 4, text: "findGreenCut walks merge parents.", scenario: "a merge on staging picks a side branch" }, 7);
+    assert.match(b, /## Problem\n\nfindGreenCut walks merge parents\./);
+    assert.match(b, /side branch/);
+    assert.doesNotMatch(b, /Root cause unknown/);
+    assert.match(b, /## Affected Files/); assert.match(b, /## Acceptance Criteria/);
+  });
+  it("every unfiled finding is recorded with a reason in release state", async () => {
+    const items = ["a", "b", "c"].map((id) => ({ id, title: `t${id}`, severity: "MEDIUM" }));
+    const s = fakeSeam({ fins: [fin({ toFile: items, skipped: [{ id: "d", title: "td", action: "skip-dedup", dedup_of: 5 }], confirmedIds: ["a", "b", "c"] })] });
+    const c = ctx(s, {}, { save: () => {} });
+    const r = await reviewStep({ ...c, config: {} });
+    assert.equal(r.blocked, undefined);
+    const ids = c.state.reviewDrops.map((d) => d.id).sort();
+    assert.deepEqual(ids, ["b", "c", "d"]);
+    assert.ok(c.state.reviewDrops.every((d) => d.reason));
+    assert.equal(c.state.reviewDrops.length + r.filed.length, 4);
+  });
+  it("pre-dispatch failure prints stderr reason", async () => {
+    const s = fakeSeam();
+    s.pre = async () => ({ code: 1, data: null, lines: ["PRs in staging→main bundle: " + "1 ".repeat(400), "review-staging-pre: git fetch origin main staging failed (fail closed)"] });
+    const r = await reviewStep(ctx(s));
+    assert.equal(r.blocked, true);
+    assert.match(r.reason, /git fetch origin main staging failed/);
   });
 });

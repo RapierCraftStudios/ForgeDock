@@ -91,3 +91,23 @@ export async function materializeExcluded(git, { wt, texts = [] }) {
     return want;
   } catch { return []; }
 }
+
+const MISSING_LINE_RE = /FileNotFoundError|No such file or directory|ENOENT|cannot find (?:the )?(?:file|path)/i;
+/**
+ * #6642: a check failed on a missing file the failure output does not name literally in the command or script. Every skip-worktree
+ * path that a missing-file line of `output` names (the full path, or a relative tail of it such as `public/openapi.json`) is added
+ * with `git sparse-checkout add`. Returns the paths added; never throws.
+ */
+export async function restoreMissingTracked(git, { wt, output = "" }) {
+  try {
+    const lines = String(output ?? "").split("\n").filter((l) => MISSING_LINE_RE.test(l));
+    if (!lines.length) return [];
+    const toks = new Set(lines.flatMap((l) => l.split(/[\s'"`:()=,]+/)).map((t) => t.replace(/^\.\//, "")).filter((t) => t.includes(".") || t.includes("/")));
+    const out = String(await git(["ls-files", "-t", "-z"], { cwd: wt }));
+    const want = out.split("\0").filter((r) => r.startsWith("S ")).map((r) => r.slice(2))
+      .filter((p) => p && !/[\n\r]/.test(p) && (lines.some((l) => l.includes(p)) || [...toks].some((t) => t.length > 3 && p.endsWith(`/${t}`))));
+    if (!want.length) return [];
+    await git(["sparse-checkout", "add", ...want.map((p) => `/${esc(p)}`)], { cwd: wt });
+    return want;
+  } catch { return []; }
+}

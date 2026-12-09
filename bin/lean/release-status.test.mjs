@@ -113,6 +113,14 @@ describe("release status / explain (#5554)", () => {
     assert.match(renderExplain(e), /^#40  lane=excluded\n  1\. n\/a   classification  \[FORGE:CLASSIFY\]  classification: absent/);
   });
 
+  it("classify record survives comment markers containing > or nested openers", async () => {
+    const body = "<!-- FORGE:CLASSIFY -->\nsource: <!-- a > b -->model\nconfidence: 0.9<!-<!-- x -->-\nset_by: bot";
+    const issues = { 13: { number: 13, title: "fix(api): z", body: "", labels: [{ name: "P2" }], comments: [{ body }] } };
+    const e = await explainIssue({ io: fakeIo({ issues }), repo: REPO, number: 13, state: null });
+    assert.equal(e.classification.source, "model");
+    assert.ok(!String(e.classification.confidence).includes("<!--"));
+  });
+
   it("R5: explain #N reads the FORGE:CLASSIFY record, risk/forces rules, min_confidence, a registered planner rule and a controls lane", async () => {
     const body = "<!-- FORGE:CLASSIFY -->\n" + JSON.stringify({ files: ["a.js"], confidence: 0.4, source: "model", set_by: "bot" });
     const issues = { 12: { number: 12, title: "fix(api): z", body: "", labels: [{ name: "P2" }, { name: "risky" }], comments: [{ body }] } };

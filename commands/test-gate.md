@@ -1,6 +1,6 @@
 ---
 description: Deterministic deploy-gate — verify a staging→main bundle's acceptance criteria against running code before deploy
-argument-hint: "[--prs \"<N1 N2 ...>\"] [--base <branch>]"
+argument-hint: "[--prs \"<N1 N2 ...>\"] [--base <branch>] [--head <sha>] [--target-url <url>]"
 allowed-tools: Task, Bash, Read, Grep, Glob
 install: extras
 ---
@@ -11,7 +11,9 @@ install: extras
 
 > **Skill names**: `{FORGE_SKILL_PREFIX}` is `forgedock:` (plugin install) or empty (`install.sh`), resolved once per run by `commands/work-on.md` § Skill Name Resolution. If the skill is not found under either name, STOP and report "skill not found" — never run the phase inline.
 
-**Input**: `$ARGUMENTS` — optional `--prs "<space-separated PR numbers>"` and `--base <branch>`.
+**Input**: `$ARGUMENTS` — optional `--prs "<space-separated PR numbers>"`, `--base <branch>`, `--head <sha>` and `--target-url <url>`.
+
+**Target (#6831)**: `--head <sha>` verifies that sha, not `origin/<staging>`; `--target-url` is its deployment.
 
 Verifies a staging→main bundle's acceptance criteria against running code before deploy. Called by `/review-pr-staging` (Phase 6.5) with the bundle PRs, or run standalone when `--prs` is absent (computes the bundle itself). Returns a machine-readable BLOCK / PASS / SKIP verdict for the caller to consume.
 
@@ -62,18 +64,30 @@ OVERRIDE_PHRASE=$(yq '.verification.test_gate.override_phrase // "OVERRIDE: ship
 ```bash
 BUNDLE_PRS=""
 BASE_BRANCH="${DEFAULT_BRANCH}"
+HEAD_SHA=""; TARGET_URL=""
 
 # Parse --prs and --base from $ARGUMENTS
 while [[ "$@" ]]; do
   case "${1}" in
     --prs)   shift; BUNDLE_PRS="${1}";;
     --base)  shift; BASE_BRANCH="${1}";;
+    --head)  shift; HEAD_SHA="${1}";;
+    --target-url) shift; TARGET_URL="${1}";;
   esac
   shift
 done
 ```
 
 If `--prs` is absent, Phase 0 computes the bundle.
+
+```bash
+HEAD_REF="origin/${STAGING_BRANCH}"
+if [ -n "$HEAD_SHA" ]; then
+  git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch -q origin 2>/dev/null
+  git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null && printf '%s' "$HEAD_SHA" | grep -qE '^[0-9a-f]{7,64}$' && HEAD_REF="$HEAD_SHA" \
+    || { echo "BLOCK: ${HEAD_SHA} unavailable"; echo "<!-- FORGE:TEST_GATE:RESULT=BLOCK -->"; exit 1; }
+fi
+```
 
 ---
 
@@ -85,19 +99,7 @@ TEST_COUNT=$(yq '.verification.integration_tests | length' "$CONFIG_FILE" 2>/dev
 if [ "${TEST_COUNT:-0}" -eq 0 ]; then
   echo "ADVISORY: verification.integration_tests is not configured in $CONFIG_FILE."
   echo "No tests to run. Emitting SKIP verdict."
-  echo ""
-  echo "To enable /test-gate, add to forge.yaml:"
-  echo "  verification:"
-  echo "    integration_tests:"
-  echo "      - cluster: \"api\""
-  echo "        command: \"pytest tests/integration/ -q --tb=short\""
-  echo "        working_dir: \".\""
-  echo "    test_services:"
-  echo "      api: \"your-api-container-name\""
-  echo "    test_gate:"
-  echo "      posture: \"blocking\""
-  echo "      override_phrase: \"OVERRIDE: shipping with test failures —\""
-  # Emit structured SKIP verdict and exit
+  echo "To enable /test-gate, configure verification.integration_tests in forge.yaml (docs/CONFIG.md)."
   echo "<!-- FORGE:TEST_GATE:SKIP|reason=no-tests-configured -->"
   echo "<!-- FORGE:TEST_GATE:RESULT=SKIP -->"
   exit 0
@@ -125,7 +127,7 @@ if [ -n "$BUNDLE_PRS" ]; then
   echo "Bundle PRs (from --prs): $BUNDLE_PRS"
 else
   # Standalone invocation: compute bundle from staging→main diff
-  BUNDLE_PRS=$(git log origin/${DEFAULT_BRANCH}..origin/${STAGING_BRANCH} --merges --oneline \
+  BUNDLE_PRS=$(git log origin/${DEFAULT_BRANCH}..${HEAD_REF} --merges --oneline \
     | grep -oP '(?<=pull request #)\d+' \
     | sort -u \
     | tr '\n' ' ')
@@ -143,7 +145,7 @@ fi
 ### 0B: Detect executable changes
 
 ```bash
-BUNDLE_DIFF=$(git diff origin/${BASE_BRANCH}...origin/${STAGING_BRANCH} --name-only 2>/dev/null)
+BUNDLE_DIFF=$(git diff origin/${BASE_BRANCH}...${HEAD_REF} --name-only 2>/dev/null)
 
 EXECUTABLE_FILES=$(echo "$BUNDLE_DIFF" | grep -vE '\.(md|txt|yaml|yml|json|toml|lock|ini|cfg|env\.example|gitignore)$' | grep -v '^docs/' | grep -v '^\.github/' || true)
 
@@ -386,11 +388,36 @@ echo "=== Phase 4: Fanning out test clusters ==="
 CLUSTER_RESULTS=""
 CLUSTER_COUNT=$(yq '.verification.integration_tests | length' "$CONFIG_FILE" 2>/dev/null || echo 0)
 
+# Link main-checkout deps/env into a worktree.
+link_deps() {
+  { echo .; yq '.verification.integration_tests[].working_dir // "."' "$CONFIG_FILE" 2>/dev/null; } | sort -u | while IFS= read -r _wd; do
+    for _dep in node_modules .venv venv .env .env.local .env.test; do
+      [ -e "${REPO_PATH}/${_wd}/${_dep}" ] && [ ! -e "${1}/${_wd}/${_dep}" ] && [ -d "${1}/${_wd}" ] && ln -s "${REPO_PATH}/${_wd}/${_dep}" "${1}/${_wd}/${_dep}"
+    done
+  done
+}
+RUN_ROOT="$REPO_PATH"; HEAD_WT=""
+if [ -n "$HEAD_SHA" ]; then
+  HEAD_WT=$(mktemp -d)
+  git -C "$REPO_PATH" worktree add --detach "$HEAD_WT" "$HEAD_SHA" 2>/dev/null || { echo "BLOCK: no checkout of ${HEAD_SHA}"; echo "<!-- FORGE:TEST_GATE:RESULT=BLOCK -->"; exit 1; }
+  RUN_ROOT="$HEAD_WT"; link_deps "$HEAD_WT"
+  export FORGE_VERIFY_SHA="$HEAD_SHA"; [ -n "$TARGET_URL" ] && export FORGE_VERIFY_URL="$TARGET_URL"
+fi
+
 for i in $(seq 0 $((CLUSTER_COUNT - 1))); do
   CLUSTER=$(yq ".verification.integration_tests[${i}].cluster" "$CONFIG_FILE")
   CMD=$(yq ".verification.integration_tests[${i}].command" "$CONFIG_FILE")
   WORKING_DIR=$(yq ".verification.integration_tests[${i}].working_dir // \".\"" "$CONFIG_FILE")
 
+  if [ -n "$HEAD_SHA" ] && [ -z "$TARGET_URL" ]; then
+    _CT=$(yq ".verification.test_services.${CLUSTER} // \"\"" "$CONFIG_FILE" 2>/dev/null || echo "")
+    if [ -n "$_CT" ] && [ "$_CT" != "null" ]; then
+      echo "NOT RUN (needs a running deployment; none declared: set verify.deploy in .forge/release.yaml)"
+      CLUSTER_RESULTS="${CLUSTER_RESULTS}\n- ${CLUSTER}: NOT RUN (needs a running deployment; none declared: set verify.deploy in .forge/release.yaml)"
+      continue
+    fi
+  fi
+  [ -n "$HEAD_SHA" ] && echo "<!-- FORGE:TEST_GATE:TARGET|check=${CLUSTER}|sha=${HEAD_SHA}|url=${TARGET_URL:--} -->"
   echo "Running cluster '${CLUSTER}': ${CMD}"
 
   RETRY=0
@@ -398,7 +425,7 @@ for i in $(seq 0 $((CLUSTER_COUNT - 1))); do
   CLUSTER_EXIT=1
 
   while [ $RETRY -le $MAX_RETRIES ]; do
-    if (cd "${REPO_PATH}/${WORKING_DIR}" && eval "$CMD") 2>&1; then
+    if (cd "${RUN_ROOT}/${WORKING_DIR}" && eval "$CMD") 2>&1; then
       CLUSTER_EXIT=0
       break
     else
@@ -419,6 +446,7 @@ for i in $(seq 0 $((CLUSTER_COUNT - 1))); do
   fi
 done
 
+[ -n "$HEAD_WT" ] && git -C "$REPO_PATH" worktree remove --force "$HEAD_WT" 2>/dev/null
 echo ""
 echo "Cluster results:"
 echo -e "$CLUSTER_RESULTS"
@@ -443,23 +471,18 @@ BASELINE_RESULTS=""
 BASE_WT=$(mktemp -d)
 git -C "$REPO_PATH" worktree add --detach "$BASE_WT" "origin/${BASE_BRANCH}" 2>/dev/null \
   || { echo "WARNING: could not create baseline worktree — baseline unavailable (failures will count as batch-introduced)"; rmdir "$BASE_WT" 2>/dev/null; BASE_WT=""; }
-# A fresh worktree has no installed deps or local env files: link the main checkout's (read-only use), at the repo
-# root and in every cluster working_dir, so a baseline cluster fails only for code reasons, never for a missing install.
-if [ -n "$BASE_WT" ]; then
-  { echo .; yq '.verification.integration_tests[].working_dir // "."' "$CONFIG_FILE" 2>/dev/null; } | sort -u | while IFS= read -r _wd; do
-    for _dep in node_modules .venv venv .env .env.local .env.test; do
-      [ -e "${REPO_PATH}/${_wd}/${_dep}" ] && [ ! -e "${BASE_WT}/${_wd}/${_dep}" ] && [ -d "${BASE_WT}/${_wd}" ] \
-        && ln -s "${REPO_PATH}/${_wd}/${_dep}" "${BASE_WT}/${_wd}/${_dep}"
-    done
-  done   # one working_dir per line: a path with spaces is never word-split
-fi
+[ -n "$BASE_WT" ] && link_deps "$BASE_WT"
+unset FORGE_VERIFY_URL FORGE_VERIFY_SHA   # #6831
 
 for i in $(seq 0 $((CLUSTER_COUNT - 1))); do
   CLUSTER=$(yq ".verification.integration_tests[${i}].cluster" "$CONFIG_FILE")
   CMD=$(yq ".verification.integration_tests[${i}].command" "$CONFIG_FILE")
   WORKING_DIR=$(yq ".verification.integration_tests[${i}].working_dir // \".\"" "$CONFIG_FILE")
 
-  if [ -z "$BASE_WT" ]; then
+  _CT=""; [ -n "$HEAD_SHA" ] && [ -z "$TARGET_URL" ] && _CT=$(yq ".verification.test_services.${CLUSTER} // \"\"" "$CONFIG_FILE" 2>/dev/null || echo "")
+  if [ -n "$_CT" ] && [ "$_CT" != "null" ]; then
+    BASELINE_RESULTS="${BASELINE_RESULTS}\n- ${CLUSTER}: NOT RUN"
+  elif [ -z "$BASE_WT" ]; then
     # No baseline: never claim pre-existing. A bundle failure in this cluster counts as batch-introduced (fail closed).
     BASELINE_RESULTS="${BASELINE_RESULTS}\n- ${CLUSTER}: UNAVAILABLE"
   elif (cd "${BASE_WT}/${WORKING_DIR}" && eval "$CMD") 2>&1; then
@@ -538,12 +561,7 @@ else
     done
 
     TESTGATE_FAIL_TITLE="fix: test-gate FAIL — cluster '${cluster}' broken by staging→${DEFAULT_BRANCH} bundle"
-    # Defense-in-depth: /issue's arg tokenizer (commands/issue.md, forge#2094) uses
-    # an xargs-based tokenizer that never expands backtick/$(...) substitution, so
-    # this is no longer required for safety — but strip it anyway so the raw title
-    # stays readable if it round-trips through any other eval-based consumer.
-    # ${cluster} is config-controlled (forge.yaml verification.integration_tests), but sanitize
-    # unconditionally for defense-in-depth consistency with the other converted call sites.
+    # Defense-in-depth: /issue never expands backtick/$(...) (forge#2094); strip them anyway (config-controlled ${cluster}).
     TESTGATE_FAIL_TITLE=$(printf '%s' "$TESTGATE_FAIL_TITLE" | tr '`' "'" | sed 's/\$(/$ (/g')
     TESTGATE_FAIL_BODY_FILE=$(mktemp)
     cat <<ISSUE_EOF > "$TESTGATE_FAIL_BODY_FILE"
@@ -582,7 +600,7 @@ $(echo -e "$SOURCE_ISSUES_LIST")
 
 ## Reproduction Steps
 
-1. Check out \`origin/${STAGING_BRANCH}\`
+1. Check out \`${HEAD_REF}\`
 2. Run the cluster test command from \`forge.yaml\`:
    \`\`\`bash
    $(yq ".verification.integration_tests[] | select(.cluster == \"${cluster}\") | .command" "$CONFIG_FILE")
@@ -594,13 +612,11 @@ $(echo -e "$SOURCE_ISSUES_LIST")
    \`\`\`
 ISSUE_EOF
 
-    # Route through the /issue create-hook's programmatic invocation contract (see
-    # commands/issue.md § "Programmatic Invocation Contract") instead of the raw issue-creation call.
+    # Via the /issue create-hook (commands/issue.md "Programmatic Invocation Contract"), not a raw create.
     Skill(skill="{FORGE_SKILL_PREFIX}issue", args="--title \"$TESTGATE_FAIL_TITLE\" --body-file \"$TESTGATE_FAIL_BODY_FILE\" --label test-failure --label priority:P1")
     rm -f "$TESTGATE_FAIL_BODY_FILE"
 
-    # /issue has no machine-readable return contract — resolve the created issue's number by
-    # exact-title search immediately after the call. Retry to absorb GitHub Search API indexing lag.
+    # No return contract: resolve the number by exact-title search, retrying for search indexing lag.
     ISSUE_NUM=""
     for _resolve_attempt in 1 2 3; do
       ISSUE_NUM=$(gh issue list ${GH_FLAG} --search "in:title \"${TESTGATE_FAIL_TITLE}\"" --state open --limit 1 --json number --jq '.[0].number // empty' 2>/dev/null || echo "")
@@ -864,13 +880,11 @@ ${GAP_CRITERION}
 \`\`\`
 TGAP_EOF
 
-    # Route through the /issue create-hook's programmatic invocation contract (see
-    # commands/issue.md § "Programmatic Invocation Contract") instead of the raw issue-creation call.
+    # Via the /issue create-hook (commands/issue.md "Programmatic Invocation Contract"), not a raw create.
     Skill(skill="{FORGE_SKILL_PREFIX}issue", args="--title \"$TESTGAP_TITLE\" --body-file \"$TESTGAP_BODY_FILE\" --label test-gap")
     rm -f "$TESTGAP_BODY_FILE"
 
-    # /issue has no machine-readable return contract — resolve the created issue's number by
-    # exact-title search immediately after the call. Retry to absorb GitHub Search API indexing lag.
+    # No return contract: resolve the number by exact-title search, retrying for search indexing lag.
     GAP_ISSUE_NUM=""
     for _resolve_attempt in 1 2 3; do
       GAP_ISSUE_NUM=$(gh issue list ${GH_FLAG} --search "in:title \"${TESTGAP_TITLE}\"" --state open --limit 1 --json number --jq '.[0].number // empty' 2>/dev/null || echo "")
@@ -896,9 +910,9 @@ Determine BLOCK / PASS / SKIP based on batch-introduced failures, cluster result
 ```bash
 echo "=== Phase 7: Emitting verdict ==="
 
-BATCH_FAILURE_COUNT=$(echo -e "$BATCH_FAILURES" | grep -c '\S' || echo 0)
-TOTAL_PASS=$(echo -e "$CLUSTER_RESULTS" | grep -c "PASS" || echo 0)
-TOTAL_FAIL=$(echo -e "$CLUSTER_RESULTS" | grep -c "FAIL" || echo 0)
+BATCH_FAILURE_COUNT=$(echo -e "$BATCH_FAILURES" | grep -c '\S' || true)
+TOTAL_PASS=$(echo -e "$CLUSTER_RESULTS" | grep -c "PASS" || true)
+TOTAL_FAIL=$(echo -e "$CLUSTER_RESULTS" | grep -c "FAIL" || true)
 
 # COVERAGE_BLOCK is set by Phase 6 when uncovered runtime-testable criteria exist
 # and posture is blocking. It is initialized to false if Phase 6 found no gaps.
@@ -917,6 +931,9 @@ elif [ "${TOTAL_FAIL}" -gt 0 ]; then
   # All failures are pre-existing (baseline also failed) — not blocking
   VERDICT="PASS"
   VERDICT_REASON="${TOTAL_FAIL} pre-existing failure(s) detected (also failed on ${BASE_BRANCH} baseline — not introduced by this batch). ${TOTAL_PASS} cluster(s) passed."
+elif [ "${TOTAL_PASS}" -eq 0 ] && echo -e "$CLUSTER_RESULTS" | grep -q "NOT RUN"; then
+  VERDICT="SKIP"
+  VERDICT_REASON="every cluster needs a deployment and none is declared (verify.deploy)"
 else
   VERDICT="PASS"
   VERDICT_REASON="All ${TOTAL_PASS} cluster(s) passed. No batch-introduced failures. All runtime-testable criteria covered."

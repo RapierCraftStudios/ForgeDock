@@ -8,7 +8,7 @@ import { tmpDir } from "../tests/_tmp.mjs";
 import { openBatch } from "./batch.mjs";
 import { DEFAULT_HEALTH, parseHealthConfig, rootsOf, evaluateHealth, formatAlert, runCheck, scheduleChecks, scheduleLine, runNotify, deliverAlert,
   resolvedOnGithub, recordRefusal, readRefusals, statusLines, REFUSAL_KEEP,
-  evaluateDispatchStall, firstHourReport, writeFirstHour, readFirstHour, recordStallAlert, summaryLines, statelessNeedsHuman, statelessOnGithub,
+  evaluateDispatchStall, firstHourReport, writeFirstHour, readFirstHour, recordStallAlert, summaryLines, pauseIdleLines, statelessNeedsHuman, statelessOnGithub,
   DEFAULT_STALL_MIN, MAX_STALL_RECOVERIES, decideStallAction, diagnoseIdleAdmission, recordStallRecovery, readHealth, runningSplit, clearStaleStall, batchVerdict } from "./batch-health.mjs";
 
 // #1 and #3 are roots; #2 depends on #1, #4 on #3.
@@ -204,10 +204,21 @@ describe("#5314 dispatch stall and first-hour report", () => {
   const st = (extra = {}) => ({ order: [1, 2, 3], deps: { 3: [1] }, results: { 1: { outcome: "merged" } }, running: {}, pending: [2, 3], parallel: 2, ...extra });
   const stall = (state, o = {}) => evaluateDispatchStall(state, { lastProgressMs: NOW - 12 * MIN, now: NOW, windowMin: 10, ...o });
 
+  it("#6800: an issue claimed by an open PR is not a stalled runner", () => {
+    assert.equal(stall(st({ claimed: { 2: { pr: 9 }, 3: { pr: 9 } } }), { hosted: true }), null);
+    assert.deepEqual(stall(st({ claimed: { 2: { pr: 9 } } }), { hosted: true }).ready, [3]);
+  });
+
   it("#6572: owned wait is not a stall (batch.owned / lease.held), and an unowned ready issue still is", () => {
     assert.equal(stall(st({ ownedWaits: { 2: { code: "batch.owned", count: 3 }, 3: { code: "lease.held", count: 1 } } }), { hosted: true }), null);
     assert.deepEqual(stall(st({ ownedWaits: { 2: { code: "batch.owned", count: 1 } } }), { hosted: true }).ready, [3]);
     assert.ok(stall(st(), { hosted: true }), "no owned wait: still a stall");
+  });
+
+  it("#6799 a claimed pending issue is not a dispatch stall; an unclaimed one is", () => {
+    assert.equal(stall(st({ claimed: { 2: { pr: 41 }, 3: { pr: 41 } } }), { hosted: true }), null);
+    assert.deepEqual(stall(st({ claimed: { 2: { pr: 41 } } }), { hosted: true }).ready, [3]);
+    assert.equal(stall(st({ results: { 1: { outcome: "merged" }, 2: { outcome: "deferred", code: "claimed.open_pr" }, 3: { outcome: "deferred", code: "claimed.open_pr" } } }), { hosted: true }), null);
   });
 
   it("#6572: a hosted batch is re-hosted at most once per 30 min, flagged capped", () => {
@@ -261,6 +272,27 @@ describe("#5314 dispatch stall and first-hour report", () => {
     assert.equal(readFirstHour(b.dir).summary, rep.summary);
     assert.match(readFileSync(join(b.dir, "batch.log"), "utf8"), /first hour: 2\/3 dispatched/);
     assert.ok(summaryLines(root, { now: NOW }).some((l) => l.includes("batch b1: first hour")));
+  });
+
+  it("#6696: summaryLines shows PAUSED with its since time for a paused batch", () => {
+    const root = tmpDir("pause-line-"), b = openBatch(root, "b1");
+    b.writePlan({ daemon: true, repo: "o/r" });
+    const rec = b.setPause({ owner: "op@h", reason: "release cut" });
+    assert.ok(summaryLines(root, { now: NOW }).some((l) => l.includes(`PAUSED since ${rec.since}`) && /release cut/.test(l)));
+    b.clearPause();
+    assert.ok(!summaryLines(root, { now: NOW }).some((l) => /PAUSED/.test(l)), "no line once unpaused");
+  });
+
+  it("#6696: pauseIdleLines shows PAUSED and runner idle since, and nothing for a fresh unpaused batch", () => {
+    const root = tmpDir("pause-idle-"), b = openBatch(root, "b1");
+    b.writePlan({ daemon: true, repo: "o/r" });
+    b.store.save({ v: 1, order: [1], results: {}, running: {}, pending: [1], parallel: 2 });
+    assert.deepEqual(pauseIdleLines(b, { now: Date.now() }), [], "fresh and unpaused");
+    const rec = b.setPause({ owner: "op@h", reason: "release cut" });
+    const later = Date.now() + 30 * 60000;
+    const l = pauseIdleLines(b, { now: later });
+    assert.ok(l.some((x) => x.startsWith(`PAUSED since ${rec.since}`) && /release cut/.test(x)));
+    assert.ok(l.some((x) => /^runner idle since \d{4}-.* \(no progress for 3\d min\)/.test(x)));
   });
 
   it("recordStallAlert raises one needs-you item per ready set and statusLines shows it", () => {
@@ -476,5 +508,31 @@ describe("#6471: diagnoseIdleAdmission", () => {
     const d = diagnoseIdleAdmission({ ...base, running: { 9: { remote: true } } }, { stall, now, hostedSinceMs: now - 5 * 60000 });
     assert.equal(d.cause, "runner re-adopted lanes but admits nothing");
     assert.equal(d.facts.running, 1); assert.equal(d.facts.hostedMin, 5);
+  });
+});
+
+// #6666: DRAINED is its own cause, distinct from stalled.
+describe("drained (#6666)", () => {
+  const done = { order: [1], running: {}, pending: [], results: { 1: { outcome: "merged" } } };
+  it("0 running, 0 waiting and open issues excluded: a drained cause, no stalled", () => {
+    const h = evaluateHealth(done, { drained: { excluded: 52, summary: "host-task 13" } });
+    assert.deepEqual(h.causes.map((c) => c.code), ["drained"]);
+    assert.match(h.causes[0].detail, /52 open issues excluded.*host-task 13/);
+    assert.equal(h.recovery.some((r) => /--requeue/.test(r)), false);
+  });
+  it("negative: nothing excluded, running lanes, or pending work give no drained cause", () => {
+    assert.equal(evaluateHealth(done, { drained: { excluded: 0 } }).healthy, true);
+    assert.equal(evaluateHealth(done).healthy, true);
+    assert.deepEqual(evaluateHealth({ ...done, pending: [2] }, { drained: { excluded: 3 } }).causes.map((c) => c.code), ["stalled"]);
+    assert.equal(evaluateHealth({ ...done, running: { 2: {} } }, { drained: { excluded: 3 } }).healthy, true);
+  });
+  it("runCheck alerts once through drainedOf", async () => {
+    const dir = tmpDir("drained6666");
+    const batch = openBatch(dir, "b-6666");
+    batch.store.save?.(done);
+    const alerts = [];
+    const r = await runCheck({ batch, checkpoint: "T+15", drainedOf: async () => ({ excluded: 4, summary: "epic 4" }), alert: async (t) => alerts.push(t) });
+    assert.equal(r.causes[0]?.code, "drained");
+    assert.equal(alerts.length, 1);
   });
 });

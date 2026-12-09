@@ -7,7 +7,7 @@ import { readFileSync, writeFileSync, chmodSync, existsSync } from "node:fs";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { HOLD_LABEL, HOLD_DESCRIPTION, HOLD_COLOR, ensureHoldLabel, isHeld, heldReason, closingRefs, staleHolds, prCreateRefs, releaseHeld, releaseOnPrCreate } from "./hold.mjs";
+import { HOLD_LABEL, HOLD_DESCRIPTION, HOLD_COLOR, ensureHoldLabel, isHeld, heldReason, closingRefs, staleHolds, prCreateRefs, releaseHeld, releaseOnPrCreate, holdComment, parseHold, holdStatus, expiredHolds, releaseExpired, HOLD_MARKER, DEFAULT_HOLD_TTL_H, holdReport, holdReportLines, holdEventsArgs, latestLabeledAt } from "./hold.mjs";
 import { parityMiss } from "./issuewatch.mjs";
 import { parseSelected } from "./reconcile.mjs";
 import { DEFAULT_SKIP_LABELS } from "./issuewatch-parity.mjs";
@@ -142,5 +142,106 @@ describe("#6426 forge:hold", () => {
         assert.match(r.calls, /issue edit 7 --remove-label forge:hold/, `managed=${managed}`);
       }
     });
+  });
+});
+
+describe("#6682 forge:hold owner and TTL", () => {
+  const T0 = Date.parse("2026-01-01T00:00:00Z");
+  const body = (o) => holdComment({ owner: "alice", reason: "building", now: T0, ...o });
+  it("the hold comment requires a reason and a positive ttl", () => {
+    assert.throws(() => holdComment({ owner: "a", reason: "  " }), /--reason/);
+    assert.throws(() => holdComment({ owner: "a" }), /--reason/);
+    assert.throws(() => holdComment({ owner: "a", reason: "x", ttlH: 0 }), /--ttl/);
+  });
+  it("round-trips owner, reason and the default 72h expiry", () => {
+    const h = parseHold([{ body: "noise" }, { body: body(), authorAssociation: "OWNER" }]);
+    assert.equal(h.owner, "alice");
+    assert.equal(h.expires, new Date(T0 + DEFAULT_HOLD_TTL_H * 3600000).toISOString());
+    assert.match(body(), new RegExp(`^${HOLD_MARKER} \\{`));
+  });
+  it("expires after the TTL, not before; a hold with no record is ownerless", () => {
+    const c = [{ body: body({ ttlH: 1 }), authorAssociation: "MEMBER" }];
+    assert.equal(holdStatus(c, { now: T0 + 3599000 }).expired, false);
+    assert.equal(holdStatus(c, { now: T0 + 3601000 }).expired, true);
+    assert.equal(holdStatus([], { now: T0 }).ownerless, true);
+    assert.equal(holdStatus([{ body: "FORGE:HOLD {bad" }], { now: T0 }).ownerless, true);
+  });
+  it("ignores hold records from untrusted commenters", () => {
+    const forged = { body: body({ ttlH: 1 }), authorAssociation: "NONE" };
+    assert.equal(parseHold([forged]), null);
+    const real = { body: body({ ttlH: 100 }), authorAssociation: "OWNER" };
+    assert.equal(parseHold([real, forged]).owner, "alice");
+    assert.equal(holdStatus([forged], { now: T0 + 2 * 3600000 }).expired, false);
+    assert.equal(holdStatus([forged], { now: T0 }).ownerless, true);
+    assert.equal(parseHold([{ body: body() }]), null);
+  });
+  it("releaseExpired releases only expired holds and comments why", () => {
+    const calls = [];
+    const gh = (a) => { calls.push(a); if (a[1] === "view") return JSON.stringify({ comments: [{ body: body({ ttlH: a[2] === "1" ? 1 : 100 }), authorAssociation: "OWNER" }] }); return ""; };
+    assert.deepEqual(expiredHolds([1, 2], gh, { now: T0 + 2 * 3600000 }).map((h) => h.number), [1]);
+    calls.length = 0;
+    assert.deepEqual(releaseExpired([1, 2], gh, { now: T0 + 2 * 3600000 }), [1]);
+    assert.ok(calls.some((a) => a[1] === "edit" && a[2] === "1" && a.includes("--remove-label")));
+    assert.ok(!calls.some((a) => a[1] === "edit" && a[2] === "2"));
+    assert.deepEqual(releaseExpired([3], () => { throw new Error("gh"); }, { now: T0 }), []);
+  });
+  it("holdReport lists expired and ownerless holds for --status and skips live ones", async () => {
+    const gh = (a) => JSON.stringify({ comments: a[2] === "1" ? [{ body: body({ ttlH: 1 }), authorAssociation: "MEMBER" }] : a[2] === "2" ? [] : [{ body: body({ ttlH: 100 }), authorAssociation: "OWNER" }] });
+    const rows = await holdReport([1, 2, 3], gh, { now: T0 + 2 * 3600000 });
+    assert.deepEqual(rows.map((r) => [r.number, r.expired, r.ownerless]), [[1, true, false], [2, false, true]]);
+    const lines = holdReportLines(rows);
+    assert.match(lines[0], /#1: EXPIRED/);
+    assert.match(lines[1], /#2: OWNERLESS.*escalated/);
+  });
+});
+
+describe("#6843 stale hold records and the CLI owner lookup", () => {
+  const T0 = Date.UTC(2026, 11, 1);
+  const rec = (ttlH, at, assoc = "OWNER") => ({ body: holdComment({ owner: "alice", reason: "r", ttlH, now: at }), authorAssociation: assoc, createdAt: new Date(at).toISOString() });
+  it("a record older than the latest forge:hold label event is ignored (label-only re-hold is ownerless, not expired)", () => {
+    const old = rec(1, T0);
+    const since = T0 + 10 * 3600000;
+    assert.equal(holdStatus([old], { now: since + 1000 }).expired, true); // without the label time: the old record releases the re-hold
+    const s = holdStatus([old], { now: since + 1000, since });
+    assert.equal(s.expired, false);
+    assert.equal(s.ownerless, true);
+    const fresh = rec(100, since + 5000);
+    assert.equal(holdStatus([old, fresh], { now: since + 6000, since }).owner, "alice");
+    assert.equal(holdStatus([old, fresh], { now: since + 6000, since }).expired, false);
+  });
+  it("latestLabeledAt takes the newest labeled time and holdEventsArgs needs a repo", () => {
+    assert.equal(latestLabeledAt("2026-12-01T00:00:00Z\n2026-12-02T00:00:00Z\n"), Date.parse("2026-12-02T00:00:00Z"));
+    assert.equal(latestLabeledAt(""), null);
+    assert.equal(holdEventsArgs(5, null), null);
+    assert.equal(holdEventsArgs(5, "o/r")[1], "repos/o/r/issues/5/events?per_page=100");
+  });
+  it("expiredHolds/releaseExpired/holdReport with a repo skip a record older than the label; a failing events read keeps the hold", async () => {
+    const since = T0 + 10 * 3600000;
+    const mk = (events) => (a) => {
+      if (a[0] === "api") return events();
+      return JSON.stringify({ comments: [rec(1, T0)] });
+    };
+    const gh = mk(() => new Date(since).toISOString());
+    const now = since + 2 * 3600000;
+    assert.deepEqual(expiredHolds([1], gh, { now }).map((h) => h.number), [1]); // no repo: legacy behaviour
+    assert.deepEqual(expiredHolds([1], gh, { now, repo: "o/r" }), []);
+    assert.deepEqual(releaseExpired([1], gh, { now, repo: "o/r" }), []);
+    const rows = await holdReport([1], gh, { now, repo: "o/r" });
+    assert.deepEqual(rows.map((r) => [r.expired, r.ownerless]), [[false, true]]);
+    assert.deepEqual(expiredHolds([1], mk(() => { throw new Error("gh"); }), { now, repo: "o/r" }), []);
+  });
+  it("issue hold --repo reads the owner with `gh api user` (no -R) and records it in the FORGE:HOLD comment", () => {
+    const dir = tmpDir("hold6843-");
+    const log = join(dir, "gh.log");
+    writeFileSync(join(dir, "gh"), `#!/bin/sh
+echo "$@" >> "${log}"
+case "$1" in api) case "$*" in *" -R "*) echo "unknown shorthand flag: 'R'" >&2; exit 1;; esac; echo operator;; esac\n`.replace("\\n", "\n"));
+    chmodSync(join(dir, "gh"), 0o755);
+    const cli = new URL("../forgedock.mjs", import.meta.url).pathname;
+    const r = spawnSync(process.execPath, [cli, "issue", "hold", "9", "--repo", "o/r", "--reason", "why"], { encoding: "utf-8", timeout: 20000, cwd: dir, env: { ...process.env, NODE_OPTIONS: "", PATH: `${dir}:${process.env.PATH}` } });
+    assert.equal(r.status, 0, r.stderr);
+    const calls = readFileSync(log, "utf8");
+    assert.match(calls, /^api user --jq \.login$/m);
+    assert.match(calls, /issue comment 9 --body FORGE:HOLD \{"owner":"operator"/);
   });
 });

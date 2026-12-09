@@ -32,6 +32,10 @@ describe("validate", () => {
     assert.deepEqual(check(OK), []);
     assert.deepEqual(check(INIT_PROFILE), []);
   });
+  it("verify.deploy (the release-candidate deploy hook, #6831) is a string", () => {
+    assert.deepEqual(check(OK + "verify:\n  deploy: ./scripts/deploy-rc.sh\n"), []);
+    assert.match(check(OK + "verify:\n  deploy: [a]\n").join(), /deploy/);
+  });
   it("fails closed: unknown key, wrong type, duplicate key, bad schema", () => {
     assert.match(check(OK + "bogus: 1\n").join(), /bogus: unknown key/);
     assert.match(check(OK.replace("criticality: high", "criticality: extreme")).join(), /criticality/);
@@ -124,7 +128,7 @@ describe("CLI", () => {
   });
 
   it("accepts the flake and quarantine policy keys (#5568)", () => {
-    assert.deepEqual(check(`${OK}  flake: {quarantine_after: 3, window_days: 14}\nquarantine: {days: 14, max: 15}\n`.replace("ci:\n  tiers: {T3: {jobs: [e2e]}}\n  flake", "ci:\n  tiers: {T3: {jobs: [e2e]}}\n  flake")), []);
+    assert.deepEqual(check(`${OK}  flake: {quarantine_after: 3, window_days: 14}\nquarantine: {days: 14, max: 15}\n`), []);
     assert.notDeepEqual(check(`${OK}quarantine: {max: x}\n`), []);
   });
   it("accepts the verification layer keys and rejects a bad result kind (#5562)", () => {

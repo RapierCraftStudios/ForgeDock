@@ -106,16 +106,29 @@ async function versionSync(ctx, sha, b) {
     pr = { number: n };
   }
   const warn = (why) => ({ pr: pr.number, merged: false, warning: `version-sync PR #${pr.number} ${why}; merge it by hand so ${staging} reaches ${version}` });
+  // #6829: the release tool merges the sync PR itself. Auto-merge first; when the repo does not allow it, merge directly once the checks pass.
+  let auto = true;
   try {
     const f = await fenced(ctx.fence, { action: "merge", key: `sync-merge:${pr.number}` }, () => io.gh(["pr", "merge", String(pr.number), "--repo", repo, "--merge", "--auto"]));
     if (f.refused) return { err: `version-sync merge ${f.refused}` };
-  } catch (e) { return warn(`could not enable auto-merge (${String(e.message).split("\n")[0]})`); }
+  } catch (e) { auto = false; io.print?.(`release: auto-merge of version-sync PR #${pr.number} is unavailable (${String(e.message).split("\n")[0]}); merging it directly once its checks pass`); }
+  let note = "";
   const end = await poll(io, b.autoPolls, b.autoPollMs, async () => {
-    const st = json(await io.gh(["pr", "view", String(pr.number), "--repo", repo, "--json", "state"]))?.state;
-    return st === "MERGED" || st === "CLOSED" ? st : null;
+    const v = json(await io.gh(["pr", "view", String(pr.number), "--repo", repo, "--json", "state,mergeStateStatus"]));
+    if (v?.state === "MERGED" || v?.state === "CLOSED") return v.state;
+    // staging keeps moving (no freeze): a sync PR that fell behind is brought up to date, never left waiting for a human
+    if (v?.mergeStateStatus === "BEHIND") { try { await io.gh(["pr", "update-branch", String(pr.number), "--repo", repo]); } catch (e) { note = ` (update-branch failed: ${String(e.message).split("\n")[0]})`; } }
+    else if (v?.mergeStateStatus === "DIRTY") { note = " (it conflicts with staging)"; return "DIRTY"; }
+    else if (!auto && v?.mergeStateStatus === "CLEAN") {
+      try { const f = await fenced(ctx.fence, { action: "merge", key: `sync-merge-direct:${pr.number}` }, () => io.gh(["pr", "merge", String(pr.number), "--repo", repo, "--merge"])); if (f.refused) return "REFUSED"; } catch (e) { note = ` (direct merge failed: ${String(e.message).split("\n")[0]})`; }
+    }
+    return null;
   });
   if (end === "MERGED") return { pr: pr.number, merged: true };
-  return warn(end === "CLOSED" ? "was closed without merging" : "did not merge in time (auto-merge is enabled)");
+  const out = warn(end === "CLOSED" ? "was closed without merging" : end === "DIRTY" ? `could not merge${note}` : end === "REFUSED" ? "merge was refused by the release fence" : `did not merge in time${auto ? " (auto-merge is enabled)" : ""}${note}`);
+  // not silent: the release PR, which the operator watches, carries the failure too
+  try { const rp = ctx.state?.steps?.["release-pr"]?.result?.pr; if (rp) await io.gh(["pr", "comment", String(rp), "--repo", repo, "--body", `Version-sync did not complete: ${out.warning}.`]); } catch { /* the printed warning below still reports it */ }
+  return out;
 }
 
 /** @returns {Promise<{published, run, artifact, sync}|{blocked: true, reason: string}|{stopped: true, why: string}>} */
@@ -138,7 +151,7 @@ export async function postMergeStep(ctx) {
   if (config.versionSync) {
     sync = await versionSync(ctx, sha, b);
     if (sync.err) return blocked(sync.err);
-    if (sync.warning) io.print(`release: WARNING ${sync.warning}`);
+    if (sync.warning) io.print(`release: ERROR ${sync.warning}`);
   }
   if (state.release?.branch) {
     const gone = cleanupSnapshot({ git: io.git, branch: state.release.branch });

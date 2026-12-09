@@ -171,7 +171,7 @@ esac
 exit 0
 `);
     chmodSync(join(dir, "gh"), 0o755);
-    const r = spawnSync("node", [join(ROOT, "bin/forgedock.mjs"), "issue", sub, "5", "--repo", "o/r"], {
+    const r = spawnSync("node", [join(ROOT, "bin/forgedock.mjs"), "issue", sub, "5", "--repo", "o/r", ...(sub === "hold" ? ["--reason", "test"] : [])], {
       env: { ...process.env, PATH: `${dir}:${process.env.PATH}` }, encoding: "utf8" });
     return { r, calls: readFileSync(log, "utf8").split("\n").filter(Boolean) };
   };

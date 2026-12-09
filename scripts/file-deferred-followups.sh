@@ -9,12 +9,18 @@
 #   post-deploy (and verify-now, date, owner:orchestrator / owner:promote / post-promotion text) -> the release-lane rollup,
 #     found by `<!-- FORGE:POSTDEPLOY_ROLLUP: <lane> -->` (or the lowest open trusted issue labelled FORGE_ROLLUP_LABEL,
 #     forge.yaml followups.rollup_issue_label); env FORGE_RELEASE_LANE (default `default`), FORGE_RELEASE_SHA (informational).
-#   external and ops (credentials, spend, an account, a third party or a customer) -> ONE aggregate per batch, found by
-#     `<!-- FORGE:EXTERNAL_BATCH: <FORGE_BATCH_ID or adhoc> -->` (labels followup:external, external-prerequisite, needs-human).
-#   host (read-only production data or capture, work needed before promotion) -> ONE host aggregate per batch, found by
-#     `<!-- FORGE:HOST_BATCH: <batch> -->` (labels followup:host + host-task, never needs-human, #5078).
+#   external and ops (credentials, spend, an account, a third party or a customer) -> ONE living ledger, found by
+#     label ledger:owner (marker `<!-- FORGE:LEDGER: owner -->`; labels followup:external, external-prerequisite, needs-human).
+#   host (read-only production data or capture, work needed before promotion) -> ONE living host ledger, found by
+#     label ledger:host (marker `<!-- FORGE:LEDGER: host -->`; labels followup:host + host-task, never needs-human, #5078).
 # Every lane appends its items under a `### #<root parent>` heading (a follow-up of a follow-up is filed under the root parent),
 # deduplicated on normalized text across parents; the lowest open trusted aggregate is canonical (a concurrent duplicate is closed).
+# #6801: the three aggregates are LIVING LEDGERS, one per category, found by a stable label (not by batch id): ledger:host,
+#   ledger:owner (external and ops), ledger:post-deploy (also the lane rollup marker and FORGE_ROLLUP_LABEL). FORGE_LEDGER_HOST /
+#   FORGE_LEDGER_OWNER / FORGE_LEDGER_POST_DEPLOY (forge.yaml orchestrate.ledgers.*) pin an issue number; absence never means
+#   "create per batch". Several open ledgers: append to the lowest and label the rest ledger:merge-sweep. A lookup failure is exit 3,
+#   never a new issue. Every line carries `<!-- FORGE:KEY: <source issue>#<requirement id> -->`: a rerun, or a ledger a human
+#   regrouped, adds no duplicate. An append edits only the touched `### #<parent>` section and re-reads `updated_at` before the write.
 # Existing per-parent follow-ups (`FORGE:DEFERRED_FROM`) of older runs are never read, edited, reopened or closed here (no migration).
 #
 # Usage: file-deferred-followups.sh --parent N --repo OWNER/REPO [--items FILE|-] [--folded N]
@@ -150,21 +156,23 @@ JQ_PRE='def lst: split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length >
     or ((.user.type // "") == "Bot")
     or ((.user.login // "") as $x | ($logins | lst) | index($x) != null);'
 # --- #4724: the post-deploy rollup: ONE open issue per release lane, found by marker (not by parent) ------------------
-# #5078: the same shape holds every external item of one batch (`FORGE:EXTERNAL_BATCH: <batch>`), and the rollup may also
+# #5078: the same shape holds every external item of one batch (`FORGE:LEDGER: <category>`), and the rollup may also
 # be a repo's own open issue carrying forge.yaml `followups.rollup_issue_label` (FORGE_ROLLUP_LABEL) when no marked one is open.
 RELEASE_LANE="${FORGE_RELEASE_LANE:-default}"
 ROLLUP_MARKER="<!-- FORGE:POSTDEPLOY_ROLLUP: ${RELEASE_LANE} -->"
 BATCH="${FORGE_BATCH_ID:-adhoc}"
-EXTERNAL_MARKER="<!-- FORGE:EXTERNAL_BATCH: ${BATCH} -->"
+LEDGER_PREFIX="<!-- FORGE:LEDGER: "
 ROLLUP_LABEL="${FORGE_ROLLUP_LABEL:-}"
-HOST_MARKER="<!-- FORGE:HOST_BATCH: ${BATCH} -->"
-agg_marker() { case "$1" in post-deploy) printf '%s' "$ROLLUP_MARKER" ;; host) printf '%s' "$HOST_MARKER" ;; *) printf '%s' "$EXTERNAL_MARKER" ;; esac; }
-verify_rollup() { # number [marker] -> `number<TAB>open` when a trusted, open, non-PR issue carries the marker
-  local out rc m="${2:-$ROLLUP_MARKER}"
+ledger_name() { case "$1" in host) echo host ;; post-deploy) echo post-deploy ;; *) echo owner ;; esac; }
+ledger_marker() { printf '%s%s -->' "$LEDGER_PREFIX" "$(ledger_name "$1")"; }
+verify_rollup() { # number kind -> `number<TAB>open` when a trusted, open, non-PR issue carries the ledger label or marker
+  local out rc kind="${2:-post-deploy}" m l
+  m=$(ledger_marker "$kind"); l="ledger:$(ledger_name "$kind")"
   out=$(gh api "repos/${REPO}/issues/$1" 2>"$TMP/verr"); rc=$?
   if [ "$rc" -ne 0 ]; then grep -qE '404|Not Found|410' "$TMP/verr" 2>/dev/null && return 0; return 1; fi
-  printf '%s' "$out" | jq -r --arg assoc "$TRUSTED_ASSOC" --arg logins "$TRUSTED_LOGINS" --arg m "$m" "$JQ_PRE"'
-      select(.pull_request == null) | select(trusted) | select(.state == "open") | select((.body // "") | contains($m))
+  printf '%s' "$out" | jq -r --arg assoc "$TRUSTED_ASSOC" --arg logins "$TRUSTED_LOGINS" --arg m "$m" --arg l "$l" --arg rm "$ROLLUP_MARKER" --arg k "$kind" "$JQ_PRE"'
+      select(.pull_request == null) | select(trusted) | select(.state == "open")
+      | select(any(.labels[]?; (.name // .) == $l) or ((.body // "") | contains($m)) or ($k == "post-deploy" and ((.body // "") | contains($rm))))
       | "\(.number)\t\(.state)"' 2>/dev/null
 }
 verify_labelled() { # number -> `number<TAB>open` when a trusted, open, non-PR issue carries label $ROLLUP_LABEL
@@ -188,22 +196,40 @@ verify_declared() { # number -> `number<TAB>open` when a trusted, open, non-PR i
   printf '%s' "$out" | jq -r --arg assoc "$TRUSTED_ASSOC" --arg logins "$TRUSTED_LOGINS" "$JQ_PRE"'
       select(.pull_request == null) | select(trusted) | select(.state == "open") | "\(.number)\t\(.state)"' 2>/dev/null
 }
-find_aggregate() { # kind (post-deploy|external|host) ; sets CANON/CSTATE to the lowest open one; non-zero only when a lookup failed
-  local kind="$1" m q cands n r decl=""
-  CANON=""; CSTATE=""
-  if [ "$kind" = "post-deploy" ]; then decl="$POSTDEPLOY_ROLLUP"; else decl="$OWNER_TRACKER"; fi
+LEDGER_HOST="${FORGE_LEDGER_HOST:-}"; LEDGER_OWNER="${FORGE_LEDGER_OWNER:-}"; LEDGER_PD="${FORGE_LEDGER_POST_DEPLOY:-}"
+LEDGER_HOST="${LEDGER_HOST#\#}"; LEDGER_OWNER="${LEDGER_OWNER#\#}"; LEDGER_PD="${LEDGER_PD#\#}"
+case "$LEDGER_HOST" in ''|*[!0-9]*) LEDGER_HOST="" ;; esac
+case "$LEDGER_OWNER" in ''|*[!0-9]*) LEDGER_OWNER="" ;; esac
+case "$LEDGER_PD" in ''|*[!0-9]*) LEDGER_PD="" ;; esac
+find_aggregate() { # kind (post-deploy|external|host) ; sets CANON/CSTATE to the lowest open ledger and DUPES to the other open ones; non-zero only when a lookup failed
+  local kind="$1" l cands n r decl="" all=""
+  CANON=""; CSTATE=""; DUPES=""
+  case "$kind" in
+    post-deploy) decl="${LEDGER_PD:-$POSTDEPLOY_ROLLUP}" ;;
+    host) decl="${LEDGER_HOST:-$OWNER_TRACKER}" ;;
+    *) decl="${LEDGER_OWNER:-$OWNER_TRACKER}" ;;
+  esac
   if [ -n "$decl" ]; then
     r=$(verify_declared "$decl") || return 1
     [ -n "$r" ] || { echo "file-deferred-followups: declared tracker #${decl} is not an open trusted issue" >&2; return 1; }
     CANON="${r%%$'\t'*}"; CSTATE="${r#*$'\t'}"; return 0
   fi
-  m=$(agg_marker "$kind"); q="${m#<!-- }"; q="${q% -->}"
-  cands=$(gh api -X GET search/issues -f per_page=50 -f q="\"${q}\" in:body repo:${REPO} is:issue is:open" 2>/dev/null \
+  l="ledger:$(ledger_name "$kind")"
+  cands=$(gh api -X GET search/issues -f per_page=50 -f q="label:\"${l}\" repo:${REPO} is:issue is:open" 2>/dev/null \
     | jq -r '[.items[].number] | sort | .[]' 2>/dev/null) || return 1
+  if [ "$kind" = "post-deploy" ]; then
+    local q="${ROLLUP_MARKER#<!-- }"; q="${q% -->}"
+    all=$(gh api -X GET search/issues -f per_page=50 -f q="\"${q}\" in:body repo:${REPO} is:issue is:open" 2>/dev/null \
+      | jq -r '[.items[].number] | sort | .[]' 2>/dev/null) || return 1
+    cands=$(printf '%s\n%s\n' "$cands" "$all")
+  fi
+  cands=$(printf '%s\n' "$cands" | grep -E '^[0-9]+$' | sort -un)
   for n in $cands; do
-    r=$(verify_rollup "$n" "$m") || return 1
-    if [ -n "$r" ]; then CANON="${r%%$'\t'*}"; CSTATE="${r#*$'\t'}"; return 0; fi
+    r=$(verify_rollup "$n" "$kind") || return 1
+    [ -n "$r" ] || continue
+    if [ -z "$CANON" ]; then CANON="${r%%$'\t'*}"; CSTATE="${r#*$'\t'}"; else DUPES="${DUPES:+$DUPES }${r%%$'\t'*}"; fi
   done
+  [ -n "$CANON" ] && return 0
   [ "$kind" = "post-deploy" ] && [ -n "$ROLLUP_LABEL" ] || return 0
   cands=$(gh api -X GET search/issues -f per_page=50 -f q="label:\"${ROLLUP_LABEL}\" repo:${REPO} is:issue is:open" 2>/dev/null \
     | jq -r '[.items[].number] | sort | .[]' 2>/dev/null) || return 1
@@ -226,29 +252,51 @@ resolve_root() {
 norm() { # normalized item text: no `R<n>:` prefix, lower case, punctuation and spacing collapsed (dedup across lanes)
   printf '%s' "$1" | sed -E 's/^R[0-9]+:[[:space:]]*//' | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' ' ' | tr -s ' ' | sed -E 's/^ //; s/ $//'
 }
-# Keep only the items of $1 whose normalized text is not yet in $2 (a body); the kept ones are appended to "$TMP/add".
+reqkey() { # identity -> `<source issue>#<requirement id>`: the `R<n>` of the label, else the normalized identity
+  local id="$1" r
+  if [[ "$id" =~ ^(R[0-9]+): ]]; then r="${BASH_REMATCH[1]}"; else r=$(norm "$id" | tr ' ' '-'); fi
+  printf '%s#%s' "$PARENT" "$r"
+}
+# Keep only the items of $1 not yet in $2 (a body) by machine key or normalized text; the kept ones are appended to "$TMP/add".
 rollup_missing() { # items-file body-file
-  local p w k fp cl n
+  local p w k fp cl n key
   : > "$TMP/add"; : > "$TMP/have"
   grep -E '^- \[[ xX]\] `' "$2" 2>/dev/null | sed -E 's/^- \[[ xX]\] `([^`]*)`.*/\1/' | while IFS= read -r l; do norm "$l"; echo; done > "$TMP/have"
   while IFS="$SEP" read -r p w k fp cl; do
-    n=$(norm "$p")
+    n=$(norm "$p"); key=$(reqkey "$p")
+    grep -qF -- "<!-- FORGE:KEY: ${key} -->" "$2" 2>/dev/null && continue
     grep -qxF -- "$n" "$TMP/have" && continue
-    entry "$p" "$w" "$k" >> "$TMP/add"; printf '%s\n' "$n" >> "$TMP/have"
+    entry "$p" "$w" "$k" "$key" >> "$TMP/add"; printf '%s\n' "$n" >> "$TMP/have"
   done < "$1"
 }
-rollup_append() { # number ; non-zero = failure
-  local num="$1"
-  gh api "repos/${REPO}/issues/${num}" --jq '.body // ""' > "$TMP/body" 2>/dev/null || return 1
-  rollup_missing "$ITEMS_F" "$TMP/body"
-  [ -s "$TMP/add" ] || return 0
-  awk -v h="### #${ROOT}" -v root="$ROOT" -v addf="$TMP/add" '
-    BEGIN { while ((getline l < addf) > 0) add = add l "\n" }
-    { if (insec && $0 ~ /^### /) { printf "%s\n", add; insec = 0; done = 1 } if ($0 == h) insec = 1; print }
-    END { if (insec) printf "%s", add; else if (!done) printf "\n%s\n<!-- FORGE:DEFERRED_FROM: #%s -->\n\n%s", h, root, add }' "$TMP/body" > "$TMP/newbody"
-  if [ -n "${DRY_RUN:-}" ]; then echo "DRY_RUN: gh issue edit $num (append $(wc -l < "$TMP/add" | tr -d ' ') item(s) under #${ROOT})" >&2
-  else gh issue edit "$num" -R "$REPO" --body-file "$TMP/newbody" >/dev/null 2>&1 || return 1; fi
-  return 0
+rollup_append() { # number ; non-zero = failure. Compare-and-swap: body+updated_at read in ONE call, updated_at re-read right before the write, retry when it moved.
+  local num="$1" t1 t2 try=0
+  while [ "$try" -lt 3 ]; do
+    try=$((try+1))
+    # ONE response carries both fields (line 1 = updated_at, the rest = body), so t1 can never be newer than the body it guards (#6848).
+    gh api "repos/${REPO}/issues/${num}" --jq '(.updated_at // ""), (.body // "")' > "$TMP/raw" 2>/dev/null || return 1
+    t1=$(head -n 1 "$TMP/raw"); tail -n +2 "$TMP/raw" > "$TMP/body"
+    rollup_missing "$ITEMS_F" "$TMP/body"
+    [ -s "$TMP/add" ] || return 0
+    awk -v h="### #${ROOT}" -v root="$ROOT" -v addf="$TMP/add" '
+      BEGIN { while ((getline l < addf) > 0) add = add l "\n" }
+      { if (insec && $0 ~ /^### /) { printf "%s\n", add; insec = 0; done = 1 } if ($0 == h) insec = 1; print }
+      END { if (insec) printf "%s", add; else if (!done) printf "\n%s\n<!-- FORGE:DEFERRED_FROM: #%s -->\n\n%s", h, root, add }' "$TMP/body" > "$TMP/newbody"
+    t2=$(gh api "repos/${REPO}/issues/${num}" --jq '.updated_at // ""' 2>/dev/null) || return 1
+    [ "$t1" = "$t2" ] || continue
+    if [ -n "${DRY_RUN:-}" ]; then echo "DRY_RUN: gh issue edit $num (append $(wc -l < "$TMP/add" | tr -d ' ') item(s) under #${ROOT})" >&2
+    else gh issue edit "$num" -R "$REPO" --body-file "$TMP/newbody" >/dev/null 2>&1 || return 1; fi
+    return 0
+  done
+  return 1
+}
+flag_dupes() { # numbers: other open ledgers of the category, flagged for a merge sweep (best effort)
+  local n
+  [ -n "${DRY_RUN:-}" ] && return 0
+  for n in $1; do
+    gh label create ledger:merge-sweep -R "$REPO" --color FBCA04 --description "Duplicate ledger: merge into the lowest open one." >/dev/null 2>&1 || true
+    gh issue edit "$n" -R "$REPO" --add-label ledger:merge-sweep >/dev/null 2>&1 || echo "file-deferred-followups: warning: could not flag duplicate ledger #${n}" >&2
+  done
 }
 file_rollup() { # items in $ITEMS_F, aggregate $CLS (post-deploy: the release-lane rollup; external: the batch aggregate, #5078; host: the batch host aggregate, #5207); sets FILED_N, FILED_NEW
   local n_items; n_items=$(wc -l < "$ITEMS_F" | tr -d ' ')
@@ -258,30 +306,32 @@ file_rollup() { # items in $ITEMS_F, aggregate $CLS (post-deploy: the release-la
   CANON=$(cut -f1 "$TMP/canon.$CLS")
   if [ -n "$CANON" ]; then
     rollup_append "$CANON" || { echo "DEFERRED_FILE=FAILED"; exit 4; }
+    flag_dupes "$(cat "$TMP/dupes.$CLS" 2>/dev/null)"
     FILED_N="$CANON"; return 0
   fi
-  m=$(agg_marker "$CLS")
+  m=$(ledger_marker "$CLS")
   if [ "$CLS" = "post-deploy" ]; then
-    title="post-deploy: release checklist (${RELEASE_LANE})"; what="post-deploy rollup ${RELEASE_LANE}"; lbls="followup:post-deploy"
+    title="post-deploy: consolidated post-deploy and measurements ledger (living)"; what="post-deploy ledger"; lbls="ledger:post-deploy followup:post-deploy"
   elif [ "$CLS" = "host" ]; then
-    title="host: tasks of batch ${BATCH}"; what="host aggregate of batch ${BATCH}"; lbls="followup:host host-task"
+    title="host: consolidated host-task ledger (living)"; what="host ledger"; lbls="ledger:host followup:host host-task"
   else
-    title="external: prerequisites of batch ${BATCH}"; what="external aggregate of batch ${BATCH}"; lbls="followup:external external-prerequisite needs-human"
+    title="owner: consolidated external-prerequisite ledger (living)"; what="owner ledger"; lbls="ledger:owner followup:external external-prerequisite needs-human"
   fi
   : > "$TMP/body"; rollup_missing "$ITEMS_F" "$TMP/body"
   {
     if [ "$CLS" = "post-deploy" ]; then
-      printf '## Problem\n\nPost-deploy checklist of release lane `%s`%s. Every merged lane appends its post-deploy items under a `### #<parent>` heading (deduplicated), so one read-only verification works through this one issue per release.\n\n' "$RELEASE_LANE" "${FORGE_RELEASE_SHA:+ (deploy target at $FORGE_RELEASE_SHA)}"
+      printf '## Problem\n\nLiving post-deploy and measurement ledger (release lane `%s`%s). The engine only appends checklist lines under a `### #<parent>` heading (deduplicated by source issue and requirement id), so one read-only verification works through this one issue.\n\n' "$RELEASE_LANE" "${FORGE_RELEASE_SHA:+ (deploy target at $FORGE_RELEASE_SHA)}"
     elif [ "$CLS" = "host" ]; then
-      printf '## Problem\n\nHost tasks of batch `%s`: every item below is work the host can run (read-only production data or capture) before promotion. Every lane of the batch appends its items under a `### #<parent>` heading (deduplicated), so the batch has ONE host issue.\n\n' "$BATCH"
+      printf '## Problem\n\nLiving host-task ledger: every item below is work the host can run (read-only production data or capture) before promotion. The engine only appends items under a `### #<parent>` heading (deduplicated by source issue and requirement id), so there is ONE host ledger.\n\n'
     else
-      printf '## Problem\n\nExternal prerequisites of batch `%s`: every item below waits on something outside the repo (credentials, spend, an account, a third party or a customer). Every lane of the batch appends its items under a `### #<parent>` heading (deduplicated), so the batch has ONE external issue.' "$BATCH"
+      printf '## Problem\n\nLiving owner/external ledger: every item below waits on something outside the repo (credentials, spend, an account, a third party or a customer). The engine only appends items under a `### #<parent>` heading (deduplicated by source issue and requirement id), so there is ONE owner ledger.'
       [ -n "${FORGE_EXTERNAL_PREREQ:-}" ] && printf ' Linked prerequisite: #%s.' "${FORGE_EXTERNAL_PREREQ#\#}"
       printf '\n\n'
     fi
     printf '## Acceptance Criteria\n\n### #%s\n<!-- FORGE:DEFERRED_FROM: #%s -->\n\n' "$ROOT" "$ROOT"
     cat "$TMP/add"
     printf '\n%s\n<!-- FORGE:DEFERRED_CLASS: %s -->\n' "$m" "$CLS"
+    [ "$CLS" = "post-deploy" ] && printf '%s\n' "$ROLLUP_MARKER"
   } > "$TMP/newissue"
   local NUM
   if [ -n "${DRY_RUN:-}" ]; then
@@ -343,14 +393,16 @@ for CLS in $CLS_LIST; do
     exit 3
   fi
   printf '%s\t%s\n' "$CANON" "$CSTATE" > "$TMP/canon.$CLS"
+  printf '%s\n' "$DUPES" > "$TMP/dupes.$CLS"
   awk -F"$SEP" -v c="$CLS" '$5 == c || (c == "external" && $5 == "ops")' "$TMP/items" > "$TMP/items.$CLS"
 done
 
 # Checklist line for one item. Path always backticked so review-pr 6B.5 `contains` verification holds.
-entry() { # path why flag
+entry() { # path why flag key
   local l="- [ ] \`$1\`"
   [ -n "$3" ] && l="$l **known-flaw**"
   [ -n "$2" ] && l="$l — $2"
+  [ -n "${4:-}" ] && l="$l <!-- FORGE:KEY: $4 -->"
   printf '%s\n' "$l"
 }
 MS_DONE=""; MS_TITLE=""
@@ -368,7 +420,39 @@ resolve_milestone() { # sets MS_TITLE (empty = none): the parent's milestone, or
             | if $next != "" then $next elif ($d != "" and ($all | map(select(.title == $d and .state == "open")) | length) > 0) then $d else "" end) end' 2>/dev/null) || MS_TITLE="$t"
 }
 
-[ "$TOTAL" -gt 0 ] || { finish "" 0; exit 0; }
+# #6686: with a declared owner tracker, per-batch aggregates of older runs (FORGE:EXTERNAL_BATCH / FORGE:HOST_BATCH) whose items are all
+# ticked or already listed in the owner tracker are closed as completed with a "rolled into #N" comment. Best effort: never changes stdout or the exit code.
+sweep_batch_trackers() {
+  [ -n "$OWNER_TRACKER" ] && [ -z "${DRY_RUN:-}" ] || return 0
+  local mk q n r body items it nm
+  gh api "repos/${REPO}/issues/${OWNER_TRACKER}" --jq '.body // ""' > "$TMP/owner.body" 2>/dev/null || return 0
+  grep -E '^- \[[ xX]\] `' "$TMP/owner.body" 2>/dev/null | sed -E 's/^- \[[ xX]\] `([^`]*)`.*/\1/' | while IFS= read -r it; do norm "$it"; echo; done > "$TMP/owner.have"
+  for mk in EXTERNAL_BATCH HOST_BATCH; do
+    q="FORGE:${mk}:"
+    for n in $(gh api -X GET search/issues -f per_page=50 -f q="\"${q}\" in:body repo:${REPO} is:issue is:open" 2>/dev/null | jq -r '[.items[].number] | sort | .[]' 2>/dev/null); do
+      [ "$n" = "$OWNER_TRACKER" ] && continue
+      r=$(gh api "repos/${REPO}/issues/${n}" 2>/dev/null) || continue
+      body=$(printf '%s' "$r" | jq -r --arg assoc "$TRUSTED_ASSOC" --arg logins "$TRUSTED_LOGINS" --arg q "$q" "$JQ_PRE"'
+        select(.pull_request == null) | select(trusted) | select(.state == "open") | select((.body // "") | contains($q)) | .body' 2>/dev/null) || continue
+      [ -n "$body" ] || continue
+      items=$(printf '%s\n' "$body" | grep -E '^- \[[ xX]\] `' | sed -E 's/^- \[([ xX])\] `([^`]*)`.*/\1\t\2/')
+      [ -n "$items" ] || continue
+      local stale=1
+      while IFS=$'\t' read -r st it; do
+        [ "$st" != " " ] && continue
+        nm=$(norm "$it"); grep -qxF -- "$nm" "$TMP/owner.have" || { stale=0; break; }
+      done <<EOF2
+$items
+EOF2
+      [ "$stale" = 1 ] || continue
+      gh issue comment "$n" -R "$REPO" --body "Rolled into #${OWNER_TRACKER}: every item here is ticked or tracked in the consolidated owner tracker." >/dev/null 2>&1 || true
+      gh issue close "$n" -R "$REPO" --reason completed >/dev/null 2>&1 || echo "file-deferred-followups: warning: could not close rolled-up tracker #${n}" >&2
+    done
+  done
+  return 0
+}
+
+[ "$TOTAL" -gt 0 ] || { sweep_batch_trackers; finish "" 0; exit 0; }
 
 # Phase 2: one aggregate per kind.
 INTO=""; FILED=0
@@ -379,5 +463,6 @@ for CLS in $CLS_LIST; do
   FILED=$((FILED + FILED_NEW))
   while IFS="$SEP" read -r p w k fp cl; do printf '%s\t%s\n' "$p" "$FILED_N"; done < "$ITEMS_F"
 done
+sweep_batch_trackers
 finish "$INTO" "$FILED"
 exit 0

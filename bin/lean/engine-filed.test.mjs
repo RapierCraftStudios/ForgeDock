@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { orchestrate } from "./orchestrate.mjs";
 import { engineFiledReason, isEngineFiled, ENGINE_FILED_LABELS, ENV_ISSUE_LABEL, DEFAULT_ENGINE_FILED_CAP } from "./engine-filed.mjs";
 import { DEFAULT_SKIP_LABELS } from "./issuewatch-parity.mjs";
-import { parseSelected, selectArgs } from "./reconcile.mjs";
+import { parseSelected, selectArgs, excludedCounts } from "./reconcile.mjs";
 import { makeEnvIssue, readOrchestration } from "../engine-cli.mjs";
 
 const lbl = (...n) => n.map((name) => ({ name }));
@@ -22,6 +22,12 @@ describe("engine-filed classification", () => {
     assert.match(engineFiledReason({ title: "fix(env): env.capability_remote (sops)" }), /env issue title/);
     assert.equal(engineFiledReason({ labels: lbl("bug"), body: "plain", title: "fix: a bug" }), null);
     assert.equal(engineFiledReason({}), null);
+  });
+  it("#6804: rollup markers and any followup:* label are excluded, even with a custom skip list", () => {
+    assert.match(engineFiledReason({ body: "<!-- FORGE:POSTDEPLOY_ROLLUP: default -->" }), /POSTDEPLOY_ROLLUP/);
+    assert.match(engineFiledReason({ labels: lbl("followup:ledger") }, []), /followup:ledger/);
+    assert.equal(engineFiledReason({ labels: lbl("followup") }), null);
+    assert.equal(engineFiledReason({ labels: lbl("followup:ledger") }, [], { ledger: false }), null); // the watcher keeps include_followups
   });
   it("the issue watcher's skip list is built from the same engine-filed list", () => {
     for (const l of ENGINE_FILED_LABELS) assert.ok(DEFAULT_SKIP_LABELS.includes(l), l);
@@ -153,5 +159,20 @@ describe("host capability codes", () => {
   it("env.capability_remote is a host capability code; other env codes are not", () => {
     assert.ok(isHostCapabilityCode("env.capability_remote"));
     for (const c of ["env.tool_missing", "env.setup_failed", "", null]) assert.ok(!isHostCapabilityCode(c), String(c));
+  });
+});
+
+describe("#6682 selector excluded counts", () => {
+  it("counts held, waiting-dependency and invalid rows; parseSelected still drops held", () => {
+    const rows = [
+      { number: 1, labels: lbl("bug") },
+      { number: 2, labels: lbl("forge:hold") },
+      { number: 3, labels: lbl("workflow:waiting-dependency") },
+      { number: 4, labels: lbl("workflow:invalid") },
+    ];
+    const out = parseSelected(JSON.stringify(rows));
+    assert.deepEqual(out.map((x) => x.number), [1, 3, 4]);
+    assert.deepEqual(out.excluded, { held: 1, heldNumbers: [2], waitingDependency: 1, invalid: 1 });
+    assert.deepEqual(excludedCounts([{ number: 9, labels: lbl("bug") }]), { held: 0, heldNumbers: [], waitingDependency: 0, invalid: 0 });
   });
 });

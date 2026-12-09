@@ -472,10 +472,18 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
     if (typeof spec?.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(spec.id)) return { status: 400, body: { error: "spec.id required ([A-Za-z0-9._-], max 128)" } };
     const known = own(sbx(), spec.id);
     if (known && own(agents(), known.agent)) {
-      known.touched = now(); store.save();
-      const r = await agentCall(own(agents(), known.agent), "POST", "/sandboxes", { spec: withForgeYaml(spec), ...sizeFor(spec) });
+      const lastTouched = known.touched ?? known.createdAt ?? now();
+      let r = null;
+      // #6772: an agent that cannot be reached for longer than adopt_grace_min has lost the lane: it is re-placed on a healthy agent (the record is kept fenced), not retried forever
+      try { r = await agentCall(own(agents(), known.agent), "POST", "/sandboxes", { spec: withForgeYaml(spec), ...sizeFor(spec) }); known.touched = now(); store.save(); }
+      catch (e) {
+        const graceMs = (Number(cfg.adopt_grace_min) > 0 ? Number(cfg.adopt_grace_min) : 10) * 60000;
+        if (now() - lastTouched < graceMs) throw e;
+        sbx()[`${spec.id}~fenced-${now()}`] = { ...known, fenced: true, fencedAt: now(), origId: spec.id };
+        log.info?.(`launch ${spec.id}: agent ${known.agent} unreachable past the grace; re-placing (kept fenced)`);
+      }
       // #5856: a drained borrow lane whose host is now full (reserved work took it) is placed on another host, not refused.
-      if (!(r.status === 503 && spec.priority === "borrow")) return { status: r.status, body: agentBody(r, known.agent), retryAfter: r.retryAfter };
+      if (r && !(r.status === 503 && spec.priority === "borrow")) return { status: r.status, body: agentBody(r, known.agent), retryAfter: r.retryAfter };
       delete sbx()[spec.id]; store.save();
     }
     const size = sizeFor(spec);

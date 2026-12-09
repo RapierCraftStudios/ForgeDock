@@ -241,7 +241,7 @@ function world(o = {}) {
     transitionLabel: async (n, s) => { w.labels.push(s); w.seq.push(`label:${s}`); },
     ...(o.procs ? { proc: { inDir: async () => o.procs, alive: (pid) => w.alive.has(pid), kill: (pid, sig) => { w.kills.push([pid, sig]); w.seq.push(`kill-${sig}`); if (sig === "SIGKILL" || !o.stubborn) w.alive.delete(pid); } } } : {}),
     fs: { ...(o.wtExists ? { exists: async (p) => posix(p).startsWith("/wt/lean-7") || posix(p) === "/repo" } : {}), stat: async (p) => (posix(p) in w.files ? { mtimeMs: w.mtimes[posix(p)] ?? 1 } : null), read: async (p) => { if (!(posix(p) in w.files)) throw new Error("ENOENT"); return w.files[posix(p)]; }, append: async (p, t) => { w.files[posix(p)] = (w.files[posix(p)] ?? "") + t; }, write: async (p, t) => { w.files[posix(p)] = t; }},
-    fileFollowups: async ({ parent, items, ownerTracker = null, postdeployRollup = null }) => { w.followups.push({ parent, items, ownerTracker, postdeployRollup }); if (o.followupError) throw Object.assign(new Error(o.followupError), { stdout: o.followupStdout ?? "" });
+    fileFollowups: async ({ parent, items, ownerTracker = null, postdeployRollup = null, ledgers = null }) => { w.followups.push({ parent, items, ownerTracker, postdeployRollup, ledgers }); if (o.followupError) throw Object.assign(new Error(o.followupError), { stdout: o.followupStdout ?? "" });
       if (o.followupRet) return o.followupRet(w.followups.length, items);
       if (w.followups.length <= (o.followupFailTimes ?? 0)) throw new Error("DEFERRED_LOOKUP=FAILED"); if (w.followups.length <= (o.followupMissingTimes ?? 0)) return {}; return Object.fromEntries(items.filter((i) => !(o.followupSkip ?? []).some((q) => JSON.stringify(i).includes(q))).map((i) => [i.key, o.followupIssue ?? 900])); },
   };
@@ -554,17 +554,31 @@ describe("core work-on", () => {
     assert.equal((await run(world({ changed: [] }))).terminalReason, "needs-human");
   });
 
+  it("#6679 a trusted FORGE:DECISION with a host-code terminal ends with at most one of host-task or none, never both", async () => {
+    const dec = { authorAssociation: "OWNER", author: { login: "op" }, url: "https://github.com/o/r/issues/7#issuecomment-9", body: "<!-- FORGE:DECISION -->\n## Decision\nSpend approved: agents do the work." };
+    const prod = { result: { status: "blocked", summary: "gated on read-only production telemetry: a host-only prod_monitor capability", block: { kind: "human", why: "credentials" } } };
+    const fin = { placement: { where: "remote", reason: "mode remote" }, recover: { code: "env.capability_remote", attempt: 2, final: true } };
+    const w = world({ ...prod, viewComments: [dec] });
+    await run(w, fin);
+    assert.ok(!w.edits.some((e) => e.some((x, i) => e[i - 1] === "--add-label" && (x === "needs-human" || x === "host-task"))), "approved decision: no blocker label: " + JSON.stringify(w.edits));
+    const n = world(prod); // no approval: host-task, and the same edit drops needs-human
+    await run(n, fin);
+    const e = n.edits.find((x) => x.includes("host-task"));
+    assert.ok(e && e.includes("--remove-label") && e[e.indexOf("--remove-label") + 1] === "needs-human", JSON.stringify(n.edits));
+    assert.ok(n.comments.some((c) => c.includes("FORGE:HOST_TASK") && c.includes("Cause:")), "the host-task names the real cause");
+  });
+
   it("#5080 a credentials block that is only read-only prod access ends host-task locally, env.capability_remote remotely, never builder.blocked; real credentials stay builder.blocked", async () => {
     const prod = { result: { status: "blocked", summary: "gated on read-only production telemetry: a host-only prod_monitor capability", block: { kind: "human", why: "credentials" } } };
     const lw = world(prod);
     const local = await run(lw);
     assert.equal(local.terminalReason, "host-task"); assert.equal(local.code, "env.capability_remote");
     assert.ok(lw.edits.some((e) => e.includes("--add-label") && e.includes("host-task")), JSON.stringify(lw.edits));
-    assert.ok(!lw.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), JSON.stringify(lw.edits));
+    assert.ok(!lw.edits.some((e) => e[e.indexOf("--add-label") + 1] === "needs-human"), JSON.stringify(lw.edits));
     const fw = world(prod); // #6336: a final recovery lane on a host-capability code labels host-task, never needs-human
     await run(fw, { placement: { where: "remote", reason: "mode remote" }, recover: { code: "env.capability_remote", attempt: 2, final: true } });
     assert.ok(fw.edits.some((e) => e.includes("--add-label") && e.includes("host-task")), JSON.stringify(fw.edits));
-    assert.ok(!fw.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), JSON.stringify(fw.edits));
+    assert.ok(!fw.edits.some((e) => e[e.indexOf("--add-label") + 1] === "needs-human"), JSON.stringify(fw.edits));
     const remote = await run(world(prod), { placement: { where: "remote", reason: "mode remote" } });
     assert.equal(remote.code, "env.capability_remote"); assert.notEqual(remote.terminalReason, "host-task");
     const real = await run(world({ result: { status: "blocked", summary: "needs the production API key to read prod data", block: { kind: "human", why: "credentials" } } }));
@@ -699,7 +713,7 @@ describe("core work-on", () => {
     assert.ok(!dep2.comments.some((c) => c.includes("<!-- FORGE:DEPENDENCY -->")), "same state: skipped");
   });
   const noNeedsHuman = (w) => {
-    assert.ok(!w.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), JSON.stringify(w.edits));
+    assert.ok(!w.edits.some((e) => e[e.indexOf("--add-label") + 1] === "needs-human"), JSON.stringify(w.edits));
     assert.ok(!w.comments.some((c) => c.includes("FORGE:NEEDS_HUMAN")));
   };
 
@@ -722,7 +736,7 @@ describe("core work-on", () => {
     const body = w.created[0][w.created[0].indexOf("--body") + 1];
     assert.match(body, /\*\*Parent\*\*: #7/); assert.match(body, /FORGE:REMAINDER of=#7/);
     assert.ok(!w.created[0].includes("needs-human"));
-    assert.ok(w.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")));
+    assert.ok(w.edits.some((e) => e[e.indexOf("--add-label") + 1] === "needs-human"));
     assert.ok(w.comments.some((c) => c.includes("FORGE:NEEDS_HUMAN") && c.includes("re-queued as #201")));
   });
   it("#4730 a rerun reuses the remainder issue it already filed", async () => {
@@ -1088,7 +1102,7 @@ describe("core work-on", () => {
     const l = world({ contract }); l.io.probeCommand = async (a) => ({ rc: /promtool/.test(JSON.stringify(a)) ? 127 : 0, output: "" });
     const r = await run(l, { dir: tmpDir("lean-5423b-"), ...remote });
     assert.equal(r.code, "env.tool_missing");
-    assert.ok(!l.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), JSON.stringify(l.edits));
+    assert.ok(!l.edits.some((e) => e[e.indexOf("--add-label") + 1] === "needs-human"), JSON.stringify(l.edits));
   });
 
   describe("#5727 frozen forgedock install paths", () => {
@@ -1517,6 +1531,15 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     assert.equal(w.followups[0].ownerTracker, 41812); assert.equal(w.followups[0].postdeployRollup, 39554);
   });
 
+  it("forwards forge.yaml orchestrate.ledgers to the follow-up filing (#6801)", async () => {
+    const w = world({ contract: two(), changed: files2, claims: [{ id: "R1", status: "implemented" }, { id: "R2", status: "deferred" }],
+      resumeAmendments: [{ kind: "defer", requirement: "R2", why: "callers live in another module's release train" }],
+      reviews: [conf({}, two("defer", { tracked: "#900" }), files2)] });
+    const r = await run(w, { ...ENF, ledgers: { host: 42632, owner: 41812, postDeploy: 43601 } });
+    assert.equal(r.terminalReason, "merged");
+    assert.deepEqual(w.followups[0].ledgers, { host: 42632, owner: 41812, postDeploy: 43601 });
+  });
+
   it("the same deferral made typed on the resume is filed in the batched follow-up, linked in the PR and the issue, and closes completed", async () => {
     const w = world({ contract: two(), changed: files2, claims: [{ id: "R1", status: "implemented" }, { id: "R2", status: "deferred" }],
       resumeAmendments: [{ kind: "defer", requirement: "R2", why: "callers live in another module's release train" }],
@@ -1576,7 +1599,7 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     assert.deepEqual(w.leaseWrites.at(-1).pendingFollowups, r.pendingFollowups, "the issue's FORGE:STATE carries the unfiled item");
     const note = w.comments.find((c) => c.includes("FORGE:FOLLOWUP_PENDING"));
     assert.match(note, /R2 \(defer\): Existing callers of foo keep working\..*`FORGE:DEFERRED_FROM: #7`/);
-    assert.ok(!w.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")));
+    assert.ok(!w.edits.some((e) => e[e.indexOf("--add-label") + 1] === "needs-human"));
     assert.ok(!w.comments.some((c) => /Closed as/.test(c)), "#5159: no note says the kept-open issue was closed");
     assert.match(traj(w).join("\n"), /left open \(follow-up pending\)/, "#5159: the trajectory Close row says left open");
     assert.doesNotMatch(traj(w).join("\n"), /issue closed \(/);
@@ -1696,7 +1719,7 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     assert.equal(r.quoteMismatch, true, "#4789: quote-only problems are recoverable");
     assert.equal(builders(w).length, 2, "plan + one correction, no implement call");
     assert.match(nhBody(w), /still invalid after \d+ correction\(s\)/);
-    assert.ok(!w.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), "#6336: a first contract.invalid is a re-plan, not a human ask");
+    assert.ok(!w.edits.some((e) => e[e.indexOf("--add-label") + 1] === "needs-human"), "#6336: a first contract.invalid is a re-plan, not a human ask");
     const w2 = world({ contract: bad1, fixedContract: CONTRACT });
     assert.equal((await run(w2)).terminalReason, "merged");
   });
@@ -1784,7 +1807,7 @@ describe("in-batch recovery of mechanical needs-human (#4267)", () => {
   });
 
   it("a recovery lane puts needs-human back once, with evidence, only on a final failure (ci-pending / needs-human); never on invalid, decomposed, merged, deferred, engine-error (#4297, SPEC-7/8)", async () => {
-    const add = (w) => w.edits.filter((e) => e.join(" ") === "issue edit 7 -R o/r --add-label needs-human").length;
+    const add = (w) => w.edits.filter((e) => e.join(" ").startsWith("issue edit 7 -R o/r --add-label needs-human")).length;
     const nh = (w) => w.comments.filter((c) => c.startsWith("<!-- FORGE:NEEDS_HUMAN -->"));
     const ends = {
       "ci-pending": [{ waits: Array(500).fill({ rc: 2, text: "" }) }, { ciMaxMinutes: 10, mergeWait: "all" }],
@@ -1831,7 +1854,7 @@ describe("in-batch recovery of mechanical needs-human (#4267)", () => {
   });
 
   it("#4302: a non-final recovery attempt (recover.final false) never relabels needs-human; final true or absent relabels once", async () => {
-    const add = (w) => w.edits.filter((e) => e.join(" ") === "issue edit 7 -R o/r --add-label needs-human").length;
+    const add = (w) => w.edits.filter((e) => e.join(" ").startsWith("issue edit 7 -R o/r --add-label needs-human")).length;
     const nh = (w) => w.comments.filter((c) => c.startsWith("<!-- FORGE:NEEDS_HUMAN -->")).length;
     const ends = {
       "ci-pending": [{ waits: Array(500).fill({ rc: 2, text: "" }) }, { ciMaxMinutes: 10, mergeWait: "all" }],
@@ -5226,6 +5249,37 @@ describe("usage limit, lease takeover, worktree setup, run tmp (#4101-#4104)", (
     }
   });
 
+  it("#6765 a branch already checked out in another worktree falls back to a detached add instead of an engine-error", async () => {
+    const msg = "fatal: 'feat/issue-7-lean' is already used by worktree at '/old/wt'";
+    const w = world(); let failed = false; const adds = [];
+    const g = w.io.git;
+    w.io.git = async (a, o2) => { if (a[0] === "worktree" && a[1] === "add") { adds.push(a); if (!failed) { failed = true; throw Object.assign(new Error(msg), { stderr: msg }); } } return g(a, o2); };
+    const r = await run(w);
+    assert.notEqual(r.terminalReason, "engine-error");
+    assert.ok(adds.some((a) => a.includes("--detach")), "the retry detaches");
+  });
+
+  it("#6844 a detached-fallback lane pushes HEAD to the branch ref, never the (stale) local branch name", async () => {
+    const msg = "fatal: 'feat/issue-7-lean' is already used by worktree at '/old/wt'";
+    for (const detach of [true, false]) {
+      const w = world(); let failed = !detach; const pushes = [];
+      const g = w.io.git;
+      w.io.git = async (a, o2) => {
+        if (a[0] === "worktree" && a[1] === "add" && !failed) { failed = true; throw Object.assign(new Error(msg), { stderr: msg }); }
+        if (a[0] === "push" && !a.includes("--delete")) pushes.push(a);
+        return g(a, o2);
+      };
+      const r = await run(w);
+      assert.notEqual(r.terminalReason, "engine-error");
+      const branchPushes = pushes.filter((a) => a.some((x) => /feat\/issue-7-lean/.test(x)));
+      assert.ok(branchPushes.length >= 1, "the lane pushed its branch");
+      for (const a of branchPushes) {
+        if (detach) { assert.ok(a.includes("HEAD:refs/heads/feat/issue-7-lean"), `detached push names HEAD: ${a.join(" ")}`); assert.ok(!a.includes("feat/issue-7-lean"), "no bare branch ref"); }
+        else assert.ok(a.includes("feat/issue-7-lean") && !a.some((x) => x.startsWith("HEAD:")), `normal lane unchanged: ${a.join(" ")}`);
+      }
+    }
+  });
+
   it("#4104 the builder and reviewer run with a per-run TMPDIR that is removed on every terminal", async () => {
     const mk = (w) => { w.tmpMade = []; w.tmpRemoved = []; w.io.runTmp = { prune: async () => { w.pruned = true; }, make: async (i, id) => { const d = `/home/x/.forge/tmp/runs/${id}`; w.tmpMade.push(d); return d; }, remove: async (d) => { w.tmpRemoved.push(d); } }; };
     const cases = {
@@ -5925,6 +5979,27 @@ describe("batch robustness (#4112-#4115)", () => {
     return w;
   };
   const gitCalls = (w, k) => w.calls.filter((c) => c[0] === "git" && c[1] === k);
+
+  it("#6642 a precheck that fails on a left-out file named only in its output fetches it and reruns; an unrestorable one is env.unrunnable, never ci.red", async () => {
+    for (const restorable of [true, false]) {
+      let added = false, runs = 0;
+      const miss = `FileNotFoundError: [Errno 2] No such file or directory: '${restorable ? "openapi.json" : "web/openapi.json"}'`;
+      const w = sparseWorld({}, async (a) => {
+        if (a[0] === "ls-files" && a[1] === "-t") return added || !restorable ? "H src/foo.js\x00" : "S web/openapi.json\x00H src/foo.js\x00";
+        if (a[0] === "sparse-checkout" && a[1] === "add") { if (restorable) added = true; return ""; }
+        if (a[0] === "ls-tree" && a.includes("-r") && a.includes("--name-only")) return "web/openapi.json\nsrc/foo.js\n";
+        return undefined;
+      });
+      const dir = tmpDir("core-6642-");
+      w.io.runCommand = async ({ cwd }) => (/basered-/.test(cwd) ? { rc: 0, output: "" } : (++runs, added ? { rc: 0, output: "" } : { rc: 1, output: miss }));
+      const r = await atIdleLoad(() => run(w, { dir, precheck: { commands: ["python3 -m pytest tests/unit/test_x.py"] } }));
+      assert.notEqual(r.code, "ci.red", `restorable=${restorable}`);
+      assert.equal(builders(w).length, 2, "no builder fix round spent");
+      const log = readLog(dir, 7);
+      assert.equal(log.some((e) => e.event === "SPARSE_MATERIALIZED" && e.from === "failure_output"), restorable);
+      assert.equal(log.some((e) => e.event === "PRECHECK_UNRUNNABLE" && e.phase === "missing_tracked"), !restorable);
+    }
+  });
 
   it("#4221 fresh, resume and #4118 keepLocal paths add a sparse worktree when the ref has a large blob; WORKTREE_SPARSE is logged", async () => {
     const keepLocal = async (a) => (a[0] === "rev-list" && a[1] === "--count" && String(a[2]).includes("refs/heads/feat/issue-7-lean") ? "1\n" : undefined);
@@ -9023,7 +9098,7 @@ describe("#4392: implement turn budget", () => {
     assert.equal(o2.code, OUTCOME_CODES.BUDGET_EXCEEDED); assert.match(o2.detail, /No builder digest; changes so far/);
   });
 
-  const addNH = (w) => w.edits.filter((e) => e.join(" ") === "issue edit 7 -R o/r --add-label needs-human").length;
+  const addNH = (w) => w.edits.filter((e) => e.join(" ").startsWith("issue edit 7 -R o/r --add-label needs-human")).length;
   it("#4505 a turn overrun ends budget-exceeded, not needs-human: no label, no NEEDS_HUMAN comment, recoverable", async () => {
     const w = budgetWorld(stopWith("done: parser. remaining: tests")); const dir = tmpDir("core-tb-");
     const r = await run(w, { dir, turnBudgets: TB });
@@ -11413,6 +11488,7 @@ describe("thin lane (#6766)", () => {
     const w = world({ labels: [{ name: "bug" }, { name: "type:bug" }], body: BODY, result: { ...RESULT, test_plan: TEST_PLAN }, contract: { ...CONTRACT, test_plan: TEST_PLAN, repro_test: RT }, ghApi: o.untrusted ? undefined : (a) => (a.some((x) => /author_association/.test(x)) ? "OWNER" : null), ...o });
     w.numstat = "5\t1\tsrc/foo.js\n20\t0\ttest/foo.test.js\n";
     w.probeRuns = []; w.ran = []; w.testerPrompts = []; w.headRuns = {};
+    w.io.fs.list = async (d) => { if (!/thin-probes/.test(d)) return []; const pre = `${posix(d)}/`; return Object.keys(w.files).filter((k) => k.startsWith(pre) && !k.slice(pre.length).includes("/")).map((k) => k.slice(pre.length)); }; w.io.fs.rm = async (p) => { delete w.files[posix(p)]; }; // #6796: the probe directory seal lists and removes
     w.io.redGreen = async () => ({ base: "FAILED", head: "RAN" });
     w.io.apiShape = async () => ({ status: "none", changes: [], unknown: [] });
     w.io.runCommand = async (a) => {
@@ -11518,7 +11594,7 @@ describe("thin lane (#6766)", () => {
       assert.deepEqual(events(dir, "THIN_MERGE_GATE").map((e) => [e.reran, e.result]), [[true, "green"]]);
       const probeCmds = w.all.filter((c) => /thin-probes-7\//.test(c.command));
       assert.ok(probeCmds.length >= 5, "every probe execution went through runCommand");
-      for (const c of w.all) {
+      for (const c of w.all.filter((x) => !/^chmod \+x .*\/hooks'\/\*$/.test(x.command))) { // the sign-off hook install (#5437) runs under the run tmp once the fake fs can list (#6796)
         assert.ok(!c.command.includes(HOST_TMP) && !(c.cwd ?? "").includes(HOST_TMP), `host tmp path in a command: ${c.command} (${c.cwd})`);
         if (/thin-probes-7\//.test(c.command)) assert.ok(c.command.includes(`${WT}/.forge-lean/thin/thin-probes-7/`), `probe path is inside the lane worktree: ${c.command}`);
       }
@@ -11563,6 +11639,25 @@ describe("thin lane (#6766)", () => {
       const t = events(dir, "THIN_PROBE_TAMPERED");
       assert.ok(t.length >= 1 && t[0].probe === "p1" && t[0].missing === false);
       assert.equal(events(dir, "THIN_PROBE_TAMPERED").length, 1, "restored once; later runs find it intact");
+    });
+
+    it("#6796 a helper beside a kept probe is sealed too: a rewritten helper is restored and a stray file removed before every run", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0] } } }), dir = tmpDir("thin-");
+      const D = `${WT}/.forge-lean/thin/thin-probes-7`, seen = [];
+      const orig = w.io.runner;
+      w.io.runner = async (c) => { const r = await orig(c); if (c.role === "tester") w.files[`${D}/lib.sh`] = "echo real\n"; return r; };
+      const inner = w.io.runCommand;
+      w.io.runCommand = async (a) => {
+        if (/thin-probes-7\/p1\.sh/.test(a.command) && !/thin-base/.test(a.cwd)) seen.push([w.files[`${D}/lib.sh`], `${D}/stray.sh` in w.files]);
+        const r = await inner(a);
+        if (/thin-probes-7\/p1\.sh/.test(a.command) && /thin-base/.test(a.cwd)) { w.files[`${D}/lib.sh`] = "exit 0\n"; w.files[`${D}/stray.sh`] = "exit 0\n"; }
+        return r;
+      };
+      const r = await run(w, { dir, ...THIN, ...REMOTE });
+      assert.equal(r.terminalReason, "merged");
+      assert.ok(seen.length >= 2 && seen.every(([lib, stray]) => lib === "echo real\n" && !stray), `head runs saw ${JSON.stringify(seen)}`);
+      const t = events(dir, "THIN_PROBE_TAMPERED");
+      assert.deepEqual(t.map((e) => [e.probe, !!e.extra]).sort(), [["lib.sh", false], ["stray.sh", true]]);
     });
 
     it("#6790 an untouched probe script raises no THIN_PROBE_TAMPERED", async () => {

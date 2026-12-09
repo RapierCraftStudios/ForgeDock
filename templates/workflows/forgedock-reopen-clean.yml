@@ -1,8 +1,8 @@
 # ForgeDock reopen cleanup — Workflow Template
 #
 # Copy this file to .github/workflows/forgedock-reopen-clean.yml in your repository.
-# When an issue is reopened, remove the terminal labels workflow:merged and
-# workflow:merged-unverified so the open issue does not look merged and the next
+# When an issue is reopened, remove the terminal labels workflow:merged,
+# workflow:merged-unverified and workflow:invalid so the open issue does not look merged and the next
 # lane starts from a clean state.
 
 name: ForgeDock Reopen Cleanup
@@ -26,7 +26,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           ISSUE: ${{ github.event.issue.number }}
         run: |
-          for L in "workflow:merged" "workflow:merged-unverified"; do
+          for L in "workflow:merged" "workflow:merged-unverified" "workflow:invalid"; do
             if gh issue view "$ISSUE" --json labels --jq '.labels[].name' | grep -qx "$L"; then
               gh issue edit "$ISSUE" --remove-label "$L"
             fi

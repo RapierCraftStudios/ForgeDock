@@ -889,6 +889,7 @@ Settings for `forgedock release [--repo owner/repo] [--merge] [--watch] [--resum
 ```yaml
 release:
   auto_merge: false
+  promotion: ""                # #6833: auto | owner; unset keeps auto_merge/--merge behaviour
   artifact_check: ""
   version_sync: false
   publish_workflow: publish.yml
@@ -907,6 +908,56 @@ release:
 
 `forgedock release verify <release id>` (#5562) re-runs the deploy verification of a release that passed LIVE_CHECK; a release id (`rYYYYMMDD-HHMMSS-N`) is never mistaken for a sha. Policy `verify` block (default branch, `.forge/release.yaml`): `results` (list of `{workflow, kind: smoke|edge|convergence}`, layer 1), `workflow` (verification workflow dispatched through the epoch fence, layer 2), `slis` (layer 3, entries `{name, tolerance, worse: higher|lower, abs}` read through an injected read-only metric source; without one the layer reports `sli: skipped (no host)`), `post_deploy_checks_file` (layer 4, each issue's `[check:id]` runs once; entries with `for` are windowed and become rollup follow-ups), `flags` (layer 5, `{flag, off_command}` verified in the off state, never activated) and `close_requires: verified|deployed`. With `verified` (default once the block is set) an issue is closed only after a `FORGE:VERIFIED <deploy sha>` comment; `deployed` closes without it. Soak minutes by risk class: low 10, medium 20, full 30, p0 15, overridden by `lanes.<lane>.soak_min` (a number or a map by class). An empty `verify` block leaves VERIFYING a bare transition to LIVE.
 
+### Release guide in every session (#6833)
+
+The canonical procedure is [RELEASES.md](RELEASES.md). The SessionStart hook injects a short "Releases" section into every managed-active session, rendered from this repo's `forge.yaml` (`branches.staging`, `branches.default`, `release.mode`, `release.promotion`). `forgedock doctor` (check "Release instructions") and one line of the session block warn when a repo instruction file (`CLAUDE.md`, `AGENTS.md`, `devdocs/WORKFLOW.md` and the files they `@`-import) has its own release procedure (freeze staging, hand promotion, pause batches), naming `file:line`. Warning only.
+
+`release.promotion` (forge.yaml):
+
+| Value | Behaviour |
+|---|---|
+| `auto` | The tool merges the release PR on GATE_PASS (as `auto_merge: true`). |
+| `owner` | The tool stops at GATE_PASS, prints the merge command and asks the owner to merge. `--merge` and `auto_merge` do not override it. |
+| unset or anything else | Unchanged: stops at GATE_PASS unless `--merge` or `release.auto_merge: true`. |
+
+### Rolling staging: releases never freeze development (#6829)
+
+With `release.mode: snapshot` staging is never frozen. Lanes and batches keep running and merging to staging for the whole release; the release is a branch, and everything that happens to the release happens on that branch.
+
+- **Cut at the last green commit, not at HEAD.** Preflight picks the newest `branches.staging` commit since the last release whose required checks (branch protection; every check when none is configured) are all finished and green and that contains the previous release's version sync, and cuts `release/<date>-N` there. The cut sha is recorded (`state.cut`, the `FORGE:RELEASE` record's `snapshot`, and the run output names it when staging HEAD is red or still building). A red or moving staging HEAD never blocks a cut. With no such commit the release refuses and says why (`no commit since the last release has all required checks green`, or `no green commit contains the version sync of X`); `allow_red_staging: true` still cuts at HEAD with a warning. The bundle lists only the PRs whose merge commit is in the cut.
+- **The release branch is pinned.** It never receives staging commits: no update-branch, no merge from staging, no move to the staging tip. Its head moves only by the release's own commits: a CI fix round, a recorded cherry-pick of a blocker fix, or the one `main-sync` merge of a p0 that landed on the default branch. `release.fix_mode: recut` therefore no longer moves the branch (it picks like `cherry-pick` and additionally takes the `main-sync` merge). `forgedock release verify` and the promotion check (`checkChain`) prove the head is the cut plus exactly the recorded commits.
+- **The version sync merges itself.** After publish the release tool opens the `chore/sync-version-X` PR into staging and merges it once its checks pass: auto-merge when the repo allows it, otherwise a direct merge when the PR is clean; a PR that fell behind the moving staging is brought up to date. A failure (conflict, closed, no merge in time) is printed as `release: ERROR version-sync ...` and posted as a comment on the release PR; it is never silent.
+- **No freeze.** Do not pause batches for a release. `forgedock orchestrate --pause` with a reason that mentions a release still pauses, and prints that releases do not need a freeze.
+- **`mode: freeze` (the default when `release.mode` is unset) is unchanged:** staging HEAD is the release PR head, lanes and open PRs refuse the cut, and batches are held at K=1.
+
+### Blocker fixes by cherry-pick (#6830)
+
+In `release.mode: snapshot` a confirmed blocker costs only its fix, not a new release:
+
+1. Fix it with a normal PR into `branches.staging` (a lane or a hand fix). The release PR stays open; the job stops with `blocked: review blockers #A`.
+2. `forgedock release fix <release id> --pr <N> [--merge]` cherry-picks exactly that merged PR's commit onto the pinned `release/<id>` branch (recorded as a `fix` pick in `FORGE:RELEASE`) and resumes the job. Without the verb, a resume (`forgedock release --resume <id>`) does the same automatically for every merged PR that closes one of the blocker issues or carries the `release-blocker` label.
+3. Only the pick is reviewed: ci-green waits for the required checks on the new head, then ONE delta review (`review-staging --delta`) covers the picked diff. A clean delta review plus green CI re-evaluates the gate and the release merges on GATE_PASS (`--merge` or `release.auto_merge`). Staging commits made meanwhile are not in the release.
+4. A pick that does not apply cleanly stops with that reason (nothing is picked, nothing pushed, conflicts are never resolved automatically). The fallback is the fresh cut: close the release and run `forgedock release` again.
+
+Unchanged: review findings are never fixed inside the release PR by hand, and non-blocking findings are only filed. `mode: freeze` (the default) keeps the stop-and-cut-fresh verdict below. A managed release picks only through the automatic path on resume.
+
+### Verification targets the release head (#6831)
+
+A release is verified at its own head sha, never at the moving `branches.staging` or a live staging environment, so a staging merge during the release cannot change a result (the last reason to freeze staging).
+
+- **Default:** the release test gate (`/test-gate`, run by the review step) gets `--head <release head sha>`: the bundle diff is `origin/<base>...<sha>`, clusters run in a detached worktree of that sha, and every cluster run records `<!-- FORGE:TEST_GATE:TARGET|check=<cluster>|sha=<sha>|url=<url or -> -->`.
+- **Needs a running deployment:** a cluster mapped in `verification.test_services` talks to a running container. Declare a release-candidate deploy hook in `.forge/release.yaml` (read from the default branch only, so a PR cannot add one):
+
+  ```yaml
+  verify:
+    deploy: ./scripts/deploy-rc.sh   # receives the release sha as $1 (and FORGE_RELEASE_SHA); prints the candidate URL on its last line
+  ```
+
+  The hook runs once per review round at the release head (in the sandbox environment, without the driver token). The URL goes to the gate as `--target-url` and to each cluster as `FORGE_VERIFY_URL` / `FORGE_VERIFY_SHA`. A hook that fails or prints no URL stops the review (`the release verification target could not be resolved`); it never falls back to staging.
+- **No hook declared:** a cluster that needs a running deployment is reported `NOT RUN (needs a running deployment; none declared: set verify.deploy in .forge/release.yaml)` and is not run against the staging environment; when no cluster could run the gate says SKIP with that reason.
+- **The gate records and the release tool checks:** the review step fails (`release verification did not run against the release head`) when any recorded check ran against another sha than the release head, against another URL than the candidate deployment (or any URL when none is declared), or when the gate PASSed without recording a target. The sha and URL each check ran against are kept in the review result (`verifyTarget`).
+- `mode: freeze` and repos without `verification.integration_tests` are unaffected: no clusters, no target.
+
 ### Default release flow: the v1.0 contract (#6164)
 
 `forgedock release` and `forgedock review-staging` follow the original release contract of `commands/review-pr-staging.md` (commit dcfb86bf, 2026-06-05), restored as the default for every repo. There is no switch to turn it off.
@@ -919,7 +970,7 @@ release:
    - the rest are listed under "## Non-blocking notes" on the release PR with the reason, never dropped.
 
    Nothing the review finds is fixed inside the release PR: no review fix lanes and no review-driven delta passes. A head that moves during review stops the job; re-run it.
-4. **Verdict**: a CONFIRMED CRITICAL/HIGH finding (or a failed guard) means BLOCK. The job stops with `blocked: review blockers #A #B`, the release PR is closed, the blocker issues are added to the repo's open orchestrate batch (`orchestrate --add`) when one exists, and the next release starts fresh after they merge (the open-finding gate enforces it). Without blockers the release merges on GATE_PASS and everything else stays filed for later.
+4. **Verdict**: a CONFIRMED CRITICAL/HIGH finding (or a failed guard) means BLOCK. The job stops with `blocked: review blockers #A #B`, the release PR is closed, the blocker issues are added to the repo's open orchestrate batch (`orchestrate --add`) when one exists, and the next release starts fresh after they merge (the open-finding gate enforces it). Without blockers the release merges on GATE_PASS and everything else stays filed for later. In `release.mode: snapshot` (#6830) a blocker does not close the release PR or force a fresh cut: see [Blocker fixes by cherry-pick](#blocker-fixes-by-cherry-pick-6830).
 5. `forgedock review-staging <PR>` pre-dispatch (also `--delta`) runs the gate, then refuses while a required check is pending or failing (`CI not green on <sha> (pending: ..., failing: ...)`); `--allow-ci-pending` overrides and is recorded in the route marker. `--gate-only` runs just the open-finding gate.
 6. `release status` prints `timing`: `ci_green_min`, `review_min`, `fix_rounds`, `review_passes`; the release ledger mirrors them.
 
@@ -947,6 +998,7 @@ The forge.yaml reader handles two levels, so the rehearsal block is written as t
 | Key | Type | Required | Description |
 |-----|------|----------|-------------|
 | `auto_merge` | boolean | No | `true` merges the release PR with `--match-head-commit` once `FORGE:GATE_PASS` is posted and `forge/deploy-gate` is success, as `--merge` does. Default: `false` (the job stops at GATE_PASS and prints the merge command). |
+| `promotion` | string | No | `auto` or `owner` (#6833). `auto` merges on GATE_PASS like `auto_merge: true`; `owner` stops at GATE_PASS and asks the owner to merge, ignoring `--merge` and `auto_merge`. Unset: `auto_merge` / `--merge` decide. Rendered into the SessionStart "Releases" section. |
 | `artifact_check` | string | No | Shell command that confirms the published artifact (e.g. `npm view pkg@1.2.3 version`). Post-merge retries it with a bounded exponential backoff (npm propagation delay) and blocks when it keeps failing. Default: none. |
 | `version_sync` | boolean | No | The repo pushes a `chore/sync-version-<VERSION>` branch after a release. Post-merge opens its PR to `branches.staging` if missing and merges it with `--match-head-commit` once its checks are green (no checks, or a red one, blocks the job). Default: `false`. |
 | `publish_workflow` | string | No | Workflow file post-merge looks for (and dispatches when no run appears) for the merge commit. Default: `publish.yml`. |
@@ -958,9 +1010,9 @@ The forge.yaml reader handles two levels, so the rehearsal block is written as t
 | `rehearsal_command` | string | No | Shell command run on the host (not as Actions minutes) in the repo checkout, on the release-PR head after review and before promotion (#5253). Wire the project's deploy dry-run here: bundle build, env load and the trusted-runtime closure check, e.g. `rehearsal_command: ./scripts/deploy-dry-run.sh` where the script builds the release bundle, loads the production env file in check mode and verifies the trusted-runtime closure, exiting non-zero on the first failure. Unset: no rehearsal, release behavior is unchanged. |
 | `rehearsal_timeout` | integer | No | Seconds before the command is killed (counts as a failure). Default: `1200`. |
 | `rehearsal_blocking` | boolean | No | `true` (default): a failure files one `release-blocker` issue per release head (a re-run at the same head comments on it) with the output tail and the head SHA, and stops the job before promotion; fix it and `--resume <id>`. `false`: the failure is recorded and promotion goes on. |
-| `mode` | `snapshot` \| `freeze` | No | `freeze` (default) is the original behaviour: the release PR head is `branches.staging`, preflight refuses while a lane runs or a PR targets staging, and every batch is held at K=1 until the job ends. `snapshot` (#5276) cuts `release/<id>` from a staging SHA and opens `release/<id>` → `branches.default`; lanes keep merging to staging and no batch K is touched. A `FORGE:RELEASE` record (snapshot SHA, base/head range, bundle PRs, issues, cherry-picks) is kept in the job state and as a hidden marker in the PR body. Only one release branch may exist at a time. Promotion is unchanged (merge commit, `--match-head-commit`) but is stopped unless the head is the snapshot plus exactly the recorded cherry-picks. The branch is deleted after post-merge; fixes are already on staging, so nothing is back-merged. |
+| `mode` | `snapshot` \| `freeze` | No | `freeze` (default) is the original behaviour: the release PR head is `branches.staging`, preflight refuses while a lane runs or a PR targets staging, and every batch is held at K=1 until the job ends. `snapshot` (#5276) cuts `release/<id>` from a staging SHA and opens `release/<id>` → `branches.default`; lanes keep merging to staging and no batch K is touched. A `FORGE:RELEASE` record (snapshot SHA, base/head range, bundle PRs, issues, cherry-picks) is kept in the job state and as a hidden marker in the PR body. Only one release branch may exist at a time. Promotion is unchanged (merge commit, `--match-head-commit`) but is stopped unless the head is the snapshot plus exactly the recorded cherry-picks. The branch is deleted after post-merge; fixes are already on staging, so nothing is back-merged. The rolling-staging model of `snapshot` is described in [Rolling staging](#rolling-staging-no-freeze-6829). |
 | `branch_pattern` | string | No | Snapshot branch name; `{date}` is `YYYYMMDD`, `{n}` counts the day's release PRs. Default `release/{date}-{n}`. Everything under the pattern's prefix before `{` counts as a release in flight. |
-| `fix_mode` | `cherry-pick` \| `recut` | No | Snapshot mode only. `cherry-pick` (default): after a fix lane merges to staging, the merged commits of PRs labelled `release-blocker`, or closing a `release-blocker` issue or the blocking issue the job filed, are cherry-picked onto `release/<id>` (a clean pick only; a conflict blocks the job) and appended to `FORGE:RELEASE`. `recut`: the branch is moved to the current staging tip and the picks start over. |
+| `fix_mode` | `cherry-pick` \| `recut` | No | Snapshot mode only. `cherry-pick` (default; also `forgedock release fix <id> --pr <N>`, #6830): after a fix merges to staging, the merged commits of PRs labelled `release-blocker`, or closing a `release-blocker` issue or the blocking issue the job filed, are cherry-picked onto `release/<id>` (a clean pick only; a conflict blocks the job) and appended to `FORGE:RELEASE`. `recut` (#6829: the branch is pinned, it no longer moves to the staging tip): the same picks, plus the `main-sync` merge of a p0 that landed on the default branch after the cut. |
 
 ### Managed release: nightly and budget (#5569)
 
@@ -1166,6 +1218,7 @@ One row per key path of `POLICY_SCHEMA` (`bin/lean/release-config.mjs`). `<name>
 | `deploy.pipelines.<name>.inputs` | map | none | String inputs passed on dispatch. |
 | `deploy.pipelines.<name>.wait` | boolean | none | Wait for the run to finish. |
 | `verify` | object | - | Deploy verification (#5562). |
+| `verify.deploy` | string | none | Release-candidate deploy hook (#6831): a command run (`sh -c`, from the default-branch policy only) with the release head sha as `$1` and `FORGE_RELEASE_SHA`; its last stdout line is the URL of a deployment of that sha, and the release test gate verifies that URL. See [Verification targets the release head](#verification-targets-the-release-head-6831). |
 | `verify.workflow` | string | none | Verification workflow. |
 | `verify.results` | array | none | Result workflows to read. |
 | `verify.results[].workflow` | string | none | Workflow file. |
@@ -1234,6 +1287,7 @@ These keys are rejected by `release check-config` until their phase ships:
 |---------|---------|
 | `forgedock release` | Run the staging to default release as one resumable job (`--merge`, `--watch`, `--resume <id>`). |
 | `forgedock release p0` | Hotfix lane for an issue or branch (`--units`, `--preempt`, `--yes`). |
+| `forgedock release fix` | `fix <release id> --pr <N> [--merge]` (#6830): cherry-pick a merged staging PR (a blocker fix) onto the pinned release branch, then resume the job: CI on the new head, one delta review of the pick, gate, merge on GATE_PASS. |
 | `forgedock release verify` | Verify a release sha, or re-run deploy verification of a release id. |
 | `forgedock release recover` | Recover a release that stopped mid-deploy. |
 | `forgedock release deploy` | Deploy stage engine (`deploy.engine`): `--plan [<id>] [--sha]` lists the stages that would run and why; `--resume <id> [--sha]` continues from the first failed or incomplete stage. |
@@ -1410,9 +1464,12 @@ orchestrate:
 | Key | Default | Meaning |
 |---|---|---|
 | `orchestrate.owner_tracker` | unset | Open issue that receives every external, ops and host item under a `### #<parent>` heading, deduplicated on normalized text. Replaces the per-batch `FORGE:EXTERNAL_BATCH` / `FORGE:HOST_BATCH` issues. |
+| `orchestrate.ledgers.{host,owner,post-deploy}` | unset | Pins the living ledger issue of that category (#6801); absence means find by label, then create one. Read as `FORGE_LEDGER_HOST`, `FORGE_LEDGER_OWNER`, `FORGE_LEDGER_POST_DEPLOY`. |
 | `orchestrate.postdeploy_rollup` | unset | Open issue that receives every post-deploy item. Replaces the marker / `followups.rollup_issue_label` lookup. |
 
-A declared issue that is closed, a PR, not by a trusted author or unreadable fails the filing (`DEFERRED_LOOKUP=FAILED`, exit 3); a new issue is never opened in its place. Unset keys keep the per-batch behaviour above. The script reads them as `FORGE_OWNER_TRACKER` and `FORGE_POSTDEPLOY_ROLLUP`. Detecting items that are already done or API-doable is not part of this routing.
+Ledgers (#6801): with nothing declared, each category is ONE living ledger found by label (`ledger:host`, `ledger:owner`, `ledger:post-deploy`), never by batch id; a missing one is created once, several open ones append to the lowest and the rest get `ledger:merge-sweep`. `orchestrate.ledgers.{host,owner,post-deploy}` pin an issue (env `FORGE_LEDGER_HOST`, `FORGE_LEDGER_OWNER`, `FORGE_LEDGER_POST_DEPLOY`). Lines carry `<!-- FORGE:KEY: <source issue>#<requirement id> -->` so a rerun adds no duplicate.
+
+A declared issue that is closed, a PR, not by a trusted author or unreadable fails the filing (`DEFERRED_LOOKUP=FAILED`, exit 3); a new issue is never opened in its place. Unset keys fall back to the living ledgers above, never per-batch issues. The script reads them as `FORGE_OWNER_TRACKER` and `FORGE_POSTDEPLOY_ROLLUP`. Detecting items that are already done or API-doable is not part of this routing.
 
 Each issue carries the label `followup:<class>` and inherits the parent's milestone. A requirement may set an optional `class` in the contract. Otherwise `post-deploy` items are `post-deploy` and the rest `engineering` (rejected). A parent milestone that has shipped (closed) is replaced by the next open milestone by due date, else `followups.default_milestone`. The batch report lists `follow-ups appended: #N (<class>: k item(s) from #a,#b)` per issue, not "issues filed".
 

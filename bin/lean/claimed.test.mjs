@@ -13,9 +13,10 @@ describe("#6742 claim matcher", () => {
   it("foreign open PR claims the issue", () => assert.equal(claimingPr([pr({ body: "work" , closingIssuesReferences: [{ number: 7 }] })], 7)?.number, 50));
   it("closing keyword claims", () => { for (const k of ["Closes #7", "fixes #7", "Resolved: #7"]) assert.equal(claimingPr([pr({ body: k })], 7)?.number, 50, k); });
   it("closingIssuesReferences claims", () => assert.equal(claimingPr([pr({ closingIssuesReferences: [{ number: 7 }] })], 7)?.number, 50));
-  it("plain reference in body or title claims", () => {
-    assert.equal(claimingPr([pr({ body: "see #7 for context" })], 7)?.number, 50);
-    assert.equal(claimingPr([pr({ title: "tweak (#7)" })], 7)?.number, 50);
+  it("bare reference in body or title is not a claim", () => {
+    assert.equal(claimingPr([pr({ body: "follow-ups: #7, #8" })], 7), null);
+    assert.equal(claimingPr([pr({ title: "tweak (#7)" })], 7), null);
+    assert.equal(claimingPr([pr({ body: "Fixes #3\nfollow-up: #7" })], 7), null);
   });
   it("does not match other numbers or longer ones", () => {
     assert.equal(claimingPr([pr({ body: "Closes #70, refs #17, org/repo#7" })], 7), null);

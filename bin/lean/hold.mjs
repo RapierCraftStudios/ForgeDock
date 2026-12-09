@@ -82,3 +82,93 @@ export function releaseOnPrCreate(command, { env = process.env, gh = ghSpawn, lo
     return done;
   } catch { return []; /* advisory */ }
 }
+
+// #6682: a hold carries an owner, reason and expiry in a `FORGE:HOLD {json}` issue comment; an expired or ownerless hold is reported and released.
+export const HOLD_MARKER = "FORGE:HOLD";
+export const DEFAULT_HOLD_TTL_H = 72;
+
+/** The hold comment body. A reason is required (throws without one); `expires` defaults to now + ttlH. */
+export function holdComment({ owner, reason, ttlH = DEFAULT_HOLD_TTL_H, now = Date.now(), expires } = {}) {
+  if (!String(reason ?? "").trim()) throw new Error(`${HOLD_LABEL} needs a --reason (recorded in the ${HOLD_MARKER} comment)`);
+  const ttl = Number(ttlH);
+  if (!(ttl > 0)) throw new Error("--ttl must be a positive number of hours");
+  const exp = expires ?? new Date(now + ttl * 3600000).toISOString();
+  return `${HOLD_MARKER} ${JSON.stringify({ owner: String(owner ?? "").trim(), reason: String(reason).trim(), expires: exp })}\n\nHeld by an operator; ForgeDock will not claim it until ${exp} (\`forgedock issue release <n>\` lifts it earlier).`;
+}
+
+/** Comment author associations allowed to write a hold record: anyone else (a drive-by commenter) can neither pin nor release a hold. */
+export const TRUSTED_HOLD_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
+
+/** A raw string is internal; a gh comment object must carry a trusted authorAssociation. */
+const trustedComment = (c) => typeof c === "string" || TRUSTED_HOLD_ASSOCIATIONS.includes(String(c?.authorAssociation ?? "").toUpperCase());
+
+/** The latest FORGE:HOLD record among trusted comments (strings or gh {body, authorAssociation, createdAt}), or null. #6843: with `since` (ms of the latest `labeled forge:hold` event) a comment created before it is a stale record of an earlier hold and is ignored. */
+export function parseHold(comments, { since = null } = {}) {
+  let last = null;
+  for (const c of comments ?? []) {
+    if (!trustedComment(c)) continue;
+    if (Number.isFinite(since) && typeof c !== "string") { const t = Date.parse(c?.createdAt ?? ""); if (!Number.isFinite(t) || t < since) continue; }
+    const m = /^\s*FORGE:HOLD\s+(\{.*\})/m.exec(String(typeof c === "string" ? c : c?.body ?? ""));
+    if (!m) continue;
+    try { const j = JSON.parse(m[1]); last = { owner: String(j.owner ?? ""), reason: String(j.reason ?? ""), expires: j.expires ?? null }; } catch { /* a malformed record is ownerless */ }
+  }
+  return last;
+}
+
+/** {ownerless, expired, owner, reason, expires} for a held issue's comments; a hold with no record (or no owner/expiry) is ownerless. */
+export function holdStatus(comments, { now = Date.now(), since = null } = {}) {
+  const h = parseHold(comments, { since });
+  const t = Date.parse(h?.expires ?? "");
+  return { owner: h?.owner ?? "", reason: h?.reason ?? "", expires: h?.expires ?? null, ownerless: !h || !h.owner, expired: Number.isFinite(t) && t <= now };
+}
+
+/** #6843: the `gh api` args listing the `labeled forge:hold` event times of issue `n` (the repo rides in the path, so a wrapper must not append -R to an `api` call); null without a repo. */
+export const holdEventsArgs = (n, repo) => repo ? ["api", `repos/${repo}/issues/${n}/events?per_page=100`, "--paginate", "--jq", `.[] | select(.event == "labeled" and .label.name == "${HOLD_LABEL}") | .created_at`] : null;
+
+/** ms of the latest labeled-forge:hold event in the `holdEventsArgs` output, or null. */
+export function latestLabeledAt(out) {
+  const ts = String(out ?? "").split("\n").map((l) => Date.parse(l.trim())).filter(Number.isFinite);
+  return ts.length ? Math.max(...ts) : null;
+}
+
+/** Held issue numbers whose hold is expired (or has no readable expiry and no owner), via injected `gh(args)`; failing reads are skipped. */
+export function expiredHolds(numbers, gh, { now = Date.now(), repo = null } = {}) {
+  const out = [];
+  for (const n of numbers ?? []) {
+    try { // #6843: with `repo`, a record older than the latest forge:hold label event belongs to an earlier hold; a failing events read leaves the hold held
+      const ev = holdEventsArgs(n, repo);
+      const s = holdStatus(JSON.parse(gh(["issue", "view", String(n), "--json", "comments"])).comments ?? [], { now, since: ev ? latestLabeledAt(gh(ev)) : null });
+      if (s.expired) out.push({ number: n, ...s });
+    } catch { /* fail open: unreadable stays held */ }
+  }
+  return out;
+}
+
+/** Remove the label of each expired hold and say why; returns the released numbers. Best effort. */
+export function releaseExpired(numbers, gh, opts = {}) {
+  const done = [];
+  for (const h of expiredHolds(numbers, gh, opts)) {
+    try {
+      gh(["issue", "edit", String(h.number), "--remove-label", HOLD_LABEL]);
+      gh(["issue", "comment", String(h.number), "--body", `${HOLD_LABEL} released: expired ${h.expires} (owner ${h.owner || "unknown"}). Re-hold with \`forgedock issue hold ${h.number} --reason ...\` to extend.`]);
+      done.push(h.number);
+    } catch { /* retried on the next sweep */ }
+  }
+  return done;
+}
+
+/** Holds among `numbers` that are expired or ownerless ({number, expired, ownerless, owner, expires}), via injected `gh(args)` (sync or async); unreadable ones are skipped. */
+export async function holdReport(numbers, gh, { now = Date.now(), repo = null } = {}) {
+  const out = [];
+  for (const n of numbers ?? []) {
+    try {
+      const ev = holdEventsArgs(n, repo);
+      const s = holdStatus(JSON.parse(await gh(["issue", "view", String(n), "--json", "comments"])).comments ?? [], { now, since: ev ? latestLabeledAt(await gh(ev)) : null });
+      if (s.expired || s.ownerless) out.push({ number: n, ...s });
+    } catch { /* unreadable: not reported */ }
+  }
+  return out;
+}
+
+/** One status/log line per expired or ownerless hold; an ownerless hold is escalated (named for an operator), never auto-released. */
+export const holdReportLines = (rows) => (rows ?? []).map((h) => `${HOLD_LABEL} #${h.number}: ${h.expired ? `EXPIRED ${h.expires} (owner ${h.owner || "unknown"}); released on the next reconcile pass` : "OWNERLESS (no FORGE:HOLD owner/expiry recorded); escalated: record one with `forgedock issue hold <n> --reason ...` or release it"}`);

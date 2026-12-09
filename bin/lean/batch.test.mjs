@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// bin/lean siblings (#6716): rollup-runner is not enumerated here.
+// bin/lean siblings (#6716): rollup-runner is not enumerated here. ledger-sweep (#6802) is not enumerated here either.
 // bin/lean siblings (#6742): claimed is not enumerated here.
 import { hostname } from "node:os";
 import { describe, it } from "node:test";
@@ -654,6 +654,20 @@ describe("#4408: issues added to a running batch (forgedock orchestrate --add)",
     assert.deepEqual(coverage({ state: { pending: [], results: {} }, open: [{ number: 1, state: "CLOSED" }] }).unscheduled, []);
   });
 
+  it("#6799 an issue refused for claimed.open_pr is CLAIMED by PR #X, not queued", () => {
+    const c = coverage({ state: { pending: [7, 8], results: {}, claimed: { 7: { pr: 41 } } }, open: [{ number: 7 }, { number: 8 }] });
+    assert.deepEqual(c.claimed, [7]);
+    assert.deepEqual(c.queued, [8]);
+    assert.equal(c.reasons[7], "CLAIMED by PR #41");
+  });
+
+  it("#6799 a deferred claimed.open_pr row is CLAIMED even while backing off", () => {
+    const now = Date.now(), row = { outcome: "deferred", code: "claimed.open_pr", claimed: { open_pr: 77 } };
+    const c = coverage({ state: { pending: [5], notBefore: { 5: now + 600000 }, results: { 5: row } }, open: [{ number: 5 }], now });
+    assert.deepEqual(c.claimed, [5]);
+    assert.equal(c.reasons[5], "CLAIMED by PR #77");
+  });
+
   it("#6633 human-blocked names its reason", () => {
     const c = coverage({ state: { pending: [], results: {} }, open: [{ number: 5, labels: ["human:credentials"] }, { number: 6 }] });
     assert.deepEqual(c.humanBlocked, [5]);
@@ -686,16 +700,24 @@ describe("#4408: issues added to a running batch (forgedock orchestrate --add)",
     assert.equal(hard[0].outcome, "lane-refused");
   });
 
+  it("6763 --add requeues a reopened merged row instead of 'already in batch'", () => {
+    const b = openBatch(tmpDir("batch-add-reopened-"), "b1");
+    b.writePlan({ argv: ["1"], repo: "o/r" });
+    b.store.save({ order: [1], results: { 1: { outcome: "merged" } } });
+    const r = b.addIssues([1]);
+    assert.deepEqual([r.requeued, r.skipped], [[1], []]);
+  });
+
   it("#4687 --add re-queues an issue that is skipped in the batch; any other ended issue stays 'already in batch'", () => {
     const root = tmpDir("batch-add-skipped-");
     const b = openBatch(root, "b1");
     b.writePlan({ argv: ["1"], repo: "o/r" });
     b.store.save({ order: [1, 2, 3], results: { 1: { outcome: "needs-human" }, 2: { outcome: "skipped", detail: "dependency #1 ended needs-human" }, 3: { outcome: "merged" } } });
     const r = b.addIssues([2, 3, 1]);
-    assert.deepEqual(r.requeued, [2]);
+    assert.deepEqual(r.requeued, [2, 3]); // #6763: the merged row (3) is a reopened issue
     assert.deepEqual(r.added, []);
-    assert.deepEqual(r.skipped.map((x) => [x.issue, x.reason]), [[3, "already in batch"], [1, "already in batch"]]);
-    assert.deepEqual(b.readRequeued().map((e) => e.issue), [2]);
+    assert.deepEqual(r.skipped.map((x) => [x.issue, x.reason]), [[1, "already in batch"]]);
+    assert.deepEqual(b.readRequeued().map((e) => e.issue), [2, 3]);
     assert.deepEqual(b.readAdded(), []);
   });
 
@@ -2207,6 +2229,16 @@ describe("#5669: an upgrade handover adopts live lanes instead of requeueing the
 });
 
 describe("#5975: batch pause", () => {
+  it("#6696: pause: summaryLines shows PAUSED with its since time for a paused batch", async () => {
+    const root = tmpDir("batch-pause6696-"), b = openBatch(root, "b1");
+    const { summaryLines } = await import("./batch-health.mjs");
+    b.writePlan({ daemon: true, repo: "o/r" });
+    const rec = b.setPause({ owner: "op@h", reason: "release cut" });
+    assert.ok(summaryLines(root, { now: Date.now() }).some((l) => l.includes(`PAUSED since ${rec.since}`) && /release cut/.test(l)));
+    b.clearPause();
+    assert.ok(!summaryLines(root, { now: Date.now() }).some((l) => /PAUSED/.test(l)), "no line once unpaused");
+  });
+
   it("pause file: set, read, clear, expiry and invalid content", () => {
     const b = openBatch(tmpDir("batch-pause5975-"), "b1");
     b.writePlan({ argv: [], repo: "o/r" });
@@ -2221,6 +2253,7 @@ describe("#5975: batch pause", () => {
     b.setPause({ owner: "op@h", reason: "x" });
     assert.equal(b.expirePause(Date.now() + 1e12), null, "no expiry never expires");
     assert.equal(b.clearPause(), true);
+    assert.equal(b.readLog().at(-1)?.outcome, "unpause", "#6696: the log ends on an unpause row");
     assert.equal(b.clearPause(), false);
     writeFileSync(join(b.dir, "pause"), "not json");
     assert.equal(b.readPause(), null);
@@ -2245,6 +2278,23 @@ describe("#5975: batch pause", () => {
     await quiet(() => orchestrateFromCli(["--unpause", "b1"], { batchRoot: root, io }));
     assert.equal(b.readPause(), null);
     assert.ok(!summaryLines(root).some((l) => /paused/.test(l)));
+  });
+
+  it("#6829: a pause whose reason mentions a release warns that releases need no freeze (the pause still applies); other reasons print no warning", async () => {
+    const root = tmpDir("batch-pause6829-");
+    const b = openBatch(root, "b1");
+    b.writePlan({ argv: [], repo: "o/r" });
+    b.store.save({ order: [1], pending: [1] });
+    const io = { gh: async () => JSON.stringify({ state: "OPEN" }) };
+    const lines = [];
+    const grab = async (fn) => { const l = console.log; console.log = (x) => lines.push(String(x)); try { return await fn(); } finally { console.log = l; } };
+    await grab(() => orchestrateFromCli(["--pause", "b1", "--reason", "release freeze until unpause"], { batchRoot: root, io }));
+    assert.ok(lines.some((l) => /WARNING: releases do not need a freeze/.test(l)));
+    assert.equal(b.readPause().reason, "release freeze until unpause", "warning only: the pause is recorded");
+    await quiet(() => orchestrateFromCli(["--unpause", "b1"], { batchRoot: root, io }));
+    lines.length = 0;
+    await grab(() => orchestrateFromCli(["--pause", "b1", "--reason", "rate limit"], { batchRoot: root, io }));
+    assert.ok(!lines.some((l) => /WARNING/.test(l)));
   });
 
   it("--hold <id> --all is sugar for --pause; --hold <id> N still holds one issue (#5975)", async () => {
@@ -2361,3 +2411,19 @@ describe("runner claim (#6526)", () => {
 // #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.
 
 // #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.
+
+// #6666: eligibility breakdown for the open issues outside a selector batch.
+import { eligibility as eligibility6666 } from "./reconcile.mjs";
+describe("eligibility (#6666)", () => {
+  it("groups excluded open issues by label/milestone, hints finished epics, counts awaiting-promotion", () => {
+    const L = (...n) => n.map((name) => ({ name }));
+    const text = JSON.stringify([
+      { number: 1, labels: L("bug") }, { number: 2, labels: L("host-task") }, { number: 3, labels: L("epic"), body: "- [x] #10 #11" },
+      { number: 4, labels: L("awaiting-promotion") }, { number: 5, labels: [], milestone: { title: "v2" } }, { number: 6, labels: [] },
+    ]);
+    const e = eligibility6666(text, [1]);
+    assert.deepEqual(e.groups, { "host-task": [2], epic: [3], "awaiting-promotion": [4], milestoned: [5], "no selector match": [6] });
+    assert.deepEqual([e.total, e.epicHints, e.promotion], [5, [3], [4]]);
+    assert.equal(eligibility6666("nope", []), null);
+  });
+});

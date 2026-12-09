@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { releaseFromCli, readReleaseConfig, openRelease, newReleaseId, withStubs, RELEASE_STEPS } from "./release.mjs";
@@ -101,6 +101,20 @@ describe("release job (#5211)", () => {
       assert.equal(b.out.status, "stopped", String(gate));
       assert.ok(!b.io.calls.some((c) => c[1] === "merge"));
     }
+  });
+
+  it("#6833: release.promotion: auto merges on GATE_PASS; owner stops at GATE_PASS even with --merge; unset keeps today's behaviour", async () => {
+    const mod = await import("./release.mjs");
+    const auto = await promote({}, { config: mod.readReleaseConfig("release:\n  promotion: auto\n") });
+    assert.equal(auto.out.status, "done");
+    const owner = await promote({}, { opts: { merge: true }, config: mod.readReleaseConfig("release:\n  promotion: owner\n  auto_merge: true\n") });
+    assert.equal(owner.out.status, "stopped");
+    assert.ok(!owner.io.calls.some((a) => a[0] === "pr" && a[1] === "merge"));
+    assert.ok(owner.io.printed.some((l) => l.includes(`gh pr merge 7 --repo ${REPO}`)), "the owner gets the merge command");
+    const unset = await promote({}, { opts: { merge: true }, config: mod.readReleaseConfig("release:\n  mode: freeze\n") });
+    assert.equal(unset.out.status, "done");
+    assert.equal(mod.readReleaseConfig("release:\n  promotion: bogus\n  auto_merge: true\n").autoMerge, true);
+    assert.equal("promotion" in mod.readReleaseConfig("release:\n  promotion: bogus\n"), false);
   });
 
   it("forge/deploy-gate posted as a commit status (gate-marker-check.yml) counts: no check run, status success -> merges", async () => {
@@ -336,8 +350,10 @@ describe("release post-merge step (#5213)", () => {
         if (a[0] === "api" && j.includes("branches/chore/sync-version-1.2.3")) { if (o.noBranch) throw new Error("404"); return "x"; }
         if (a[0] === "pr" && a[1] === "list" && j.includes("chore/sync-version")) return JSON.stringify(st.syncPrs);
         if (a[0] === "pr" && a[1] === "create") { st.created++; st.bodies.push(a[a.indexOf("--body") + 1]); assert.ok(a.includes("staging") && a.includes("chore/sync-version-1.2.3")); return "https://github.com/o/r/pull/30"; }
-        if (a[0] === "pr" && a[1] === "view" && j.includes("--json state") && Number(a[2]) >= 30) return JSON.stringify({ state: st.views++ >= (o.mergesAfter ?? 0) ? (o.final ?? "MERGED") : "OPEN" });
-        if (a[0] === "pr" && a[1] === "merge" && Number(a[2]) >= 30) { if (o.autoFails) throw new Error("auto merge is not allowed"); return ""; }
+        if (a[0] === "pr" && a[1] === "view" && j.includes("--json state") && Number(a[2]) >= 30) { if (o.directMerge && (st.direct ?? 0) > 0) return JSON.stringify({ state: "MERGED" }); const mss = typeof o.mss === "function" ? o.mss(st.views) : o.mss; return JSON.stringify({ state: st.views++ >= (o.mergesAfter ?? 0) ? (o.final ?? "MERGED") : "OPEN", ...(mss ? { mergeStateStatus: mss } : {}) }); }
+        if (a[0] === "pr" && a[1] === "comment") { (st.comments ??= []).push(a[a.indexOf("--body") + 1]); return ""; }
+        if (a[0] === "pr" && a[1] === "update-branch") { st.updated = (st.updated ?? 0) + 1; return ""; }
+        if (a[0] === "pr" && a[1] === "merge" && Number(a[2]) >= 30) { if (a.includes("--auto")) { if (o.autoFails) throw new Error("auto merge is not allowed"); return ""; } st.direct = (st.direct ?? 0) + 1; if (o.directFails) throw new Error("not mergeable"); return ""; }
         return undefined;
       },
     };
@@ -424,14 +440,37 @@ describe("release post-merge step (#5213)", () => {
     assert.equal(out.sync.merged, true);
   });
 
-  it("R4: an auto-merge that is not done in time, is closed, or cannot be enabled is a warning, not blocked", async () => {
-    for (const o of [{ mergesAfter: 99 }, { final: "CLOSED" }, { autoFails: true }]) {
-      const { out, io } = await run(o, { versionSync: true });
+  it("#6829: an auto-merge that is not done in time, is closed, or conflicts is reported (ERROR line and a release PR comment), not blocked and not silent", async () => {
+    for (const o of [{ mergesAfter: 99 }, { final: "CLOSED", mergesAfter: 0 }, { mergesAfter: 99, mss: "DIRTY" }]) {
+      const { out, io, st } = await run(o, { versionSync: true });
       assert.equal(out.published, true, JSON.stringify(o));
       assert.equal(out.sync.merged, false);
       assert.match(out.sync.warning, /version-sync PR #30/);
-      assert.ok(io.printed.some((l) => l.includes("WARNING")));
+      assert.ok(io.printed.some((l) => l.includes("ERROR") && l.includes("version-sync")), JSON.stringify(o));
+      assert.match(st.comments?.[0] ?? "", /Version-sync did not complete/);
     }
+  });
+
+  it("#6829: where auto-merge is not allowed the release tool merges the sync PR itself once its checks are clean (no human step)", async () => {
+    const { out, io, st } = await run({ autoFails: true, directMerge: true, mss: (n) => (n < 1 ? "BLOCKED" : "CLEAN"), mergesAfter: 99 }, { versionSync: true, postMerge: { publishPolls: 2, runPolls: 2, branchPolls: 2, autoPolls: 6, artifactTries: 3 } });
+    assert.equal(out.sync.merged, true);
+    assert.equal(st.direct, 1, "one direct merge, only after the status turned CLEAN");
+    assert.ok(io.calls.some((a) => a[1] === "merge" && a.includes("--merge") && !a.includes("--auto") && a.includes("30")));
+    assert.equal(st.comments, undefined, "nothing to report");
+    assert.ok(!io.printed.some((l) => l.includes("ERROR")));
+  });
+
+  it("#6829: staging moved on (no freeze): a sync PR that is BEHIND is updated, then merges", async () => {
+    const { out, st } = await run({ mss: (n) => (n < 2 ? "BEHIND" : "CLEAN"), mergesAfter: 2 }, { versionSync: true, postMerge: { publishPolls: 2, runPolls: 2, branchPolls: 2, autoPolls: 6, artifactTries: 3 } });
+    assert.equal(out.sync.merged, true);
+    assert.ok(st.updated >= 1);
+  });
+
+  it("#6829: no auto-merge and a direct merge that fails is reported, not silent", async () => {
+    const { out, io } = await run({ autoFails: true, directFails: true, mss: "CLEAN", mergesAfter: 99 }, { versionSync: true });
+    assert.equal(out.sync.merged, false);
+    assert.match(out.sync.warning, /direct merge failed/);
+    assert.ok(io.printed.some((l) => l.includes("ERROR")));
   });
 
   it("R1: through the job, a blocked post-merge is retried on resume and finishes once the run exists", async () => {
@@ -495,6 +534,36 @@ describe("snapshot releases (#5276)", () => {
     assert.equal(out.status, "stopped");
     assert.match(out.reason, /not snapshot \+ recorded cherry-picks: 1 commit\(s\)/);
     assert.ok(!io.calls.some((a) => a[1] === "merge"));
+  });
+
+  it("#6829: staging HEAD red and moving: the release branch is cut at the older green commit, the PR bundle stops there, and no step re-syncs it from staging", async () => {
+    const [R, G] = ["a".repeat(40), "b".repeat(40)], pushes = [];
+    const git = (a) => {
+      if (a[0] === "push") pushes.push(a);
+      if (a[0] === "rev-parse" && a.includes("--verify")) return `${a[a.length - 1].replace(/\^\{commit\}$/, "")}\n`;
+      if (a[0] === "rev-parse" && a[1].startsWith("refs/remotes/")) return `${R}\n`;
+      if (a[0] === "merge-base") return ""; // every commit is an ancestor of the tip
+      return a[0] === "rev-list" ? `${G}\n`.replace(G, "") : "";
+    };
+    const runs = { [R]: [{ name: "suite", status: "completed", conclusion: "failure", text: "assertion failed" }], [G]: [{ name: "suite", status: "completed", conclusion: "success" }] };
+    const pm = (a) => {
+      if (a[1] === "view" && a.includes("body")) return JSON.stringify({ body: "" });
+      if (a[1] === "edit") return "";
+      const p = a[0] === "api" ? (a[1] === "--paginate" ? a[2] : a[1]) : "";
+      if (p.includes("/check-runs")) return JSON.stringify(runs[p.split("/commits/")[1].split("/")[0]]);
+      if (p.includes("required_status_checks")) return JSON.stringify(["suite"]);
+      if (p.includes("/compare/")) return `${G} ${"0".repeat(40)}\n${R} ${G}\n`; // oldest first: "sha first-parent"
+      if (p.includes("contents/package.json")) return Buffer.from(JSON.stringify({ version: "1.0.0" })).toString("base64");
+      if (p.endsWith("/commits/staging")) return `${R}\n`;
+      return undefined;
+    };
+    const { io, out } = await go(snapWorld({ git, pm, lanes: [] , openStaging: [] }));
+    assert.notEqual(out.status, "refused", JSON.stringify(out)); // the run goes on past preflight and the cut (promotion has no deploy-gate in this fixture)
+    assert.equal(out.step, "promotion");
+    assert.ok(pushes.some((a) => a.includes(`${G}:refs/heads/release/20231114-1`)), "pushed the green commit, not the red tip");
+    assert.ok(!pushes.some((a) => a.some((x) => String(x).startsWith(`${R}:`))));
+    assert.ok(io.printed.some((l) => /cutting at the newest green commit/.test(l)));
+    assert.ok(!io.calls.some((a) => a.includes("update-branch")), "the release PR is never updated from staging");
   });
 
   it("R11: a release branch already in flight refuses the cut", async () => {
@@ -732,5 +801,35 @@ describe("awaiting-ci-request (#6519)", () => {
     assert.equal(code, 1);
     assert.ok(io.printed.some((l) => /ci\.on_request is not enabled/.test(l)));
     assert.ok(!gh.some((a) => a[0] === "pr"));
+  });
+});
+
+describe("one job holds a release (#6860)", () => {
+  const lockOf = (root, id, pid) => { const rel = openRelease(root, id); rel.save({ v: 1, id, repo: REPO, steps: {}, held: [] }); writeFileSync(join(root, id, "job.lock"), JSON.stringify({ pid }) + "\n"); };
+  it("R12/R13: a --resume while a live job holds the release is refused and leaves state.json alone", async () => {
+    const root = tmp(), io = fakeIo(), id = newReleaseId(1_700_000_000_000);
+    lockOf(root, id, process.ppid);
+    const before = readFileSync(join(root, id, "state.json"), "utf8");
+    const code = await releaseFromCli(["--resume", id, "--repo", REPO], { io, env: { FORGEDOCK_RELEASE_DIR: root }, cwd: root, mounts: DISK, steps: withStubs({}) });
+    assert.equal(code, 1);
+    assert.ok(io.printed.some((l) => /another job .* holds release/.test(l)));
+    assert.equal(readFileSync(join(root, id, "state.json"), "utf8"), before);
+  });
+  it("a stale lock (dead pid) is taken over, and the lock is released when the job ends", async () => {
+    const root = tmp(), io = fakeIo(), id = newReleaseId(1_700_000_000_000);
+    lockOf(root, id, 2 ** 22 + 12345);
+    const steps = Object.fromEntries(RELEASE_STEPS.map((n) => [n, async () => ({})]));
+    steps["release-pr"] = async () => ({ pr: 9 });
+    const code = await releaseFromCli(["--resume", id, "--repo", REPO], { io, env: { FORGEDOCK_RELEASE_DIR: root }, cwd: root, mounts: DISK, steps: withStubs(steps) });
+    assert.equal(code, 0);
+    assert.equal(existsSync(join(root, id, "job.lock")), false);
+  });
+  it("R18: release fix refuses while another job holds the release", async () => {
+    const root = tmp(), io = fakeIo(), id = newReleaseId(1_700_000_000_000);
+    lockOf(root, id, process.ppid);
+    const code = await releaseFromCli(["fix", id, "--pr", "5", "--repo", REPO], { io, env: { FORGEDOCK_RELEASE_DIR: root }, cwd: root, mounts: DISK });
+    assert.equal(code, 1);
+    assert.ok(io.printed.some((l) => /release fix: refused: another job .* holds release/.test(l)));
+    assert.equal(io.calls.length, 0);
   });
 });

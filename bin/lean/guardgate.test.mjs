@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// bin/lean siblings (#6716): rollup-runner is not enumerated here.
+// bin/lean siblings (#6716): rollup-runner is not enumerated here. ledger-sweep (#6802) is not enumerated here either.
 // bin/lean siblings (#6742): claimed is not enumerated here.
 import test from "node:test";
 import assert from "node:assert/strict";
