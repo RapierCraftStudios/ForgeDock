@@ -132,6 +132,8 @@ describe("#6710 a drained or sandbox-ended lane releases its lease", () => {
     ["sandbox.capacity", "sandbox s was drained to free capacity for reserved work (owner busy: owner load 1.35/core); rescheduled", true],
     ["sandbox.disk_pressure", "stopped to save the host drive", true],
     ["sandbox.capacity", "sandbox s could not start (capacity): pool full", false],
+    ["lease.held", "leased by X until 2099-01-01T00:00:00Z", false],
+    ["batch.owned", "owned by another batch", false],
   ];
   for (const [code, detail, want] of cases) {
     it(`${code} "${detail.slice(0, 30)}" -> release=${want}`, async () => {
