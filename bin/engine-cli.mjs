@@ -1550,7 +1550,7 @@ const checkpointMarker = (projector, batchId) => async (n) => {
   await projector.writeState(n, { ...cur, checkpoint: { reason: "dispatcher stop", batch: batchId, at: new Date().toISOString() } });
 };
 async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
-  const batchMod = await import("./lean/batch.mjs"), { selectArgs, parseSelected } = await import("./lean/reconcile.mjs");
+  const batchMod = await import("./lean/batch.mjs"), { selectArgs, parseSelected, allOpenArgs, eligibility } = await import("./lean/reconcile.mjs");
   if (!id || String(id).startsWith("--")) throw new Error(ORCH_USAGE);
   const b = batchMod.openBatch(root, id), plan = b.readPlan(), st = b.store.load();
   if (!plan || !st) throw new Error(`no batch ${id} in ${root}`);
@@ -1571,7 +1571,22 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   stageLines();
   print(c.unscheduled.length ? `UNSCHEDULED (${c.unscheduled.length}): ${c.unscheduled.map((x) => `#${x}`).join(", ")}` : "unscheduled: 0 (healthy)");
   for (const x of c.unscheduled) print(`  #${x}: ${c.reasons?.[x] ?? "unscheduled"}`);
-  return { ok: true, batch: id, coverage: c, unscheduled: c.unscheduled, kept };
+  // #6666: DRAINED (nothing workable left, distinct from a stall) and why the other open issues are not eligible
+  const workable = n("running") + n("queued") + n("backingOff") + n("waitingDeps") + n("unscheduled");
+  let elig = null;
+  try { elig = eligibility(await io.gh(allOpenArgs(plan.repo)), open.map((o) => o.number)); } catch { elig = null; }
+  const drained = workable === 0;
+  if (drained) {
+    const at = b.lastProgressMs();
+    print(`DRAINED${at ? ` at ${new Date(at).toISOString()}` : ""}: 0 eligible remain in the batch (not a stall)${elig?.total ? `; ${elig.total} open issues excluded by the selector` : ""}`);
+  }
+  if (elig?.total) {
+    const parts = Object.entries(elig.groups).sort((a, z) => z[1].length - a[1].length).map(([k, v]) => `${k} ${v.length}`);
+    print(`open outside the batch (${elig.total}): ${parts.join(", ")}`);
+    for (const e of elig.epicHints) print(`  epic #${e}: all children closed, close or verify?`);
+    if (elig.promotion.length) print(`  ${elig.promotion.length} awaiting-promotion issue(s) close on next promotion`);
+  }
+  return { ok: true, batch: id, coverage: c, unscheduled: c.unscheduled, kept, drained, eligibility: elig };
 }
 /** #5978: the runner's reconcile seam for a `--select` batch: the gh search, the agent/lane-image version, the base sha, close-on-lane-merge. */
 async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
