@@ -11652,6 +11652,19 @@ describe("thin lane (#6766)", () => {
       assert.deepEqual(w.merges[0].slice(-2), ["--match-head-commit", w.head]);
     });
 
+    it("a dispute ruled invalid at the merge gate drops the probe from the artifact's kept list too (no self-contradicting record)", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [0, 1, 0] }, p2: { base: 1, head: [0] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
+      syncing(w);
+      disputing(w, ["p1"], () => "RULING invalid: the issue states no such behaviour");
+      const r = await run(w, { dir, ...THIN });
+      assert.equal(r.terminalReason, "merged");
+      assert.equal(events(dir, "THIN_ADJUDICATED").length, 1, "the dispute was adjudicated at the gate");
+      const art = readThinArtifact(w.comments.map((body) => ({ body, __mine: true })), { trusted: () => true });
+      assert.deepEqual(art.kept, ["p2"]);
+      assert.equal(art.dropped.p1, "adjudicated_invalid");
+      assert.equal(art.rulings.p1, "invalid");
+    });
+
     it("the gate reports through the forgedock/verify check run: a thin.probes gate row", async () => {
       const w = tworld({ probes: { p1: { base: 1, head: [1, 0] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
       w.checkRuns = []; w.io.createCheckRun = async (c) => { w.checkRuns.push(c); return { id: w.checkRuns.length, html_url: "https://github.com/o/r/runs/1" }; };

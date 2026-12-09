@@ -2979,6 +2979,7 @@ export async function runCore(o) {
         thinPersist = async (snap) => { // #6769: the FORGE:THIN_PROBES artifact: edited in place, one comment per part; best effort
           if (snap) thinSnap = { ...thinSnap, ...snap };
           if (!thinSnap) return;
+          if (thinState?.kept) thinSnap = { ...thinSnap, kept: thinState.kept.map((m) => m.id) }; // the keep list is a copy: a merge-gate ruling can drop a probe after the snapshot
           const parts = renderThinArtifactParts({ base, ...thinSnap, ...(thinGatedHash ? { gated: thinGatedHash } : {}) });
           const mine = allComments().filter((c) => /^\s*<!--\s*FORGE:THIN_PROBES\b/.test(String(c?.body ?? "")) && trustedC(c));
           for (let i = 0; i < parts.length; i++) {
