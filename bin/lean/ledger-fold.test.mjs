@@ -86,3 +86,9 @@ test("negative: a tracker without the batch marker is not folded", () => {
   const [r] = foldFollowups({ gh: f.gh, kinds: ["host"] });
   assert.deepEqual(r.folded, []);
 });
+
+test("fold reads lane-filed FORGE:KEY rows: same source+req dedupes with a ledger-key row (#6848)", () => {
+  const body = "- [ ] `a` <!-- FORGE:KEY: 10#R4 -->\n- [ ] `a again` <!-- ledger-key: #10 R4 -->";
+  assert.equal(parseRows(body)[0].key, "#10 R4");
+  assert.equal(dedupeRows(body).removed, 1);
+});

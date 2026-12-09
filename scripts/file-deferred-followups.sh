@@ -269,12 +269,13 @@ rollup_missing() { # items-file body-file
     entry "$p" "$w" "$k" "$key" >> "$TMP/add"; printf '%s\n' "$n" >> "$TMP/have"
   done < "$1"
 }
-rollup_append() { # number ; non-zero = failure. Compare-and-swap: re-read updated_at right before the write, retry when it moved.
+rollup_append() { # number ; non-zero = failure. Compare-and-swap: body+updated_at read in ONE call, updated_at re-read right before the write, retry when it moved.
   local num="$1" t1 t2 try=0
   while [ "$try" -lt 3 ]; do
     try=$((try+1))
-    gh api "repos/${REPO}/issues/${num}" --jq '.body // ""' > "$TMP/body" 2>/dev/null || return 1
-    t1=$(gh api "repos/${REPO}/issues/${num}" --jq '.updated_at // ""' 2>/dev/null) || return 1
+    # ONE response carries both fields (line 1 = updated_at, the rest = body), so t1 can never be newer than the body it guards (#6848).
+    gh api "repos/${REPO}/issues/${num}" --jq '(.updated_at // ""), (.body // "")' > "$TMP/raw" 2>/dev/null || return 1
+    t1=$(head -n 1 "$TMP/raw"); tail -n +2 "$TMP/raw" > "$TMP/body"
     rollup_missing "$ITEMS_F" "$TMP/body"
     [ -s "$TMP/add" ] || return 0
     awk -v h="### #${ROOT}" -v root="$ROOT" -v addf="$TMP/add" '
