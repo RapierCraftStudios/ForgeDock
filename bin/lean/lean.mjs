@@ -2350,6 +2350,7 @@ export async function runCore(o) {
         try { filed = await io.fileFollowups({ parent: issue, repo, items, milestone, defaultMilestone: o.followupsDefaultMilestone ?? null, lane, batchId: o.batchId ?? null, rollupLabel: o.followupsRollupLabel ?? null, ownerTracker: o.ownerTracker ?? null, postdeployRollup: o.postdeployRollup ?? null }); } catch (e) {
           throw fail(`filing the follow-up issue failed: ${String(e?.message ?? e).slice(0, 200)}`, /DEFERRED_TSV=INVALID/.test(`${e?.stdout ?? ""}${e?.message ?? ""}`));
         }
+        try { await io.sweepBatchTrackers?.({ ownerTracker: o.ownerTracker ?? null }); } catch { /* #6686: sweep is best effort */ }
         for (const [i, r] of reqs.entries()) {
           if (recorded.has(i)) continue; // tracked in an earlier attempt: keeps its r.tracked, never re-counted
           const n = Number(filed?.[items[i].key]);
