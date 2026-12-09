@@ -42,7 +42,7 @@ These are records of the per-issue run log (`~/.forge/runs/`), not lifecycle eve
 
 | Event | When | Keys |
 |-------|------|------|
-| `THIN_SKIPPED` | `lane_mode` is `thin` but this lane takes the current path. | `reasons`: any of `plan_only`, `frozen`, `resumed`, `salvaged`, `recover`, `split`, `risk_path`, `remote_placement`, `no_command_runner` |
+| `THIN_SKIPPED` | `lane_mode` is `thin` but this lane takes the current path. | `fallback` (#6784, `no_oracle_after_disputes`: every kept probe ruled invalid; today's gates run) or `reasons`: any of `plan_only`, `frozen`, `resumed`, `salvaged`, `recover`, `split`, `risk_path`, `remote_placement`, `no_command_runner` |
 | `THIN_CONFLICT` | `verify.probes` is on as well; thin wins, `verify.probes` applies only after a fallback. | `with`, `mode` |
 | `THIN_START` | The tester and the builder start in parallel. | `tester_model` |
 | `THIN_TESTER` | The tester session ended (its cost is also a `PHASE_ATTEMPT_USAGE` with phase `tester`, trigger `thin_tester`). | `probes` (written), `cost_usd`, `ms`, `restored` (true: the probes came from the `FORGE:THIN_PROBES` comment of an earlier run and the tester did not run), `error` (a tester failure is no oracle, never a lane failure) |
@@ -59,7 +59,7 @@ These are records of the per-issue run log (`~/.forge/runs/`), not lifecycle eve
 
 The thin lane's probes are also a run artifact on the issue: a `<!-- FORGE:THIN_PROBES v1 -->` comment (one comment per `part=i/N` when it would exceed GitHub's size limit), edited in place, holding every probe's manifest entry and code, the kept ids, the dropped ids with reasons, the disputes and rulings, and once the lane ends its rounds and stop reason. It is linked from the PR body. A relaunched fresh lane rebuilds its probes from it (trusted authors only) and does not run the tester again. Probes are never committed to the target repository.
 
-`RUN_TERMINAL` and `MERGE_LEDGER` carry `issue_class` (the first `type:*` label, else `unclassified`; on every lane) and, for a lane that ran a thin step, `thin_fallback` (`null`, `no_oracle`, `not_fixed`, `no_commit`, `risk_path`, `contract_invalid`), `thin_probes_kept`, `thin_rounds`, `thin_stop`, `thin_disputes` (disputes the builder raised), `thin_merge_gate` (`null`, or the last `THIN_MERGE_GATE` result), `tester_usd` (tester and adjudicator sessions) and `tester_ms`. `RUN_TERMINAL.lane_mode` is `thin` for such a lane, else `current`. `CONTRACT_FROZEN.derived` is `thin` for the contract a thin lane derives from its diff and probes.
+`RUN_TERMINAL` and `MERGE_LEDGER` carry `issue_class` (the first `type:*` label, else `unclassified`; on every lane) and, for a lane that ran a thin step, `thin_fallback` (`null`, `no_oracle`, `no_oracle_after_disputes`, `not_fixed`, `no_commit`, `risk_path`, `contract_invalid`), `thin_probes_kept`, `thin_rounds`, `thin_stop`, `thin_disputes` (disputes the builder raised), `thin_merge_gate` (`null`, or the last `THIN_MERGE_GATE` result), `tester_usd` (tester and adjudicator sessions) and `tester_ms`. `RUN_TERMINAL.lane_mode` is `thin` for such a lane, else `current`. `CONTRACT_FROZEN.derived` is `thin` for the contract a thin lane derives from its diff and probes.
 
 ## Local sink
 

@@ -58,7 +58,7 @@ export function outcomeRates(rs, { minN = 0, escapes = null, days = 14, now = Da
     merge_rate: rate(merged.length, fin.length, minN),
     zero_rework_rate: rate(zr.filter(Boolean).length, zr.length, minN),
     escape_rate: rate(known.filter((r) => escapes.get(Number(r.issue))).length, known.length, minN),
-    no_oracle_rate: rate(thin.filter((r) => r.thinFallback === "no_oracle").length, thin.length, minN),
+    no_oracle_rate: rate(thin.filter((r) => (r.thinFallback === "no_oracle" || r.thinFallback === "no_oracle_after_disputes")).length, thin.length, minN),
     thin_stuck_rate: rate(thin.filter((r) => STUCK_STOPS.has(r.thinStop)).length, thin.length, minN),
     dispute_rate: rate(dis.filter((r) => r.thinDisputes > 0).length, dis.length, minN),
   };

@@ -3038,6 +3038,10 @@ export async function runCore(o) {
         if (!fallback && tr.stop === "no_ruling") { // #6769: a dispute the adjudicator gave no parseable ruling on is neither dropped nor sent back: a human decides
           return await needsHuman(`The thin lane's builder disputed probe(s) ${tr.unruled.join(", ")} and the adjudicator gave no parseable ruling; nothing merged. The branch holds the builder's work:\n${tr.unruled.map((id) => `- probe ${id}: ${String(tr.probeState.disputeLog[id] ?? "").split("\n")[0].slice(0, 200)}`).join("\n")}`, OUTCOME_CODES.THIN_DISPUTED);
         }
+        if (!fallback && tr.stop !== "no_ruling" && (tr.kept?.length ?? 0) === 0) { // #6784: every kept probe was ruled invalid: no oracle remains, so the lane takes today's gates (conformance review) rather than merge on declared checks alone
+          fallback = "no_oracle_after_disputes";
+          ev({ event: "THIN_SKIPPED", fallback, reasons: [fallback], dropped_invalid: Object.keys(tr.probeState?.rulings ?? {}).filter((id) => tr.probeState.rulings[id] === "invalid") });
+        }
         if (!fallback && tr.stop !== "all_pass") {
           const list = [...tr.probeFail.map((m) => `- probe ${m.id}${m.checks ? `: ${m.checks}` : ""}${tr.disputes[m.id] ? ` (disputed by the builder: ${String(tr.disputes[m.id]).split("\n")[0].slice(0, 200)})` : ""}`), ...tr.checkFail.map((c) => `- declared check \`${c.command}\` (exit ${c.rc})`)].join("\n");
           return await needsHuman(`The thin lane could not satisfy its independent acceptance probes (stopped: ${tr.stop} after ${tr.rounds} round(s)); nothing merged. The branch holds the builder's work:\n${list}`, OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED);
@@ -3053,7 +3057,8 @@ export async function runCore(o) {
         }
         if (fallback) {
           thinFallback = fallback; thinFell = true;
-          T.decisions.push(fallback === "no_oracle" ? `FORGE:DECISION: THIN_NO_ORACLE (${tr.reason}): no independent probe failed on the base tree, so none can gate this change; the lane runs today's gates (conformance review) rather than merge ungated`
+          T.decisions.push(fallback === "no_oracle_after_disputes" ? `FORGE:DECISION: THIN_NO_ORACLE_AFTER_DISPUTES: every kept probe was ruled invalid by the adjudicator, so no independent oracle remains; the lane runs today's gates (conformance review) rather than merge on declared checks alone`
+            : fallback === "no_oracle" ? `FORGE:DECISION: THIN_NO_ORACLE (${tr.reason}): no independent probe failed on the base tree, so none can gate this change; the lane runs today's gates (conformance review) rather than merge ungated`
             : `FORGE:DECISION: the thin lane fell back to today's gates (${fallback})`);
         } else {
           lightDone = true; thinGated = true; frozen = historyRows(tc); hash = contractHash(contractJson(frozen)); postContractHash = hash;

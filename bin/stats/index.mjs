@@ -558,7 +558,7 @@ export async function buildReport(opts, deps = {}) {
         const { records } = got;
         if (real && days === esc.WINDOW_DAYS) { try { esc.writeEscapeRecords({ home, repo, records }); } catch { /* the cache is an optimisation */ } }
         escapes = new Map(); // a PR whose events could not be read is unknown (absent), not "no escape"
-        for (const r of records) if (r.issue != null && !r.unchecked) escapes.set(r.issue, escapes.get(r.issue) === true || r.escaped === true);
+        for (const r of records) if (r.issue != null && (!r.unchecked || r.escaped)) escapes.set(r.issue, escapes.get(r.issue) === true || r.escaped === true);
         escapeUnchecked = { prs: records.filter((r) => r.unchecked).length, truncated: got.unchecked?.truncated === true };
       } catch (err) { process.stderr.write(`forgedock stats: escape rate unavailable (${String(err.message).split("\n")[0]})\n`); }
     }
