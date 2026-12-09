@@ -241,7 +241,7 @@ function world(o = {}) {
     transitionLabel: async (n, s) => { w.labels.push(s); w.seq.push(`label:${s}`); },
     ...(o.procs ? { proc: { inDir: async () => o.procs, alive: (pid) => w.alive.has(pid), kill: (pid, sig) => { w.kills.push([pid, sig]); w.seq.push(`kill-${sig}`); if (sig === "SIGKILL" || !o.stubborn) w.alive.delete(pid); } } } : {}),
     fs: { ...(o.wtExists ? { exists: async (p) => posix(p).startsWith("/wt/lean-7") || posix(p) === "/repo" } : {}), stat: async (p) => (posix(p) in w.files ? { mtimeMs: w.mtimes[posix(p)] ?? 1 } : null), read: async (p) => { if (!(posix(p) in w.files)) throw new Error("ENOENT"); return w.files[posix(p)]; }, append: async (p, t) => { w.files[posix(p)] = (w.files[posix(p)] ?? "") + t; }, write: async (p, t) => { w.files[posix(p)] = t; }},
-    fileFollowups: async ({ parent, items, ownerTracker = null, postdeployRollup = null }) => { w.followups.push({ parent, items, ownerTracker, postdeployRollup }); if (o.followupError) throw Object.assign(new Error(o.followupError), { stdout: o.followupStdout ?? "" });
+    fileFollowups: async ({ parent, items, ownerTracker = null, postdeployRollup = null, ledgers = null }) => { w.followups.push({ parent, items, ownerTracker, postdeployRollup, ledgers }); if (o.followupError) throw Object.assign(new Error(o.followupError), { stdout: o.followupStdout ?? "" });
       if (o.followupRet) return o.followupRet(w.followups.length, items);
       if (w.followups.length <= (o.followupFailTimes ?? 0)) throw new Error("DEFERRED_LOOKUP=FAILED"); if (w.followups.length <= (o.followupMissingTimes ?? 0)) return {}; return Object.fromEntries(items.filter((i) => !(o.followupSkip ?? []).some((q) => JSON.stringify(i).includes(q))).map((i) => [i.key, o.followupIssue ?? 900])); },
   };
@@ -1529,6 +1529,15 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     const r = await run(w, { ...ENF, ownerTracker: 41812, postdeployRollup: 39554 });
     assert.equal(r.terminalReason, "merged");
     assert.equal(w.followups[0].ownerTracker, 41812); assert.equal(w.followups[0].postdeployRollup, 39554);
+  });
+
+  it("forwards forge.yaml orchestrate.ledgers to the follow-up filing (#6801)", async () => {
+    const w = world({ contract: two(), changed: files2, claims: [{ id: "R1", status: "implemented" }, { id: "R2", status: "deferred" }],
+      resumeAmendments: [{ kind: "defer", requirement: "R2", why: "callers live in another module's release train" }],
+      reviews: [conf({}, two("defer", { tracked: "#900" }), files2)] });
+    const r = await run(w, { ...ENF, ledgers: { host: 42632, owner: 41812, postDeploy: 43601 } });
+    assert.equal(r.terminalReason, "merged");
+    assert.deepEqual(w.followups[0].ledgers, { host: 42632, owner: 41812, postDeploy: 43601 });
   });
 
   it("the same deferral made typed on the resume is filed in the batched follow-up, linked in the PR and the issue, and closes completed", async () => {

@@ -60,13 +60,13 @@ check "create: rc 0" "[ $RC -eq 0 ]"
 check "create: one issue create for 3 items" "[ \$(grep -c '^issue create' '$GH_LOG') -eq 1 ]"
 check "create: rows share issue" "[ \$(printf '%s\n' \"\$OUT\" | grep -c '901\$') -ge 3 ]"
 check "create: telemetry" "printf '%s' \"\$OUT\" | grep -q 'DEFERRED_TELEMETRY deferred_items=3 folded=2 batched_into=#901 filed=1 classes=external'"
-check "create: the external aggregate marker and labels" "grep -q 'FORGE:EXTERNAL_BATCH: adhoc' '$T/created.901.body' && grep '^issue create' '$GH_LOG' | grep -q -- '--label needs-human' && grep -q 'b/y.sh. \*\*known-flaw\*\*' '$T/created.901.body'"
+check "create: the external aggregate marker and labels" "grep -q 'FORGE:LEDGER: owner' '$T/created.901.body' && grep '^issue create' '$GH_LOG' | grep -q -- '--label needs-human' && grep -q 'b/y.sh. \*\*known-flaw\*\*' '$T/created.901.body'"
 check "create: claim marker posted on the parent" "grep -q '^issue comment 10 .*FORGE:DEFERRED_ISSUE: #901 class=external' '$GH_LOG'"
 
 # 2. append to the open trusted aggregate; dedup on normalized text
 reset
-echo '{"items":[{"number":77}]}' > "$SEARCH_JSON"; agg_json 77 open OWNER '<!-- FORGE:EXTERNAL_BATCH: adhoc -->'
-printf '## Acceptance Criteria\n\n### #9\n- [ ] `a/x.sh.bak` — old\n<!-- FORGE:EXTERNAL_BATCH: adhoc -->\n' > "$ISSUE_BODY"
+echo '{"items":[{"number":77}]}' > "$SEARCH_JSON"; agg_json 77 open OWNER '<!-- FORGE:LEDGER: owner -->'
+printf '## Acceptance Criteria\n\n### #9\n- [ ] `a/x.sh.bak` — old\n<!-- FORGE:LEDGER: owner -->\n' > "$ISSUE_BODY"
 OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/items.tsv"); RC=$?
 check "append: rc 0, no create" "[ $RC -eq 0 ] && ! grep -q '^issue create' '$GH_LOG'"
 check "append: telemetry batched into 77 filed=0" "printf '%s' \"\$OUT\" | grep -q 'batched_into=#77 filed=0'"
@@ -78,7 +78,7 @@ OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/items.tsv"); RC=$?
 check "idempotent: no edit, no create on resume" "[ $RC -eq 0 ] && ! grep -qE '^issue (edit|create)' '$GH_LOG'"
 # 4. an untrusted or closed aggregate is not reused
 reset
-echo '{"items":[{"number":66},{"number":67}]}' > "$SEARCH_JSON"; agg_json 66 open NONE '<!-- FORGE:EXTERNAL_BATCH: adhoc -->'; agg_json 67 closed OWNER '<!-- FORGE:EXTERNAL_BATCH: adhoc -->'
+echo '{"items":[{"number":66},{"number":67}]}' > "$SEARCH_JSON"; agg_json 66 open NONE '<!-- FORGE:LEDGER: owner -->'; agg_json 67 closed OWNER '<!-- FORGE:LEDGER: owner -->'
 OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/items.tsv"); RC=$?
 check "untrusted/closed aggregate: ignored, create filed" "grep -q '^issue create' '$GH_LOG' && printf '%s' \"\$OUT\" | grep -q 'filed=1' && ! grep -qE '^issue (edit|reopen) 6[67]' '$GH_LOG'"
 # 5. lookup failure -> FAILED, nothing filed
@@ -90,7 +90,7 @@ reset; export CREATE_FAIL=1
 OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/items.tsv"); RC=$?
 check "create failure: rc 4, no telemetry" "[ $RC -eq 4 ] && ! printf '%s' \"\$OUT\" | grep -q DEFERRED_TELEMETRY"
 reset; export EDIT_FAIL=1
-echo '{"items":[{"number":77}]}' > "$SEARCH_JSON"; agg_json 77 open OWNER '<!-- FORGE:EXTERNAL_BATCH: adhoc -->'; printf 'x\n' > "$ISSUE_BODY"
+echo '{"items":[{"number":77}]}' > "$SEARCH_JSON"; agg_json 77 open OWNER '<!-- FORGE:LEDGER: owner -->'; printf 'x\n' > "$ISSUE_BODY"
 OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/items.tsv"); RC=$?
 check "edit failure: rc 4, no telemetry" "[ $RC -eq 4 ] && ! printf '%s' \"\$OUT\" | grep -q DEFERRED_TELEMETRY"
 # 7. DRY_RUN: no create, comment, close or edit
@@ -108,7 +108,7 @@ check "non-numeric parent: rc 2" "[ $RC -eq 2 ]"
 # 9. a concurrent lane created a lower aggregate between our lookup and our create: ours is closed, items move there
 reset
 printf 'x\n' > "$ISSUE_BODY"
-export CREATE_HOOK="echo '{\"items\":[{\"number\":800}]}' > \"\$SEARCH_JSON\"; printf '%s\n' '{\"number\":800,\"state\":\"open\",\"author_association\":\"OWNER\",\"user\":{\"type\":\"User\"},\"body\":\"<!-- FORGE:EXTERNAL_BATCH: adhoc -->\"}' > \"\$T_DIR/issue.800.json\""
+export CREATE_HOOK="echo '{\"items\":[{\"number\":800}]}' > \"\$SEARCH_JSON\"; printf '%s\n' '{\"number\":800,\"state\":\"open\",\"author_association\":\"OWNER\",\"user\":{\"type\":\"User\"},\"body\":\"<!-- FORGE:LEDGER: owner -->\"}' > \"\$T_DIR/issue.800.json\""
 OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/items.tsv"); RC=$?
 unset CREATE_HOOK
 check "race: newer duplicate closed, items moved to lowest" "[ $RC -eq 0 ] && grep -q '^issue close 901' '$GH_LOG' && grep -q '^issue edit 800' '$GH_LOG' && printf '%s' \"\$OUT\" | grep -q 'batched_into=#800 filed=1'"
@@ -137,13 +137,13 @@ OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/classes.tsv"); RC=$?
 unset FORGE_BATCH_ID
 check "aggregates: rc 0, one create per aggregate (3)" "[ $RC -eq 0 ] && [ \$(grep -c '^issue create' '$GH_LOG') -eq 3 ]"
 check "aggregates: telemetry lists every issue and class" "printf '%s' \"\$OUT\" | grep -q 'batched_into=#901,#902,#903 filed=3 classes=external,host,ops,post-deploy'"
-check "aggregates: ops joins the external batch aggregate" "grep -q 'FORGE:EXTERNAL_BATCH: b7' '$T/created.901.body' && grep -q 'd/w.sh' '$T/created.901.body' && grep -q 'c/z.sh' '$T/created.901.body' && printf '%s\n' \"\$OUT\" | grep -q '^d/w.sh	901\$'"
-check "aggregates: host batch aggregate, labelled followup:host + host-task, never needs-human" "grep -q 'FORGE:HOST_BATCH: b7' '$T/created.902.body' && grep -q 'report rows' '$T/created.902.body' && grep '^issue create' '$GH_LOG' | grep 'host: tasks of batch b7' | grep -- '--label followup:host' | grep -- '--label host-task' | grep -qv needs-human"
+check "aggregates: ops joins the external batch aggregate" "grep -q 'FORGE:LEDGER: owner' '$T/created.901.body' && grep -q 'd/w.sh' '$T/created.901.body' && grep -q 'c/z.sh' '$T/created.901.body' && printf '%s\n' \"\$OUT\" | grep -q '^d/w.sh	901\$'"
+check "aggregates: host batch aggregate, labelled followup:host + host-task, never needs-human" "grep -q 'FORGE:LEDGER: host' '$T/created.902.body' && grep -q 'report rows' '$T/created.902.body' && grep '^issue create' '$GH_LOG' | grep 'host: consolidated host-task ledger' | grep -- '--label followup:host' | grep -- '--label host-task' | grep -qv needs-human"
 check "aggregates: verify-now joins the release rollup" "grep -q 'FORGE:POSTDEPLOY_ROLLUP: default' '$T/created.903.body' && grep -q 'check it now' '$T/created.903.body' && grep -q 'a/x.sh' '$T/created.903.body'"
 check "aggregates: no per-parent follow-up title" "! grep '^issue create' '$GH_LOG' | grep -q 'follow-up'"
 # a second lane of the batch appends to the host aggregate
 reset; export FORGE_BATCH_ID=b7
-echo '{"items":[{"number":902}]}' > "$SEARCH_JSON"; agg_json 902 open OWNER '<!-- FORGE:HOST_BATCH: b7 -->'; cp "$T/created.902.body" "$ISSUE_BODY"
+echo '{"items":[{"number":902}]}' > "$SEARCH_JSON"; agg_json 902 open OWNER '<!-- FORGE:LEDGER: host -->'; cp "$T/created.902.body" "$ISSUE_BODY"
 printf -- '-\thost: [bucket:host] capture the page in a browser on the host before promotion\t\t\tR2: browser capture\n' > "$T/hb.tsv"
 OUT=$(bash "$S" --parent 11 --repo o/r --items "$T/hb.tsv"); RC=$?
 unset FORGE_BATCH_ID
@@ -257,7 +257,7 @@ check "routing: without the label setting an unmarked labelled issue is not the 
 reset
 printf -- '-\towner: obs-psql. [bucket:owner] capture the read-only production query counts\t\t\tR5: capture prod counts\n' > "$T/host.tsv"
 OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/host.tsv"); RC=$?
-check "routing: read-only prod owner item -> the host aggregate labelled host-task" "[ $RC -eq 0 ] && [ \$(grep -c '^issue create' '$GH_LOG') -eq 1 ] && grep '^issue create' '$GH_LOG' | grep -q -- '--label followup:host' && grep '^issue create' '$GH_LOG' | grep -q -- '--label host-task' && grep -q 'FORGE:DEFERRED_CLASS: host' '$T/created.901.body' && grep -q 'FORGE:HOST_BATCH: adhoc' '$T/created.901.body'"
+check "routing: read-only prod owner item -> the host aggregate labelled host-task" "[ $RC -eq 0 ] && [ \$(grep -c '^issue create' '$GH_LOG') -eq 1 ] && grep '^issue create' '$GH_LOG' | grep -q -- '--label followup:host' && grep '^issue create' '$GH_LOG' | grep -q -- '--label host-task' && grep -q 'FORGE:DEFERRED_CLASS: host' '$T/created.901.body' && grep -q 'FORGE:LEDGER: host' '$T/created.901.body'"
 check "routing: host follow-up carries no needs-human or external-prerequisite" "! grep '^issue create' '$GH_LOG' | grep -qE 'needs-human|external-prerequisite'"
 reset
 printf -- '-\t[bucket:host] host: run the obs-psql report\t\t\tR6: report rows\n-\tdefer: wire it\t\t\tR7: wire the report\n' > "$T/join.tsv"
@@ -282,8 +282,8 @@ reset
 export FORGE_BATCH_ID=b42
 printf -- '-\towner: stripe. [bucket:owner] needs live Stripe credentials\t\t\tR8: charge a real card\n' > "$T/e1.tsv"
 OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/e1.tsv"); RC=$?
-check "external batch: first parent creates the aggregate with needs-human" "[ $RC -eq 0 ] && [ \$(grep -c '^issue create' '$GH_LOG') -eq 1 ] && grep -q 'FORGE:EXTERNAL_BATCH: b42' '$T/created.901.body' && grep -q '^### #10\$' '$T/created.901.body' && grep '^issue create' '$GH_LOG' | grep -q -- '--label needs-human' && grep '^issue create' '$GH_LOG' | grep -q -- '--label external-prerequisite'"
-printf '{"number":901,"state":"open","author_association":"OWNER","user":{"type":"User"},"body":"<!-- FORGE:EXTERNAL_BATCH: b42 -->"}\n' > "$T/issue.901.json"
+check "external batch: first parent creates the aggregate with needs-human" "[ $RC -eq 0 ] && [ \$(grep -c '^issue create' '$GH_LOG') -eq 1 ] && grep -q 'FORGE:LEDGER: owner' '$T/created.901.body' && grep -q '^### #10\$' '$T/created.901.body' && grep '^issue create' '$GH_LOG' | grep -q -- '--label needs-human' && grep '^issue create' '$GH_LOG' | grep -q -- '--label external-prerequisite'"
+printf '{"number":901,"state":"open","author_association":"OWNER","user":{"type":"User"},"body":"<!-- FORGE:LEDGER: owner -->"}\n' > "$T/issue.901.json"
 echo '{"items":[{"number":901}]}' > "$SEARCH_JSON"; cp "$T/created.901.body" "$ISSUE_BODY"
 printf -- '-\texternal: [bucket:owner] buy the domain (spend)\t\t\tR1: register the domain\n' > "$T/e2.tsv"
 OUT2=$(bash "$S" --parent 11 --repo o/r --items "$T/e2.tsv"); cp "$ISSUE_BODY.edited" "$ISSUE_BODY"
@@ -325,7 +325,52 @@ check "postdeploy_rollup: post-deploy item appends to the declared rollup, no is
 unset FORGE_POSTDEPLOY_ROLLUP FORGE_BATCH_ID
 reset
 OUT=$(FORGE_BATCH_ID=bC bash "$S" --parent 10 --repo o/r --items "$T/ot.tsv"); RC=$?
-check "unset keys: per-batch aggregates are still created (unchanged)" "[ $RC -eq 0 ] && [ \$(grep -c '^issue create' '$GH_LOG') -eq 2 ]"
+check "unset keys: one ledger per category is created, never a per-batch issue (#6801)" "[ $RC -eq 0 ] && [ \$(grep -c '^issue create' '$GH_LOG') -eq 2 ] && ! grep '^issue create' '$GH_LOG' | grep -q 'of batch'"
+
+# #6801: living ledgers, one per category, found by label (never by batch id)
+reset
+printf -- '-\texternal: [bucket:owner] buy the domain (spend)\t\t\tR1: register the domain\n-\thost: [bucket:host] capture the page on the host\t\t\tR2: browser capture\n-\tpost-deploy: [check:x] verify\t\t\tR3: verify the page\n' > "$T/led.tsv"
+OUT=$(FORGE_BATCH_ID=bX bash "$S" --parent 10 --repo o/r --items "$T/led.tsv"); RC=$?
+check "ledger: nothing exists -> exactly one issue per category, titled and labelled as a ledger" "[ $RC -eq 0 ] && [ \$(grep -c '^issue create' '$GH_LOG') -eq 3 ] && grep '^issue create' '$GH_LOG' | grep -q 'host: consolidated host-task ledger (living)' && grep '^issue create' '$GH_LOG' | grep -q -- '--label ledger:host' && grep '^issue create' '$GH_LOG' | grep -q -- '--label ledger:owner' && grep '^issue create' '$GH_LOG' | grep -q -- '--label ledger:post-deploy' && ! grep '^issue create' '$GH_LOG' | grep -q bX"
+check "ledger: lines carry a machine key <source>#<req>" "grep -q 'FORGE:KEY: 10#R2 -->' '$T/created.902.body'"
+# two batch ids, same ledger, one issue
+reset
+printf '{"number":77,"state":"open","author_association":"OWNER","user":{"type":"User"},"labels":[{"name":"ledger:host"}],"body":"host ledger"}\n' > "$T/issue.77.json"
+echo '{"items":[{"number":77}]}' > "$SEARCH_JSON"; printf 'host ledger\n' > "$ISSUE_BODY"
+printf -- '-\thost: [bucket:host] capture the page on the host\t\t\tR2: browser capture\n' > "$T/h1.tsv"
+OUT=$(FORGE_BATCH_ID=b1 bash "$S" --parent 10 --repo o/r --items "$T/h1.tsv"); RC=$?
+cp "$ISSUE_BODY.edited" "$ISSUE_BODY"
+printf -- '-\thost: [bucket:host] read the prod counts\t\t\tR4: prod counts\n' > "$T/h2.tsv"
+OUT2=$(FORGE_BATCH_ID=b2 bash "$S" --parent 11 --repo o/r --items "$T/h2.tsv")
+check "ledger: two batch ids, same label-found ledger, no issue created" "[ $RC -eq 0 ] && ! grep -q '^issue create' '$GH_LOG' && [ \$(grep -c '^issue edit 77' '$GH_LOG') -eq 2 ] && grep -q 'prod counts' '$ISSUE_BODY.edited'"
+# rerun and human regrouping add nothing (key, not text)
+cp "$ISSUE_BODY.edited" "$ISSUE_BODY"; sed -i.bak 's/capture the page on the host/reworded by a human/' "$ISSUE_BODY"; rm -f "$ISSUE_BODY.bak" "$ISSUE_BODY.edited"; : > "$GH_LOG"
+OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/h1.tsv"); RC=$?
+check "ledger: rerun after the line text was changed adds no duplicate (key idempotent)" "[ $RC -eq 0 ] && ! grep -qE '^issue (edit|create)' '$GH_LOG'"
+# a human moved the line under another heading: still no duplicate
+printf '## Blocked\n### #999\n- [ ] `somebody reworded` <!-- FORGE:KEY: 10#R2 -->\n' > "$ISSUE_BODY"; : > "$GH_LOG"
+OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/h1.tsv"); RC=$?
+check "ledger: rerun after a human regrouped the sections adds no duplicate" "[ $RC -eq 0 ] && ! grep -qE '^issue (edit|create)' '$GH_LOG'"
+# several open ledgers: lowest wins, the rest are flagged
+reset
+for n in 80 81; do printf '{"number":%s,"state":"open","author_association":"OWNER","user":{"type":"User"},"labels":[{"name":"ledger:host"}],"body":"x"}\n' $n > "$T/issue.$n.json"; done
+echo '{"items":[{"number":81},{"number":80}]}' > "$SEARCH_JSON"; printf 'x\n' > "$ISSUE_BODY"
+OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/h1.tsv"); RC=$?
+check "ledger: two open ledgers -> append to the lowest, flag the other, no create" "[ $RC -eq 0 ] && ! grep -q '^issue create' '$GH_LOG' && grep -q '^issue edit 80 .*--body-file' '$GH_LOG' && grep -q '^issue edit 81 .*--add-label ledger:merge-sweep' '$GH_LOG'"
+# pinned ledger number
+reset; agg_json 55 open OWNER "pinned"; echo pinned > "$ISSUE_BODY"
+OUT=$(FORGE_LEDGER_HOST="#55" bash "$S" --parent 10 --repo o/r --items "$T/h1.tsv"); RC=$?
+check "ledger: orchestrate.ledgers.host pin is appended to" "[ $RC -eq 0 ] && ! grep -q '^issue create' '$GH_LOG' && grep -q '^issue edit 55' '$GH_LOG'"
+# compare-and-swap: updated_at moved between read and write on every try -> no write, failure
+reset; agg_json 56 open OWNER "pinned"; echo pinned > "$ISSUE_BODY"
+cat > "$T/bin/gh.cas" <<'CAS'
+#!/usr/bin/env bash
+case "$*" in *updated_at*) echo "$RANDOM$RANDOM"; exit 0 ;; esac
+exec "$(dirname "$0")/gh" "$@"
+CAS
+chmod +x "$T/bin/gh.cas"; mkdir -p "$T/cas"; cp "$T/bin/gh.cas" "$T/cas/gh"; cp "$T/bin/gh" "$T/cas/gh.real"; sed -i.bak 's#"$(dirname "$0")/gh"#"$(dirname "$0")/gh.real"#' "$T/cas/gh"; rm -f "$T/cas/gh.bak"
+OUT=$(PATH="$T/cas:$PATH" FORGE_LEDGER_HOST=56 bash "$S" --parent 10 --repo o/r --items "$T/h1.tsv"); RC=$?
+check "ledger: updated_at changing under us never writes (rc 4)" "[ $RC -eq 4 ] && ! grep -q '^issue edit 56' '$GH_LOG'"
 
 # #6686: with a declared owner tracker, stale per-batch trackers (every unticked item already in the owner tracker) are closed
 sweep_issue() { printf '{"number":%s,"state":"open","author_association":"OWNER","user":{"type":"User"},"body":"<!-- FORGE:EXTERNAL_BATCH: old%s -->\\n%s"}\n' "$1" "$1" "$2" > "$T/issue.$1.json"; }

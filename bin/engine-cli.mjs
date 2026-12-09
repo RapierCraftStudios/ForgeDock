@@ -404,7 +404,8 @@ export function readOrchestrateTargets(cwd = process.cwd()) {
   let o = {};
   try { o = parseForgeYaml(readFileSync(join(cwd, "forge.yaml"), "utf8"))?.orchestrate ?? {}; } catch { o = {}; }
   const num = (v) => { const n = Number(String(v ?? "").trim().replace(/^#/, "")); return Number.isInteger(n) && n > 0 ? n : undefined; };
-  return { ...(num(o.owner_tracker) ? { ownerTracker: num(o.owner_tracker) } : {}), ...(num(o.postdeploy_rollup) ? { postdeployRollup: num(o.postdeploy_rollup) } : {}) };
+  return { ...(num(o.owner_tracker) ? { ownerTracker: num(o.owner_tracker) } : {}), ...(num(o.postdeploy_rollup) ? { postdeployRollup: num(o.postdeploy_rollup) } : {}),
+    ...(() => { const l = o.ledgers && typeof o.ledgers === "object" ? o.ledgers : {}; const g = { ...(num(l.host) ? { host: num(l.host) } : {}), ...(num(l.owner) ? { owner: num(l.owner) } : {}), ...(num(l["post-deploy"]) ? { postDeploy: num(l["post-deploy"]) } : {}) }; return Object.keys(g).length ? { ledgers: g } : {}; })() };
 }
 /** #5692: forge.yaml `ci.fail_fast` (`deterministic` cancels a CI run on a downstream-class failure; anything else is off), or undefined. */
 export function readCiFailFast(cwd = process.cwd()) {
