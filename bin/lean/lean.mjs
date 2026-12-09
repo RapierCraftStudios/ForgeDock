@@ -6,7 +6,7 @@
  * severity taxonomy, risk tiers or local CI gates. All effects are injected through `io` so it is unit-testable.
  */
 import { isClassSync } from "./merged-park.mjs";
-import { routeEscalation, ROUTES } from "./escalation-route.mjs";
+import { routeEscalation, labelEditArgs, ROUTES } from "./escalation-route.mjs";
 import { releaseMergeHold, ledgerIoFromGh } from "./release-merge-hold.mjs";
 import { parkedOf, parkedText } from "./parked.mjs";
 import { stagingRedHold } from "./staging-red-hold.mjs";
@@ -891,7 +891,7 @@ export async function runCore(o) {
     if (recoverUnlabelled && recover.final && (reason === "ci-pending" || reason === "budget-exceeded")) { // #4505: budget-exceeded too
       try {
         await post("FORGE:NEEDS_HUMAN", `## Needs human\n${laneRecoveryEvidence(reason, code, detail)}\n\nsig=${repeatSignature(code, detail)}\n\n_${usageLine()}_`);
-        await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", "needs-human"]);
+        await ghc(["issue", "edit", String(issue), "-R", repo, ...labelEditArgs("needs-human")]);
       } catch { /* best effort */ }
     }
     if (reason === "needs-human" || reason === "engine-error" || (recoverUnlabelled && recover.final && (reason === "ci-pending" || reason === "budget-exceeded"))) { // #6076: one version-stamped FORGE:LANE_AUDIT at the unhappy terminals; never changes how the lane ends
@@ -989,7 +989,7 @@ export async function runCore(o) {
       const identical = stoppable ? countIdentical(allComments(), sig, (c) => c?.__mine === true || isTrustedIssueComment(c)) + 1 : 1;
       if (shouldPark(identical)) {
         try { await post("FORGE:PARKED", summaryComment({ attempts: identical, code, detail: why, sig: `${sig}${await admitStamp(code)}` })); } catch (e) { labelFailed("comment", e); }
-        try { await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", "needs-human", "--add-label", parkedLabel(OUTCOME_CODES.FAILURE_REPEATED)]); } catch (e) { labelFailed("label", e); }
+        try { await ghc(["issue", "edit", String(issue), "-R", repo, ...labelEditArgs("needs-human"), "--add-label", parkedLabel(OUTCOME_CODES.FAILURE_REPEATED)]); } catch (e) { labelFailed("label", e); }
         T.decisions.push(`Identical failure ${code} (${sig}) seen ${identical}x: parked as ${OUTCOME_CODES.FAILURE_REPEATED}, not relaunched`);
         return finish("needs-human", why, { code: OUTCOME_CODES.FAILURE_REPEATED, ...extra, ...(recover ? { recovery: true } : {}) }, OUTCOME_CODES.FAILURE_REPEATED);
       }
@@ -998,10 +998,13 @@ export async function runCore(o) {
       catch (e) { labelFailed("comment", e); }
       // #5423/#5755: an environment gap is the engine's to recover or hold on an env issue, so a first lane leaves the issue visible; a final recovery lane (no seam) still labels
       // #6336: the cause router picks the label: host capability -> host-task, a first contract.invalid -> re-plan (no label), base red -> none
-      const routed = routeEscalation({ code, final: Boolean(recover?.final) });
-      if (!(!recover && ENV_ENGINE_OWNED_CODES.includes(code)) && routed.route !== ROUTES.REPLAN && routed.route !== ROUTES.BASE_RED) {
-        try { await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", routed.label ?? "needs-human"]); }
+      // #6679: an approved spend (trusted FORGE:DECISION) is not a block: no blocker label; host-task and needs-human never coexist
+      const decisionApproved = allComments().some((c) => /FORGE:DECISION/.test(String(c?.body ?? "")) && (c?.__mine === true || isTrustedIssueComment(c)));
+      const routed = routeEscalation({ code, final: Boolean(recover?.final), decisionApproved });
+      if (!(!recover && ENV_ENGINE_OWNED_CODES.includes(code)) && routed.route !== ROUTES.REPLAN && routed.route !== ROUTES.BASE_RED && routed.route !== ROUTES.AGENT_DO) {
+        try { await ghc(["issue", "edit", String(issue), "-R", repo, ...labelEditArgs(routed.label ?? "needs-human")]); }
         catch (e) { labelFailed("label", e); }
+        if (routed.route === ROUTES.HOST_TASK) { try { await post("FORGE:HOST_TASK", `## Host task\nCause: ${why}\n\nA host-only capability or repo setting (for example a disabled workflow) is missing; set it on the host, then requeue.`); } catch { /* best effort */ } } // #6679: the real cause, so the host-task is actionable
       }
     } catch { /* best effort */ }
     return finish("needs-human", why, { code, ...extra, ...(recover ? { recovery: true } : {}) }, code);
@@ -1674,7 +1677,7 @@ export async function runCore(o) {
       if (o.placement?.where !== "remote") { // on the host already: a host task (label host-task), never needs-human
         const why = `Host-task: the lane needs read-only production access (Builder is blocked (credentials)): ${s}\n\nNot a credential or an owner ask: run it on the host with its read-only prod tools.`;
         try { await post("FORGE:HOST_TASK", `## Host task\n${why}\n\n_${usageLine()}_`); } catch { /* best effort */ }
-        try { await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", "host-task"]); } catch { /* best effort */ }
+        try { await ghc(["issue", "edit", String(issue), "-R", repo, ...labelEditArgs("host-task")]); } catch { /* best effort */ }
         return await finish("host-task", why, { code: OUTCOME_CODES.ENV_CAPABILITY_REMOTE }, OUTCOME_CODES.ENV_CAPABILITY_REMOTE);
       }
       return await needsHuman(`Host-task: the lane needs read-only production access, which the dispatching host has (Builder is blocked (credentials)): ${s}\n\nNot a credential: the lane is recovered on the host.`, OUTCOME_CODES.ENV_CAPABILITY_REMOTE);
@@ -1906,7 +1909,7 @@ export async function runCore(o) {
         T.decisions.push("Intake: every acceptance criterion needs live production measurement or a real-browser capture (host-task), no code lane");
         const why = `Host-task: every acceptance criterion needs live production measurement or a real-browser capture:\n${hw.items.map((t) => `- ${t}`).join("\n")}\n\nNot a code lane: run it on the host with its read-only prod tools and real browser.`;
         try { await post("FORGE:HOST_TASK", `## Host task\n${why}\n\n_${usageLine()}_`); } catch { /* best effort */ }
-        try { await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", "host-task"]); } catch { /* best effort */ }
+        try { await ghc(["issue", "edit", String(issue), "-R", repo, ...labelEditArgs("host-task")]); } catch { /* best effort */ }
         return await finish("host-task", why, { code: OUTCOME_CODES.ENV_CAPABILITY_REMOTE }, OUTCOME_CODES.ENV_CAPABILITY_REMOTE);
       }
     }
