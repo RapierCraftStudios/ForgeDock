@@ -1884,6 +1884,12 @@ export function hostRoute(r) {
   const text = `${r?.bucket ?? ""} ${r?.why ?? ""}`;
   return POST_PROMOTION_RE.test(text) && !PRE_PROMOTION_RE.test(text) && !EXTERNAL_NEED_RE.test(text) ? "post-deploy" : "host";
 }
+/** #6764: true when the lane's newest FORGE:TRACKED / FORGE:FOLLOWUP_PENDING comment says "Left open", or the issue awaits an outcome or measurement: the batch must not close it. `issue` is `gh issue view --json comments,labels`. */
+export function laneKeptOpen(issue) {
+  if ((issue?.labels ?? []).some((l) => ["awaiting-measurement", "workflow:awaiting-outcome"].includes(l?.name ?? l))) return true;
+  const mark = (issue?.comments ?? []).map((c) => String(c?.body ?? "")).filter((b) => /FORGE:(?:TRACKED|FOLLOWUP_PENDING)\b/.test(b));
+  return /^## Left open/m.test(mark.at(-1) ?? "");
+}
 /** The follow-up class of a requirement: owner -> ownerRoute (ops kept), host -> hostRoute, new-issue -> engineering (#5207: built in-lane, never filed), other buckets post-deploy; else its `class`, else post-deploy for that disposition, else engineering. */
 export function followupClass(r) {
   const k = bucketKind(r?.bucket);

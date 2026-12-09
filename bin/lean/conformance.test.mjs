@@ -6,7 +6,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { toolMisses } from "./toolplace.mjs";
 import { parseDesignConfig } from "./design-gate.mjs";
-import { outcomePurpose, outcomeRows, BINDING, builderOutcomeDeferral, GUIDANCE, guidanceStance, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, portableForgedockPaths, resolvingIo, testPlanProblems, proofEchoesDeliverable, outputTail, isEnvValidateFailure, removedPathsOf, shellSyntaxError, unrunnableValidate, describesUnrunnableCommand, baseFailingIds, unrelatedClaimProblem, vitestQuietFlag, vitestRootFlag, normalizeRunnerCommand, cliUsageError, validateContract, applyAmendments, precheck, reproFailures, reproQualityFailures, isBugIssue, parseReview, checkCompleteness, decide, closePlan, isInvestigation, formatShadowSummary, followupItems, inIssue, snapQuote, snapQuotes, isTestPath, normalizeEvidencePath, mergeReviewRows, reviewSkeleton, missingIds, resolveEvidencePath, movingBaseDiff, scopeText, evidencePathLine, evidencePathOnly, reaskable, matchCriterion, criterionLines, fillEngineRows, explainFailures, resolveForgedockPaths, missingTool, repoTracks, tmpdirInputs, isScopeCheck, isPureScopeCheck, dropScopeValidates, tagOutOfBand, outOfBandRequirements, isOutOfBand, followupMap, renderPendingFollowups, VERIFY_MODES, OUT_OF_BAND_RE, FOLLOWUP_CLASSES, followupClass, inLaneDeferral, pendingTracking, BUCKETS, bucketKind, bucketProblems, bucketTally, isE2eCommand, e2eVerified, wantsE2e, applyValidateRecipes, deferChecklessPostDeploy, reproEnvMiss, ORCHESTRATOR_BUCKET, ownerRoute, weakenedE2eDecisions, guessedUvEnv, envProvisioningCommand, assertionFailure, projectDirPathMiss, rewriteProjectDirCommand, convertDelivered, mockedDeliverable, proofEchoDetail, contractRuleCounts, onlyTestPlanProblems, userVisibleE2eProblems } from "./conformance.mjs";
+import { outcomePurpose, outcomeRows, BINDING, builderOutcomeDeferral, GUIDANCE, guidanceStance, FORGEDOCK_CHECKS_VAR, FORGEDOCK_ENTRY_VAR, portableForgedockPaths, resolvingIo, testPlanProblems, proofEchoesDeliverable, outputTail, isEnvValidateFailure, removedPathsOf, shellSyntaxError, unrunnableValidate, laneKeptOpen, hostRoute, describesUnrunnableCommand, baseFailingIds, unrelatedClaimProblem, vitestQuietFlag, vitestRootFlag, normalizeRunnerCommand, cliUsageError, validateContract, applyAmendments, precheck, reproFailures, reproQualityFailures, isBugIssue, parseReview, checkCompleteness, decide, closePlan, isInvestigation, formatShadowSummary, followupItems, inIssue, snapQuote, snapQuotes, isTestPath, normalizeEvidencePath, mergeReviewRows, reviewSkeleton, missingIds, resolveEvidencePath, movingBaseDiff, scopeText, evidencePathLine, evidencePathOnly, reaskable, matchCriterion, criterionLines, fillEngineRows, explainFailures, resolveForgedockPaths, missingTool, repoTracks, tmpdirInputs, isScopeCheck, isPureScopeCheck, dropScopeValidates, tagOutOfBand, outOfBandRequirements, isOutOfBand, followupMap, renderPendingFollowups, VERIFY_MODES, OUT_OF_BAND_RE, FOLLOWUP_CLASSES, followupClass, inLaneDeferral, pendingTracking, BUCKETS, bucketKind, bucketProblems, bucketTally, isE2eCommand, e2eVerified, wantsE2e, applyValidateRecipes, deferChecklessPostDeploy, reproEnvMiss, ORCHESTRATOR_BUCKET, ownerRoute, weakenedE2eDecisions, guessedUvEnv, envProvisioningCommand, assertionFailure, projectDirPathMiss, rewriteProjectDirCommand, convertDelivered, mockedDeliverable, proofEchoDetail, contractRuleCounts, onlyTestPlanProblems, userVisibleE2eProblems } from "./conformance.mjs";
 
 const ISSUE = "## Requirements\n1. The scrape route must release the spend reservation on 429.\n2. The search route must release the spend reservation on 429.\n\n- [ ] Billing pricing is unchanged.";
 const Q1 = "The scrape route must release the spend reservation on 429.";
@@ -2381,3 +2381,21 @@ describe("#6562 judgement rules stay after the skeleton fills", () => {
 // #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.
 
 // #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.
+
+describe("#6764 lane keep-open and post-promotion routing", () => {
+  const c = (body) => ({ body });
+  it("laneKeptOpen: a Left-open FORGE:TRACKED comment or an awaiting label holds the issue", () => {
+    assert.equal(laneKeptOpen({ comments: [c("<!-- FORGE:TRACKED -->\n## Left open: partial\nMerged by PR #1")] }), true);
+    assert.equal(laneKeptOpen({ comments: [], labels: [{ name: "workflow:awaiting-outcome" }] }), true);
+  });
+  it("laneKeptOpen negatives: no marker, a later Remaining-work note, or unrelated comments", () => {
+    assert.equal(laneKeptOpen({ comments: [c("## Left open: partial")] }), false);
+    assert.equal(laneKeptOpen({ comments: [c("<!-- FORGE:TRACKED -->\n## Left open: partial"), c("<!-- FORGE:TRACKED -->\n## Remaining work tracked")] }), false);
+    assert.equal(laneKeptOpen({}), false);
+  });
+  it("post-promotion deferral routes to post-deploy, not host", () => {
+    assert.equal(followupClass({ disposition: "defer", bucket: "host", why: "TripAdvisor page actually retrieved: checkable on production after promotion" }), "post-deploy");
+    assert.equal(hostRoute({ bucket: "host", why: "read-only prod query before promotion" }), "host");
+    assert.equal(followupClass({ disposition: "defer", bucket: "owner:credentials", why: "needs the API key after promotion" }), "external");
+  });
+});
