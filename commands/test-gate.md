@@ -412,8 +412,8 @@ for i in $(seq 0 $((CLUSTER_COUNT - 1))); do
   if [ -n "$HEAD_SHA" ] && [ -z "$TARGET_URL" ]; then
     _CT=$(yq ".verification.test_services.${CLUSTER} // \"\"" "$CONFIG_FILE" 2>/dev/null || echo "")
     if [ -n "$_CT" ] && [ "$_CT" != "null" ]; then
-      echo "NOT RUN: '${CLUSTER}' needs a deployment (${_CT}); set verify.deploy in .forge/release.yaml"
-      CLUSTER_RESULTS="${CLUSTER_RESULTS}\n- ${CLUSTER}: NOT RUN (needs a deployment; none declared)"
+      echo "NOT RUN (needs a running deployment; none declared: set verify.deploy in .forge/release.yaml)"
+      CLUSTER_RESULTS="${CLUSTER_RESULTS}\n- ${CLUSTER}: NOT RUN (needs a running deployment; none declared: set verify.deploy in .forge/release.yaml)"
       continue
     fi
   fi
