@@ -169,7 +169,7 @@ import { makeGapAuditor, parseGapConfig } from "./lane-audit-gap.mjs"; // #6078
 import { parseForgeYaml } from "../forge-utils.mjs";
 import { planStale, stackedBaseBlock, validStackedOn, cascadeDecision, invalidatedChecks } from "./stacking.mjs";
 import { runLightStep, runLightTests, lightBuildPrompt, upgradeNote, renderLiteReceipt } from "./lightlane.mjs";
-import { parseThinConfig } from "./thin.mjs"; // #6767: lean.lane_mode / thin_* (pure core; the lane is wired in #6766 slice 2)
+import { parseThinConfig, runThinStep, thinBuildPrompt, thinContract, probeCommand, issueClass, testerPrompt, parseManifest, trustedIssueText, THIN_TESTER_SYSTEM } from "./thin.mjs"; // #6767: lean.lane_mode / thin_*; #6768: the thin lane step
 
 import { stampBody } from "./origin-stamp.mjs";
 import { bindOutcome, bindDeclared } from "./outcomestate.mjs"; // #6654
@@ -527,7 +527,7 @@ export async function runCore(o) {
     ev(rec); await emit(rec);
     modelMs += rec.duration_ms; // #4451: model time next to the lane's wall time
     const ledgerNow = phaseLedger.current(); // #5649: model time of contract and fix calls lands in those phases
-    phaseLedger.addModel(phase === "review" ? "review" : ledgerNow === "contract" || ledgerNow === "fix" ? ledgerNow : stage === "plan" ? "plan" : "implement", rec.duration_ms, c.delta);
+    phaseLedger.addModel(phase === "review" ? "review" : phase === "tester" ? "thin_tester" : ledgerNow === "contract" || ledgerNow === "fix" || ledgerNow === "thin_probe" ? ledgerNow : stage === "plan" ? "plan" : "implement", rec.duration_ms, c.delta);
     const u = r?.usage ?? {};
     usage.cost_usd += c.delta ?? 0;
     usage.input += u.input_tokens ?? 0; usage.output += u.output_tokens ?? 0;
@@ -650,6 +650,8 @@ export async function runCore(o) {
   let adequacy = null, adequacyIn = {}, adequacyTel = null; // #5449: the Test adequacy rows of the last gate and the facts they were computed from
   let riskEnforced = null, gateRan = false; // #4398: declared risk paths that made a shadow lane enforce (sticky); the gate ran
   let done = null, finishing = null, wtCreated = false, salvagedRef = null;
+  let thinTried = false, thinFallback = null, thinKept = null, thinRounds = null, thinStop = null, thinTesterUsd = 0, thinTesterMs = 0; // #6768: the thin lane (lean.lane_mode thin) ran a thin step; the rest is what RUN_TERMINAL and MERGE_LEDGER carry
+  const thinFields = () => ({ issue_class: issueClass(iss?.labels), ...(thinTried ? { thin_fallback: thinFallback, thin_probes_kept: thinKept ?? 0, thin_rounds: thinRounds ?? 0, thin_stop: thinStop, tester_usd: Math.round(thinTesterUsd * 1e6) / 1e6, tester_ms: Math.round(thinTesterMs) } : {}) });
   let light = false, modelMs = 0; // #4451: the light lane finished without an upgrade (the same structure/hotspot gates as the full lane, #4502); summed session time
   let lightVerdict = null, lightUpgrade = null; // #4453: the eligibility verdict and the upgrade reason codes, on the run result for the bench
   let recoverUnlabelled = false; // #4297: the recovery lane removed needs-human; a final ci-pending (or needsHuman()) puts it back
@@ -862,7 +864,7 @@ export async function runCore(o) {
     const term = { event: "RUN_TERMINAL", reason, code, ...(extra.cliResult != null ? { cli_result: extra.cliResult } : {}), ...(typeof extra.cliIsError === "boolean" ? { cli_is_error: extra.cliIsError } : {}), ...(extra.account ? { account: extra.account } : {}), // #5762
       ...(extra.pr ? { pr: extra.pr } : {}), ...(milestone ? { milestone } : {}), ...(verifiedLane != null ? { verified: verifiedLane } : {}),
       ...(reproQ ? { repro_quality: reproQ } : {}), conformance_mode: conformance === "enforce" || riskEnforced ? "enforce" : "shadow", ...(shadowWould ? { shadow_would: shadowWould } : {}), ...(firstReview ? { first_review: firstReview } : {}), ...(adequacyTel ?? {}), ...(preflightSum ? { preflight_ran: preflightSum.preflight_ran, preflight_clean: preflightSum.preflight_clean } : {}), ...(precheckSum ? { precheck_preflight_ran: precheckSum.precheck_preflight_ran, precheck_preflight_clean: precheckSum.precheck_preflight_clean } : {}),
-      ...(laneHead && reason !== "merged" ? { lane_branch: laneHead.pushedTo ?? "unpushed", lane_sha: laneHead.sha } : {}), context_pack: ctxCfg.mode, ...ctxAb, ...expTag, lane_mode: "current", // #6767: the thin lane is unwired, so the lane that ran is always current
+      ...(laneHead && reason !== "merged" ? { lane_branch: laneHead.pushedTo ?? "unpushed", lane_sha: laneHead.sha } : {}), context_pack: ctxCfg.mode, ...ctxAb, ...expTag, lane_mode: thinTried ? "thin" : "current", ...thinFields(), // #6767, #6768: "thin" when a thin step ran (a fallback is thin_fallback)
        explore: exploreCfg.mode, wall_ms: now() - t0, ...(guardAddedMs ? { guard_added_ms: guardAddedMs } : {}), model_ms: modelMs, ...(usageUnknown ? { usage_unknown: true } : {}), light, ...(ctxLane ? { lane_type: ctxLane } : {}), ...(pitMatched != null ? { pitfalls_matched: pitMatched } : {}), ...(laneApiResumes ? { api_resumes: laneApiResumes } : {}), builder_sessions: sessionCosts.size, plan_sessions: planAttempts, split_plan: splitPlan === true, // #6207
       ...(tb.record() ? { turns: tb.record() } : {}),
       ...(routingCfg.tier !== "auto" ? { builder_tier_setting: routingCfg.tier } : {}), ...(route ? { builder_tier: route.tier, builder_class: route.class, builder_escalated: escalated, builder_model: route.model ?? "default", ...(route.arm ? { builder_arm: route.arm } : {}), ...(ctxKind ? { builder_kind: ctxKind } : {}) } : {}), ...terminalFields(decisionLog) }; // forge#4275: the on/off A/B groups runs by these; #4394: per-tier stats
@@ -877,7 +879,7 @@ export async function runCore(o) {
     if (reason === "merged") { // #6203: one MERGE_LEDGER record per merge (first_pass, human touches, test delta, CI attempts, deduped cost, wall per phase)
       try {
         await emit(buildMergeLedger({ firstPass: firstPassOf(builderTriggers), zeroRework: zeroReworkOf(builderTriggers), recovered: Boolean(recover), attempt: recover?.attempt ?? o.attempt ?? 1, ciVerifies: ciVerifies + ciMergeFixRounds, ciFixRounds: builderTriggers.filter((x) => x.trigger === "ci_red" || x.trigger === "merge_ci").length,
-          files: String(await git(["diff", "--name-only", `${base}...HEAD`]).catch(() => "")).split("\n"), comments: allComments(), sinceMs: Date.now() - (now() - t0), costUsd: usage.cost_usd, phases, wallMs: now() - t0, engineVersion: ENGINE_VERSION, tier: route?.tier, arm: route?.arm, model: route?.model, decisions: decisionLog, builderSessions: sessionCosts.size, planSessions: planAttempts, splitPlan: splitPlan === true, pr: extra.pr, preflightRan: preflightSum?.preflight_ran, preflightClean: preflightSum?.preflight_clean, precheckPreflightRan: precheckSum?.precheck_preflight_ran, precheckPreflightClean: precheckSum?.precheck_preflight_clean }));
+          files: String(await git(["diff", "--name-only", `${base}...HEAD`]).catch(() => "")).split("\n"), comments: allComments(), sinceMs: Date.now() - (now() - t0), costUsd: usage.cost_usd, phases, wallMs: now() - t0, engineVersion: ENGINE_VERSION, tier: route?.tier, arm: route?.arm, model: route?.model, decisions: decisionLog, builderSessions: sessionCosts.size, planSessions: planAttempts, splitPlan: splitPlan === true, pr: extra.pr, preflightRan: preflightSum?.preflight_ran, preflightClean: preflightSum?.preflight_clean, precheckPreflightRan: precheckSum?.precheck_preflight_ran, precheckPreflightClean: precheckSum?.precheck_preflight_clean, extra: thinFields() }));
       } catch { /* the ledger is best effort */ }
     }
     // #4297: only a final failure the runner never requeues puts needs-human back (needsHuman() relabels on its own path). invalid,
@@ -1361,7 +1363,7 @@ export async function runCore(o) {
     for (;;) {
       // after CONTEXT_RESTARTS_MAX restarts the call runs uncapped: a loop guard, never a refusal of work
       opts.contextMax = ceiled && contextRestarts < CONTEXT_RESTARTS_MAX ? laneCeiling : 0;
-      const budgeted = stage === "implement" && tb.on(); // #4392: the build and its restarts spend the implement turn budget
+      const budgeted = stage === "implement" && tb.on() && !opts.noTurnBudget; // #4392: the build and its restarts spend the implement turn budget; #6768: the thin builder has none (#6734)
       if (budgeted && tb.remaining() <= 0) return await budgetWrapup(n, opts);
       opts.turnMax = budgeted ? tb.remaining() : 0;
       let continued = null; // #5829: the cost gate lets the session run past the ceiling, up to the model's real limit
@@ -1812,7 +1814,6 @@ export async function runCore(o) {
   ghCache = io.ghCache?.(runTmp) ?? null;
   ev({ event: "RUN_START", run: `core_${issue}_${t0}`, issue, lane, path: "core", version: ENGINE_VERSION, forge_version: ENGINE_VERSION, repo });
   await emit({ event: "RUN_START", run: `core_${issue}_${t0}`, lane, path: "core" }); // #4630: lifecycle event stream
-  if (laneMode === "thin") { ev({ event: "THIN_UNWIRED", lane_mode: laneMode, tester_model: thinCfg.testerModel, probe_timeout_s: thinCfg.probeTimeoutS }); T.decisions.push("Thin lane mode requested: not wired yet (#6766 slice 2), running the current lane"); } // #6767
   try {
     iss = JSON.parse(await ghc(["issue", "view", String(issue), "-R", repo, "--json", "number,title,body,state,comments,labels,updatedAt,createdAt,milestone,author"]));
     ev(buildInputSnapshot(iss)); // #6420: the lane input, engine markup stripped, from this same read
@@ -2292,6 +2293,7 @@ export async function runCore(o) {
       T.decisions.push(`Issue edited during the run (${old} -> ${now}); ${stage} uses the current text`);
     }
     // Declared before endIfBlocked, which reads `frozen` (#6425); it is first assigned in the plan step below.
+    let thinGated = false, thinRecheck = null; // #6768: set by the thin lane once its probes gate the merge; every guard below is a no-op while false; thinRecheck re-runs them at a moved head
     let frozen = null, hash = null, planned = false, files = [], split = null, planMisses = null; // planMisses (#5331): validate preflight misses from this run
     /** A typed block ends the run; an untyped one climbs the #6425 ladder (env end, contract recovery, one fresh top session, else one corrective resume). `freshBase`: the plan prompt when no contract is frozen yet. */
     async function endIfBlocked(freshBase = null) {
@@ -2875,6 +2877,10 @@ export async function runCore(o) {
       // #4451: a light try skips the hotspots and the context pack; an upgrade computes them before the plan call
       const ffSource = fastForwardSource(o.light), ffFresh = !planOnly && ffSource === "investigation" && !frozen && !resumed && !salvagedRef && !recover; // #5426: the text verdict above is only a shadow signal then
       const lightTry = !planOnly && ffSource === "text" && elig.light && !hotLate && !frozen && !resumed && !salvagedRef && !recover;
+      // #6768: the thin lane (lean.lane_mode thin) takes a fresh lane that no other path already owns; riskPaths, a remote sandbox (the probes live on this host) and a host without a command runner stay on the current lane
+      const riskNamed = riskPathHits(namedPaths(iss.body ?? ""), riskPaths).length > 0;
+      const thinTry = laneMode === "thin" && !planOnly && !frozen && !resumed && !salvagedRef && !recover && !isSplit && !riskNamed && o.placement?.where !== "remote" && typeof io.runCommand === "function";
+      if (laneMode === "thin" && !thinTry) { const why = Object.entries({ plan_only: planOnly, frozen: Boolean(frozen), resumed: Boolean(resumed), salvaged: Boolean(salvagedRef), recover: Boolean(recover), split: isSplit, risk_path: riskNamed, remote_placement: o.placement?.where === "remote", no_command_runner: typeof io.runCommand !== "function" }).filter(([, v]) => v).map(([k]) => k); ev({ event: "THIN_SKIPPED", reasons: why }); T.decisions.push(`Thin lane mode requested: this lane takes the current path (${why.join(", ")})`); }
       if (!lightTry) hotFacts = namedHot; // #4451: a light try still gives its builder no hotspot facts
       enumList = io.enumeratingTests ? ((await within(io.enumeratingTests({ cwd: wt, paths: namedPaths(iss.body ?? "") }), waitMs)) ?? []) : [];
       if (enumList === TIMED_OUT) enumList = [];
@@ -2890,7 +2896,7 @@ export async function runCore(o) {
         }
       }
       let ctxPack = null, packP = null;
-      if (!(frozen || lightTry)) { // #5434: the plan waits for the pack at most waitMs; a late pack still posts and is read before implement
+      if (!(frozen || (lightTry && !thinTry))) { // #5434: the plan waits for the pack at most waitMs; a late pack still posts and is read before implement
         const tPack = now(); packP = contextPackStep(); ctxPack = await within(packP, waitMs); setupStep("context_pack", tPack);
         if (ctxPack === TIMED_OUT) { ctxPack = null; T.decisions.push(`Context pack not ready in ${waitMs / 1000}s: the plan starts without it`); }
       }
@@ -2903,7 +2909,7 @@ export async function runCore(o) {
       let lightDone = false, lightCommits = false;
       let ffPlan = "full", ffGo = false, lightElig = elig, lightPred = null, ffTriage = null; // #5426: how the plan call runs; ffGo = fast-forward to the light step
       const ffTriageOf = async (raw) => parseTriage(raw, await io.fs.read(`${wt}/${INVESTIGATION_FILE}`).catch(() => ""));
-      if (ffFresh && elig.mode === "on") { // #5426: investigation first; its verdict, predicted files and size pick the depth
+      if (ffFresh && elig.mode === "on" && !thinTry) { // #5426: investigation first; its verdict, predicted files and size pick the depth
         // one plan attempt: investigation, triage and contract in one session; engine.split_plan: true keeps the investigation-only call and a resumed contract step
         const oneCall = splitPlan !== true, ffPrompt = () => (oneCall ? planPrompt(investigationPlanPrompt) : investigationOnlyPrompt(issue, tcOpts()));
         await builder(++attemptN, ffPrompt() + (oneCall ? decisionsNote : ""), null, true, ffPrompt, { trigger: "plan" });
@@ -2919,13 +2925,116 @@ export async function runCore(o) {
           if (!ffGo) ffPlan = oneCall ? "none" : "contract"; // one call: the contract is already written in this session
         }
       }
-      if (lightTry || ffGo) {
+      let thinFell = false; // #6768: the thin step left a committed build but no oracle (or an upgrade reason): the light step below judges it, as for a light lane
+      if (thinTry) {
+        { const f = await gateBuild(toolFiles()); if (f) return f; }
+        liveKeys = ["implementation"]; stage = "implement"; phaseLedger.enter("implement");
+        thinTried = true;
+        if (parseProbesMode(o.verify?.probes) !== "off") { ev({ event: "THIN_CONFLICT", with: "verify.probes", mode: o.verify.probes }); T.anomalies.push("verify.probes and lean.lane_mode thin are both on: this thin lane is gated by its own independent probes; verify.probes applies only if the lane falls back to the current gates"); }
+        const authorTrusted = isTrustedActor({ association: await issueAssociation(ghc, repo, issue), type: iss.author?.is_bot ? "Bot" : "User", login: iss.author?.login }); // #6756: the tester reads the issue text only for a trusted author
+        const tmpRoot = runTmp ?? process.env.TMPDIR ?? "/tmp", baseDir = `${tmpRoot}/thin-base-${issue}`, probeDir = `${tmpRoot}/thin-probes-${issue}`;
+        const probeMs = thinCfg.probeTimeoutS * 1000;
+        const probeRun = ({ where, entries }) => phaseLedger.during("thin_probe", async () => { // sequential: a probe is one script; the lane's own heavy slots stay free for the builder
+          const out = {};
+          for (const m of entries) {
+            if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(m.file)) { out[m.id] = { rc: 127, output: `unsafe probe file name ${JSON.stringify(m.file)}` }; continue; }
+            let r; try { r = await io.runCommand({ command: probeCommand({ file: m.file, dir: probeDir }), cwd: where === "base" ? baseDir : wt, timeoutMs: probeMs, env: laneEnv() }); } catch (e) { r = { rc: 127, output: String(e?.message ?? e) }; }
+            const rc = Number.isInteger(r?.rc) ? r.rc : 1;
+            out[m.id] = { rc, output: String(r?.output ?? ""), timedOut: rc === 124 || r?.timedOut === true };
+          }
+          return out;
+        });
+        const checkRun = () => phaseLedger.during("thin_probe", async () => { // the repo's declared checks; a check that is red on the base too is not charged (guardRed all:true, #6694)
+          const changed = (await changedFiles()).filter((f) => !f.startsWith(".forge-lean/"));
+          let aff = []; try { aff = affectedCommands({ cwd: wt, changed, covered: learnedCommands }).commands; } catch { aff = []; }
+          const commands = mergeChecks(vcfg.invariants ?? [], [...learnedCommands, ...aff]).commands;
+          if (!commands.length) return { ran: 0, failing: [] };
+          const runs = await runLightTests({ commands, parallelism: Number(verifyParallelism()) || 1, now, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, acquire: () => heavyAcquire("precheck"),
+            run: ({ command, timeoutMs, workers }) => { const env = laneEnv(); return io.runCommand({ command, cwd: wt, timeoutMs, env: env.FORGE_HOST_PARALLELISM ? { ...env, FORGE_HOST_PARALLELISM: String(workers) } : env }); } });
+          let failing = runs.filter((x) => x.rc !== 0);
+          if (failing.length) {
+            const pre = [];
+            const g = await guardRed(failing.map((f) => ({ ...f, log: f.output })), { all: true, onPreexisting: (x) => pre.push(...x) });
+            if (g && g !== "bypass") throw Object.assign(new Error("thin lane ended: the base is red"), { thinEnd: g });
+            failing = failing.filter((f) => !pre.some((x) => x.command === f.command));
+          }
+          return { ran: commands.length, failing };
+        });
+        const sessionHead = async () => String(await git(["rev-parse", "HEAD"]).catch(() => "")).trim();
+        const buildText = thinBuildPrompt(issue, tcOpts()) + invariantsBuildRule(vcfg.invariants) + (ctxCfg.mode === "on" ? contextPackNote(ctxPack) : "");
+        let tr;
+        try {
+          tr = await runThinStep({ ev, testerModel: thinCfg.testerModel ?? reviewerModel,
+            tester: async () => {
+              const ti = trustedIssueText({ title: iss.title, body: iss.body ?? "", authorTrusted, comments: trustedComments, trusted: (c) => !/<!--\s*FORGE:/.test(String(c?.body ?? "")) }); // engine comments carry the builder's side of the story
+              if (!ti.ok) return { manifest: [], code: {}, note: "untrusted_author" };
+              const t0t = now();
+              const prepared = await prepareEnv({ git, baseRef: base, baseDir, prepareDeps: io.deps?.prepare ? (d) => io.deps.prepare({ wt: d, repoKey: depcacheNamespace({ repo, fallback: repoKey(cwd) }), env: toolchain?.env ?? undefined }) : null });
+              if (!prepared.ok) throw new Error(`the base tree could not be prepared (${prepared.code}): ${prepared.error}`);
+              const rr = await callRunner({ role: "tester", issue, cwd: baseDir, model: thinCfg.testerModel ?? reviewerModel, resume: null, system: THIN_TESTER_SYSTEM, idleMs: Math.round(cliIdleMinutes * 60000), maxMs: Math.round(cliMaxMinutes * 60000),
+                prompt: testerPrompt({ issueText: ti.text, treeDir: baseDir, probeDir, envNote: "Dependencies are installed in the tree. Run probes with the repository's own toolchain.", probeTimeoutS: thinCfg.probeTimeoutS }) });
+              await attempt("tester", ++attemptN, { ...rr, sessionId: null }, null, "thin_tester"); // sessionId null: the tester is not a builder session
+              const usd = Number(rr?.costUsd); thinTesterUsd += Number.isFinite(usd) ? usd : 0; thinTesterMs += Number(rr?.durationMs) || (now() - t0t);
+              let manifest = []; try { manifest = JSON.parse(await io.fs.read(`${probeDir}/manifest.json`)); } catch { manifest = []; }
+              const code = {};
+              for (const m of parseManifest(manifest)) { if (/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(m.file)) { try { code[m.id] = String(await io.fs.read(`${probeDir}/${m.file}`)); } catch { /* the keep filter drops a probe that is not there */ } } }
+              return { manifest, code, costUsd: Number.isFinite(usd) ? usd : 0, ms: Number(rr?.durationMs) || (now() - t0t) };
+            },
+            build: () => builder(++attemptN, buildText, null, true, () => buildText, { trigger: "build", noCeiling: true, noTurnBudget: true }),
+            afterBuild: async () => {
+              result = (await readResult()) ?? result; await checkpoint("thin build");
+              if (!(await changedFiles()).length) return { ok: false, reason: "no_commit" };
+              return result?.status === "fixed" ? { ok: true } : { ok: false, reason: "not_fixed" };
+            },
+            runProbes: probeRun, runChecks: checkRun, head: sessionHead, checkpoint: () => checkpoint("thin probe round"),
+            resume: (prompt) => phaseLedger.during("thin_probe", () => builder(++attemptN, sessionId ? prompt : `${buildText}\n\n${prompt}`, sessionId, false, () => `${buildText}\n\n${prompt}`, { mode: "resume", trigger: "thin_probe", noCeiling: true, noTurnBudget: true })),
+            dispose: async () => { await git(["worktree", "remove", "--force", baseDir]).catch(() => {}); } });
+        } catch (e) { if (e?.thinEnd) return e.thinEnd; throw e; }
+        thinKept = tr.kept?.length ?? 0; thinRounds = tr.rounds ?? null; thinStop = tr.stop ?? null;
+        let fallback = tr.fallback ?? null;
+        if (!fallback && tr.stop !== "all_pass") {
+          const list = [...tr.probeFail.map((m) => `- probe ${m.id}${m.checks ? `: ${m.checks}` : ""}${tr.disputes[m.id] ? ` (disputed by the builder: ${String(tr.disputes[m.id]).split("\n")[0].slice(0, 200)})` : ""}`), ...tr.checkFail.map((c) => `- declared check \`${c.command}\` (exit ${c.rc})`)].join("\n");
+          return await needsHuman(`The thin lane could not satisfy its independent acceptance probes (stopped: ${tr.stop} after ${tr.rounds} round(s)); nothing merged. The branch holds the builder's work:\n${list}`, OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED);
+        }
+        const thinFiles = fallback ? [] : await changedFiles();
+        if (!fallback && riskPathHits(thinFiles, riskPaths).length) fallback = "risk_path"; // the diff reached a risk path: the current gates judge it
+        let tc = null;
+        if (!fallback) {
+          const lightArgs = { title: iss.title, issueText, result: (await readResult()) ?? result, files: thinFiles, predictedFiles: null };
+          const ok = (c) => validateContract(c, issueText, { repro: false, pages: pagesConfig, design: designConfig, baseFiles: null, testPlan: false })?.ok;
+          tc = thinContract({ probes: [], ...lightArgs }); // declared-check rows only: probe commands point into runTmp, which dies with the run, so a rerun of the posted contract would execute dead paths. thinRecheck runs the kept probes itself.
+          if (!ok(tc)) { tc = null; fallback = "contract_invalid"; }
+        }
+        if (fallback) {
+          thinFallback = fallback; thinFell = true;
+          T.decisions.push(fallback === "no_oracle" ? `FORGE:DECISION: THIN_NO_ORACLE (${tr.reason}): no independent probe failed on the base tree, so none can gate this change; the lane runs today's gates (conformance review) rather than merge ungated`
+            : `FORGE:DECISION: the thin lane fell back to today's gates (${fallback})`);
+        } else {
+          lightDone = true; thinGated = true; frozen = historyRows(tc); hash = contractHash(contractJson(frozen)); postContractHash = hash;
+          let body = renderContract(frozen, hash, { scope: scopeHash, base: lane });
+          if (body.length > MAX_COMMENT_CHARS - 500) body = renderContract(frozen, hash, { compact: true, scope: scopeHash, base: lane });
+          await post(["FORGE:CONTRACT", "FORGE:PLAN"], body);
+          await claimSurfaceSlots(frozen);
+          ev({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: 0, derived: "thin", named_files: namedPaths(iss.body ?? "").length });
+          await emit({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: 0, derived: "thin", named_files: namedPaths(iss.body ?? "").length });
+          T.decisions.push(`Thin lane: one builder session${tr.rounds > 1 ? ` and ${tr.rounds - 1} probe feedback round(s)` : ""}, ${tr.kept.length} independent probe(s) all passing, contract ${hash} derived from the diff; gated by the probes, no conformance review`);
+          thinRecheck = async () => { // a moved head (base-sync, CI fix): the kept probes and the declared checks run again
+            let pr, ck;
+            try { pr = await probeRun({ where: "head", entries: tr.kept }); ck = await checkRun(); } catch (e) { if (e?.thinEnd) return { done: e.thinEnd }; throw e; } // a base-red guard already finished the lane: hand its result to the caller
+            const failures = [...tr.kept.filter((m) => pr[m.id]?.rc !== 0).map((m) => ({ code: "thin.probe_failed", detail: `probe ${m.id}${m.checks ? ` (${m.checks})` : ""} exit ${pr[m.id]?.rc}. Probe code:\n${m.code ?? ""}\nFull output (nothing cut, #6734):\n${String(pr[m.id]?.output ?? "")}` })), ...ck.failing.map((c) => ({ code: "thin.check_failed", detail: `declared check ${c.command} exit ${c.rc}. Full output (nothing cut, #6734):\n${String(c.output ?? "")}` }))];
+            ev({ event: "THIN_RECHECK", probes: tr.kept.length, failing: failures.length });
+            return { fail: failures.length > 0, verdict: failures.length ? "NONCONFORMING" : "CONFORMS", reason: failures.map((f) => `${f.code}: ${f.detail}`).join("; "), failures };
+          };
+          stage = "plan"; liveKeys = ["investigation"]; result = (await readResult()) ?? result;
+        }
+      }
+      if (((lightTry || ffGo) && !thinTry) || thinFell) {
         { const f = await gateBuild(toolFiles()); if (f) return f; } // #5434, #5804: the light build is an implement-class session
         liveKeys = ["implementation"]; stage = "implement"; phaseLedger.enter("implement");
         tb.setSize(recoverySize(laneSize({ labels: (iss?.labels ?? []).map((l) => l?.name ?? l) }), recover)); // #4505
         const lightBase = pagesConfig ? String(await git(["ls-tree", "-r", "-z", "--name-only", base]).catch(() => "")).split("\0").filter(Boolean) : null; // #5648: pages already on the base are modified, not new
         const lr = await runLightStep({ title: iss.title, issueText, riskPaths, predictedFiles: lightPred ?? namedPaths(iss.body ?? ""), cfg: o.light ?? {}, reproRequired: reproOn(), validate: (c) => validateContract(c, issueText, { repro: reproOn(), pages: pagesConfig, design: designConfig, baseFiles: lightBase, testPlan: reproOn() }),
-          build: () => builder(++attemptN, (ffGo ? FF_BUILD_LEAD : "") + lightBuildPrompt(issue, tcOpts()) + hotspotBuildRule(hotFacts) + enumeratingBuildRule(enumList) + invariantsBuildRule(vcfg.invariants), ffGo ? sessionId : null, true, undefined, { trigger: "build" }),
+          build: () => (thinFell ? Promise.resolve() : builder(++attemptN, (ffGo ? FF_BUILD_LEAD : "") + lightBuildPrompt(issue, tcOpts()) + hotspotBuildRule(hotFacts) + enumeratingBuildRule(enumList) + invariantsBuildRule(vcfg.invariants), ffGo ? sessionId : null, true, undefined, { trigger: "build" })),
           readResult, checkpoint: () => checkpoint("light build"), changedFiles, reproOf, numstat: () => git(["diff", "--numstat", `${base}...HEAD`]),
           runTests: async (cmds) => (io.runCommand ? runLightTests({ commands: mergeChecks(vcfg.invariants ?? [], cmds).commands, parallelism: Number(verifyParallelism()) || 1, now, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, acquire: () => heavyAcquire("precheck"), // #4451: host-capped
             run: ({ command, timeoutMs, workers }) => { const env = laneEnv(); return io.runCommand({ command, cwd: wt, timeoutMs, env: env.FORGE_HOST_PARALLELISM ? { ...env, FORGE_HOST_PARALLELISM: String(workers) } : env }); } }) : null),
@@ -3326,6 +3435,7 @@ export async function runCore(o) {
           try { await io.fs.write(`${wt}/${RESULT_FILE}`, `${JSON.stringify(result)}\n`); T.decisions.push(`Validate result(s) ${carry.map((x) => x.id).join(", ")} carried from an earlier run: passed on this same head`); } catch { /* the gate reads what is on disk */ }
         }
       }
+      if (!thinGated) { // #6768: the thin lane's probe loop already ran the checks below; its builder wrote no matrix
       { // #4374: the builder's self-review against the shared rubric, log only
         const sr = readSelfReview(result);
         if (sr) ev(sr.state === "present" ? { event: "SELF_REVIEW", answers: sr.items.length, no: sr.no } : { event: "SELF_REVIEW_MISSING", state: sr.state });
@@ -3420,6 +3530,7 @@ export async function runCore(o) {
         }
         if (rows.length) return await needsHuman(`The builder reported done with ${rows.length} empty requirement row(s) after a resume; the engine refuses the hand-off.\n\n${rows.map((f) => `- ${f.detail}`).join("\n")}`, OUTCOME_CODES.CONFORMANCE_OMISSION);
       }
+      } // end !thinGated
       {
         const blocked = await endIfBlocked();
         if (blocked) return blocked;
@@ -3506,7 +3617,7 @@ export async function runCore(o) {
     if ((recover?.code === OUTCOME_CODES.CI_RED || recover?.code === OUTCOME_CODES.ENV_TOOL_MISSING) && !isSplit && io.runCommand) {
       const sy = await syncBaseForChecks("before the recovery's first check run", { parkOnConflict: true }); if (sy.ended) return sy.ended;
     }
-    let ciCommands = await ciPrecheckPlan(0);
+    let ciCommands = thinGated ? [] : await ciPrecheckPlan(0); // #6768: a thin lane runs no pre-PR check rounds
     // #6558: the tests that import a changed file ride the same round (budget, timeout, builder fix round); cached per changed-file set
     let affectedKey = null, affected = { commands: [] };
     const affectedNow = () => {
@@ -3523,7 +3634,7 @@ export async function runCore(o) {
     // #4270: the last result of each deterministic gate, as computed below; only reportVerify (verify.check_run) reads it
     const verifyFacts = { commands: null, structure: null, undeclaredEdges: [], docs: null, precheck: null, amendments: [], hotspots: false };
     if (picked.source !== "learned") T.decisions.push(`Pre-PR checks selected from ${TEST_MAP_FILE}: ${picked.selected} of ${testMap.entries.length} entries${learnedCommands.length ? `, plus ${learnedCommands.length - picked.dropped.length} learned` : ""}${picked.dropped.length ? `; ${picked.dropped.length} mapped learned command(s) not matching the changed files left to CI` : ""}`);
-    if (picked.commands.length && io.runCommand) {
+    if (picked.commands.length && io.runCommand && !thinGated) {
       precheckRan = true;
       // #6106: dependencies for every package the checks touch are prepared before the checks run; a missing tool afterwards is env, not ci.red
       let depsReprovisioned = false;
@@ -3690,7 +3801,7 @@ export async function runCore(o) {
       return d && typeof d === "object" && Array.isArray(d.package_edges_added) ? d : null; // `{}`: no workspace packages
     };
     let structure = await structureOf(); // #4502: a light lane gets the same structure gate
-    if (structure) {
+    if (structure && !thinGated) {
       const pairs = structure.import_pairs ?? [], sum = (k) => pairs.reduce((n, p) => n + (Number(p?.[k]) || 0), 0);
       const rec = { event: "STRUCTURE_DELTA", edges_added: structure.package_edges_added.length, edges_removed: (structure.package_edges_removed ?? []).length,
         import_files_added: sum("files_added"), import_files_removed: sum("files_removed"), boundary_changed: Boolean(structure.boundary_config_changed?.changed), boundary_loosened: Boolean(structure.boundary_config_changed?.loosens) };
@@ -3713,7 +3824,7 @@ export async function runCore(o) {
     }
     // ---- 3d. enumerating tests (#4322): new symbols that tests listing their siblings do not name; one resume, then an
     // anomaly (CI stays the gate). Sequence numbers the base already uses: renumbered at hand-off, still colliding = base.conflict.
-    if (io.enumeratingMissing && !isSplit) {
+    if (io.enumeratingMissing && !isSplit && !thinGated) {
       const nmCache = (await io.nonMembers?.load?.(repo).catch(() => null)) ?? [], nmAudit = {}, nmSeen = []; // #6656: learned exclusions; recorded as annotations, no repo commit
       const missingNow = async () => { const raw = (await io.enumeratingMissing({ cwd: wt, base, excluded: nmCache, audit: nmAudit }).catch(() => null)) ?? []; nmSeen.push(...raw); return unjustified(raw, result?.not_members); };
       let missing = await missingNow();
@@ -3810,7 +3921,7 @@ export async function runCore(o) {
       await revalidateRenumbered(trigger);
       return { renumbered: true };
     }
-    { const sq = await sequenceHandoff("hand-off"); if (sq?.done) return sq.done; }
+    if (!thinGated) { const sq = await sequenceHandoff("hand-off"); if (sq?.done) return sq.done; }
     /** #4406: same-app duplicate exports (verify.duplicate_exports): one "rename or reuse" round, then an anomaly. True when a fix round ran. */
     let engineWhy = null; // the reason an amendment gets when the engine demanded the change (a blank builder why is not its fault)
     async function duplicateGate(trigger) {
@@ -3835,7 +3946,7 @@ export async function runCore(o) {
       else if (mech) await gatePassed("duplicate");
       return mech;
     }
-    await duplicateGate("hand-off");
+    if (!thinGated) await duplicateGate("hand-off");
     /** #6239: 100644 shebang / directly-invoked *.sh files and dropped +x: the engine's `git update-index --chmod=+x` first, then one builder round, then an anomaly. Never blocks. */
     async function execBitGate(trigger) {
       if (!io.execBits || isSplit || vcfg.execBits === false) return;
@@ -3858,7 +3969,7 @@ export async function runCore(o) {
       }
       if (bad.length) T.anomalies.push(`Exec-bit problem(s) remain (${trigger}): ${bad.slice(0, 5).map((f) => `${f.path} (${f.why})`).join("; ")}`);
     }
-    await execBitGate("hand-off");
+    if (!thinGated) await execBitGate("hand-off");
     /** #6496: string literals outside a CHECK-constrained column's allowed set in changed files: one builder round, then an anomaly. Never blocks. */
     async function enumLiteralGate(trigger) {
       if (isSplit || vcfg.enumLiterals === false) return;
@@ -3875,7 +3986,7 @@ export async function runCore(o) {
       }
       if (bad.length) T.anomalies.push(`Enum literal problem(s) remain (${trigger}): ${bad.slice(0, 5).map((f) => describeViolation(f)).join("; ")}`);
     }
-    await enumLiteralGate("hand-off");
+    if (!thinGated) await enumLiteralGate("hand-off");
     /** #4591: lane-added migrations the repo's generator did not produce: one builder round (stage "sequence"), then an anomaly. */
     async function migrationGate(trigger) {
       if (!io.migrationGenerator || isSplit) return;
@@ -3893,7 +4004,7 @@ export async function runCore(o) {
       if (bad.length) T.anomalies.push(`Hand-named migration(s) remain (${trigger}): ${bad.slice(0, 5).join("; ")}`);
       else await gatePassed("sequence");
     }
-    await migrationGate("hand-off");
+    if (!thinGated) await migrationGate("hand-off");
     /** #4596: keys added to a non-en locale catalog as English copies: one translate round, then an anomaly. True when a fix round ran. */
     async function i18nGate(trigger) {
       if (!io.englishCopies || isSplit) return false;
@@ -3915,7 +4026,7 @@ export async function runCore(o) {
       if (cp.length) T.anomalies.push(`English copies in locale catalogs (${trigger}): ${brief()}`);
       return false;
     }
-    await i18nGate("hand-off");
+    if (!thinGated) await i18nGate("hand-off");
     /** #4406: verify.post_merge (else the scoped typecheck) on the merged tree before the base-sync push; fix rounds up to verify.max_rounds. */
     async function postMergeGate(trigger) {
       let commands = io.runCommand && !isSplit ? [...new Set([...postMergeCommands({ configured: vcfg.postMerge, scoped: (await io.postMergeChecks?.({ cwd: wt, base }).catch(() => [])) ?? [], mode: vcfg.mode }), ...(guardOn() ? vcfg.invariants : [])])] : [];
@@ -4705,6 +4816,7 @@ export async function runCore(o) {
     }
     /** Shape the base-sync path expects: {unusable: state} when no usable review, {env: failures} for a missing host tool, else {fail, verdict, reason, failures}. */
     const doReview = async () => {
+      if (thinGated && thinRecheck) return await thinRecheck(); // #6768: a thin lane's head is re-judged by its independent probes, never by a conformance review it never had
       const d = await gate();
       if (d.state === "environment") return { env: d.failures };
       if (d.state.startsWith("review.")) return { unusable: d.state, failures: d.failures };
@@ -4729,10 +4841,11 @@ export async function runCore(o) {
       return await doReview();
     }
     let degradedReq = null;
-    if (isSplit) {
+    if (isSplit || thinGated) {
       // #4211: location-only change proved by refactor-verify; no conformance reviewer (the optional review is not spent)
+      // #6768: a thin lane is gated by its independent probes (thin.mjs), not by the conformance review
       if (remoteVerify) { const v = await ciVerify("build"); if (v.done) return v.done; }
-      T.review = "skipped (refactor-verify passed: location-only change)";
+      T.review = isSplit ? "skipped (refactor-verify passed: location-only change)" : "skipped (thin lane: gated by independent probes)";
     } else {
       for (;;) {
         if (remoteVerify) { const v = await ciVerify("build"); if (v.done) return v.done; }
@@ -5058,6 +5171,7 @@ export async function runCore(o) {
       else if (!isSplit && docsOnlySync && !ciFixes && !pm.fixed && !dupFixed && !sq?.renumbered) rereview = "not required (documentation-only conflicts; lane code diff unchanged)";
       else if (!isSplit && (!clean || sq?.renumbered || ciFixes || pm.fixed || dupFixed)) {
         let rv = await doReview();
+        if (rv.done) return rv.done;
         if (rv.env) return await envNeedsHuman(rv.env);
         if (rv?.fail && locatedFindings(rv.failures) && sessionId && !reviewFixRounds) { // #6276: the same session fixes located findings, once
           rv = await reviewFailFix(rv, "after base-sync", "base-sync"); if (rv.done) return rv.done;
@@ -5071,6 +5185,7 @@ export async function runCore(o) {
           // #4527: the fix round's head is CI-verified before the retry review, as in the main loop
           if (remoteVerify) { const v = await ciVerify("base-sync"); if (v.done) return v.done; }
           rv = await doReview();
+          if (rv.done) return rv.done;
           if (rv.env) return await envNeedsHuman(rv.env);
         }
         if (rv.unusable) return await needsHuman(`Reviewer returned no usable review after base-sync (${rv.unusable}).`, UNUSABLE_REVIEW_CODES[rv.unusable]);
@@ -5149,6 +5264,7 @@ export async function runCore(o) {
       if (lost.length) T.anomalies.push(`Validate result(s) ${lost.join(", ")} missing after a CI fix round on PR #${pr}: recorded, the lane continues (CI is the judge; #6083)`);
       let rv = await doReview(); // never merge an unreviewed head
       if (!rv) return await needsHuman("Reviewer returned no parseable verdict after a CI fix round.", OUTCOME_CODES.REVIEW_NO_VERDICT);
+      if (rv.done) return rv.done;
       if (rv.env) return await envNeedsHuman(rv.env);
       if (rv.fail) { rv = await reviewFailFix(rv, "after a CI fix round"); if (rv.done) return rv.done; if (rv.env) return await envNeedsHuman(rv.env); }
       if (rv.fail) return await needsHuman(`Review FAIL after a CI fix round: ${rv.reason}`, OUTCOME_CODES.REVIEW_FAILED);
@@ -5293,6 +5409,7 @@ export async function runCore(o) {
           }
           const r1 = await baseSync("stacked dependency head moved"); if (r1) return r1;
           let rv = await doReview(); // the review delta
+          if (rv.done) return rv.done;
           if (rv.env) return await envNeedsHuman(rv.env);
           if (rv.fail) { rv = await reviewFailFix(rv, "after the stacked rebase"); if (rv.done) return rv.done; if (rv.env) return await envNeedsHuman(rv.env); }
           if (rv.unusable || rv.fail) return await needsHuman(`Review ${rv.fail ? "FAIL" : "unusable"} after rebasing onto the moved head of #${stackedState.dependency}: ${rv.reason ?? rv.unusable}`, rv.fail ? OUTCOME_CODES.REVIEW_FAILED : UNUSABLE_REVIEW_CODES[rv.unusable]);

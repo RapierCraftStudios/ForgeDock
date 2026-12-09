@@ -30,7 +30,7 @@ export const RETRY_CAUSES = Object.freeze(["env", "engine", "code", "review", "u
 
 /** Builder (implement) attempt trigger -> retry cause; null = not a retry. Every fixround.mjs TRIGGERS entry is listed. */
 export const TRIGGER_CAUSE = Object.freeze({
-  plan: null, build: null, verifier: null,
+  plan: null, build: null, verifier: null, thin_tester: null,
   ci_unavailable: "env",
   timeout_restart: "engine", context_restart: "engine", budget_wrapup: "engine", recovery: "engine",
   precheck: "code", structure: "code", docs: "code", enumerating: "code", sequence: "code", post_merge: "code", duplicate: "code", ci_red: "code", conformance: "code", exec_bits: "code", thin_probe: "code",

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseLaneMode, parseThinConfig, parseManifest, parseThinArtifact, keepRedOnBase, trustedIssueText, testerPrompt, feedbackPrompt, parseDisputes, adjudicatePrompt, parseRuling, makeStuckDetector, probeCommand, thinContract, renderThinArtifact, DROP_REASONS, DEFAULT_PROBE_TIMEOUT_S, THIN_PROBES_MARKER } from "./thin.mjs";
+import { parseLaneMode, parseThinConfig, parseManifest, parseThinArtifact, keepRedOnBase, trustedIssueText, testerPrompt, feedbackPrompt, parseDisputes, adjudicatePrompt, parseRuling, makeStuckDetector, probeCommand, thinContract, renderThinArtifact, DROP_REASONS, DEFAULT_PROBE_TIMEOUT_S, THIN_PROBES_MARKER, issueClass, thinBuildPrompt, runThinStep, THIN_TESTER_SYSTEM } from "./thin.mjs";
 import { validateContract } from "./conformance.mjs";
 import { ENV_UNRUNNABLE } from "./precheck.mjs";
 
@@ -169,5 +169,122 @@ describe("renderThinArtifact round-trips through parseManifest", () => {
     assert.deepEqual([a.base, a.kept, a.dropped, a.disputes, a.rulings], ["abc123", ["p1"], { p2: "passes_on_base" }, { p1: "why" }, { p1: "invalid" }]);
     assert.equal(parseThinArtifact("no marker"), null);
     assert.equal(parseThinArtifact(`<!-- ${THIN_PROBES_MARKER} v1 -->\nno json`), null);
+  });
+});
+
+describe("issueClass: type labels only (#6768)", () => {
+  it("takes the first type:<x> label, lower-cased; otherwise unclassified", () => {
+    assert.equal(issueClass([{ name: "bug" }, { name: "type:Feature" }, { name: "type:bug" }]), "feature");
+    assert.equal(issueClass(["type: docs"]), "docs");
+    assert.equal(issueClass([{ name: "bug" }, { name: "enhancement" }]), "unclassified", "no guessing from other labels, the title or the body");
+    assert.equal(issueClass(undefined), "unclassified");
+    assert.equal(issueClass([{ name: "type:" }]), "unclassified");
+  });
+});
+
+describe("thinBuildPrompt", () => {
+  it("is one plain session: no plan, no failing-test ritual, no probe text, and it names the result file", () => {
+    const p = thinBuildPrompt(7);
+    assert.match(p, /gh issue view 7/);
+    assert.match(p, /ONE session/);
+    assert.match(p, /result\.json/);
+    assert.doesNotMatch(p, /PLANNING ONLY|failing regression test first/);
+  });
+  it("the tester system prompt keeps the tester out of the tree", () => assert.match(THIN_TESTER_SYSTEM, /never modify the repository/));
+});
+
+describe("runThinStep: effects injected, stuck detector decides", () => {
+  /** A fake effect set; `heads` is the per-round head rc per probe id, `disputeOn` the resume reply. */
+  const fx = (o = {}) => {
+    const evs = [], calls = [];
+    const rcs = o.rcs ?? { p1: [1, 0] };
+    const n = {};
+    let head = 0;
+    const ctx = {
+      ev: (e) => evs.push(e), testerModel: "m",
+      tester: async () => (o.testerThrows ? Promise.reject(o.testerThrows) : { manifest: o.manifest ?? Object.keys(rcs).map((id) => man(id)), code: Object.fromEntries(Object.keys(rcs).map((id) => [id, `exit ${id}`])), costUsd: 0.3, ms: 10 }),
+      build: async () => { calls.push("build"); if (o.buildThrows) throw o.buildThrows; return { text: "built" }; },
+      afterBuild: async () => o.built ?? { ok: true },
+      runProbes: async ({ where, entries }) => Object.fromEntries(entries.map((m) => [m.id, where === "base" ? { rc: o.base?.[m.id] ?? 1 } : { rc: rcs[m.id][Math.min((n[m.id] = (n[m.id] ?? 0) + 1) - 1, rcs[m.id].length - 1)], output: "out" }])),
+      runChecks: async () => o.checks ?? { ran: 0, failing: [] },
+      resume: async (prompt) => { calls.push(["resume", prompt]); if (o.commit !== false) head++; return { text: o.reply ?? "" }; },
+      checkpoint: async () => {}, head: async () => String(head), dispose: async () => { calls.push("dispose"); },
+    };
+    return { ctx, evs, calls };
+  };
+  const names = (evs) => evs.map((e) => e.event);
+
+  it("all pass after one feedback round: events in order, the same session resumed once, the base tree disposed", async () => {
+    const { ctx, evs, calls } = fx();
+    const r = await runThinStep(ctx);
+    assert.deepEqual(names(evs), ["THIN_START", "THIN_TESTER", "THIN_PROBES_FILTERED", "THIN_ROUND", "THIN_RESUME", "THIN_ROUND", "THIN_STOP"]);
+    assert.equal(r.stop, "all_pass"); assert.equal(r.rounds, 2); assert.equal(r.fallback, null);
+    assert.equal(calls.filter((c) => Array.isArray(c)).length, 1);
+    assert.match(calls.find((c) => Array.isArray(c))[1], /### probe p1/);
+    assert.match(calls.find((c) => Array.isArray(c))[1], /exit p1/, "the probe's code is in the feedback");
+    assert.equal(evs.find((e) => e.event === "THIN_TESTER").cost_usd, 0.3);
+    assert.ok(calls.includes("dispose"));
+  });
+
+  it("no probe fails on base: THIN_NO_ORACLE and a no_oracle fallback, no round", async () => {
+    const { ctx, evs } = fx({ base: { p1: 0 } });
+    const r = await runThinStep(ctx);
+    assert.equal(r.fallback, "no_oracle"); assert.equal(r.reason, "none_failed_on_base");
+    assert.deepEqual(names(evs), ["THIN_START", "THIN_TESTER", "THIN_PROBES_FILTERED", "THIN_NO_ORACLE"]);
+  });
+
+  it("a tester failure is no oracle (never a lane failure); a typed deferral from the tester is rethrown", async () => {
+    const r = await runThinStep(fx({ testerThrows: new Error("boom") }).ctx);
+    assert.deepEqual([r.fallback, r.reason], ["no_oracle", "tester_error"]);
+    await assert.rejects(runThinStep(fx({ testerThrows: Object.assign(new Error("limit"), { deferCode: "x" }) }).ctx), /limit/);
+  });
+
+  it("a failing builder rethrows after the tester settled and the base tree is disposed", async () => {
+    const { ctx, calls } = fx({ buildThrows: Object.assign(new Error("budget"), { laneCode: "x" }) });
+    await assert.rejects(runThinStep(ctx), /budget/);
+    assert.ok(calls.includes("dispose"));
+  });
+
+  it("a builder that left no fixed commit falls back before any probe runs", async () => {
+    const { ctx, evs } = fx({ built: { ok: false, reason: "not_fixed" } });
+    const r = await runThinStep(ctx);
+    assert.equal(r.fallback, "not_fixed");
+    assert.ok(!names(evs).includes("THIN_PROBES_FILTERED"));
+  });
+
+  it("stuck: no new best pass count for three rounds stops it; there is no round cap", async () => {
+    const { ctx, evs } = fx({ rcs: { p1: [1] } });
+    const r = await runThinStep(ctx);
+    assert.deepEqual([r.stop, r.rounds], ["no_new_best", 4]);
+    assert.equal(r.probeFail.length, 1);
+    assert.equal(evs.filter((e) => e.event === "THIN_ROUND").length, 4);
+  });
+
+  it("a round with no commit and no dispute stops it", async () => {
+    const { ctx } = fx({ rcs: { p1: [1] }, commit: false });
+    const r = await runThinStep(ctx);
+    assert.deepEqual([r.stop, r.rounds], ["no_commit_no_dispute", 1]);
+  });
+
+  it("disputing the only failing probe stops it all_disputed, and a disputed probe is not sent again", async () => {
+    const { ctx, calls } = fx({ rcs: { p1: [1], p2: [1, 0] }, reply: "DISPUTE p1: wrong reading of the issue" });
+    const r = await runThinStep(ctx);
+    assert.equal(r.stop, "all_disputed", "p2 passed on round 2, p1 is the only failing probe and it is disputed");
+    const sent = calls.filter((c) => Array.isArray(c)).map((c) => c[1]);
+    assert.match(sent[0], /### probe p1/); assert.match(sent[0], /### probe p2/);
+    assert.deepEqual(r.disputes, { p1: "wrong reading of the issue" });
+    assert.equal(sent.length, 1, "no second round was spent on a disputed probe");
+    const solo = await runThinStep(fx({ rcs: { p1: [1] }, reply: "DISPUTE p1: no" }).ctx);
+    assert.equal(solo.stop, "all_disputed");
+  });
+
+  it("a failing declared check is fed back like a probe and counts toward the stop", async () => {
+    let k = 0;
+    const { ctx, calls } = fx({ rcs: { p1: [0] }, base: { p1: 1 } });
+    ctx.runChecks = async () => (k++ === 0 ? { ran: 2, failing: [{ command: "npm run lint", rc: 1, output: "lint error" }] } : { ran: 2, failing: [] });
+    const r = await runThinStep(ctx);
+    assert.equal(r.stop, "all_pass");
+    const sent = calls.find((c) => Array.isArray(c))[1];
+    assert.match(sent, /npm run lint/); assert.match(sent, /lint error/);
   });
 });

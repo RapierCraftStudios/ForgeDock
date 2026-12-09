@@ -3218,20 +3218,20 @@ describe("structure delta and decision provenance at merge (forge#4165)", () => 
     assert.equal(t2.conformance_mode, "enforce"); assert.equal(t2.shadow_would, undefined); assert.ok(e);
   });
 
-  it("#6767 lane_mode: RUN_TERMINAL carries lane_mode current by default and no THIN_UNWIRED; thin emits THIN_UNWIRED once and runs as current", async () => {
+  it("#6767 lane_mode: RUN_TERMINAL carries lane_mode current by default; a thin lane that no path allows (no command runner here) runs current and says why (#6768)", async () => {
     const def = world(); const dd = tmpDir("lean-lm-"); const rd = await run(def, { dir: dd });
     assert.equal(rd.terminalReason, "merged");
     assert.equal(readLog(dd, 7).find((e) => e.event === "RUN_TERMINAL").lane_mode, "current");
-    assert.ok(!readLog(dd, 7).some((e) => e.event === "THIN_UNWIRED"));
+    assert.ok(!readLog(dd, 7).some((e) => /^THIN_/.test(e.event)), "lane_mode unset: no thin event at all");
     const tw = world(); const td = tmpDir("lean-lm-thin-"); const rt = await run(tw, { dir: td, laneMode: "thin", thin: { thin_tester_model: "tester-x", thin_probe_timeout_s: "42" } });
     assert.equal(rt.terminalReason, "merged");
-    const log = readLog(td, 7), un = log.filter((e) => e.event === "THIN_UNWIRED");
-    assert.equal(un.length, 1);
-    assert.deepEqual([un[0].lane_mode, un[0].tester_model, un[0].probe_timeout_s], ["thin", "tester-x", 42]);
-    assert.equal(log.find((e) => e.event === "RUN_TERMINAL").lane_mode, "current");
+    const log = readLog(td, 7), sk = log.filter((e) => e.event === "THIN_SKIPPED");
+    assert.equal(sk.length, 1);
+    assert.deepEqual(sk[0].reasons, ["no_command_runner"]);
+    assert.equal(log.find((e) => e.event === "RUN_TERMINAL").lane_mode, "current", "no thin step ran");
     const ex = parseExperiment({ id: "tvc", arms: "current,thin", "current.lean.lane_mode": "current", "thin.lean.lane_mode": "thin" });
     const arm = assignArm(ex, 7); const ew = world(); const ed = tmpDir("lean-lm-exp-"); await run(ew, { dir: ed, experiment: ex });
-    assert.equal(readLog(ed, 7).some((e) => e.event === "THIN_UNWIRED"), arm === "thin");
+    assert.equal(readLog(ed, 7).some((e) => e.event === "THIN_SKIPPED"), arm === "thin");
   });
 
   it("forge#4161: the merged lane result carries the structure record, milestone and lane for the drift fold (no extra call)", async () => {
@@ -11395,5 +11395,204 @@ describe("#6562 plan prompt skeleton", () => {
     assert.match(plan, /symptom observed on base → assertion/);
     assert.match(plan, /the engine adds a blank row per deliver requirement/);
     assert.doesNotMatch(plan, /<verbatim sentence or checklist item from the issue>/);
+  });
+});
+
+describe("thin lane (#6766)", () => {
+  const BODY = "foo crashes on null input in src/foo.js.\n\nExpected behaviour: foo returns null.\n\n- foo must handle a null argument without throwing.\n- Existing callers of foo keep working.";
+  const RT = { path: "test/foo.test.js", id: "foo handles null", command: "node --test test/foo.test.js" };
+  const RESULT = { status: "fixed", summary: "fixed foo", requirement: "foo must handle a null argument without throwing.", repro_test: RT, tests: [{ command: RT.command, result: "pass", fails_without_fix: true }] };
+  const events = (dir, name) => readLog(dir, 7).filter((e) => e.event === name);
+  /**
+   * A world with a tester role and a command runner. `probes`: what the tester writes ({id: {base, head: [rc per head run]}}).
+   * A probe run is a fake: rc by id and tree (the base worktree path holds "thin-base").
+   */
+  const tworld = (o = {}) => {
+    const probes = o.probes ?? { p1: { base: 1, head: [1, 0] }, p2: { base: 0, head: [0] } };
+    const w = world({ labels: [{ name: "bug" }, { name: "type:bug" }], body: BODY, result: { ...RESULT, test_plan: TEST_PLAN }, contract: { ...CONTRACT, test_plan: TEST_PLAN, repro_test: RT }, ghApi: o.untrusted ? undefined : (a) => (a.some((x) => /author_association/.test(x)) ? "OWNER" : null), ...o });
+    w.numstat = "5\t1\tsrc/foo.js\n20\t0\ttest/foo.test.js\n";
+    w.probeRuns = []; w.ran = []; w.testerPrompts = []; w.headRuns = {};
+    w.io.redGreen = async () => ({ base: "FAILED", head: "RAN" });
+    w.io.apiShape = async () => ({ status: "none", changes: [], unknown: [] });
+    w.io.runCommand = async (a) => {
+      const m = /thin-probes-7\/(p\d+)\.sh/.exec(a.command);
+      if (!m) { w.ran.push(a.command); return { rc: 0, output: "" }; }
+      const id = m[1], onBase = /thin-base/.test(a.cwd);
+      const spec = probes[id];
+      const n = onBase ? 0 : (w.headRuns[id] = (w.headRuns[id] ?? 0) + 1);
+      const rc = onBase ? spec.base : spec.head[Math.min(n - 1, spec.head.length - 1)];
+      w.probeRuns.push({ id, where: onBase ? "base" : "head", rc, cwd: a.cwd });
+      return { rc, output: rc ? `AssertionError: ${id} expected null` : "" };
+    };
+    const orig = w.io.runner;
+    w.io.runner = async (c) => {
+      if (c.role !== "tester") return orig(c);
+      w.calls.push(["runner", "tester", null, c.model ?? null, c.prompt, false, c.system]); w.seq.push("tester");
+      w.testerPrompts.push(c.prompt);
+      const dir = /under (\S+)\/\./.exec(c.prompt)?.[1];
+      const manifest = o.noProbes ? [] : Object.keys(probes).map((id) => ({ id, file: `${id}.sh`, checks: `${id} behaviour`, base_result: "fail", base_reason: "x" }));
+      w.files[`${dir}/manifest.json`] = JSON.stringify(manifest);
+      for (const m of manifest) w.files[`${dir}/${m.file}`] = `#!/bin/bash\ncd "$TREE" && node -e 'process.exit(1)' # ${m.id}\n`;
+      return { text: `${manifest.length} probes`, sessionId: "tester-1", usage: { input_tokens: 8, output_tokens: 3 }, costUsd: 0.2, durationMs: 700, turns: 4, model: c.model };
+    };
+    return w;
+  };
+  const THIN = { laneMode: "thin", thin: { thin_tester_model: "tester-x" } };
+
+  it("happy path: tester then keep filter then probe rounds then stop all_pass; one builder session, no reviewer, no conformance events, merged", async () => {
+    const w = tworld(), dir = tmpDir("thin-");
+    const r = await run(w, { dir, ...THIN });
+    assert.equal(r.terminalReason, "merged");
+    const log = readLog(dir, 7).map((e) => e.event);
+    const order = ["THIN_START", "THIN_TESTER", "THIN_PROBES_FILTERED", "THIN_ROUND", "THIN_ROUND", "THIN_STOP"].map((n, k) => log.indexOf(n, 0) + k * 0);
+    assert.ok(order.every((x) => x >= 0), `thin events missing in ${log.filter((e) => /^THIN/.test(e))}`);
+    assert.deepEqual(log.filter((e) => /^THIN_(TESTER|PROBES_FILTERED|ROUND|STOP)$/.test(e)), ["THIN_TESTER", "THIN_PROBES_FILTERED", "THIN_ROUND", "THIN_ROUND", "THIN_STOP"]);
+    const f = events(dir, "THIN_PROBES_FILTERED")[0];
+    assert.deepEqual([f.written, f.kept, f.dropped], [2, ["p1"], { p2: "passes_on_base" }]);
+    assert.equal(events(dir, "THIN_STOP")[0].reason, "all_pass");
+    assert.equal(builders(w).length, 2, "one build and one feedback resume of the same session");
+    assert.equal(builders(w)[1][2], "sess-1");
+    assert.match(builders(w)[1][4], /probe p1/);
+    assert.ok(!/PLANNING ONLY/.test(builders(w)[0][4]), "no plan call");
+    assert.equal(reviewers(w).length, 0, "no reviewer call");
+    assert.ok(!log.some((e) => /^CONFORMANCE/.test(e)), "no conformance events");
+    assert.deepEqual(events(dir, "CONTRACT_FROZEN").map((e) => e.derived), ["thin"]);
+    assert.ok(w.comments.some((c) => c.includes("<!-- FORGE:CONTRACT -->")), "the contract is posted");
+    assert.ok(!w.comments.filter((c) => c.includes("<!-- FORGE:CONTRACT -->")).some((c) => /thin-probes-/.test(c)), "the posted contract holds no probe path: runTmp dies with the run, a rerun would execute dead commands");
+    assert.equal(w.probeRuns.filter((p) => p.where === "base").length, 2, "every probe ran on the base tree");
+    assert.ok(w.probeRuns.filter((p) => p.where === "head").every((p) => p.cwd === WT), "head probes run in the lane worktree");
+    assert.deepEqual(w.testerPrompts.map((p) => /=== ISSUE ===\n([\s\S]*)$/.exec(p)[1].includes("foo crashes")), [true]);
+    assert.equal(w.merges.length, 1);
+    const term = events(dir, "RUN_TERMINAL")[0];
+    assert.equal(term.lane_mode, "thin");
+    assert.ok(term.tester_usd > 0, "the tester's cost is on RUN_TERMINAL");
+    assert.equal(term.builder_sessions, 1);
+    assert.deepEqual([term.thin_fallback, term.thin_probes_kept, term.thin_rounds, term.thin_stop, term.issue_class], [null, 1, 2, "all_pass", "bug"]);
+    assert.ok(term.tester_ms > 0);
+    assert.ok(term.phases.thin_tester?.usd > 0 && term.phases.thin_probe?.ms >= 0, "tester and probe time under their own phases");
+    const led = w.telemetry.find((x) => x.event === "MERGE_LEDGER");
+    assert.deepEqual([led.thin_stop, led.thin_probes_kept, led.thin_rounds, led.issue_class, led.builder_sessions], ["all_pass", 1, 2, "bug", 1]);
+    assert.ok(led.tester_usd > 0);
+    const att = events(dir, "PHASE_ATTEMPT_USAGE");
+    assert.ok(att.some((e) => e.phase === "tester" && e.trigger === "thin_tester"));
+    assert.ok(att.some((e) => e.trigger === "thin_probe"), "the feedback round is costed as a thin_probe attempt of the same session");
+  });
+
+  it("an all-green first run needs no feedback round: one builder call, one THIN_ROUND", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [0] } } }), dir = tmpDir("thin-");
+    const r = await run(w, { dir, ...THIN });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(builders(w).length, 1);
+    assert.equal(events(dir, "THIN_ROUND").length, 1);
+    assert.equal(events(dir, "RUN_TERMINAL")[0].thin_rounds, 1);
+  });
+
+  it("no oracle: every probe passes on base, so THIN_NO_ORACLE, a FORGE:DECISION line, the reviewer runs, tagged thin_fallback no_oracle", async () => {
+    const w = tworld({ probes: { p1: { base: 0, head: [0] } } }), dir = tmpDir("thin-");
+    const r = await run(w, { dir, ...THIN });
+    assert.equal(r.terminalReason, "merged");
+    const log = readLog(dir, 7);
+    assert.equal(log.filter((e) => e.event === "THIN_NO_ORACLE").length, 1);
+    assert.equal(log.filter((e) => e.event === "THIN_ROUND").length, 0);
+    assert.equal(reviewers(w).length >= 1, true, "today's gates review the change");
+    assert.ok(log.some((e) => e.event === "CONFORMANCE"), "conformance ran");
+    const term = log.find((e) => e.event === "RUN_TERMINAL");
+    assert.deepEqual([term.lane_mode, term.thin_fallback, term.thin_probes_kept], ["thin", "no_oracle", 0]);
+    assert.ok(term.tester_usd > 0);
+    assert.match(w.comments.find((c) => c.includes("<!-- FORGE:TRAJECTORY -->")), /FORGE:DECISION: THIN_NO_ORACLE/);
+    assert.equal(builders(w).length, 1, "the thin builder's commit is judged, not rebuilt");
+  });
+
+  it("a tester that writes no probe at all is also no oracle", async () => {
+    const w = tworld({ noProbes: true }), dir = tmpDir("thin-");
+    const r = await run(w, { dir, ...THIN });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(events(dir, "THIN_NO_ORACLE")[0].reason, "no_probes");
+    assert.equal(events(dir, "RUN_TERMINAL")[0].thin_fallback, "no_oracle");
+  });
+
+  it("a stuck lane: the probe never passes, three rounds with no new best stop it; needs-human, nothing merged", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [1] } } }), dir = tmpDir("thin-");
+    const r = await run(w, { dir, ...THIN });
+    assert.equal(r.terminalReason, "needs-human");
+    assert.equal(r.code, OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED);
+    assert.equal(w.merges.length, 0);
+    assert.equal(events(dir, "THIN_STOP")[0].reason, "no_new_best");
+    assert.equal(events(dir, "THIN_ROUND").length, 4, "no cap: it ran until the detector said stuck");
+    assert.equal(builders(w).length, 4, "the build and three feedback resumes");
+    assert.equal(reviewers(w).length, 0);
+    const term = events(dir, "RUN_TERMINAL")[0];
+    assert.deepEqual([term.thin_stop, term.thin_rounds, term.thin_probes_kept], ["no_new_best", 4, 1]);
+    assert.match(w.comments.find((c) => c.includes("<!-- FORGE:NEEDS_HUMAN -->")), /probe p1/);
+  });
+
+  it("a builder that disputes the only failing probe stops the lane all_disputed (needs-human until an adjudicator exists)", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [1] } }, builder: async (ww, put, kind, n) => { if (kind === "work") put("result.json", JSON.stringify(RESULT)); } }), dir = tmpDir("thin-");
+    const orig = w.io.runner;
+    w.io.runner = async (c) => { const x = await orig(c); return c.role === "builder" && c.resume ? { ...x, text: "DISPUTE p1: the issue never says null is returned for that input" } : x; };
+    const r = await run(w, { dir, ...THIN });
+    assert.equal(r.terminalReason, "needs-human");
+    assert.equal(events(dir, "THIN_STOP")[0].reason, "all_disputed");
+    assert.match(w.comments.find((c) => c.includes("<!-- FORGE:NEEDS_HUMAN -->")), /disputed by the builder/);
+  });
+
+  it("a resumed lane takes the current path", async () => {
+    const w = tworld({ prList: [], remote: "abc\trefs/heads/feat/issue-7-lean" }), dir = tmpDir("thin-");
+    await run(w, { dir, ...THIN });
+    const log = readLog(dir, 7);
+    assert.deepEqual(log.find((e) => e.event === "THIN_SKIPPED")?.reasons.includes("resumed"), true);
+    assert.ok(!log.some((e) => ["THIN_START", "THIN_TESTER", "THIN_ROUND"].includes(e.event)));
+    assert.equal(w.calls.filter((c) => c[1] === "tester").length, 0, "no tester session");
+    assert.equal(log.find((e) => e.event === "RUN_TERMINAL").lane_mode, "current");
+  });
+
+  it("a riskPaths lane takes the current path", async () => {
+    const w = tworld(), dir = tmpDir("thin-");
+    await run(w, { dir, ...THIN, reviewTrigger: { mode: "shadow", riskPaths: ["src/foo.js"] } });
+    const log = readLog(dir, 7);
+    assert.ok(log.find((e) => e.event === "THIN_SKIPPED")?.reasons.includes("risk_path"));
+    assert.equal(w.calls.filter((c) => c[1] === "tester").length, 0);
+    assert.ok(!log.some((e) => e.event === "THIN_START"));
+  });
+
+  it("#6756 an untrusted author's issue text never reaches the tester and its declared outcome command is still ignored; the lane falls back, never merging ungated", async () => {
+    const OUTCOME = BODY + "\n\n## Outcome\n\nCheck: `touch /tmp/pwned-by-issue-6756`\nTarget: >= 1\n";
+    const w = tworld({ untrusted: true, body: OUTCOME }), dir = tmpDir("thin-");
+    const r = await run(w, { dir, ...THIN });
+    assert.equal(w.calls.filter((c) => c[1] === "tester").length, 0, "no tester prompt was built from untrusted text");
+    assert.equal(events(dir, "THIN_NO_ORACLE")[0].reason, "untrusted_author");
+    assert.ok(!w.ran.some((c) => /pwned-by-issue-6756/.test(c)) && !w.probeRuns.length, "no command from the issue body ran");
+    assert.equal(events(dir, "RUN_TERMINAL")[0].thin_fallback, "no_oracle");
+    assert.ok(reviewers(w).length >= 1);
+    assert.equal(r.terminalReason, "merged", "the fallback is today's gated lane");
+    assert.match(w.comments.find((c) => c.includes("<!-- FORGE:TRAJECTORY -->")), /Declared ## Outcome check ignored: the issue author is not a trusted actor \(#6756\)/);
+  });
+
+  it("an engine comment is not handed to the tester; a trusted human comment is", async () => {
+    const w = tworld({ viewComments: [{ body: "<!-- FORGE:CONTRACT -->\nBUILDER-SIDE-NOTES", author: { login: "rapiercraft-forgedock[bot]" }, authorAssociation: "OWNER" }, { body: "HUMAN-CLARIFICATION: null means undefined here", author: { login: "owner" }, authorAssociation: "OWNER" }] }), dir = tmpDir("thin-");
+    await run(w, { dir, ...THIN });
+    const p = w.testerPrompts[0] ?? "";
+    assert.doesNotMatch(p, /BUILDER-SIDE-NOTES/);
+    assert.match(p, /HUMAN-CLARIFICATION/);
+  });
+
+  it("lane_mode unset: the same world runs the current lane, with no tester, no thin event and lane_mode current", async () => {
+    const w = tworld(), dir = tmpDir("thin-");
+    const r = await run(w, { dir });
+    assert.equal(r.terminalReason, "merged");
+    const log = readLog(dir, 7);
+    assert.ok(!log.some((e) => /^THIN_/.test(e.event)));
+    assert.equal(w.calls.filter((c) => c[1] === "tester").length, 0);
+    const term = log.find((e) => e.event === "RUN_TERMINAL");
+    assert.equal(term.lane_mode, "current");
+    assert.equal(term.thin_fallback, undefined);
+    assert.equal(term.issue_class, "bug");
+  });
+
+  it("verify.probes and thin together: the lane warns and the thin lane wins", async () => {
+    const w = tworld(), dir = tmpDir("thin-");
+    await run(w, { dir, ...THIN, verify: { probes: "shadow" } });
+    assert.equal(events(dir, "THIN_CONFLICT").length, 1);
+    assert.ok(w.comments.some((c) => /verify\.probes and lean\.lane_mode thin are both on/.test(c)));
   });
 });

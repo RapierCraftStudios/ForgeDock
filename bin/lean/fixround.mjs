@@ -77,7 +77,8 @@ export const TRIGGERS = Object.freeze(["plan", "build", "block_correction", "blo
   "budget_wrapup", // #4392: the bounded wrap-up after the implement turn budget is spent (restart_of: the stopped trigger)
   "exec_bits", // #6239: the one builder round for 100644 shebang / directly-invoked scripts the engine could not chmod
   "enum_literals", // #6496: the one builder round for string literals outside a CHECK-constrained column's allowed set
-  "thin_probe"]); // #6767: a resumed thin-lane builder round fed failing independent probes
+  "thin_probe", // #6767: a resumed thin-lane builder round fed failing independent probes
+  "thin_tester"]); // #6768: the thin lane's independent tester session (phase "tester", never a builder attempt)
 
 /** Builder attempts after the build that mean its diff needed rework (environment and engine repairs do not). */
 export const REWORK_TRIGGERS = Object.freeze(["precheck", "structure", "docs", "enumerating", "sequence", "ci_red", "conformance", "review", "merge_ci", "post_merge", "duplicate", "enum_literals", "thin_probe"]);

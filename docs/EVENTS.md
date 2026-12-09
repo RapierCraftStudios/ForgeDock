@@ -36,6 +36,25 @@ call, no consumer required. With no configuration the events go only to a local 
 | `northstar.verdict` | The North Star gate (#6368) judged an issue at pre-filter admission. | `verdict`, `gate`, `clause`, `held` |
 | `watch.dead` | An `issue-watch` heartbeat is older than 3 passes: the process is gone (`forgedock issue-watch watchdog` or `forgedock status`; once per dead heartbeat). | `watch`, `repo`, `reason`, `age_s` |
 
+## Run-log events: thin lane (`lean.lane_mode: thin`, #6766)
+
+These are records of the per-issue run log (`~/.forge/runs/`), not lifecycle events; they appear only for a lane that took the thin path. With `lean.lane_mode` unset none is written.
+
+| Event | When | Keys |
+|-------|------|------|
+| `THIN_SKIPPED` | `lane_mode` is `thin` but this lane takes the current path. | `reasons`: any of `plan_only`, `frozen`, `resumed`, `salvaged`, `recover`, `split`, `risk_path`, `remote_placement`, `no_command_runner` |
+| `THIN_CONFLICT` | `verify.probes` is on as well; thin wins, `verify.probes` applies only after a fallback. | `with`, `mode` |
+| `THIN_START` | The tester and the builder start in parallel. | `tester_model` |
+| `THIN_TESTER` | The tester session ended (its cost is also a `PHASE_ATTEMPT_USAGE` with phase `tester`, trigger `thin_tester`). | `probes` (written), `cost_usd`, `ms`, `error` (a tester failure is no oracle, never a lane failure) |
+| `THIN_PROBES_FILTERED` | The keep filter ran every probe on the base tree. | `written`, `kept` (ids), `dropped` ({id: reason}; reasons in `DROP_REASONS`) |
+| `THIN_NO_ORACLE` | No probe survived (or the author is untrusted, #6756). The lane runs today's gates and never merges ungated. | `reason` (`no_probes`, `none_failed_on_base`, `tester_error`, `untrusted_author`), `dropped` |
+| `THIN_ROUND` | One probe and declared-check run on the builder's tree. | `round`, `passed`, `failing` (probe ids and `checkN`), `disputed` |
+| `THIN_RESUME` | The same builder session was resumed with the failures (a `thin_probe` attempt, no ceiling, no implement turn budget). | `round`, `committed`, `new_disputes` |
+| `THIN_RECHECK` | The kept probes and declared checks ran again at a head that moved (base-sync, CI fix round). | `probes`, `failing` |
+| `THIN_STOP` | The stuck detector ended the loop. | `reason` (`all_pass`, `all_disputed`, `no_new_best`, `no_commit_no_dispute`), `rounds`, `passed`, `failing`, `disputed` |
+
+`RUN_TERMINAL` and `MERGE_LEDGER` carry `issue_class` (the first `type:*` label, else `unclassified`; on every lane) and, for a lane that ran a thin step, `thin_fallback` (`null`, `no_oracle`, `not_fixed`, `no_commit`, `risk_path`, `contract_invalid`), `thin_probes_kept`, `thin_rounds`, `thin_stop`, `tester_usd` and `tester_ms`. `RUN_TERMINAL.lane_mode` is `thin` for such a lane, else `current`. `CONTRACT_FROZEN.derived` is `thin` for the contract a thin lane derives from its diff and probes.
+
 ## Local sink
 
 One JSON object per line, appended to `~/.forge/events/<owner>_<repo>.jsonl` (directory override: forge.yaml `events.dir` or
