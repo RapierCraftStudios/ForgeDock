@@ -16,7 +16,7 @@ import {
   unlinkSync,
 } from "fs";
 import { gitignoreAdditions } from "./lean/toolstate.mjs";
-import { HOLD_LABEL, ensureHoldLabel, closingRefs, releaseHeld, staleHolds, STALE_HOLD_DAYS, holdComment, holdStatus, releaseExpired, DEFAULT_HOLD_TTL_H } from "./lean/hold.mjs";
+import { HOLD_LABEL, ensureHoldLabel, closingRefs, releaseHeld, staleHolds, STALE_HOLD_DAYS, holdComment, holdStatus, releaseExpired, holdEventsArgs, latestLabeledAt, DEFAULT_HOLD_TTL_H } from "./lean/hold.mjs";
 import { execSync, execFileSync, spawnSync } from "child_process";
 import { homedir } from "os";
 import https from "https";
@@ -4624,7 +4624,7 @@ switch (command) {
     const [, sub, num] = positional;
     const ri = restArgs.indexOf("--repo");
     const repoArgs = ri !== -1 && restArgs[ri + 1] ? ["-R", restArgs[ri + 1]] : [];
-    const gh = (args) => execFileSync("gh", [...args, ...repoArgs], { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] });
+    const gh = (args) => execFileSync("gh", args[0] === "api" ? args : [...args, ...repoArgs], { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] });
     const ok = Number.isInteger(Number(num)) && Number(num) > 0;
     try {
       if ((sub === "hold" || sub === "release") && ok) {
@@ -4649,13 +4649,15 @@ switch (command) {
         const stale = staleHolds(held, { now: new Date().getTime(), linkedPrIssues });
         const nowMs = new Date().getTime(); // #6682: expired or ownerless holds (FORGE:HOLD comment), released with --release
         const bad = [];
+        const repo = ri !== -1 && restArgs[ri + 1] ? restArgs[ri + 1] : null; // #6843: records older than the latest forge:hold label event are stale
+        const holdSince = (n) => { const ev = holdEventsArgs(n, repo); return ev ? latestLabeledAt(gh(ev)) : null; };
         for (const i of held) {
-          try { const st = holdStatus(JSON.parse(gh(["issue", "view", String(i.number), "--json", "comments"])).comments ?? [], { now: nowMs }); if (st.expired || st.ownerless) bad.push({ i, st }); } catch { /* unreadable: skip */ }
+          try { const st = holdStatus(JSON.parse(gh(["issue", "view", String(i.number), "--json", "comments"])).comments ?? [], { now: nowMs, since: holdSince(i.number) }); if (st.expired || st.ownerless) bad.push({ i, st }); } catch { /* unreadable: skip */ }
         }
         if (bad.length) {
           console.log(`\n  ${HOLD_LABEL} expired or ownerless (record one with: forgedock issue hold <n> --reason "...")`);
           for (const { i, st } of bad) console.log(`    #${i.number} ${st.expired ? `expired ${st.expires}` : "no owner/expiry recorded"}`);
-          if (restArgs.includes("--release")) for (const n of releaseExpired(bad.filter((b) => b.st.expired).map((b) => b.i.number), gh, { now: nowMs })) console.log(`    #${n}: released`);
+          if (restArgs.includes("--release")) for (const n of releaseExpired(bad.filter((b) => b.st.expired).map((b) => b.i.number), gh, { now: nowMs, repo })) console.log(`    #${n}: released`);
         }
         if (stale.length) {
           console.log(`\n  stale ${HOLD_LABEL} (older than ${STALE_HOLD_DAYS} days, no open PR) - release with: forgedock issue release <n>`);

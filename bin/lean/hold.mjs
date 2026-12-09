@@ -102,11 +102,12 @@ export const TRUSTED_HOLD_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
 /** A raw string is internal; a gh comment object must carry a trusted authorAssociation. */
 const trustedComment = (c) => typeof c === "string" || TRUSTED_HOLD_ASSOCIATIONS.includes(String(c?.authorAssociation ?? "").toUpperCase());
 
-/** The latest FORGE:HOLD record among trusted comments (strings or gh {body, authorAssociation}), or null. */
-export function parseHold(comments) {
+/** The latest FORGE:HOLD record among trusted comments (strings or gh {body, authorAssociation, createdAt}), or null. #6843: with `since` (ms of the latest `labeled forge:hold` event) a comment created before it is a stale record of an earlier hold and is ignored. */
+export function parseHold(comments, { since = null } = {}) {
   let last = null;
   for (const c of comments ?? []) {
     if (!trustedComment(c)) continue;
+    if (Number.isFinite(since) && typeof c !== "string") { const t = Date.parse(c?.createdAt ?? ""); if (!Number.isFinite(t) || t < since) continue; }
     const m = /^\s*FORGE:HOLD\s+(\{.*\})/m.exec(String(typeof c === "string" ? c : c?.body ?? ""));
     if (!m) continue;
     try { const j = JSON.parse(m[1]); last = { owner: String(j.owner ?? ""), reason: String(j.reason ?? ""), expires: j.expires ?? null }; } catch { /* a malformed record is ownerless */ }
@@ -115,18 +116,28 @@ export function parseHold(comments) {
 }
 
 /** {ownerless, expired, owner, reason, expires} for a held issue's comments; a hold with no record (or no owner/expiry) is ownerless. */
-export function holdStatus(comments, { now = Date.now() } = {}) {
-  const h = parseHold(comments);
+export function holdStatus(comments, { now = Date.now(), since = null } = {}) {
+  const h = parseHold(comments, { since });
   const t = Date.parse(h?.expires ?? "");
   return { owner: h?.owner ?? "", reason: h?.reason ?? "", expires: h?.expires ?? null, ownerless: !h || !h.owner, expired: Number.isFinite(t) && t <= now };
 }
 
+/** #6843: the `gh api` args listing the `labeled forge:hold` event times of issue `n` (the repo rides in the path, so a wrapper must not append -R to an `api` call); null without a repo. */
+export const holdEventsArgs = (n, repo) => repo ? ["api", `repos/${repo}/issues/${n}/events?per_page=100`, "--paginate", "--jq", `.[] | select(.event == "labeled" and .label.name == "${HOLD_LABEL}") | .created_at`] : null;
+
+/** ms of the latest labeled-forge:hold event in the `holdEventsArgs` output, or null. */
+export function latestLabeledAt(out) {
+  const ts = String(out ?? "").split("\n").map((l) => Date.parse(l.trim())).filter(Number.isFinite);
+  return ts.length ? Math.max(...ts) : null;
+}
+
 /** Held issue numbers whose hold is expired (or has no readable expiry and no owner), via injected `gh(args)`; failing reads are skipped. */
-export function expiredHolds(numbers, gh, { now = Date.now() } = {}) {
+export function expiredHolds(numbers, gh, { now = Date.now(), repo = null } = {}) {
   const out = [];
   for (const n of numbers ?? []) {
-    try {
-      const s = holdStatus(JSON.parse(gh(["issue", "view", String(n), "--json", "comments"])).comments ?? [], { now });
+    try { // #6843: with `repo`, a record older than the latest forge:hold label event belongs to an earlier hold; a failing events read leaves the hold held
+      const ev = holdEventsArgs(n, repo);
+      const s = holdStatus(JSON.parse(gh(["issue", "view", String(n), "--json", "comments"])).comments ?? [], { now, since: ev ? latestLabeledAt(gh(ev)) : null });
       if (s.expired) out.push({ number: n, ...s });
     } catch { /* fail open: unreadable stays held */ }
   }
@@ -147,11 +158,12 @@ export function releaseExpired(numbers, gh, opts = {}) {
 }
 
 /** Holds among `numbers` that are expired or ownerless ({number, expired, ownerless, owner, expires}), via injected `gh(args)` (sync or async); unreadable ones are skipped. */
-export async function holdReport(numbers, gh, { now = Date.now() } = {}) {
+export async function holdReport(numbers, gh, { now = Date.now(), repo = null } = {}) {
   const out = [];
   for (const n of numbers ?? []) {
     try {
-      const s = holdStatus(JSON.parse(await gh(["issue", "view", String(n), "--json", "comments"])).comments ?? [], { now });
+      const ev = holdEventsArgs(n, repo);
+      const s = holdStatus(JSON.parse(await gh(["issue", "view", String(n), "--json", "comments"])).comments ?? [], { now, since: ev ? latestLabeledAt(await gh(ev)) : null });
       if (s.expired || s.ownerless) out.push({ number: n, ...s });
     } catch { /* unreadable: not reported */ }
   }
