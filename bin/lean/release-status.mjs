@@ -166,7 +166,7 @@ function classificationOf(comments) {
   const c = (comments ?? []).map((x) => String(x?.body ?? "")).filter((b) => b.includes("FORGE:CLASSIFY")).at(-1);
   if (!c) return null;
   let body = c;
-  for (let prev = ""; prev !== body;) { prev = body; body = body.replace(/<!--[^>]*-->/g, ""); }
+  for (let prev = ""; prev !== body;) { prev = body; body = body.replace(/<!--[\s\S]*?-->/g, ""); }
   let rec = null;
   try { rec = JSON.parse(body.slice(body.indexOf("{"), body.lastIndexOf("}") + 1)); } catch { /* key: value lines */ }
   if (!rec) { rec = {}; for (const m of body.matchAll(/^\s*([a-z_]+):\s*(.+)$/gm)) rec[m[1]] = m[2].trim(); if (typeof rec.files === "string") rec.files = rec.files.split(/\s*,\s*/); }
