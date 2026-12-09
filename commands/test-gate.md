@@ -13,7 +13,7 @@ install: extras
 
 **Input**: `$ARGUMENTS` — optional `--prs "<space-separated PR numbers>"`, `--base <branch>`, `--head <sha>` and `--target-url <url>`.
 
-**Target (#6831)**: `--head <sha>` verifies that sha, never `origin/<staging>`; `--target-url` is its candidate deployment (docs/CONFIG.md).
+**Target (#6831)**: `--head <sha>` verifies that sha, not `origin/<staging>`; `--target-url` is its deployment.
 
 Verifies a staging→main bundle's acceptance criteria against running code before deploy. Called by `/review-pr-staging` (Phase 6.5) with the bundle PRs, or run standalone when `--prs` is absent (computes the bundle itself). Returns a machine-readable BLOCK / PASS / SKIP verdict for the caller to consume.
 
@@ -81,7 +81,7 @@ done
 If `--prs` is absent, Phase 0 computes the bundle.
 
 ```bash
-HEAD_REF="origin/${STAGING_BRANCH}"   # #6831: --head <sha> (a release) verifies that sha instead
+HEAD_REF="origin/${STAGING_BRANCH}"
 if [ -n "$HEAD_SHA" ]; then
   git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch -q origin 2>/dev/null
   git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null && printf '%s' "$HEAD_SHA" | grep -qE '^[0-9a-f]{7,64}$' && HEAD_REF="$HEAD_SHA" \
@@ -388,7 +388,7 @@ echo "=== Phase 4: Fanning out test clusters ==="
 CLUSTER_RESULTS=""
 CLUSTER_COUNT=$(yq '.verification.integration_tests | length' "$CONFIG_FILE" 2>/dev/null || echo 0)
 
-# Link the main checkout's deps/env files into a fresh worktree (read-only use).
+# Link main-checkout deps/env into a worktree.
 link_deps() {
   { echo .; yq '.verification.integration_tests[].working_dir // "."' "$CONFIG_FILE" 2>/dev/null; } | sort -u | while IFS= read -r _wd; do
     for _dep in node_modules .venv venv .env .env.local .env.test; do
@@ -397,9 +397,9 @@ link_deps() {
   done
 }
 RUN_ROOT="$REPO_PATH"; HEAD_WT=""
-if [ -n "$HEAD_SHA" ]; then   # #6831: clusters run in a detached worktree of the release head
+if [ -n "$HEAD_SHA" ]; then
   HEAD_WT=$(mktemp -d)
-  git -C "$REPO_PATH" worktree add --detach "$HEAD_WT" "$HEAD_SHA" 2>/dev/null || { echo "BLOCK: cannot check out ${HEAD_SHA}"; echo "<!-- FORGE:TEST_GATE:RESULT=BLOCK -->"; exit 1; }
+  git -C "$REPO_PATH" worktree add --detach "$HEAD_WT" "$HEAD_SHA" 2>/dev/null || { echo "BLOCK: no checkout of ${HEAD_SHA}"; echo "<!-- FORGE:TEST_GATE:RESULT=BLOCK -->"; exit 1; }
   RUN_ROOT="$HEAD_WT"; link_deps "$HEAD_WT"
   export FORGE_VERIFY_SHA="$HEAD_SHA"; [ -n "$TARGET_URL" ] && export FORGE_VERIFY_URL="$TARGET_URL"
 fi
@@ -412,8 +412,8 @@ for i in $(seq 0 $((CLUSTER_COUNT - 1))); do
   if [ -n "$HEAD_SHA" ] && [ -z "$TARGET_URL" ]; then
     _CT=$(yq ".verification.test_services.${CLUSTER} // \"\"" "$CONFIG_FILE" 2>/dev/null || echo "")
     if [ -n "$_CT" ] && [ "$_CT" != "null" ]; then
-      echo "NOT RUN: cluster '${CLUSTER}' needs a running deployment (${_CT}); none declared: set verify.deploy in .forge/release.yaml"
-      CLUSTER_RESULTS="${CLUSTER_RESULTS}\n- ${CLUSTER}: NOT RUN (needs a running deployment; none declared)"
+      echo "NOT RUN: '${CLUSTER}' needs a deployment (${_CT}); set verify.deploy in .forge/release.yaml"
+      CLUSTER_RESULTS="${CLUSTER_RESULTS}\n- ${CLUSTER}: NOT RUN (needs a deployment; none declared)"
       continue
     fi
   fi
@@ -446,8 +446,7 @@ for i in $(seq 0 $((CLUSTER_COUNT - 1))); do
   fi
 done
 
-[ -n "$HEAD_WT" ] && git -C "$REPO_PATH" worktree remove --force "$HEAD_WT" 2>/dev/null   # #6831
-
+[ -n "$HEAD_WT" ] && git -C "$REPO_PATH" worktree remove --force "$HEAD_WT" 2>/dev/null
 echo ""
 echo "Cluster results:"
 echo -e "$CLUSTER_RESULTS"
@@ -473,13 +472,17 @@ BASE_WT=$(mktemp -d)
 git -C "$REPO_PATH" worktree add --detach "$BASE_WT" "origin/${BASE_BRANCH}" 2>/dev/null \
   || { echo "WARNING: could not create baseline worktree — baseline unavailable (failures will count as batch-introduced)"; rmdir "$BASE_WT" 2>/dev/null; BASE_WT=""; }
 [ -n "$BASE_WT" ] && link_deps "$BASE_WT"
+unset FORGE_VERIFY_URL FORGE_VERIFY_SHA   # #6831
 
 for i in $(seq 0 $((CLUSTER_COUNT - 1))); do
   CLUSTER=$(yq ".verification.integration_tests[${i}].cluster" "$CONFIG_FILE")
   CMD=$(yq ".verification.integration_tests[${i}].command" "$CONFIG_FILE")
   WORKING_DIR=$(yq ".verification.integration_tests[${i}].working_dir // \".\"" "$CONFIG_FILE")
 
-  if [ -z "$BASE_WT" ]; then
+  _CT=""; [ -n "$HEAD_SHA" ] && [ -z "$TARGET_URL" ] && _CT=$(yq ".verification.test_services.${CLUSTER} // \"\"" "$CONFIG_FILE" 2>/dev/null || echo "")
+  if [ -n "$_CT" ] && [ "$_CT" != "null" ]; then
+    BASELINE_RESULTS="${BASELINE_RESULTS}\n- ${CLUSTER}: NOT RUN"
+  elif [ -z "$BASE_WT" ]; then
     # No baseline: never claim pre-existing. A bundle failure in this cluster counts as batch-introduced (fail closed).
     BASELINE_RESULTS="${BASELINE_RESULTS}\n- ${CLUSTER}: UNAVAILABLE"
   elif (cd "${BASE_WT}/${WORKING_DIR}" && eval "$CMD") 2>&1; then
@@ -930,7 +933,7 @@ elif [ "${TOTAL_FAIL}" -gt 0 ]; then
   VERDICT_REASON="${TOTAL_FAIL} pre-existing failure(s) detected (also failed on ${BASE_BRANCH} baseline — not introduced by this batch). ${TOTAL_PASS} cluster(s) passed."
 elif [ "${TOTAL_PASS}" -eq 0 ] && echo -e "$CLUSTER_RESULTS" | grep -q "NOT RUN"; then
   VERDICT="SKIP"
-  VERDICT_REASON="no cluster could run: each needs a running deployment and none is declared (verify.deploy in .forge/release.yaml)"
+  VERDICT_REASON="every cluster needs a deployment and none is declared (verify.deploy)"
 else
   VERDICT="PASS"
   VERDICT_REASON="All ${TOTAL_PASS} cluster(s) passed. No batch-introduced failures. All runtime-testable criteria covered."
