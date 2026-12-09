@@ -907,9 +907,9 @@ Determine BLOCK / PASS / SKIP based on batch-introduced failures, cluster result
 ```bash
 echo "=== Phase 7: Emitting verdict ==="
 
-BATCH_FAILURE_COUNT=$(echo -e "$BATCH_FAILURES" | grep -c '\S' || echo 0)
-TOTAL_PASS=$(echo -e "$CLUSTER_RESULTS" | grep -c "PASS" || echo 0)
-TOTAL_FAIL=$(echo -e "$CLUSTER_RESULTS" | grep -c "FAIL" || echo 0)
+BATCH_FAILURE_COUNT=$(echo -e "$BATCH_FAILURES" | grep -c '\S' || true)
+TOTAL_PASS=$(echo -e "$CLUSTER_RESULTS" | grep -c "PASS" || true)
+TOTAL_FAIL=$(echo -e "$CLUSTER_RESULTS" | grep -c "FAIL" || true)
 
 # COVERAGE_BLOCK is set by Phase 6 when uncovered runtime-testable criteria exist
 # and posture is blocking. It is initialized to false if Phase 6 found no gaps.
