@@ -36,6 +36,23 @@ describe("ciNotGreen: no checks reported yet", () => {
   });
 });
 
+describe("ciNotGreen: pending non-required check (#6795)", () => {
+  const mk = (stdout) => ({
+    cwd: ".",
+    run: async () => ({ code: 8, stdout: JSON.stringify(stdout), stderr: "" }),
+    gh: async (args) => (String(args.join(" ")).includes("required_status_checks") && !args.includes("--paginate") ? JSON.stringify({ contexts: ["build"] }) : ""),
+  });
+  const c = { ghRepo: "o/r", defaultBranch: "main", extraRequiredChecks: [] };
+  it("is not green while a non-required check is pending", async () => {
+    const st = await ciNotGreen(mk([{ name: "build", bucket: "pass" }, { name: "Spec marker", bucket: "pending" }]), c, 1, {});
+    assert.deepEqual(st?.pending, ["Spec marker"]);
+  });
+  it("ignores the release's own statuses", async () => {
+    const st = await ciNotGreen(mk([{ name: "build", bucket: "pass" }, { name: "forge/deploy-gate", bucket: "pending" }, { name: "forgedock/verify", bucket: "pending" }]), c, 1, {});
+    assert.equal(st, null);
+  });
+});
+
 describe("finalize state keeps toFile prose and skipped (#6850)", () => {
   it("toFile carries the finding prose and skipped stays its own property (not swallowed by a comment)", async () => {
     const { readFileSync } = await import("node:fs");
