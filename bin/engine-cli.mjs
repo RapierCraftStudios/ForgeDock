@@ -1557,6 +1557,7 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   const kept = b.keptSandboxes(!b.readReport() && b.lastProgressMs() !== null && Date.now() - b.lastProgressMs() <= 10 * 60000); // #6008: a batch with no progress for 10 min has no dispatcher
   const showKept = () => { if (kept.length) print(`kept sandboxes (${kept.length}): ${kept.map((k) => `#${k.issue} age ${Math.round((k.ageMs ?? 0) / 60000)}m phase ${k.phase ?? "?"}`).join(", ")}`); };
   showKept();
+  { const { pauseIdleLines } = await import("./lean/batch-health.mjs"); for (const l of pauseIdleLines(b)) print(l); } // #6696: PAUSED / runner idle since, explicitly
   { const { failedUpgradeLines } = await import("./lean/engine-skew.mjs"); for (const l of failedUpgradeLines(st.staleAgents)) print(l); const all = allStaleLine(st.staleAgents, st.agentsTotal); if (all) print(all); } // #6399, #6537
   const { laneStageLines, quietMinOf } = await import("./lean/stage.mjs");
   const stageLines = () => { for (const l of laneStageLines(st, { quietMin: quietMinOf() })) print(`  ${l}`); }; // #6245: per running lane `#N <sub-phase> for Xm (last activity Ys ago)`

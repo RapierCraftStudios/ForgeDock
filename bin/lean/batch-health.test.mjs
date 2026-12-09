@@ -8,7 +8,7 @@ import { tmpDir } from "../tests/_tmp.mjs";
 import { openBatch } from "./batch.mjs";
 import { DEFAULT_HEALTH, parseHealthConfig, rootsOf, evaluateHealth, formatAlert, runCheck, scheduleChecks, scheduleLine, runNotify, deliverAlert,
   resolvedOnGithub, recordRefusal, readRefusals, statusLines, REFUSAL_KEEP,
-  evaluateDispatchStall, firstHourReport, writeFirstHour, readFirstHour, recordStallAlert, summaryLines, statelessNeedsHuman, statelessOnGithub,
+  evaluateDispatchStall, firstHourReport, writeFirstHour, readFirstHour, recordStallAlert, summaryLines, pauseIdleLines, statelessNeedsHuman, statelessOnGithub,
   DEFAULT_STALL_MIN, MAX_STALL_RECOVERIES, decideStallAction, diagnoseIdleAdmission, recordStallRecovery, readHealth, runningSplit, clearStaleStall, batchVerdict } from "./batch-health.mjs";
 
 // #1 and #3 are roots; #2 depends on #1, #4 on #3.
@@ -270,6 +270,18 @@ describe("#5314 dispatch stall and first-hour report", () => {
     assert.ok(summaryLines(root, { now: NOW }).some((l) => l.includes(`PAUSED since ${rec.since}`) && /release cut/.test(l)));
     b.clearPause();
     assert.ok(!summaryLines(root, { now: NOW }).some((l) => /PAUSED/.test(l)), "no line once unpaused");
+  });
+
+  it("#6696: pauseIdleLines shows PAUSED and runner idle since, and nothing for a fresh unpaused batch", () => {
+    const root = tmpDir("pause-idle-"), b = openBatch(root, "b1");
+    b.writePlan({ daemon: true, repo: "o/r" });
+    b.store.save({ v: 1, order: [1], results: {}, running: {}, pending: [1], parallel: 2 });
+    assert.deepEqual(pauseIdleLines(b, { now: Date.now() }), [], "fresh and unpaused");
+    const rec = b.setPause({ owner: "op@h", reason: "release cut" });
+    const later = Date.now() + 30 * 60000;
+    const l = pauseIdleLines(b, { now: later });
+    assert.ok(l.some((x) => x.startsWith(`PAUSED since ${rec.since}`) && /release cut/.test(x)));
+    assert.ok(l.some((x) => /^runner idle since \d{4}-.* \(no progress for 3\d min\)/.test(x)));
   });
 
   it("recordStallAlert raises one needs-you item per ready set and statusLines shows it", () => {
