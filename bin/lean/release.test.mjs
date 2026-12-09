@@ -552,7 +552,7 @@ describe("snapshot releases (#5276)", () => {
       const p = a[0] === "api" ? (a[1] === "--paginate" ? a[2] : a[1]) : "";
       if (p.includes("/check-runs")) return JSON.stringify(runs[p.split("/commits/")[1].split("/")[0]]);
       if (p.includes("required_status_checks")) return JSON.stringify(["suite"]);
-      if (p.includes("/compare/")) return `${G}\n${R}\n`;
+      if (p.includes("/compare/")) return `${G} ${"0".repeat(40)}\n${R} ${G}\n`; // oldest first: "sha first-parent"
       if (p.includes("contents/package.json")) return Buffer.from(JSON.stringify({ version: "1.0.0" })).toString("base64");
       if (p.endsWith("/commits/staging")) return `${R}\n`;
       return undefined;
