@@ -5259,6 +5259,27 @@ describe("usage limit, lease takeover, worktree setup, run tmp (#4101-#4104)", (
     assert.ok(adds.some((a) => a.includes("--detach")), "the retry detaches");
   });
 
+  it("#6844 a detached-fallback lane pushes HEAD to the branch ref, never the (stale) local branch name", async () => {
+    const msg = "fatal: 'feat/issue-7-lean' is already used by worktree at '/old/wt'";
+    for (const detach of [true, false]) {
+      const w = world(); let failed = !detach; const pushes = [];
+      const g = w.io.git;
+      w.io.git = async (a, o2) => {
+        if (a[0] === "worktree" && a[1] === "add" && !failed) { failed = true; throw Object.assign(new Error(msg), { stderr: msg }); }
+        if (a[0] === "push" && !a.includes("--delete")) pushes.push(a);
+        return g(a, o2);
+      };
+      const r = await run(w);
+      assert.notEqual(r.terminalReason, "engine-error");
+      const branchPushes = pushes.filter((a) => a.some((x) => /feat\/issue-7-lean/.test(x)));
+      assert.ok(branchPushes.length >= 1, "the lane pushed its branch");
+      for (const a of branchPushes) {
+        if (detach) { assert.ok(a.includes("HEAD:refs/heads/feat/issue-7-lean"), `detached push names HEAD: ${a.join(" ")}`); assert.ok(!a.includes("feat/issue-7-lean"), "no bare branch ref"); }
+        else assert.ok(a.includes("feat/issue-7-lean") && !a.some((x) => x.startsWith("HEAD:")), `normal lane unchanged: ${a.join(" ")}`);
+      }
+    }
+  });
+
   it("#4104 the builder and reviewer run with a per-run TMPDIR that is removed on every terminal", async () => {
     const mk = (w) => { w.tmpMade = []; w.tmpRemoved = []; w.io.runTmp = { prune: async () => { w.pruned = true; }, make: async (i, id) => { const d = `/home/x/.forge/tmp/runs/${id}`; w.tmpMade.push(d); return d; }, remove: async (d) => { w.tmpRemoved.push(d); } }; };
     const cases = {

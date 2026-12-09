@@ -1224,7 +1224,10 @@ export async function runCore(o) {
     ev({ event: "LANE_SUSPENDED", what, reason: why });
     throw Object.assign(new Error(`refusing to ${what}: ${why}`), { deferCode: "lane.suspended", deferDetail: `suspended before ${what}: ${why}; the sandbox is kept for adopt` });
   };
+  // #6844: set when the worktree was added --detach (branch checked out in another worktree, #6765): the local branch ref is then NOT the lane's HEAD, so a push names HEAD explicitly
+  let detachedLane = false;
   const gitPush = async (args) => {
+    if (detachedLane && !args.includes("--delete")) args = args.map((a) => a === branch ? `HEAD:refs/heads/${branch}` : a);
     if (deletionRefusal && !args.includes("--delete")) throw Object.assign(new Error(deletionRefusal), { engineCode: OUTCOME_CODES.ENGINE_ERROR }); // #5819
     await assertConfined(`git ${args.join(" ").slice(0, 80)}`); // #5825
     if (!args.includes("--delete")) await suspensionGuard("push"); // #6008
@@ -1961,7 +1964,7 @@ export async function runCore(o) {
           if (!cleaned && /already exists/i.test(msg) && (await leftoverDir())) { cleaned = true; continue; }
           // #6765: the branch is checked out in another (old) worktree: reuse is impossible, so detach at the branch tip (the lane's own push keeps the branch name)
           if (!detached && /already (?:used by|checked out at)/i.test(msg) && args.includes("add") && !args.includes("--detach")) {
-            detached = true; ev({ event: "WORKTREE_BRANCH_IN_USE_DETACHED", branch });
+            detached = true; detachedLane = true; ev({ event: "WORKTREE_BRANCH_IN_USE_DETACHED", branch });
             return await addLaneWorktree(timedGit, io.fs?.write, { cwd, wt, addArgs: ["worktree", "add", "--detach", wt, ref], ref, maxBlobBytes: sparseMaxKb * 1024 });
           }
           if (i >= 4 || !LOCK_RE.test(msg)) throw e;
