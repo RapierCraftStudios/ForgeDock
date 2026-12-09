@@ -5,6 +5,9 @@
  * branch, dispatches the configured workflow (or waits on the head commit's push-triggered checks), and returns the
  * failed jobs' log tails for the builder's fix loop. All GitHub effects go through the injected io.
  */
+import { parseProbesMode } from "./probes.mjs"; // #6713
+import { parseTestPolicy, parsePatterns } from "./testpolicy.mjs"; // #6715
+import { parseBudget, DEFAULT_BUDGET } from "./verify-runner.mjs"; // #6714
 import { ciPollDelayMs } from "../engine.mjs";
 import { parseE2e } from "./e2e.mjs";
 import { parseSandboxes } from "./testsandbox.mjs";
@@ -19,8 +22,8 @@ export const DEFAULT_PRECHECK_TIMEOUT_SECONDS = 300;
 /** Total budget of one round of pre-PR check commands (#4318, `verify.precheck_total_seconds`; 10 min since #4331, and
  * forge.yaml `lean.precheck.max_minutes` overrides it). The rest of the round is deferred to CI. */
 export const DEFAULT_PRECHECK_TOTAL_SECONDS = 600;
-/** Total characters of failed-job log handed to the builder. */
-export const LOG_CAP = 12000;
+/** Safety ceiling: total characters of failed-job log handed to the builder (#6734: raised from 12000; a cut is reported by capLogs). */
+export const LOG_CAP = 400000;
 /** No run or check for the head after this long means CI is unavailable (local fallback). */
 export const DEFAULT_GRACE_MS = 5 * 60000;
 const LEAN_PREFIX = ".forge-lean/";
@@ -102,7 +105,11 @@ export function parseVerify(sec = {}) {
   const precheckBlock = str(s.precheck_block).toLowerCase() === "true"; // #5079: a still-failing declared check stops the lane (ci.red)
   const guardBlock = str(s.guard_block).toLowerCase() !== "false"; // #5239: verify.invariants (the pre-merge guard set) block the merge unless false
   const guardBypass = str(s.guard_bypass).toLowerCase() === "true"; // #5992: opt in: a lane clear of a red guard's files proceeds; the guard is re-run at merge
-  return { ...(settle !== "fixed" ? { settle } : {}), ...(parseCancelSuperseded(s.cancel_superseded) !== "off" ? { cancelSuperseded: parseCancelSuperseded(s.cancel_superseded) } : {}), mode, workflow, pathsInput, skipPaths, maxRounds, precheckTimeoutSeconds, precheckTotalSeconds, checkRun, checks, postMerge, flaky, duplicateExports, ...(execBits ? {} : { execBits: false }), enumeratingMechanical, invariants, ...(precheckBlock ? { precheckBlock } : {}), ...(guardBlock ? {} : { guardBlock: false }), ...(Object.keys(guardCommand).length ? { guardCommand } : {}), ...(baselines.length ? { baselines } : {}), ...(Object.keys(sandboxes).length ? { sandboxes } : {}), e2e: parseE2e(s), ...(guardBypass ? { guardBypass } : {}) };
+  const probes = parseProbesMode(s.probes); // #6713: verify.probes off|shadow|enforce, a separate key from `mode`; omitted at the default
+  const testPolicy = parseTestPolicy(s.test_policy); // #6715: verify.test_policy off|shadow|enforce; omitted at the default
+  const testPolicyPatterns = s.test_policy_patterns == null ? null : parsePatterns(s.test_policy_patterns);
+  const budget = s.budget && typeof s.budget === "object" ? parseBudget(s.budget) : null; // #6714: verify.budget {probes,turns,seconds,rounds}; omitted at the defaults
+  return { ...(probes !== "off" ? { probes } : {}), ...(testPolicy !== "off" ? { testPolicy } : {}), ...(testPolicyPatterns ? { testPolicyPatterns } : {}), ...(budget && JSON.stringify(budget) !== JSON.stringify(DEFAULT_BUDGET) ? { budget } : {}), ...(settle !== "fixed" ? { settle } : {}), ...(parseCancelSuperseded(s.cancel_superseded) !== "off" ? { cancelSuperseded: parseCancelSuperseded(s.cancel_superseded) } : {}), mode, workflow, pathsInput, skipPaths, maxRounds, precheckTimeoutSeconds, precheckTotalSeconds, checkRun, checks, postMerge, flaky, duplicateExports, ...(execBits ? {} : { execBits: false }), enumeratingMechanical, invariants, ...(precheckBlock ? { precheckBlock } : {}), ...(guardBlock ? {} : { guardBlock: false }), ...(Object.keys(guardCommand).length ? { guardCommand } : {}), ...(baselines.length ? { baselines } : {}), ...(Object.keys(sandboxes).length ? { sandboxes } : {}), e2e: parseE2e(s), ...(guardBypass ? { guardBypass } : {}) };
 }
 
 const globRe = (g) => new RegExp(`^${g.split("**").map((p) => p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]")).join(".*")}$`);
@@ -119,10 +126,10 @@ export function skipsCi(files, skipPaths = DEFAULT_SKIP_PATHS) {
   return fs.every((f) => skipPaths.some((g) => matchesGlob(f, g)));
 }
 
-/** Tail each log so the total stays under `cap` characters. */
+/** Tail each log so the total stays under `cap` characters; a cut log carries `dropped_chars` (#6734). */
 export function capLogs(failures, cap = LOG_CAP) {
   const per = Math.max(500, Math.floor(cap / Math.max(1, failures.length)));
-  return failures.map((f) => { const l = String(f.log ?? ""); return { ...f, log: l.length > per ? `…${l.slice(-per)}` : l }; });
+  return failures.map((f) => { const l = String(f.log ?? ""); return l.length > per ? { ...f, log: `…${l.slice(-per)}`, dropped_chars: l.length - per } : { ...f, log: l }; });
 }
 const runIdOf = (url) => /\/actions\/runs\/(\d+)/.exec(String(url ?? ""))?.[1] ?? null;
 /**
@@ -307,10 +314,10 @@ const VALIDATE_KINDS = ["validate_missing", "validate_failed"], REQUIREMENT_KIND
  * commands: [{command, rc}] of the last declared-check round, or null (none configured); structure: the structure delta or
  * null; undeclaredEdges: package edges the contract does not name; docs: io.docsFreshness result or null; precheck: the
  * conformance precheck failures of the last gate() run (null = never ran); amendments: its amendment problems; hotspots:
- * whether hotspot facts were available. Returns {conclusion, gates: [{id, ok, ran, evidence}], title, summary, text}. A gate
+ * whether hotspot facts were available; thin (#6769): the thin lane's merge-time probe gate {probes, failing: [id], rounds} or null (not a thin lane: the gate is absent). Returns {conclusion, gates: [{id, ok, ran, evidence}], title, summary, text}. A gate
  * counts only when it ran (#4297): failure if a gate that ran failed, neutral ("no gates ran") when none ran, else success.
  */
-export function verifyReport({ head = null, commands = null, structure = null, undeclaredEdges = [], docs = null, precheck = null, amendments = [], hotspots = false, contract = null, result = null } = {}) {
+export function verifyReport({ head = null, commands = null, structure = null, undeclaredEdges = [], docs = null, precheck = null, amendments = [], hotspots = false, contract = null, result = null, thin = null } = {}) {
   const NOT_RUN = "not run";
   const pre = Array.isArray(precheck) ? precheck : [];
   const details = (kinds) => pre.filter((f) => kinds.includes(f?.kind)).map((f) => String(f.detail ?? f.code ?? ""));
@@ -329,12 +336,14 @@ export function verifyReport({ head = null, commands = null, structure = null, u
     gate("conformance.requirements", precheck !== null, details(REQUIREMENT_KINDS), reqs.map((r) => ({ id: r?.id, status: r?.status }))),
     gate("maintenance.hotspot_growth", precheck !== null && Boolean(hotspots), details(["hotspot_growth"]), "no over-threshold file grew past the limit"),
     gate("conformance.amendments", precheck !== null, (amendments ?? []).map((a) => String(a?.detail ?? a)), "ok"),
+    ...(thin ? [thin.probes > 0 || (thin.failing ?? []).length ? gate("thin.probes", true, (thin.failing ?? []).map((id) => `probe ${id} fails at the merge head`), { probes: thin.probes ?? 0, head })
+      : { ...gate("thin.probes", false, [], NOT_RUN), note: "no kept probe remains: the lane fell back to its declared checks" }] : []), // #6776: zero kept probes is not a pass of the probe oracle
   ];
   const ran = gates.filter((g) => g.ran), failed = ran.filter((g) => !g.ok);
   const conclusion = failed.length ? "failure" : ran.length ? "success" : "neutral";
   const title = failed.length ? `${failed.length} of ${ran.length} deterministic gate(s) failed` : ran.length ? `${ran.length} deterministic gate(s) passed` : "no gates ran";
   const summary = [`ForgeDock deterministic gates${head ? ` at \`${String(head).slice(0, 12)}\`` : ""}: report only (requiring it is the repository's branch-protection choice).`, "",
-    ...(ran.length ? gates.map((g) => `- ${!g.ran ? "⏭️" : g.ok ? "✅" : "❌"} \`${g.id}\`${g.ran ? "" : " (not run)"}`) : ["no gates ran"])].join("\n");
+    ...((ran.length || gates.some((g) => g.note)) ? gates.map((g) => `- ${!g.ran ? "⏭️" : g.ok ? "✅" : "❌"} \`${g.id}\`${g.ran ? "" : ` (not run${g.note ? `: ${g.note}` : ""})`}`) : ["no gates ran"])].join("\n");
   let json = JSON.stringify({ head, conclusion, gates }, null, 2);
   if (json.length > VERIFY_TEXT_CAP) json = JSON.stringify({ head, conclusion, truncated: true, gates: gates.map((g) => ({ id: g.id, ok: g.ok, ran: g.ran, evidence: JSON.stringify(g.evidence).slice(0, Math.floor(VERIFY_TEXT_CAP / (gates.length + 1))) })) }, null, 2);
   return { conclusion, gates, title, summary, text: "```json\n" + json + "\n```" };

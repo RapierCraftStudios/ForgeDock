@@ -30,6 +30,16 @@ describe("MERGE_LEDGER record", () => {
   });
 });
 
+describe("MERGE_LEDGER extra fields (#6768)", () => {
+  it("carries issue_class and the thin lane's fields, and nothing when none is given", () => {
+    const base = buildMergeLedger({ firstPass: true });
+    assert.equal("thin_stop" in base, false);
+    const r = buildMergeLedger({ firstPass: true, extra: { issue_class: "bug", thin_fallback: null, thin_probes_kept: 2, thin_rounds: 3, thin_stop: "all_pass", tester_usd: 0.2, tester_ms: 900 } });
+    assert.deepEqual([r.issue_class, r.thin_fallback, r.thin_probes_kept, r.thin_rounds, r.thin_stop, r.tester_usd, r.tester_ms], ["bug", null, 2, 3, "all_pass", 0.2, 900]);
+    assert.equal(r.event, "MERGE_LEDGER");
+  });
+});
+
 describe("queue clock", () => {
   it("accrues per cause, is not reset by a requeue and stops while running", () => {
     const c = createQueueClock();

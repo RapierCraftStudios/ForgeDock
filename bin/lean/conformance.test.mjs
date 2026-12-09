@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// bin/lean siblings (#6716): rollup-runner is not enumerated here.
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -2375,3 +2376,8 @@ describe("#6562 judgement rules stay after the skeleton fills", () => {
     assert.match(validateContract(c, issue, { testPlan: true }).problems.join("\n"), /proof restates a deliverable/);
   });
 });
+
+// #6713: sibling module "probes" (bin/lean/probes.mjs) is not enumerated here.
+// #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.
+
+// #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.

@@ -158,5 +158,5 @@ export function routeHandoff({ planTokens = null, bound = 0, ceiling = 0 } = {})
 /** #5812: the planning reply's closing "Build reads:" list (the files and searches the build opens with); "" when absent. */
 export function buildReadsOf(text) {
   const s = String(text ?? ""), i = s.lastIndexOf("Build reads:");
-  return i < 0 ? "" : s.slice(i + "Build reads:".length).trim().slice(0, 3000);
+  return i < 0 ? "" : s.slice(i + "Build reads:".length).trim();
 }

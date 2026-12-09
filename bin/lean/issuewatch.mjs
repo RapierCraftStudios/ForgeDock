@@ -675,11 +675,11 @@ function realIo(repo, env = process.env) {
       return out.split("\n").filter(Boolean).map((l) => { const [a, b] = l.split("\t"); return (Date.parse(b) - Date.parse(a)) / 60000; }).filter((m) => m > 0);
     },
     classify: (issues, themes) => { // the one LLM judgment of release mode: issues no theme_map rule classifies
-      const prompt = `Classify each GitHub issue into exactly one theme of [${themes.join(", ")}], or "general" when none fits. Reply with only a JSON object {"<number>": "<theme>"}.\n\n${issues.map((i) => `#${i.number} ${i.title}\n${String(i.body ?? "").slice(0, 600)}`).join("\n---\n")}`;
+      const prompt = `Classify each GitHub issue into exactly one theme of [${themes.join(", ")}], or "general" when none fits. Reply with only a JSON object {"<number>": "<theme>"}.\n\n${issues.map((i) => `#${i.number} ${i.title}\n${String(i.body ?? "").slice(0, 20000)}`).join("\n---\n")}`;
       return JSON.parse(/\{[\s\S]*\}/.exec(execFileSync("claude", ["--print"], { input: prompt, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }))[0]);
     },
     triageClassify: (issue) => { // #5558: the one small model call of triage mode, text only
-      const prompt = `Classify this GitHub issue from its text alone. Reply with only a JSON object {"type":"bug|feature|chore|docs|infra|incident","severity":"P0|P1|P2|P3","lane_hint":"none|release|hotfix|train|integration","confidence":0..1}.\n\n#${issue.number} ${issue.title}\n${String(issue.body ?? "").slice(0, 4000)}`;
+      const prompt = `Classify this GitHub issue from its text alone. Reply with only a JSON object {"type":"bug|feature|chore|docs|infra|incident","severity":"P0|P1|P2|P3","lane_hint":"none|release|hotfix|train|integration","confidence":0..1}.\n\n#${issue.number} ${issue.title}\n${String(issue.body ?? "").slice(0, 100000)}`;
       return JSON.parse(/\{[^{}]*\}/.exec(execFileSync("claude", ["--print"], { input: prompt, encoding: "utf8", maxBuffer: CLAUDE_MAX_BUFFER, timeout: JUDGE_TIMEOUT_MS }))[0]);
     },
     judge: ({ decision, options, policy, policyPath, precedent }) => { // #4793: the one LLM judgment of the decision stage

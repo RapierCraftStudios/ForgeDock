@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { openBatch, isLaneAlive, listBatches, SECRET_ENV, scanStats } from "./batch.mjs";
 import { killTrackedChildren, runWithInput, trackedChildCount } from "./effects.mjs";
-import { findUnhosted, startDaemon, scheddPaths, connectDaemon, request, unitState, SCHEDD_SCRIPT, mergeEnv, batchEnv, droppedEnv, sanitizePath, redactEnv, exitOnSignals, readInstalledVersion, batchVerdicts, restartUnit } from "./schedd.mjs";
+import { createSpanLog, findUnhosted, startDaemon, scheddPaths, connectDaemon, request, unitState, SCHEDD_SCRIPT, mergeEnv, batchEnv, droppedEnv, sanitizePath, redactEnv, exitOnSignals, readInstalledVersion, batchVerdicts, restartUnit } from "./schedd.mjs";
 import { schedDir } from "./sched.mjs";
 import { readHeartbeat } from "./schedd-health.mjs";
 import { formatTable, orchestrate } from "./orchestrate.mjs";
@@ -1566,4 +1566,26 @@ describe("schedd scans stay off the loop (#5531)", () => {
       assert.deepEqual((await request(await connectDaemon({ dir, spawnDaemon: null }), { op: "status" })).rehosted, [], "reported once");
     } finally { await d.close(); }
   });
+});
+
+it("#6677: stall line names the blocking span", async () => {
+  const log = createSpanLog({ minMs: 10 });
+  let t = 0;
+  const fake = createSpanLog({ minMs: 10, clock: () => t });
+  fake.time("fast", () => { t += 5; });
+  fake.time("readLog b1", () => { t += 3000; });
+  fake.time("other", () => { t += 400; });
+  assert.equal(fake.attribute(0, t), "readLog b1 3.0s, other 0.4s");
+  assert.equal(fake.attribute(t + 1, t + 2), "");
+  assert.equal(log.time("x", () => 7), 7);
+  const dir = tmpDir("schedd-lag-"), root = join(dir, "batches"), lines = [];
+  let block = false;
+  const d = await startDaemon({ dir, root, log: (m) => lines.push(m), resumeOnStart: false, lockCheckMs: 100, lagMs: 100, spanMinMs: 50,
+    installedVersion: () => { if (block) { block = false; const e = Date.now() + 1500; while (Date.now() < e); } return "1.0.0"; }, runBatch: async () => ({}) });
+  try {
+    await until(() => lines.some((l) => l.includes("listening")));
+    block = true;
+    await until(() => lines.some((l) => l.includes("event loop stalled")), 8000);
+    assert.match(lines.find((l) => l.includes("event loop stalled")), /slow sync steps: installedVersion 1\.\ds/);
+  } finally { await d.close(); }
 });
