@@ -227,8 +227,29 @@ describe("#6765 closeIssue seam needs the PR merged", () => {
     assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "close"));
     assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "comment" && /FORGE:TRACKED[\s\S]*#9/.test(a.at(-1))));
   });
+  it("a CLOSED unmerged PR keeps the issue open", async () => {
+    const calls = await seam({ state: "CLOSED", baseRefName: "staging" });
+    assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "close"));
+    assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "comment" && /FORGE:TRACKED[\s\S]*CLOSED/.test(a.at(-1))));
+  });
+  it("a MERGED PR on another base keeps the issue open", async () => {
+    const calls = await seam({ state: "MERGED", baseRefName: "main" });
+    assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "close"));
+  });
   it("a MERGED PR on the lane closes", async () => {
     const calls = await seam({ state: "MERGED", baseRefName: "staging" });
     assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "close"));
+  });
+});
+
+describe("#6765 a hosted batch whose runner is dead fails --add/--requeue loudly", () => {
+  it("silent 45 min with no lane running is dead; recent progress or a running lane is not", async () => {
+    const { runnerSilence, deadRunnerFailure } = await import("../engine-cli.mjs");
+    const now = 10_000_000_000, mk = (p, running) => ({ lastProgressMs: () => p, store: { peek: () => ({ running }) } });
+    assert.equal(runnerSilence(mk(now - 45 * 60_000, {}), now), 45);
+    assert.equal(runnerSilence(mk(now - 60_000, {}), now), null);
+    assert.equal(runnerSilence(mk(now - 45 * 60_000, { 5: {} }), now), null);
+    assert.throws(() => deadRunnerFailure("b1", { hosted: true }, true, 45, {}), /runner looks dead.*--resume b1/);
+    assert.doesNotThrow(() => deadRunnerFailure("b1", { hosted: true }, true, null, {}));
   });
 });
