@@ -114,4 +114,11 @@ describe("re-plan loop (#5342)", () => {
     assert.deepEqual(validateDispositions(d, [6653]), { ok: true, rows: [{ n: 6653, disposition: "unchanged" }] });
     assert.equal(validateDispositions(d, [6653, 6654]).ok, false);
   });
+
+  it("the #6817 amendment for epic #6689 carries a block that keeps held children #6802 and #6803 unchanged", () => {
+    const body = amendmentBody({ inv: normaliseInvalidation({ decision: "contract D2/D7 requirement links", why: "tests cannot be linked after freeze", epic: 6689 }, 6801), epic: 6689, from: 6801, children: [6802, 6803] });
+    const d = parseDispositions([body]);
+    assert.deepEqual(validateDispositions(d, [6802, 6803]), { ok: true, rows: [{ n: 6802, disposition: "unchanged" }, { n: 6803, disposition: "unchanged" }] });
+    assert.equal(validateDispositions(d, [6802, 6803, 6804]).ok, false);
+  });
 });
