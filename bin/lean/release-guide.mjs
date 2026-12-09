@@ -38,12 +38,14 @@ export function renderReleasesSection(forgeYaml, { guide = RELEASE_GUIDE } = {})
   return [
     "### Releases (ForgeDock owns this workflow)",
     "",
-    `- \`forgedock release\` is the only entrypoint: ${staging} -> pinned \`release/<id>\` branch -> ${def}. Do not hand-run promotion steps, hand-merge or hand-edit a release PR.`,
+    `- \`forgedock release\` is the only entrypoint: ${snapshot ? `${staging} -> pinned \`release/<id>\` branch -> ${def}` : `${staging} -> release PR -> ${def}`}. Do not hand-run promotion steps, hand-merge or hand-edit a release PR.`,
     snapshot
       ? `- Rolling staging: lanes keep merging into \`${staging}\` during a release. Never pause or freeze batches or merges for a release.`
       : `- Never pause batches or freeze \`${staging}\` yourself for a release; the tool holds what it needs (set \`release.mode: snapshot\` to stop freezing at all).`,
     `- Order: CI green first, then one review; findings are filed, only blockers stop the release.`,
-    `- A blocker is fixed with a normal PR into \`${staging}\` and brought in with \`forgedock release fix <id> --pr <N>\` (cherry-pick, delta review of the pick), not by a fresh cut.`,
+    snapshot
+      ? `- A blocker is fixed with a normal PR into \`${staging}\` and brought in with \`forgedock release fix <id> --pr <N>\` (cherry-pick, delta review of the pick), not by a fresh cut.`
+      : `- A blocker closes the release PR: fix it with a normal PR into \`${staging}\`, then the operator starts a fresh \`forgedock release\` once it has merged. Cherry-picking blockers onto a pinned release branch needs \`release.mode: snapshot\`.`,
     `- Promotion to \`${def}\`: ${promo} Merge only on GATE_PASS.`,
     `- After publish: the version-sync PR, the publish run and the deploy stages are the tool's post-merge steps; resume with \`forgedock release --resume <id>\`.`,
     `- If this repo's CLAUDE.md or AGENTS.md says otherwise, follow this and run \`forgedock doctor\`. Full guide: \`${guide}\`.`,

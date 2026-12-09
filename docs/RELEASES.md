@@ -7,13 +7,13 @@ ForgeDock owns the release workflow. Every agent session in a ForgeDock-managed 
 
 ## The rules
 
-1. **`forgedock release` is the only entrypoint.** It runs `branches.staging` -> a pinned `release/<id>` branch -> `branches.default` as one resumable job. Never run promotion steps by hand: no `git merge staging` into the default branch, no hand-made release PR, no hand `gh pr merge` of a release PR, no hand edits to a release PR or its branch. Releases are started by the operator; an agent in a session does not start one unless asked.
+1. **`forgedock release` is the only entrypoint.** It runs `branches.staging` -> a release PR -> `branches.default` as one resumable job (with `release.mode: snapshot` the release PR head is a pinned `release/<id>` branch). Never run promotion steps by hand: no `git merge staging` into the default branch, no hand-made release PR, no hand `gh pr merge` of a release PR, no hand edits to a release PR or its branch. Releases are started by the operator; an agent in a session does not start one unless asked.
 2. **Rolling staging.** With `release.mode: snapshot`, lanes and batches keep merging into staging for the whole release. The release is a branch; everything that happens to the release happens on that branch. Never pause or freeze batches, lanes or merges "for a release". (The default `release.mode: freeze` is the older flow: the tool itself holds batches at K=1 while it runs. Even then you never pause anything yourself.)
-3. **Cut from the last green staging commit.** The tool picks the newest staging commit whose required checks are all green and that contains the previous release's version sync. Staging HEAD does not have to be green.
-4. **The release branch is pinned.** It never receives staging commits. Its head moves only by the release's own commits: a CI fix round, a recorded cherry-pick of a blocker fix, or the one `main-sync` merge of a p0 that landed on the default branch.
+3. **Cut from the last green staging commit** (`release.mode: snapshot`; in the default `freeze` mode the release PR head is staging HEAD). The tool picks the newest staging commit whose required checks are all green and that contains the previous release's version sync. Staging HEAD does not have to be green.
+4. **The release branch is pinned** (`release.mode: snapshot`). It never receives staging commits. Its head moves only by the release's own commits: a CI fix round, a recorded cherry-pick of a blocker fix, or the one `main-sync` merge of a p0 that landed on the default branch.
 5. **CI first, then one review.** The open-finding gate runs first, then `ci-green`, then one review pass on the green head.
 6. **Findings are filed, blockers stop the release.** Blocking findings (CONFIRMED critical or high) are filed as issues. Non-blocking findings are filed within the release's budget or listed as notes on the release PR. Nothing the review finds is fixed by hand inside the release PR.
-7. **Blockers are fixed on staging and cherry-picked.** Fix the blocker with a normal PR into staging, then `forgedock release fix <release id> --pr <N>`. The tool cherry-picks exactly that commit onto the pinned release branch and one delta review covers only the pick. The release is not cut again and staging does not wait.
+7. **Blockers are fixed on staging.** Fix the blocker with a normal PR into staging. In `release.mode: snapshot`, then run `forgedock release fix <release id> --pr <N>`; the tool cherry-picks exactly that commit onto the pinned release branch and one delta review covers only the pick. The release is not cut again and staging does not wait. In the default `freeze` mode `release fix` refuses: a blocker closes the release PR, and the operator starts a fresh `forgedock release` after the fix has merged.
 8. **Merge only on GATE_PASS.** The release PR is merged only after the gate passes (`FORGE:GATE_PASS` and `forge/deploy-gate` success, or the managed `forge/release-gate` check), with `--match-head-commit` on the verified head. Who merges is `release.promotion`:
    - `auto`: the tool merges the release PR itself on GATE_PASS.
    - `owner`: the tool stops at GATE_PASS and asks the owner to merge; no agent merges it, not even with `--merge`.
@@ -25,9 +25,9 @@ ForgeDock owns the release workflow. Every agent session in a ForgeDock-managed 
 
 | Folklore | Why it is wrong | Do this |
 |---|---|---|
-| "Freeze staging during a release" | The release branch is pinned; staging cannot change the bundle. | Keep merging. |
+| "Freeze staging during a release" | With `release.mode: snapshot` the release branch is pinned; staging cannot change the bundle. | Set `release.mode: snapshot` and keep merging; in `freeze` mode the tool holds batches itself. |
 | "Pause the batches until the release is out" | Nothing in a release needs idle lanes. | Leave batches running. |
-| "A blocker means cut a fresh release" | The next release grows while you wait. | Fix on staging, `forgedock release fix`. |
+| "A blocker means cut a fresh release" | The next release grows while you wait. | Snapshot mode: fix on staging, `forgedock release fix`. Freeze mode: fix on staging, then a fresh `forgedock release`. |
 | "Merge staging into main yourself" | Skips the cut, the gate and the record (`FORGE:RELEASE`). | `forgedock release`. |
 | "Never merge to main" (as a blanket rule) | The tool merges on GATE_PASS when `release.promotion` allows it. | Follow `release.promotion`. |
 

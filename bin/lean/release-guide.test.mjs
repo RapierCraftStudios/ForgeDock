@@ -24,12 +24,21 @@ const FOLKLORE_CLAUDE_MD = [
 
 describe("renderReleasesSection (#6833)", () => {
   it("states the rules in 6-10 bullet lines with the guide path", () => {
-    const t = renderReleasesSection({ branches: { staging: "staging", default: "main" } }, { guide: "/x/docs/RELEASES.md" });
+    const t = renderReleasesSection({ release: { mode: "snapshot" }, branches: { staging: "staging", default: "main" } }, { guide: "/x/docs/RELEASES.md" });
     const bullets = t.split("\n").filter((l) => l.startsWith("- "));
     assert.ok(bullets.length >= 6 && bullets.length <= 10, String(bullets.length));
     assert.match(t, /`forgedock release` is the only entrypoint/);
     assert.match(t, /forgedock release fix/);
     assert.match(t, /\/x\/docs\/RELEASES\.md/);
+  });
+  it("states snapshot-only procedures only in snapshot mode", () => {
+    const snap = renderReleasesSection({ release: { mode: "snapshot" } });
+    assert.match(snap, /pinned `release\/<id>` branch/);
+    assert.match(snap, /forgedock release fix <id> --pr <N>/);
+    const def = renderReleasesSection({});
+    assert.doesNotMatch(def, /release fix/);
+    assert.doesNotMatch(def, /release\/<id>/);
+    assert.match(def, /fresh `forgedock release`/);
   });
   it("renders the configured promotion mode", () => {
     assert.match(renderReleasesSection({ release: { promotion: "auto" }, branches: { default: "prod" } }), /release\.promotion: auto`: the tool merges the release PR into `prod` itself/);
