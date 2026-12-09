@@ -1569,8 +1569,9 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   const n = (k) => c[k].length;
   if (open.excluded?.heldNumbers?.length) { const { holdReport, holdReportLines } = await import("./lean/hold.mjs"); for (const l of holdReportLines(await holdReport(open.excluded.heldNumbers, (a) => io.gh([...a, "-R", plan.repo])))) print(l); } // #6682: expired / ownerless holds
   const ex = open.excluded; if (ex && (ex.held || ex.waitingDependency || ex.invalid)) print(`excluded by the selector: ${ex.held} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid`); // #6682
-  print(`batch ${id} selector '${select}': ${open.length} matching open = ${n("running")} running + ${n("queued")} queued + ${n("backingOff")} backing-off + ${n("waitingDeps")} waiting on deps + ${n("humanBlocked")} human-blocked + ${n("unscheduled")} unscheduled`);
+  print(`batch ${id} selector '${select}': ${open.length} matching open = ${n("running")} running + ${n("claimed")} claimed + ${n("queued")} queued + ${n("backingOff")} backing-off + ${n("waitingDeps")} waiting on deps + ${n("humanBlocked")} human-blocked + ${n("unscheduled")} unscheduled`);
   if (c.humanBlocked.length) print(`human-blocked: ${c.humanBlocked.map((x) => `#${x} (${c.reasons?.[x] ?? "needs a human"})`).join(", ")}; \`--requeue\` or \`--release\` lifts it`);
+  for (const x of c.claimed) print(`  #${x}: ${c.reasons[x]}`); // #6799
   stageLines();
   print(c.unscheduled.length ? `UNSCHEDULED (${c.unscheduled.length}): ${c.unscheduled.map((x) => `#${x}`).join(", ")}` : "unscheduled: 0 (healthy)");
   for (const x of c.unscheduled) print(`  #${x}: ${c.reasons?.[x] ?? "unscheduled"}`);

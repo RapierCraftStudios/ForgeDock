@@ -345,7 +345,7 @@ export function evaluateDispatchStall(state, { held = [], parallel = null, hoste
   const live = new Set(Object.keys(state.running ?? {}).map(Number)); // #5938: a recovery lane keeps its issue in `pending`
   const owned = state.ownedWaits ?? {}; // #6572: last deferral batch.owned / lease.held: a wait on another live batch, not a stall
   const claimed = state.claimed ?? {}; // #6800: refused for claimed.open_pr (an open PR links it): CLAIMED by that PR, not a stalled runner
-  const ready = (state.pending ?? []).map(Number).filter((n) => !live.has(n) && !heldSet.has(n) && !owned[n] && !claimed[n] && results[n] === undefined && !(Number(state.notBefore?.[n]) > now)
+  const ready = (state.pending ?? []).map(Number).filter((n) => !live.has(n) && !heldSet.has(n) && !owned[n] && !claimed[n] && results[n]?.code !== "claimed.open_pr" && results[n] === undefined && !(Number(state.notBefore?.[n]) > now)
     && (state.deps?.[n] ?? []).every((d) => !order.has(Number(d)) || Number(d) === n || GOOD_END.has(results[d]?.outcome)));
   const idleMin = Math.floor((now - lastProgressMs) / 60000);
   if (!ready.length || running >= k || idleMin < windowMin) return null;
