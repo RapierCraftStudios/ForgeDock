@@ -1550,7 +1550,7 @@ const checkpointMarker = (projector, batchId) => async (n) => {
   await projector.writeState(n, { ...cur, checkpoint: { reason: "dispatcher stop", batch: batchId, at: new Date().toISOString() } });
 };
 async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
-  const batchMod = await import("./lean/batch.mjs"), { selectArgs, parseSelected } = await import("./lean/reconcile.mjs");
+  const batchMod = await import("./lean/batch.mjs"), { selectArgs, parseSelected, allOpenArgs, eligibility } = await import("./lean/reconcile.mjs");
   if (!id || String(id).startsWith("--")) throw new Error(ORCH_USAGE);
   const b = batchMod.openBatch(root, id), plan = b.readPlan(), st = b.store.load();
   if (!plan || !st) throw new Error(`no batch ${id} in ${root}`);
@@ -1566,25 +1566,46 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   if (!open) throw new Error(`cannot read the issues matching '${select}'`);
   const c = batchMod.coverage({ state: st, open });
   const n = (k) => c[k].length;
+  if (open.excluded?.heldNumbers?.length) { const { holdReport, holdReportLines } = await import("./lean/hold.mjs"); for (const l of holdReportLines(await holdReport(open.excluded.heldNumbers, (a) => io.gh([...a, "-R", plan.repo])))) print(l); } // #6682: expired / ownerless holds
+  const ex = open.excluded; if (ex && (ex.held || ex.waitingDependency || ex.invalid)) print(`excluded by the selector: ${ex.held} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid`); // #6682
   print(`batch ${id} selector '${select}': ${open.length} matching open = ${n("running")} running + ${n("queued")} queued + ${n("backingOff")} backing-off + ${n("waitingDeps")} waiting on deps + ${n("humanBlocked")} human-blocked + ${n("unscheduled")} unscheduled`);
   if (c.humanBlocked.length) print(`human-blocked: ${c.humanBlocked.map((x) => `#${x} (${c.reasons?.[x] ?? "needs a human"})`).join(", ")}; \`--requeue\` or \`--release\` lifts it`);
   stageLines();
   print(c.unscheduled.length ? `UNSCHEDULED (${c.unscheduled.length}): ${c.unscheduled.map((x) => `#${x}`).join(", ")}` : "unscheduled: 0 (healthy)");
   for (const x of c.unscheduled) print(`  #${x}: ${c.reasons?.[x] ?? "unscheduled"}`);
-  return { ok: true, batch: id, coverage: c, unscheduled: c.unscheduled, kept };
+  // #6666: DRAINED (nothing workable left, distinct from a stall) and why the other open issues are not eligible
+  const workable = n("running") + n("queued") + n("backingOff") + n("waitingDeps") + n("unscheduled");
+  let elig = null;
+  try { elig = eligibility(await io.gh(allOpenArgs(plan.repo)), open.map((o) => o.number)); } catch { elig = null; }
+  const drained = workable === 0;
+  if (drained) {
+    const at = b.lastProgressMs();
+    print(`DRAINED${at ? ` at ${new Date(at).toISOString()}` : ""}: 0 eligible remain in the batch (not a stall)${elig?.total ? `; ${elig.total} open issues excluded by the selector` : ""}`);
+  }
+  if (elig?.total) {
+    const parts = Object.entries(elig.groups).sort((a, z) => z[1].length - a[1].length).map(([k, v]) => `${k} ${v.length}`);
+    print(`open outside the batch (${elig.total}): ${parts.join(", ")}`);
+    for (const e of elig.epicHints) print(`  epic #${e}: all children closed, close or verify?`);
+    if (elig.promotion.length) print(`  ${elig.promotion.length} awaiting-promotion issue(s) close on next promotion`);
+  }
+  return { ok: true, batch: id, coverage: c, unscheduled: c.unscheduled, kept, drained, eligibility: elig };
 }
 /** #5978: the runner's reconcile seam for a `--select` batch: the gh search, the agent/lane-image version, the base sha, close-on-lane-merge. */
-async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
+export async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
   const { selectArgs, parseSelected, RECONCILE_MS } = await import("./lean/reconcile.mjs");
   const rollup = Number.parseInt(process.env.FORGE_POSTDEPLOY_ROLLUP ?? "", 10) > 0 ? Number.parseInt(process.env.FORGE_POSTDEPLOY_ROLLUP, 10) : null;
   return {
     everyMs: RECONCILE_MS,
     list: async () => parseSelected(await leanIo.gh(selectArgs(repo, select))),
+    gh: (args) => execFileSync("gh", [...args, "-R", repo], { encoding: "utf-8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }), // #6682: sync gh for releasing expired holds
     version: () => `${ENGINE_VERSION}|${process.env.FORGE_LANE_IMAGE ?? ""}`,
     base: async () => { try { return String(await leanIo.gh(["api", `repos/${repo}/commits/${lane || flag(argv, "--lane") || "staging"}`, "--jq", ".sha"])).trim() || null; } catch { return null; } },
     closeIssue: async (n, { lane: l }) => {
       const acc = await (await import("./lean/acceptance.mjs")).closeGuard({ io: leanIo, repo, issue: n }); // #6493
       if (!acc.ok) throw new Error(`feature acceptance holds epic #${n} open: ${acc.reasons.join("; ")}`);
+      // #6764: the lane already decided to keep this issue open (FORGE:TRACKED "Left open", or an awaiting label); closing it here would contradict that comment. Resolves, so closeOnce does not retry.
+      const held = await leanIo.gh(["issue", "view", String(n), "-R", repo, "--json", "comments,labels"]).then((o) => JSON.parse(String(o) || "{}"), () => null);
+      if (held && (await import("./lean/conformance.mjs")).laneKeptOpen(held)) return;
       await leanIo.gh(["issue", "close", String(n), "-R", repo, "--comment", `Merged into \`${l}\`; closed by the batch (\`Closes\` does not fire on a lane branch).`]);
       if (rollup) await leanIo.gh(["issue", "comment", String(rollup), "-R", repo, "--body", `#${n} merged into \`${l}\`: its post-deploy checks are folded into this release checklist.`]);
     },
@@ -2621,6 +2642,14 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   const healthCheck = (checkpoint) => batchHealth.runCheck({ batch, checkpoint, config: healthConf, repo, now: healthNow,
     resolve: (cands) => batchHealth.resolvedOnGithub(cands, (a) => leanIo.gh(a), repo),
     statelessOf: (st) => batchHealth.statelessOnGithub(st, (a) => leanIo.gh(a), repo),
+    drainedOf: async () => { // #6666: a standing --select batch with nothing workable, while other open issues remain
+      const sel = flag(argv, "--select"); if (!sel) return null;
+      const { selectArgs, parseSelected, allOpenArgs, eligibility } = await import("./lean/reconcile.mjs");
+      const open = parseSelected(await leanIo.gh(selectArgs(repo, sel)));
+      if (!open || open.length) return null;
+      const e = eligibility(await leanIo.gh(allOpenArgs(repo)), []);
+      return e?.total ? { excluded: e.total, summary: Object.entries(e.groups).sort((a, z) => z[1].length - a[1].length).slice(0, 6).map(([k, v]) => `${k} ${v.length}`).join(", ") } : null;
+    },
     alert: (text, health) => batchHealth.deliverAlert({ text, batchId: batch.id, health, sink, gh: (a) => leanIo.gh(a), repo, config: healthConf, epics: epicsOf(argv), ...(deps.notify ? { notify: deps.notify } : {}) }) });
   let healthTimers = { cancel: () => {} };
   try { healthTimers = batchHealth.scheduleChecks({ batch, created: healthCreated, config: healthConf, now: healthNow, ...(deps.healthTimer ? { setTimer: deps.healthTimer.set, clearTimer: deps.healthTimer.clear } : {}), check: healthCheck }); } catch { /* health is advisory */ }

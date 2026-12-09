@@ -14,6 +14,7 @@ import { ENGINE_FILED_LABELS } from "./engine-filed.mjs";
 /** Optional steps that leave no trace when unconfigured: once post-merge is done they are not the pending step (#5560). */
 const OPTIONAL_NO_TRACE = ["deploy"];
 
+import { isPartialHandOff } from "./promotion-evidence.mjs";
 export const DEFAULT_SKIP_LABELS = ["epic", "needs-human", "post-deploy", "workflow:merged", "awaiting-promotion", ...ENGINE_FILED_LABELS]; // #6299: the engine-filed labels (host-task, followup:*, external-prerequisite, forge:env) live in engine-filed.mjs
 /** A release job that has not written its end `status` for this long is taken as dead, not in flight. */
 export const RELEASE_STALE_MS = 6 * 3600 * 1000;
@@ -29,7 +30,10 @@ export const isPullRequest = (item) => !!(item?.pullRequest || item?.isPullReque
 export const searchesPullRequests = (search) => /(^|\s)-?(is|type):pr\b/i.test(String(search ?? "")) && !/(^|\s)-(is|type):pr\b/i.test(String(search ?? ""));
 
 /** The first of `skip` the issue carries (label names or `{name}`), else null. */
-export const skipLabelHit = (issue, skip = []) => (issue.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).find((n) => n && skip.includes(n)) ?? null;
+export const skipLabelHit = (issue, skip = []) => {
+  const partial = isPartialHandOff(issue.comments); // #6680: a partly merged issue (FORGE:TRACKED) keeps awaiting-promotion but stays admitted
+  return (issue.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).find((n) => n && skip.includes(n) && !(partial && n === "awaiting-promotion")) ?? null;
+};
 
 /** `Map<issue number, PR number>` of issues an open PR closes (`closingIssuesReferences`). A failed gh call throws: nothing is claimed blind. */
 export async function closingPrIssues(gh, repo) {

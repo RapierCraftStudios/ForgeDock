@@ -686,16 +686,24 @@ describe("#4408: issues added to a running batch (forgedock orchestrate --add)",
     assert.equal(hard[0].outcome, "lane-refused");
   });
 
+  it("6763 --add requeues a reopened merged row instead of 'already in batch'", () => {
+    const b = openBatch(tmpDir("batch-add-reopened-"), "b1");
+    b.writePlan({ argv: ["1"], repo: "o/r" });
+    b.store.save({ order: [1], results: { 1: { outcome: "merged" } } });
+    const r = b.addIssues([1]);
+    assert.deepEqual([r.requeued, r.skipped], [[1], []]);
+  });
+
   it("#4687 --add re-queues an issue that is skipped in the batch; any other ended issue stays 'already in batch'", () => {
     const root = tmpDir("batch-add-skipped-");
     const b = openBatch(root, "b1");
     b.writePlan({ argv: ["1"], repo: "o/r" });
     b.store.save({ order: [1, 2, 3], results: { 1: { outcome: "needs-human" }, 2: { outcome: "skipped", detail: "dependency #1 ended needs-human" }, 3: { outcome: "merged" } } });
     const r = b.addIssues([2, 3, 1]);
-    assert.deepEqual(r.requeued, [2]);
+    assert.deepEqual(r.requeued, [2, 3]); // #6763: the merged row (3) is a reopened issue
     assert.deepEqual(r.added, []);
-    assert.deepEqual(r.skipped.map((x) => [x.issue, x.reason]), [[3, "already in batch"], [1, "already in batch"]]);
-    assert.deepEqual(b.readRequeued().map((e) => e.issue), [2]);
+    assert.deepEqual(r.skipped.map((x) => [x.issue, x.reason]), [[1, "already in batch"]]);
+    assert.deepEqual(b.readRequeued().map((e) => e.issue), [2, 3]);
     assert.deepEqual(b.readAdded(), []);
   });
 
@@ -2361,3 +2369,19 @@ describe("runner claim (#6526)", () => {
 // #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.
 
 // #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.
+
+// #6666: eligibility breakdown for the open issues outside a selector batch.
+import { eligibility as eligibility6666 } from "./reconcile.mjs";
+describe("eligibility (#6666)", () => {
+  it("groups excluded open issues by label/milestone, hints finished epics, counts awaiting-promotion", () => {
+    const L = (...n) => n.map((name) => ({ name }));
+    const text = JSON.stringify([
+      { number: 1, labels: L("bug") }, { number: 2, labels: L("host-task") }, { number: 3, labels: L("epic"), body: "- [x] #10 #11" },
+      { number: 4, labels: L("awaiting-promotion") }, { number: 5, labels: [], milestone: { title: "v2" } }, { number: 6, labels: [] },
+    ]);
+    const e = eligibility6666(text, [1]);
+    assert.deepEqual(e.groups, { "host-task": [2], epic: [3], "awaiting-promotion": [4], milestoned: [5], "no selector match": [6] });
+    assert.deepEqual([e.total, e.epicHints, e.promotion], [5, [3], [4]]);
+    assert.equal(eligibility6666("nope", []), null);
+  });
+});

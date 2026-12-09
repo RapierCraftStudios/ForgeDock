@@ -16,7 +16,8 @@ export const ROUTES = Object.freeze({
   AGENT_DO: "agent-do", // an owner/FORGE:DECISION approval already exists: no blocker label, the agents do the work (requeue)
 });
 
-const HOST_CODES = [OUTCOME_CODES.ENV_CAPABILITY_REMOTE, OUTCOME_CODES.ENV_CAPABILITY_DOCKER];
+// #6683: env.tool_missing is an engine/placement defect (the host has the tool), never an owner action, so it routes to the host too
+const HOST_CODES = [OUTCOME_CODES.ENV_CAPABILITY_REMOTE, OUTCOME_CODES.ENV_CAPABILITY_DOCKER, OUTCOME_CODES.ENV_TOOL_MISSING];
 
 /**
  * @param {{code?:string, promotionWait?:boolean, baseRed?:boolean, final?:boolean, decisionApproved?:boolean, hostCapabilityMissing?:boolean}} f
