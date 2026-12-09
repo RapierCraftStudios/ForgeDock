@@ -28,7 +28,7 @@ const PR = { number: 5, baseRefName: "staging", mergeCommit: { oid: SHA } };
 const hold = (o, comments = o.comments ?? []) => evaluateHold({ n: 7, repo: "o/r", io: io(o), def: "main", comments });
 
 describe("promotion evidence (#6680)", () => {
-  it("unmerged issue gets no label evidence; with an open FORGE:DEPENDENCY it maps to waiting-dependency", async () => {
+  it("unmerged issue gets no label evidence; with an open FORGE:DEPENDENCY it maps to workflow:waiting-dependency", async () => {
     assert.equal(await hasPromotionEvidence({ n: 7, repo: "o/r", io: io(), def: "main" }), false);
     assert.equal((await hold({})).action, "clear");
     assert.equal((await hold({ open: [9] }, [DEP])).action, "waiting-dependency");
@@ -48,10 +48,10 @@ describe("promotion evidence (#6680)", () => {
     assert.ok(w.edits.every((a) => !a.includes("needs-human")) && w.edits.some((a) => a.includes("--remove-label")));
   });
   it("sweep: a stale hold behind an open dependency re-parks as waiting-dependency; evidence keeps the label", async () => {
-    const w = io({ open: [9], comments: [DEP] });
+    const w = io({ open: [9], comments: [DEP] }); // the add-label edit is its own call
     const rows = await sweepParked({ repo: "o/r", io: w, defaultBranch: "main" });
     assert.equal(rows[0].outcome, "released");
-    assert.ok(w.edits[0].includes("waiting-dependency") && !w.edits[0].includes("needs-human"));
+    assert.ok(w.edits.some((a) => a.includes("workflow:waiting-dependency")) && w.edits.every((a) => !a.includes("needs-human")));
     const k = io({ prs: [PR] });
     assert.equal((await sweepParked({ repo: "o/r", io: k, defaultBranch: "main" }))[0].outcome, "still-parked");
     assert.equal(k.edits.length, 0);

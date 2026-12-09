@@ -15,7 +15,7 @@ export const PARKED_LABELS = [AWAITING_PROMOTION_LABEL, AWAITING_DUE_LABEL, AWAI
 
 /**
  * #6680: a labelled issue that is not a gated follow-up is re-evaluated against its PRs on every pass: a PR now on the default branch (or
- * no merged PR) clears the label, an open FORGE:DEPENDENCY re-parks it as `waiting-dependency`, a merged-off-default PR keeps it. Never needs-human.
+ * no merged PR) clears the label, an open FORGE:DEPENDENCY re-parks it as `workflow:waiting-dependency`, a merged-off-default PR keeps it. Never needs-human.
  */
 async function reevaluateHold({ issue, repo, cwd, io, def, dryRun, row }) {
   if (!def) return row;
@@ -24,7 +24,11 @@ async function reevaluateHold({ issue, repo, cwd, io, def, dryRun, row }) {
   const hold = await evaluateHold({ n: issue, repo, io, cwd, def, comments: v.comments });
   if (hold.action === "keep") return { ...row, outcome: "still-parked", detail: hold.reason, kind: AWAITING_PROMOTION_LABEL };
   if (!dryRun) {
-    await io.gh(["issue", "edit", String(issue), "-R", repo, "--remove-label", AWAITING_PROMOTION_LABEL, ...(hold.action === "waiting-dependency" ? ["--add-label", WAITING_DEPENDENCY_LABEL] : [])]);
+    await io.gh(["issue", "edit", String(issue), "-R", repo, "--remove-label", AWAITING_PROMOTION_LABEL]);
+    if (hold.action === "waiting-dependency") { // best effort: a repo without the label gets it created first
+      const add = () => io.gh(["issue", "edit", String(issue), "-R", repo, "--add-label", WAITING_DEPENDENCY_LABEL]);
+      try { await add(); } catch { try { await io.gh(["label", "create", WAITING_DEPENDENCY_LABEL, "-R", repo, "--force"]); await add(); } catch { /* the release of the hold still stands */ } }
+    }
   }
   return { ...row, outcome: "released", detail: hold.reason, kind: hold.action === "waiting-dependency" ? WAITING_DEPENDENCY_LABEL : AWAITING_PROMOTION_LABEL };
 }

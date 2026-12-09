@@ -8,7 +8,7 @@
  */
 import { REMEDIATION_TRACKED_MARKER } from "./issuewatch-reconcile.mjs";
 
-export const WAITING_DEPENDENCY_LABEL = "waiting-dependency";
+export const WAITING_DEPENDENCY_LABEL = "workflow:waiting-dependency";
 
 const commentBodies = (comments) => (comments ?? []).map((c) => String(c?.body ?? ""));
 
