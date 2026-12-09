@@ -31,6 +31,12 @@ describe("renderReleasesSection (#6833)", () => {
     assert.match(t, /forgedock release fix/);
     assert.match(t, /\/x\/docs\/RELEASES\.md/);
   });
+  it("managed snapshot section points at --resume, never release fix", () => {
+    const t = renderReleasesSection({ release: { mode: "snapshot", managed: true } });
+    assert.doesNotMatch(t, /release fix/);
+    assert.match(t, /forgedock release --resume <id>/);
+    assert.match(renderReleasesSection({ release: { mode: "snapshot", managed: false } }), /release fix <id> --pr/);
+  });
   it("states snapshot-only procedures only in snapshot mode", () => {
     const snap = renderReleasesSection({ release: { mode: "snapshot" } });
     assert.match(snap, /pinned `release\/<id>` branch/);
@@ -143,5 +149,14 @@ describe("doctor release-instruction check (#6833)", () => {
     const cwd = tmpDir("rel-guide-doctor2-");
     writeFileSync(join(cwd, "CLAUDE.md"), "Use tabs.\n");
     assert.match(doctor(cwd, tmpDir("rel-guide-dhome2-")), /✔\s+Release instructions/);
+  });
+});
+
+describe("scanText long lines (#6857)", () => {
+  it("scanText skips very long lines", () => {
+    const t0 = Date.now();
+    assert.deepEqual(scanText("gh pr merge ".repeat(37500), "CLAUDE.md"), []);
+    assert.ok(Date.now() - t0 < 1000);
+    assert.equal(scanText("x\n" + "gh pr merge 1 --release", "a.md").length, 1);
   });
 });
