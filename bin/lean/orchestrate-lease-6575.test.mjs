@@ -126,3 +126,22 @@ describe("#6575 the release is fenced on the lane's recorded lease token", () =>
     assert.deepEqual(fenced[0], [4, "core_lane_4", "run.interrupted"]);
   });
 });
+
+describe("#6710 a drained or sandbox-ended lane releases its lease", () => {
+  const cases = [
+    ["sandbox.capacity", "sandbox s was drained to free capacity for reserved work (owner busy: owner load 1.35/core); rescheduled", true],
+    ["sandbox.disk_pressure", "stopped to save the host drive", true],
+    ["sandbox.capacity", "sandbox s could not start (capacity): pool full", false],
+  ];
+  for (const [code, detail, want] of cases) {
+    it(`${code} "${detail.slice(0, 30)}" -> release=${want}`, async () => {
+      const released = []; const ac = new AbortController(); let n = 0;
+      setTimeout(() => ac.abort(), 300);
+      await orchestrate({ issues: [5], parallel: 1, pollMs: 5, readBody: async () => "", version: "1.0.0", signal: ac.signal,
+        store: { load: () => null, save: () => {}, log: () => {} },
+        releaseLease: async (i, _r, why) => { released.push([i, why.reason]); },
+        runOne: async () => (n++ ? { terminalReason: "merged", pr: 9 } : { terminalReason: "deferred", code, detail, retryInSeconds: 0 }) }).catch(() => {});
+      assert.equal(released.length > 0, want);
+    });
+  }
+});
