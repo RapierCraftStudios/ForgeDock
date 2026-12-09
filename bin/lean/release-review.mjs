@@ -535,12 +535,18 @@ export function realSeam({ repo, def, env = process.env, laneStrip = [], cwd = p
     },
     // #6831: the `verify.deploy` hook (default-branch policy only) gets the release sha as $1 and FORGE_RELEASE_SHA; it runs in the sandbox env, never with the driver token
     runHook: (cmd, { sha, env: extra = {} }) => new Promise((res) => {
-      const child = spawnIn("sh", ["-c", cmd, "sh", sha], { cwd, env: { ...sandboxEnv, ...extra }, stdio: ["ignore", "pipe", "pipe"] });
-      let out = "", err = "";
-      const t = setTimeout(() => child.kill("SIGKILL"), HOOK_STUCK_MS);
+      // #6859: own process group, so the timeout kills grandchildren too (they would hold the pipes open)
+      const child = spawnIn("sh", ["-c", cmd, "sh", sha], { cwd, env: { ...sandboxEnv, ...extra }, stdio: ["ignore", "pipe", "pipe"], detached: true });
+      let out = "", err = "", done = false;
+      const finish = (r) => { if (done) return; done = true; clearTimeout(t); res(r); };
+      const t = setTimeout(() => {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+        child.stdout?.destroy(); child.stderr?.destroy();
+        finish({ code: 124, stdout: out, stderr: err });
+      }, io?.hookMs ?? HOOK_STUCK_MS);
       child.stdout?.on("data", (d) => { out += d; }); child.stderr?.on("data", (d) => { err += d; });
-      child.on("error", (e) => { clearTimeout(t); res({ code: 127, stdout: out, stderr: String(e?.message ?? e) }); });
-      child.on("close", (code) => { clearTimeout(t); res({ code: code ?? 1, stdout: out, stderr: err }); });
+      child.on("error", (e) => finish({ code: 127, stdout: out, stderr: String(e?.message ?? e) }));
+      child.on("close", (code) => finish({ code: code ?? 1, stdout: out, stderr: err }));
     }),
     testGatePlan: async () => {
       let raw = null;
