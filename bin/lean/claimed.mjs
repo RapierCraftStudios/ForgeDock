@@ -13,12 +13,12 @@ export const isPipelineBranch = (b) => /^feat\/issue-\d+-lean$/.test(String(b ??
 
 const CLOSING = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[\w.-]+\/[\w.-]+)?#(\d+)/gi;
 
-/** True when the PR links `issue`: closingIssuesReferences, a closing keyword, or a plain `#N` in its body or title. */
+/** True when the PR links `issue`: closingIssuesReferences, or a closing keyword (fixes|closes|resolves) in its body or title. A bare `#N` mention is not a claim. */
 export function linksIssue(pr, issue) {
   if ((pr?.closingIssuesReferences ?? []).some((r) => Number(r?.number) === issue)) return true;
   const text = `${pr?.title ?? ""}\n${pr?.body ?? ""}`;
   for (const m of text.matchAll(CLOSING)) if (Number(m[1]) === issue) return true;
-  return new RegExp(`(?<![\\w/])#${issue}(?!\\d)`).test(text);
+  return false;
 }
 
 /** The open PR (from `prs`, an open-state list) that claims `issue`: a link from a non-pipeline branch. Null when none. */

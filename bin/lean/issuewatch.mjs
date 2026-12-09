@@ -33,6 +33,8 @@ import { heldReason } from "./hold.mjs";
 import { listAssociations } from "./gh-assoc.mjs";
 import { verifyMerge, verifyComment } from "./issuewatch-verify.mjs";
 import { percentile } from "./efficiency.mjs";
+import { hasPromotionEvidence } from "./promotion-evidence.mjs";
+import { resolveDefaultBranch } from "./probe.mjs";
 import { DEFAULT_SKIP_LABELS, isPullRequest, searchesPullRequests, skipLabelHit, closingPrIssues, releaseInFlight, watchLiveness, alertDeadWatches, resolveOnPath } from "./issuewatch-parity.mjs";
 
 const WATCH_KEYS = ["milestone", "labels", "exclude_labels", "search", "title_regex", "since", "version", "lane", "max_issues", "max_inflight", "until", "mode", "parallel", "include_followups", "postdeploy_rollup", "threshold", "immediate", "max_release_issues", "theme_map", "tracker", "sweep_needs_human", "max_launches", "trust_app", "trust_app_labels", "trust_authors", "skip_labels", "release_pause", "max_remediations", "triage.max_per_hour", "triage"];
@@ -192,7 +194,7 @@ export function parityMiss(issue, watch, closing = new Map()) {
   if (held) return held;
   const dh = designHold(issue.labels); // #5442: page work waits for an approved design, whatever skip_labels says
   if (dh) return `design_pending: ${dh} (run /design; design:approved lifts the hold)`;
-  const ef = engineFiledReason(issue, []); // #6302: marker / env title, in every mode and whatever trust_app or skip_labels say
+  const ef = engineFiledReason(issue, [], { ledger: false }); // #6302: marker / env title, in every mode and whatever trust_app or skip_labels say
   if (ef) return `engine-filed (${ef})`;
   const l = skipLabelHit(issue, watch.skip_labels);
   if (l) return `skip label ${l}`;
@@ -335,7 +337,12 @@ async function verifyClosed({ n, repo, io, state, now, lane }) {
   // base mismatch is the sole failure (r.baseMismatch: green, not review-degraded); a review-degraded PR or a red check escalates whatever the label says.
   const byRoute = r.route === "promotion";
   let waiting = byRoute;
-  if (!waiting && r.baseMismatch) try { waiting = (JSON.parse(String(await io.gh(["issue", "view", String(n), "-R", repo, "--json", "labels"]))).labels ?? []).some((l) => (l?.name ?? l) === "awaiting-promotion"); } catch { waiting = false; }
+  if (!waiting && r.baseMismatch) try { // #6680: a bare label is a wait only with evidence (a merged PR off the default branch)
+    if ((JSON.parse(String(await io.gh(["issue", "view", String(n), "-R", repo, "--json", "labels"]))).labels ?? []).some((l) => (l?.name ?? l) === "awaiting-promotion")) {
+      const def = await resolveDefaultBranch({ repo, io });
+      waiting = !!def && await hasPromotionEvidence({ n, repo, io, def, comments });
+    }
+  } catch { waiting = false; }
   if (routeEscalation({ promotionWait: waiting }).route === ROUTES.AWAITING_PROMOTION) { // #6336: merged on a branch that still has to be promoted: wait, no needs-human, no reopen
     state.escalation = { ...(state.escalation ?? {}) };
     const w = (state.escalation[n] ??= {});

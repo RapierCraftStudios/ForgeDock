@@ -4,9 +4,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { orchestrate } from "./orchestrate.mjs";
-import { freezeKind, operatorCommands, readmitDue, backoffMs, humanCode, environmentalDetail, closesManually, needsDecisionDigest, diffSelection, parseSelected, selectArgs, DEFER_CAP_MS, HELD_COOLDOWN_MS } from "./reconcile.mjs";
+import { freezeKind, operatorCommands, readmitDue, backoffMs, humanCode, environmentalDetail, closesManually, needsDecisionDigest, diffSelection, reopenedMembers, parseSelected, selectArgs, DEFER_CAP_MS, HELD_COOLDOWN_MS } from "./reconcile.mjs";
 import { decideAutoReset } from "./clear-breaker.mjs";
 import { coverage } from "./batch.mjs";
+import { makeReconcile } from "../engine-cli.mjs";
 
 const harness = ({ script = {}, issues = [], reconcile, extra = {} }) => {
   let t = 1_000_000;
@@ -31,6 +32,12 @@ describe("selector reconcile (R2, R13)", () => {
   it("diffSelection joins matches and leaves closed pending issues, never running ones", () => {
     const d = diffSelection({ open: [{ number: 5 }, { number: 6 }], members: [5, 7, 8], pending: [7], running: new Set([8]), results: new Map() });
     assert.deepEqual(d, { join: [6], leave: [7] });
+  });
+  it("6763 reopenedMembers lists open matches with a merged row and no workflow:merged label", () => {
+    const results = new Map([[1, { outcome: "merged" }], [2, { outcome: "merged" }], [3, { outcome: "merged" }], [4, { outcome: "merged" }], [5, { outcome: "needs-human" }], [6, { outcome: "merged" }]]);
+    const open = [{ number: 1, labels: [] }, { number: 2, labels: ["workflow:merged"] }, { number: 3, labels: [] }, { number: 4, labels: ["human:credentials"] }, { number: 5, labels: [] }, { number: 6, labels: [] }, { number: 7, labels: [] }];
+    assert.deepEqual(reopenedMembers({ open, results, running: new Set([3]), pending: [6], closed: new Set([1, 2, 3, 4, 6]) }), [1]);
+    assert.deepEqual(reopenedMembers({ open, results, running: new Set(), pending: [], closed: new Set() }), [], "a merge whose issue never left the open list is not a reopen");
   });
   it("#6022 only a member the selector matched can leave: env.* issues, children, --add and argv members stay pending", () => {
     const d = diffSelection({ open: [{ number: 5 }], members: [5, 7, 9], pending: [7, 9], running: new Set(), results: new Map(), matched: new Set([5, 7]) });
@@ -192,5 +199,23 @@ describe("#6676 selector joins and freezes are not operator commands", () => {
     assert.equal(freezeKind("release snapshot"), "release");
     assert.equal(freezeKind("reviewing issue 12"), null);
     assert.equal(freezeKind(undefined), null);
+  });
+});
+
+describe("#6764 closeIssue seam honours the lane's keep-open decision", () => {
+  const seam = async (view) => {
+    const calls = [];
+    const gh = async (a) => { calls.push(a); if (a[0] === "issue" && a[1] === "view") return JSON.stringify(view); return a[0] === "api" ? "{}" : ""; };
+    const r = await makeReconcile({ select: "x", repo: "o/r", leanIo: { gh }, lane: "staging", argv: [] });
+    await r.closeIssue(7, { lane: "staging" });
+    return calls;
+  };
+  it("closeIssue seam leaves a Left-open issue open", async () => {
+    const calls = await seam({ labels: [], comments: [{ body: "<!-- FORGE:TRACKED -->\n## Left open: partial\nMerged by PR #1" }] });
+    assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "close"));
+  });
+  it("closeIssue seam still closes when nothing held it open", async () => {
+    const calls = await seam({ labels: [], comments: [] });
+    assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "close"));
   });
 });

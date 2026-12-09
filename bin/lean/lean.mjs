@@ -6,7 +6,7 @@
  * severity taxonomy, risk tiers or local CI gates. All effects are injected through `io` so it is unit-testable.
  */
 import { isClassSync } from "./merged-park.mjs";
-import { routeEscalation, ROUTES } from "./escalation-route.mjs";
+import { routeEscalation, labelEditArgs, ROUTES } from "./escalation-route.mjs";
 import { releaseMergeHold, ledgerIoFromGh } from "./release-merge-hold.mjs";
 import { parkedOf, parkedText } from "./parked.mjs";
 import { stagingRedHold } from "./staging-red-hold.mjs";
@@ -96,7 +96,7 @@ import { CHECKS_CLI, FORGEDOCK_CLI, REVIEWER_SYSTEM, LEAN_DIR, RESULT_FILE, INVE
 import { autoRepairContract } from "./contract-repair.mjs";
 import { segmentSpans, spanPromptBlock } from "./skeleton.mjs"; // #6562
 import { postMergeCommands } from "./postmerge.mjs";
-import { reportParityGaps, splitParityGaps, classifyBaseRed, diffTouchesGuard, attribute as attributeBaseRed, runOnBase, reportBaseRed, recordBaseVerdict, bypassesGuard } from "./basered.mjs"; // #5239
+import { reportParityGaps, splitParityGaps, classifyBaseRed, diffTouchesGuard, attribute as attributeBaseRed, runOnBase, reportBaseRed, recordBaseVerdict, bypassesGuard, missingTrackedFile } from "./basered.mjs"; // #5239
 import { guardAfterMerge, withHistoryRows } from "./guards.mjs";
 import { launchSurfaceNotes } from "./launchsurfaces.mjs";
 import { parseProdParity, prodParityFailures as prodParityOf } from "./prodparity.mjs";
@@ -122,7 +122,7 @@ import { pendingPitfall, pitfallRecord, foldPitfalls, selectPitfalls, failureLog
 import { unjustified } from "./enumerating.mjs";
 import { applyEnumerating, enumeratingTestCommand, renameDuplicates, verifyApplied } from "./mechfix.mjs"; // #5348
 import { settleNonMembers } from "./nonmembers.mjs"; // #6656
-import { addLaneWorktree, materializeExcluded, DEFAULT_SPARSE_MAX_KB, isSpawnError, repoMissing } from "./worktree.mjs";
+import { addLaneWorktree, materializeExcluded, restoreMissingTracked, DEFAULT_SPARSE_MAX_KB, isSpawnError, repoMissing } from "./worktree.mjs";
 import { ceilingEnv, listedWorktree } from "./laneconfine.mjs";
 import { claimWarm, refillWarm, warmTreeCount, NO_HOOKS } from "./warmtree.mjs";
 import { ciSignal, cancelDecision, eventLog } from "./ci-watch.mjs";
@@ -891,7 +891,7 @@ export async function runCore(o) {
     if (recoverUnlabelled && recover.final && (reason === "ci-pending" || reason === "budget-exceeded")) { // #4505: budget-exceeded too
       try {
         await post("FORGE:NEEDS_HUMAN", `## Needs human\n${laneRecoveryEvidence(reason, code, detail)}\n\nsig=${repeatSignature(code, detail)}\n\n_${usageLine()}_`);
-        await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", "needs-human"]);
+        await ghc(["issue", "edit", String(issue), "-R", repo, ...labelEditArgs("needs-human")]);
       } catch { /* best effort */ }
     }
     if (reason === "needs-human" || reason === "engine-error" || (recoverUnlabelled && recover.final && (reason === "ci-pending" || reason === "budget-exceeded"))) { // #6076: one version-stamped FORGE:LANE_AUDIT at the unhappy terminals; never changes how the lane ends
@@ -989,7 +989,7 @@ export async function runCore(o) {
       const identical = stoppable ? countIdentical(allComments(), sig, (c) => c?.__mine === true || isTrustedIssueComment(c)) + 1 : 1;
       if (shouldPark(identical)) {
         try { await post("FORGE:PARKED", summaryComment({ attempts: identical, code, detail: why, sig: `${sig}${await admitStamp(code)}` })); } catch (e) { labelFailed("comment", e); }
-        try { await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", "needs-human", "--add-label", parkedLabel(OUTCOME_CODES.FAILURE_REPEATED)]); } catch (e) { labelFailed("label", e); }
+        try { await ghc(["issue", "edit", String(issue), "-R", repo, ...labelEditArgs("needs-human"), "--add-label", parkedLabel(OUTCOME_CODES.FAILURE_REPEATED)]); } catch (e) { labelFailed("label", e); }
         T.decisions.push(`Identical failure ${code} (${sig}) seen ${identical}x: parked as ${OUTCOME_CODES.FAILURE_REPEATED}, not relaunched`);
         return finish("needs-human", why, { code: OUTCOME_CODES.FAILURE_REPEATED, ...extra, ...(recover ? { recovery: true } : {}) }, OUTCOME_CODES.FAILURE_REPEATED);
       }
@@ -998,10 +998,13 @@ export async function runCore(o) {
       catch (e) { labelFailed("comment", e); }
       // #5423/#5755: an environment gap is the engine's to recover or hold on an env issue, so a first lane leaves the issue visible; a final recovery lane (no seam) still labels
       // #6336: the cause router picks the label: host capability -> host-task, a first contract.invalid -> re-plan (no label), base red -> none
-      const routed = routeEscalation({ code, final: Boolean(recover?.final) });
-      if (!(!recover && ENV_ENGINE_OWNED_CODES.includes(code)) && routed.route !== ROUTES.REPLAN && routed.route !== ROUTES.BASE_RED) {
-        try { await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", routed.label ?? "needs-human"]); }
+      // #6679: an approved spend (trusted FORGE:DECISION) is not a block: no blocker label; host-task and needs-human never coexist
+      const decisionApproved = allComments().some((c) => /FORGE:DECISION/.test(String(c?.body ?? "")) && (c?.__mine === true || isTrustedIssueComment(c)));
+      const routed = routeEscalation({ code, final: Boolean(recover?.final), decisionApproved });
+      if (!(!recover && ENV_ENGINE_OWNED_CODES.includes(code)) && routed.route !== ROUTES.REPLAN && routed.route !== ROUTES.BASE_RED && routed.route !== ROUTES.AGENT_DO) {
+        try { await ghc(["issue", "edit", String(issue), "-R", repo, ...labelEditArgs(routed.label ?? "needs-human")]); }
         catch (e) { labelFailed("label", e); }
+        if (routed.route === ROUTES.HOST_TASK) { try { await post("FORGE:HOST_TASK", `## Host task\nCause: ${why}\n\nA host-only capability or repo setting (for example a disabled workflow) is missing; set it on the host, then requeue.`); } catch { /* best effort */ } } // #6679: the real cause, so the host-task is actionable
       }
     } catch { /* best effort */ }
     return finish("needs-human", why, { code, ...extra, ...(recover ? { recovery: true } : {}) }, code);
@@ -1674,7 +1677,7 @@ export async function runCore(o) {
       if (o.placement?.where !== "remote") { // on the host already: a host task (label host-task), never needs-human
         const why = `Host-task: the lane needs read-only production access (Builder is blocked (credentials)): ${s}\n\nNot a credential or an owner ask: run it on the host with its read-only prod tools.`;
         try { await post("FORGE:HOST_TASK", `## Host task\n${why}\n\n_${usageLine()}_`); } catch { /* best effort */ }
-        try { await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", "host-task"]); } catch { /* best effort */ }
+        try { await ghc(["issue", "edit", String(issue), "-R", repo, ...labelEditArgs("host-task")]); } catch { /* best effort */ }
         return await finish("host-task", why, { code: OUTCOME_CODES.ENV_CAPABILITY_REMOTE }, OUTCOME_CODES.ENV_CAPABILITY_REMOTE);
       }
       return await needsHuman(`Host-task: the lane needs read-only production access, which the dispatching host has (Builder is blocked (credentials)): ${s}\n\nNot a credential: the lane is recovered on the host.`, OUTCOME_CODES.ENV_CAPABILITY_REMOTE);
@@ -1906,7 +1909,7 @@ export async function runCore(o) {
         T.decisions.push("Intake: every acceptance criterion needs live production measurement or a real-browser capture (host-task), no code lane");
         const why = `Host-task: every acceptance criterion needs live production measurement or a real-browser capture:\n${hw.items.map((t) => `- ${t}`).join("\n")}\n\nNot a code lane: run it on the host with its read-only prod tools and real browser.`;
         try { await post("FORGE:HOST_TASK", `## Host task\n${why}\n\n_${usageLine()}_`); } catch { /* best effort */ }
-        try { await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", "host-task"]); } catch { /* best effort */ }
+        try { await ghc(["issue", "edit", String(issue), "-R", repo, ...labelEditArgs("host-task")]); } catch { /* best effort */ }
         return await finish("host-task", why, { code: OUTCOME_CODES.ENV_CAPABILITY_REMOTE }, OUTCOME_CODES.ENV_CAPABILITY_REMOTE);
       }
     }
@@ -3715,6 +3718,15 @@ export async function runCore(o) {
     // #4270: the last result of each deterministic gate, as computed below; only reportVerify (verify.check_run) reads it
     const verifyFacts = { commands: null, structure: null, undeclaredEdges: [], docs: null, precheck: null, amendments: [], hotspots: false };
     if (picked.source !== "learned") T.decisions.push(`Pre-PR checks selected from ${TEST_MAP_FILE}: ${picked.selected} of ${testMap.entries.length} entries${learnedCommands.length ? `, plus ${learnedCommands.length - picked.dropped.length} learned` : ""}${picked.dropped.length ? `; ${picked.dropped.length} mapped learned command(s) not matching the changed files left to CI` : ""}`);
+    // #6694: a sparse tree leaves out tracked files >= sparseMaxKb; a check that reads one gets it fetched (the command, the script it runs, or the failure output names it)
+    const materializeFor = async (cmds, output = "") => {
+      if (!sparse) return false;
+      const texts = [...cmds, output];
+      for (const c of cmds) for (const tok of String(c).split(/\s+/)) { try { const f = join(wt, tok.replace(/^\.\//, "")); if (tok && existsSync(f) && statSync(f).isFile() && statSync(f).size < 262144) texts.push(readFileSync(f, "utf8")); } catch { /* unreadable: the command text alone */ } }
+      const added = await materializeExcluded(io.git, { wt, texts });
+      if (added.length) { ev({ event: "SPARSE_MATERIALIZED", paths: added.slice(0, 20) }); T.decisions.push(`Sparse worktree: ${added.length} left-out tracked file(s) the checks read were fetched: ${added.slice(0, 5).join(", ")}`); }
+      return added.length > 0;
+    };
     if (picked.commands.length && io.runCommand && !thinGated) {
       precheckRan = true;
       // #6106: dependencies for every package the checks touch are prepared before the checks run; a missing tool afterwards is env, not ci.red
@@ -3744,15 +3756,6 @@ export async function runCore(o) {
         }
       }
       { const unprepared = packageDirsMissingDeps(picked.commands, (rel) => existsSync(join(wt, rel))); if (unprepared.length) await reprovisionDeps(`no node_modules in ${unprepared.join(", ")}`); }
-      // #6694: a sparse tree leaves out tracked files >= sparseMaxKb; a check that reads one gets it fetched (the command, the script it runs, or the failure output names it)
-      const materializeFor = async (cmds, output = "") => {
-        if (!sparse) return false;
-        const texts = [...cmds, output];
-        for (const c of cmds) for (const tok of String(c).split(/\s+/)) { try { const f = join(wt, tok.replace(/^\.\//, "")); if (tok && existsSync(f) && statSync(f).isFile() && statSync(f).size < 262144) texts.push(readFileSync(f, "utf8")); } catch { /* unreadable: the command text alone */ } }
-        const added = await materializeExcluded(io.git, { wt, texts });
-        if (added.length) { ev({ event: "SPARSE_MATERIALIZED", paths: added.slice(0, 20) }); T.decisions.push(`Sparse worktree: ${added.length} left-out tracked file(s) the checks read were fetched: ${added.slice(0, 5).join(", ")}`); }
-        return added.length > 0;
-      };
       await materializeFor(picked.commands);
       for (let round = 0; ; round++) {
         await renew();
@@ -3801,6 +3804,17 @@ export async function runCore(o) {
         // #5749/#6107: the park names each failing check and carries the last ~40 lines of its output, secrets redacted (run log too)
         const failTail = (fs) => { const rows = fs.map((f) => ({ name: ciDerived.get(f.command)?.name ?? null, command: f.command, rc: f.rc, tail: checkFailureTail(f, { name: ciDerived.get(f.command)?.name }) })); ev({ event: "PRECHECK_FAILED", round, checks: rows.map(({ name, command, rc, tail }) => ({ name, command, rc, tail })) }); return rows.map((r) => r.tail).join(""); };
         if (await materializeFor(failed.map((f) => f.command), failed.map((f) => f.output ?? "").join("\n"))) { round--; continue; } // #6694: the failure read a left-out file: fetched, rerun with no round spent
+        if (sparse) { // #6642: a missing-file failure whose path the command never names: fetch it from the output; if a tracked file is still missing it is the worktree, not the change (never ci.red)
+          const got = (await Promise.all(failed.map((f) => restoreMissingTracked(io.git, { wt, output: f.output ?? "" })))).flat();
+          if (got.length) { ev({ event: "SPARSE_MATERIALIZED", paths: got.slice(0, 20), from: "failure_output" }); T.decisions.push(`Sparse worktree: ${got.length} left-out tracked file(s) named in a failure were fetched: ${got.slice(0, 5).join(", ")}`); round--; continue; }
+          const gone = []; for (const f of failed) { if (await missingTrackedFile({ output: String(f.output ?? ""), git: (a) => git(a), sha: "HEAD" })) gone.push(f); }
+          if (gone.length) {
+            for (const x of gone) unrunnableCmds.add(x.command);
+            ev({ event: "PRECHECK_UNRUNNABLE", code: ENV_UNRUNNABLE, phase: "missing_tracked", round, commands: gone.map((x) => ({ command: x.command, rc: x.rc })) });
+            T.anomalies.push(`${ENV_UNRUNNABLE}: check(s) read a tracked file missing from the sparse lane worktree (infra, not a code failure); left to CI: ${gone.map((x) => `\`${x.command}\``).join(", ")}`);
+            picked = pickChecks(); round--; continue;
+          }
+        }
         { // #6153: a failing check on a branch behind its base is rerun once on the merged tree before it is classified (the base may have fixed the guard script)
           const sy = await syncBaseForChecks(`after a failing check, before classifying it (the base may have fixed the check's script)`); if (sy.ended) return sy.ended;
           if (sy.merged) { picked = pickChecks(); round--; continue; }
@@ -3941,6 +3955,7 @@ export async function runCore(o) {
     /** #5235: a renumber (hand-off or base-sync) reruns the frozen validates (one fix round on failure, then an anomaly) before the merge. */
     async function revalidateRenumbered(trigger) {
       if (!io.runCommand || !frozen?.validate?.length) return;
+      await materializeFor(frozen.validate.map((v) => String(v.command))); // #6642
       const env = laneEnv();
       const runAll = () => revalidate({ validates: frozen.validate, runOne: async (v) => { const x = (await heavyStep("precheck", async () => (await runWithTimeoutRetry((timeoutMs) => io.runCommand({ command: resolveForgedockPaths(String(v.command), { exists: existsSync, checksCli: CHECKS_CLI, forgedockCli: FORGEDOCK_CLI }), cwd: wt, timeoutMs, env }), vcfg.precheckTimeoutSeconds * 1000)).r)) ?? {}; return { rc: x.rc, output: x.output }; } });
       let bad = await runAll();
@@ -4113,6 +4128,7 @@ export async function runCore(o) {
       let commands = io.runCommand && !isSplit ? [...new Set([...postMergeCommands({ configured: vcfg.postMerge, scoped: (await io.postMergeChecks?.({ cwd: wt, base }).catch(() => [])) ?? [], mode: vcfg.mode }), ...(guardOn() ? vcfg.invariants : [])])] : [];
       if (stackInvalidation) { const all = commands; commands = invalidatedChecks({ changedPaths: stackInvalidation.changedPaths, checks: commands }); if (commands.length < all.length) T.decisions.push(`Stacked lane: ${all.length - commands.length} check(s) not re-run, the dependency's final diff does not touch them`); } // #5833 // #5239: the guard set also runs on the merged tree
       let fixed = false, results = [];
+      if (commands.length) await materializeFor(commands); // #6642
       for (let round = 0; commands.length; round++) {
         await renew();
         results = [];

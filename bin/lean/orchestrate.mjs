@@ -130,7 +130,7 @@ import { decideClear, decideAutoReset } from "./clear-breaker.mjs";
 import { createQueueClock } from "./queuecause.mjs";
 import { isHeld, releaseExpired, holdReport, holdReportLines } from "./hold.mjs";
 import { engineFiledReason, isHostCapabilityCode, DEFAULT_ENGINE_FILED_CAP } from "./engine-filed.mjs";
-import { RECONCILE_MS, BREAKER_COOLDOWN_MS, freezeKind, diffSelection, readmitDue, needsDecisionDigest, environmentalDetail, closesManually } from "./reconcile.mjs";
+import { RECONCILE_MS, BREAKER_COOLDOWN_MS, freezeKind, diffSelection, reopenedMembers, readmitDue, needsDecisionDigest, environmentalDetail, closesManually } from "./reconcile.mjs";
 import { parseDependsOn, isTrackerLabels } from "../engine/phases.mjs";
 import { detectNeeds } from "./execution.mjs"; // #6302
 import { classifyNeedsHuman, recoveryCodeOf, recoveryClassOf, OUTCOME_CODES, ENV_VALIDATE_PLACEMENT, ENV_VALIDATE_TIMEOUT, MECHANICAL_CODES } from "../engine/outcome-codes.mjs";
@@ -594,7 +594,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const save = () => {
     if (!store || halted) return;
     store.save({ v: 1, ...(setup ? { phase: "setup", setup: { ...setup } } : {}), engineVersion: version, order, deps: toObj(deps), ...(rtDeps.size ? { rtDeps: toObj(rtDeps) } : {}), lanes: toObj(lanes), crossSeen: [...crossSeen], results: toObj(results), running: toObj(runRecs), ...(keptBoxes.size ? { kept: toObj(keptBoxes) } : {}),
-      pending, notBefore: toObj(notBefore), requeues: toObj(requeues), deferrals: toObj(deferrals), engineErrors: toObj(engineErrors), ...(transients.size ? { transientRetries: toObj(transients) } : {}), ...(quota.size ? { quota: toObj(quota) } : {}), ...(limitedAccounts.size ? { limitedAccounts: toObj(limitedAccounts) } : {}), ...(capDefers.size ? { capDeferrals: toObj(capDefers) } : {}), ...(capReasons.size ? { capReasons: toObj(capReasons) } : {}), ...(ownedWaits.size ? { ownedWaits: toObj(ownedWaits) } : {}), ...(claimHeld.size ? { claims: Object.fromEntries([...claimHeld].map(([k, v]) => [k, v.pr])) } : {}), // #6799: issue -> the open PR claiming it (--status: CLAIMED by PR #X; not a stall)
+      pending, notBefore: toObj(notBefore), requeues: toObj(requeues), deferrals: toObj(deferrals), engineErrors: toObj(engineErrors), ...(transients.size ? { transientRetries: toObj(transients) } : {}), ...(quota.size ? { quota: toObj(quota) } : {}), ...(limitedAccounts.size ? { limitedAccounts: toObj(limitedAccounts) } : {}), ...(capDefers.size ? { capDeferrals: toObj(capDefers) } : {}), ...(capReasons.size ? { capReasons: toObj(capReasons) } : {}), ...(ownedWaits.size ? { ownedWaits: toObj(ownedWaits) } : {}), ...(claimHeld.size ? { claimed: toObj(claimHeld) } : {}),
       prefilter: toObj(checked), errorTimes, breaker: tripped, ...(agentRestarts.length ? { agentRestarts, lostRequeued: [...lostOnce] } : {}), ...(budget ? { classes: toObj(classes), dispatch: { ...dispatch } } : {}),
       ...(reg ? { priorities: toObj(priorities) } : {}), ...(sandboxUse.size ? { sandbox: toObj(sandboxUse) } : {}),
       ...(recoveries.size || recovering.size ? { recoveries: toObj(recoveries), recovering: toObj(recovering), recoveryClasses: toObj(classUsed) } : {}),
@@ -1767,7 +1767,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   // the `getAdded` path below; closed or moved pending issues leave; ended deferred/held/engine-error/conformance rows are requeued
   // through `drainRequeues` by policy (reconcile.mjs). Same DAG, priority and lane rules as an operator `--add`/`--requeue`.
   let nextReconcile = 0, parkedDigest = "", lastExcluded = "", lastOwnerless = "";
-  const selFresh = [], autoRequeues = []; // #6022: selMatched (declared with the restores) = issues the selector has matched
+  const mergedClosed = new Set(), selFresh = [], autoRequeues = []; // #6022: selMatched (declared with the restores) = issues the selector has matched
   const reconcileTick = async () => {
     if (!reconcile) return;
     const t = now();
@@ -1792,7 +1792,14 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         pending.splice(pending.indexOf(n), 1);
         skip(n, "left the selector: closed, moved or held (forge:hold)"); // #6426: parseSelected drops forge:hold issues
       }
-      if (leave.length || selMatched.size > matchedBefore) save();
+      // #6763: a member that merged and was reopened (no `workflow:merged` label) is re-admitted like an operator --requeue
+      const openNums = new Set(open.map((o) => o.number));
+      for (const [n, r] of results) if (r?.outcome === "merged" && !openNums.has(n)) mergedClosed.add(n); // closed after its merge: a later reappearance is a reopen
+      const reopened = reopenedMembers({ open, results, running, pending, closed: mergedClosed });
+      for (const n of reopened) mergedClosed.delete(n);
+      for (const n of reopened) autoRequeues.push({ issue: n, at: `reconcile-${t}`, reason: "reopened after merge", by: "reconcile" });
+      if (reopened.length) decided({ issue: null, what: `selector re-admitted reopened ${reopened.map((n) => `#${n}`).join(", ")}`, why: "issue is open again with no workflow:merged label", alternative: "forgedock orchestrate --requeue" });
+      if (leave.length || reopened.length || selMatched.size > matchedBefore) save();
     }
     // #6483: the batch never dispatches an env issue it filed itself (a lane on one files another: recursion); it is tracked in envSigs and its waiters re-admit when it closes.
     let base = null;

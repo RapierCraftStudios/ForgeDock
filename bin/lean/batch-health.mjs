@@ -51,7 +51,7 @@ export function rootsOf(state) {
  * stall); `refused`: a refusal record (the launch never started); `resolved` (#5243): issues already
  * resolved on GitHub (merged by hand), counted as good ends. Pure.
  */
-export function evaluateHealth(state, { held = [], refused = null, config = DEFAULT_HEALTH, batchId = "<id>", repo = null, resolved = [], stateless = [], holdInfo = null, now = Date.now() } = {}) {
+export function evaluateHealth(state, { held = [], refused = null, config = DEFAULT_HEALTH, batchId = "<id>", repo = null, resolved = [], stateless = [], holdInfo = null, drained = null, now = Date.now() } = {}) {
   const causes = [], recovery = [];
   if (refused) {
     causes.push({ code: "refused", issues: refused.issues ?? [], detail: refused.message ?? "launch refused" });
@@ -81,6 +81,10 @@ export function evaluateHealth(state, { held = [], refused = null, config = DEFA
   if (config.stalled && !running.size && waiting.length && state?.phase !== "setup" && !state?.cancelled) {
     causes.push({ code: "stalled", issues: waiting, detail: `0 lanes running while ${waiting.length} issue${waiting.length === 1 ? "" : "s"} pending${state?.breaker ? " (breaker tripped)" : ""}` });
   }
+  // #6666: a standing batch with nothing left to run while open issues remain is DRAINED, not stalled (`drained` = {excluded, summary} from the caller)
+  if (drained?.excluded > 0 && !running.size && !waiting.length && !state?.cancelled && state?.phase !== "setup") {
+    causes.push({ code: "drained", issues: [], detail: `drained: 0 eligible remain; ${drained.excluded} open issues excluded by the selector${drained.summary ? ` (${drained.summary})` : ""}` });
+  }
   // #5466: a finished lane with a needs-human comment but no state label looks untouched to a person and to issue-watch.
   if (stateless.length) causes.push({ code: "stateless", issues: stateless, detail: `${stateless.map((n) => `#${n}`).join(", ")}: needs-human comment but no state label; re-add needs-human (or /recover-orphans)` });
   // #5469: a hold older than `holdHours` is flagged (hold-info records its owner and since); the legacy plain hold has no age
@@ -88,7 +92,7 @@ export function evaluateHealth(state, { held = [], refused = null, config = DEFA
   const stale = Object.entries(holdInfo ?? {}).filter(([n, e]) => heldSet.has(Number(n)) && Date.parse(e?.since) <= now - holdMs);
   if (stale.length) causes.push({ code: "stale-hold", issues: stale.map(([n]) => Number(n)), detail: `held by operator for over ${holdHours}h: ${stale.slice(0, 6).map(([n, e]) => `#${n} (${e.owner}, since ${e.since})`).join(", ")}; forgedock orchestrate --release ${batchId} <issue...>` });
   if (!causes.length) return { healthy: true, causes, recovery };
-  const failed = [...new Set(causes.filter((c) => c.code !== "stalled" && c.code !== "stale-hold" && c.code !== "stateless").flatMap((c) => c.issues))];
+  const failed = [...new Set(causes.filter((c) => c.code !== "stalled" && c.code !== "drained" && c.code !== "stale-hold" && c.code !== "stateless").flatMap((c) => c.issues))];
   const requeue = failed.filter((n) => REQUEUABLE(outcomeOf(n))), relaunch = failed.filter((n) => !REQUEUABLE(outcomeOf(n)));
   if (requeue.length) recovery.push(`forgedock orchestrate --requeue ${batchId} ${requeue.join(" ")} --reason "batch unhealthy"`);
   if (relaunch.length) recovery.push(`forgedock orchestrate ${relaunch.join(" ")}${repo ? ` --repo ${repo}` : ""}   # after fixing the cause (see lanes/<n>.log)`);
@@ -120,7 +124,7 @@ export function scheduleLine(batchId, created, checksMin = DEFAULT_HEALTH.checks
  * One checkpoint: evaluate the batch, persist it, and call `alert(text, health)` on the first unhealthy result only.
  * @returns the evaluation, plus `alerted` when this call raised the alert
  */
-export async function runCheck({ batch, checkpoint, config = DEFAULT_HEALTH, repo = null, now = () => Date.now(), alert = async () => {}, resolve = null, statelessOf = null }) {
+export async function runCheck({ batch, checkpoint, config = DEFAULT_HEALTH, repo = null, now = () => Date.now(), alert = async () => {}, resolve = null, statelessOf = null, drainedOf = null }) {
   const state = batch.store.load() ?? {};
   let held = [];
   try { held = batch.readHeld?.() ?? []; } catch { held = []; }
@@ -135,7 +139,9 @@ export async function runCheck({ batch, checkpoint, config = DEFAULT_HEALTH, rep
   try { if (statelessOf) stateless = (await statelessOf(state) ?? []).map(Number); } catch { stateless = []; }
   let holdInfo = null;
   try { holdInfo = batch.readHoldInfo?.() ?? null; } catch { holdInfo = null; }
-  const health = evaluateHealth(state, { held, config, batchId: batch.id, repo, resolved, stateless, holdInfo, now: now() });
+  let drained = null;
+  try { if (drainedOf) drained = await drainedOf(state); } catch { drained = null; }
+  const health = evaluateHealth(state, { held, config, batchId: batch.id, repo, resolved, stateless, holdInfo, drained, now: now() });
   const prev = readHealth(batch.dir) ?? {};
   const at = new Date(now()).toISOString();
   const next = { ...prev, checks: { ...(prev.checks ?? {}), [checkpoint]: at }, last: { at, checkpoint, healthy: health.healthy, ...(resolved.length ? { resolved } : {}), causes: health.causes, recovery: health.recovery } };
@@ -338,7 +344,8 @@ export function evaluateDispatchStall(state, { held = [], parallel = null, hoste
   const k = Number.isInteger(parallel) && parallel > 0 ? parallel : Number.isInteger(state.parallel) && state.parallel > 0 ? state.parallel : 1;
   const live = new Set(Object.keys(state.running ?? {}).map(Number)); // #5938: a recovery lane keeps its issue in `pending`
   const owned = state.ownedWaits ?? {}; // #6572: last deferral batch.owned / lease.held: a wait on another live batch, not a stall
-  const ready = (state.pending ?? []).map(Number).filter((n) => !live.has(n) && !heldSet.has(n) && !owned[n] && !state.claims?.[n] && results[n]?.code !== "claimed.open_pr" && results[n] === undefined && !(Number(state.notBefore?.[n]) > now)
+  const claimed = state.claimed ?? {}; // #6800: refused for claimed.open_pr (an open PR links it): CLAIMED by that PR, not a stalled runner
+  const ready = (state.pending ?? []).map(Number).filter((n) => !live.has(n) && !heldSet.has(n) && !owned[n] && !claimed[n] && results[n]?.code !== "claimed.open_pr" && results[n] === undefined && !(Number(state.notBefore?.[n]) > now)
     && (state.deps?.[n] ?? []).every((d) => !order.has(Number(d)) || Number(d) === n || GOOD_END.has(results[d]?.outcome)));
   const idleMin = Math.floor((now - lastProgressMs) / 60000);
   if (!ready.length || running >= k || idleMin < windowMin) return null;
@@ -462,6 +469,14 @@ const stallStillHolds = (b, now) => {
   try { const state = b.store.peek(); if (!state) return true; return evaluateDispatchStall(state, { held: b.readHeld(), parallel: b.readParallel(), hosted: true, paused: b.readPause?.() ?? null, lastProgressMs: b.lastProgressMs() ?? now, now, windowMin: 0 }) !== null; } catch { return true; }
 };
 
+/** #6696: the `--status` lines for a paused or idle batch: `PAUSED since <t> (...)` and `runner idle since <t>`. `idleMin`: no progress for this long means no live dispatcher. */
+export function pauseIdleLines(b, { now = Date.now(), idleMin = 10 } = {}) {
+  const out = [], pz = b.readPause?.() ?? null, last = b.readReport?.() ? null : b.lastProgressMs?.() ?? null;
+  if (pz) out.push(`PAUSED since ${pz.since}: ${pausedText(pz)}; no admission until --unpause`);
+  if (last !== null && now - last > idleMin * 60000) out.push(`runner idle since ${new Date(last).toISOString()} (no progress for ${Math.round((now - last) / 60000)} min)${pz ? "" : "; if work is pending, --resume or wait for the schedd re-host"}`);
+  return out;
+}
+
 /** `sched show` lines: per unfinished batch, its first-hour summary and any dispatch stall. */
 export function summaryLines(root, { now = Date.now() } = {}) {
   const out = [];
@@ -470,7 +485,7 @@ export function summaryLines(root, { now = Date.now() } = {}) {
       const b = openBatch(root, id);
       if (b.readReport() || b.readCancel()) continue;
       const fh = readFirstHour(b.dir), h = readHealth(b.dir), pz = b.readPause?.() ?? null;
-      if (pz) out.push(`  batch ${id}: ${pausedText(pz)}`);
+      if (pz) out.push(`  batch ${id}: ${pausedText(pz)}; PAUSED since ${pz.since}, no admission until --unpause`); // #6696: explicit, not just the reason text
       if (fh?.summary) out.push(`  batch ${id}: ${fh.summary}`);
       if (h?.stall && now - Date.parse(h.stall.at) < 24 * 3600 * 1000 && stallStillHolds(b, now)) out.push(`  batch ${id}: DISPATCH STALLED since ${h.stall.at}: ${h.stall.detail}${h.stall.cause ? ` (${h.stall.cause})` : ""}`);
     } catch { /* an unreadable batch has no line */ }

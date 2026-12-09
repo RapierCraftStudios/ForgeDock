@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync, readdirSync, statSync, existsSync, rmSync } from "node:fs";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { join, dirname } from "node:path";
-import { sparsePlan, sparsePatterns, addLaneWorktree, materializeExcluded } from "./worktree.mjs";
+import { sparsePlan, sparsePatterns, addLaneWorktree, materializeExcluded, restoreMissingTracked } from "./worktree.mjs";
 
 const MiB = 1024 * 1024;
 const gitSync = (args, cwd) => execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * MiB, stdio: ["ignore", "pipe", "pipe"] });
@@ -181,6 +181,21 @@ describe("sparse worktree materialization for checks (#6694)", () => {
       assert.equal(check(), 0);
       assert.equal(gitSync(["status", "--porcelain"], wt), "");
       assert.deepEqual(await materializeExcluded(git, { wt, texts: ["web/public/openapi.json"] }), [], "nothing left to add");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("restoreMissingTracked (#6642)", () => {
+  it("#6642 restoreMissingTracked fetches a left-out file named only in a missing-file line, by full or relative path", async () => {
+    const { dir, r, wt } = repo({ "package.json": "{}\n", "web/public/openapi.json": blob(2 * MiB), "web/public/other.json": blob(2 * MiB), "src/a.js": "1\n" });
+    try {
+      await addLaneWorktree(git, write, { cwd: r, wt, addArgs: ["worktree", "add", "-B", "feat/issue-1-lean", wt, "main"], ref: "main", maxBlobBytes: MiB });
+      assert.deepEqual(await restoreMissingTracked(git, { wt, output: "AssertionError: web/public/openapi.json differs" }), [], "not a missing-file line: nothing fetched");
+      assert.deepEqual(await restoreMissingTracked(git, { wt, output: "FileNotFoundError: [Errno 2] No such file or directory: 'public/openapi.json'" }), ["web/public/openapi.json"]);
+      assert.ok(existsSync(join(wt, "web/public/openapi.json")));
+      assert.ok(!existsSync(join(wt, "web/public/other.json")), "unrelated left-out files stay out");
+      assert.deepEqual(await restoreMissingTracked(git, { wt, output: `No such file or directory: ${wt}/web/public/other.json` }), ["web/public/other.json"]);
+      assert.deepEqual(await restoreMissingTracked(git, { wt, output: "No such file or directory: 'nope.json'" }), []);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

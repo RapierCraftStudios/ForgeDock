@@ -23,6 +23,12 @@ describe("engine-filed classification", () => {
     assert.equal(engineFiledReason({ labels: lbl("bug"), body: "plain", title: "fix: a bug" }), null);
     assert.equal(engineFiledReason({}), null);
   });
+  it("#6804: rollup markers and any followup:* label are excluded, even with a custom skip list", () => {
+    assert.match(engineFiledReason({ body: "<!-- FORGE:POSTDEPLOY_ROLLUP: default -->" }), /POSTDEPLOY_ROLLUP/);
+    assert.match(engineFiledReason({ labels: lbl("followup:ledger") }, []), /followup:ledger/);
+    assert.equal(engineFiledReason({ labels: lbl("followup") }), null);
+    assert.equal(engineFiledReason({ labels: lbl("followup:ledger") }, [], { ledger: false }), null); // the watcher keeps include_followups
+  });
   it("the issue watcher's skip list is built from the same engine-filed list", () => {
     for (const l of ENGINE_FILED_LABELS) assert.ok(DEFAULT_SKIP_LABELS.includes(l), l);
   });
