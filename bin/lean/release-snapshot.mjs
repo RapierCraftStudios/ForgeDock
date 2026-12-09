@@ -102,12 +102,27 @@ async function blockerPrs({ io, repo, staging, issues }) {
     .sort((a, b) => String(a.mergedAt).localeCompare(String(b.mergedAt)));
 }
 
+/** The named merged PRs (`forgedock release fix <id> --pr N`), oldest merge first; throws a reason for a PR that cannot be picked. */
+async function namedPrs({ io, repo, staging, nums }) {
+  const out = [];
+  for (const n of nums) {
+    const v = json(await io.gh(["pr", "view", String(n), "--repo", repo, "--json", "number,state,baseRefName,mergeCommit,mergedAt"]));
+    if (!v) throw new Error(`PR #${n} not found`);
+    if (v.state !== "MERGED" || !v.mergeCommit?.oid) throw new Error(`PR #${n} is ${String(v.state ?? "unknown").toLowerCase()}, not merged: merge the fix into ${staging} first`);
+    if (v.baseRefName !== staging) throw new Error(`PR #${n} was merged into ${v.baseRefName}, not ${staging}`);
+    out.push(v);
+  }
+  return out.sort((a, b) => String(a.mergedAt).localeCompare(String(b.mergedAt)));
+}
+
 /**
- * Cherry-pick the merged blocker fixes (not yet on the branch) onto `release/<id>`, fast-forward the branch and record the picks.
- * The new picks are saved in the state before the push, so a kill in between is repaired by the push of the last pick at the next call.
+ * Cherry-pick merged fixes (not yet on the branch) onto `release/<id>`, fast-forward the branch and record the picks. Default: the merged
+ * blocker fixes (see `blockerPrs`); with `prs` (#6830) exactly those merged staging PRs. A pick that does not apply cleanly stops with
+ * that reason: no conflict resolution, nothing of this call is recorded or pushed (the fallback is a fresh cut). The new picks are saved
+ * in the state before the push, so a kill in between is repaired by the push of the last pick at the next call.
  * @returns {{picked: number[]}|{err: string}}
  */
-export async function pickFixes(ctx, { issues = [] } = {}) {
+export async function pickFixes(ctx, { issues = [], prs = null } = {}) {
   const { io, git, repo, staging, state } = ctx;
   const rec = state.release;
   if (!rec) return { err: "no FORGE:RELEASE record in the release state" };
@@ -116,14 +131,20 @@ export async function pickFixes(ctx, { issues = [] } = {}) {
   if (rec.picks.length) { try { push(rec.picks.at(-1).sha); } catch { /* already there, or the objects are gone: the checks below decide */ } }
   fetchRef(git, staging);
   const stagingTip = tipOf(git, staging);
-  let head = rec.picks.at(-1)?.sha ?? rec.snapshot;
+  const from = rec.picks.at(-1)?.sha ?? rec.snapshot;
+  let head = from;
+  const had = rec.picks.length;
   const picked = [];
-  for (const p of await blockerPrs({ io, repo, staging, issues })) {
+  let list;
+  if (prs) { try { list = await namedPrs({ io, repo, staging, nums: prs }); } catch (e) { return { err: String(e?.message ?? e) }; } }
+  else list = await blockerPrs({ io, repo, staging, issues });
+  for (const p of list) {
     const orig = p.mergeCommit.oid;
     if (rec.picks.some((k) => k.orig === orig) || isAncestor(git, orig, head)) continue;
-    if (!isAncestor(git, orig, stagingTip)) return { err: `fix #${p.number} (${orig}) is not on ${staging}` };
+    const undo = (err) => { rec.picks.length = had; return { err }; };
+    if (!isAncestor(git, orig, stagingTip)) return undo(`fix #${p.number} (${orig}) is not on ${staging}`);
     let tree;
-    try { tree = pickTree(git, head, orig); } catch (e) { return { err: `cherry-pick of #${p.number} (${orig}) onto ${rec.branch} conflicts: resolve it by hand` }; }
+    try { tree = pickTree(git, head, orig); } catch { return undo(`cherry-pick of #${p.number} (${orig}) onto ${rec.branch} conflicts: it does not apply cleanly, nothing was picked and conflicts are never resolved automatically. Fall back to a fresh cut: close this release and run forgedock release again`); }
     const [an, ae, ad] = git(["log", "-1", "--format=%an%n%ae%n%aI", orig]).trim().split("\n");
     const msg = `${git(["log", "-1", "--format=%B", orig]).trimEnd()}\n\n(cherry picked from commit ${orig})\n`;
     const sha = git(["commit-tree", tree, "-p", head, "-F", "-"], { input: msg, env: { GIT_AUTHOR_NAME: an, GIT_AUTHOR_EMAIL: ae, GIT_AUTHOR_DATE: ad, ...committer(git) } }).trim();

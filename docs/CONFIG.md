@@ -917,6 +917,17 @@ With `release.mode: snapshot` staging is never frozen. Lanes and batches keep ru
 - **No freeze.** Do not pause batches for a release. `forgedock orchestrate --pause` with a reason that mentions a release still pauses, and prints that releases do not need a freeze.
 - **`mode: freeze` (the default when `release.mode` is unset) is unchanged:** staging HEAD is the release PR head, lanes and open PRs refuse the cut, and batches are held at K=1.
 
+### Blocker fixes by cherry-pick (#6830)
+
+In `release.mode: snapshot` a confirmed blocker costs only its fix, not a new release:
+
+1. Fix it with a normal PR into `branches.staging` (a lane or a hand fix). The release PR stays open; the job stops with `blocked: review blockers #A`.
+2. `forgedock release fix <release id> --pr <N> [--merge]` cherry-picks exactly that merged PR's commit onto the pinned `release/<id>` branch (recorded as a `fix` pick in `FORGE:RELEASE`) and resumes the job. Without the verb, a resume (`forgedock release --resume <id>`) does the same automatically for every merged PR that closes one of the blocker issues or carries the `release-blocker` label.
+3. Only the pick is reviewed: ci-green waits for the required checks on the new head, then ONE delta review (`review-staging --delta`) covers the picked diff. A clean delta review plus green CI re-evaluates the gate and the release merges on GATE_PASS (`--merge` or `release.auto_merge`). Staging commits made meanwhile are not in the release.
+4. A pick that does not apply cleanly stops with that reason (nothing is picked, nothing pushed, conflicts are never resolved automatically). The fallback is the fresh cut: close the release and run `forgedock release` again.
+
+Unchanged: review findings are never fixed inside the release PR by hand, and non-blocking findings are only filed. `mode: freeze` (the default) keeps the stop-and-cut-fresh verdict below. A managed release picks only through the automatic path on resume.
+
 ### Default release flow: the v1.0 contract (#6164)
 
 `forgedock release` and `forgedock review-staging` follow the original release contract of `commands/review-pr-staging.md` (commit dcfb86bf, 2026-06-05), restored as the default for every repo. There is no switch to turn it off.
@@ -929,7 +940,7 @@ With `release.mode: snapshot` staging is never frozen. Lanes and batches keep ru
    - the rest are listed under "## Non-blocking notes" on the release PR with the reason, never dropped.
 
    Nothing the review finds is fixed inside the release PR: no review fix lanes and no review-driven delta passes. A head that moves during review stops the job; re-run it.
-4. **Verdict**: a CONFIRMED CRITICAL/HIGH finding (or a failed guard) means BLOCK. The job stops with `blocked: review blockers #A #B`, the release PR is closed, the blocker issues are added to the repo's open orchestrate batch (`orchestrate --add`) when one exists, and the next release starts fresh after they merge (the open-finding gate enforces it). Without blockers the release merges on GATE_PASS and everything else stays filed for later.
+4. **Verdict**: a CONFIRMED CRITICAL/HIGH finding (or a failed guard) means BLOCK. The job stops with `blocked: review blockers #A #B`, the release PR is closed, the blocker issues are added to the repo's open orchestrate batch (`orchestrate --add`) when one exists, and the next release starts fresh after they merge (the open-finding gate enforces it). Without blockers the release merges on GATE_PASS and everything else stays filed for later. In `release.mode: snapshot` (#6830) a blocker does not close the release PR or force a fresh cut: see [Blocker fixes by cherry-pick](#blocker-fixes-by-cherry-pick-6830).
 5. `forgedock review-staging <PR>` pre-dispatch (also `--delta`) runs the gate, then refuses while a required check is pending or failing (`CI not green on <sha> (pending: ..., failing: ...)`); `--allow-ci-pending` overrides and is recorded in the route marker. `--gate-only` runs just the open-finding gate.
 6. `release status` prints `timing`: `ci_green_min`, `review_min`, `fix_rounds`, `review_passes`; the release ledger mirrors them.
 
@@ -970,7 +981,7 @@ The forge.yaml reader handles two levels, so the rehearsal block is written as t
 | `rehearsal_blocking` | boolean | No | `true` (default): a failure files one `release-blocker` issue per release head (a re-run at the same head comments on it) with the output tail and the head SHA, and stops the job before promotion; fix it and `--resume <id>`. `false`: the failure is recorded and promotion goes on. |
 | `mode` | `snapshot` \| `freeze` | No | `freeze` (default) is the original behaviour: the release PR head is `branches.staging`, preflight refuses while a lane runs or a PR targets staging, and every batch is held at K=1 until the job ends. `snapshot` (#5276) cuts `release/<id>` from a staging SHA and opens `release/<id>` → `branches.default`; lanes keep merging to staging and no batch K is touched. A `FORGE:RELEASE` record (snapshot SHA, base/head range, bundle PRs, issues, cherry-picks) is kept in the job state and as a hidden marker in the PR body. Only one release branch may exist at a time. Promotion is unchanged (merge commit, `--match-head-commit`) but is stopped unless the head is the snapshot plus exactly the recorded cherry-picks. The branch is deleted after post-merge; fixes are already on staging, so nothing is back-merged. The rolling-staging model of `snapshot` is described in [Rolling staging](#rolling-staging-no-freeze-6829). |
 | `branch_pattern` | string | No | Snapshot branch name; `{date}` is `YYYYMMDD`, `{n}` counts the day's release PRs. Default `release/{date}-{n}`. Everything under the pattern's prefix before `{` counts as a release in flight. |
-| `fix_mode` | `cherry-pick` \| `recut` | No | Snapshot mode only. `cherry-pick` (default): after a fix lane merges to staging, the merged commits of PRs labelled `release-blocker`, or closing a `release-blocker` issue or the blocking issue the job filed, are cherry-picked onto `release/<id>` (a clean pick only; a conflict blocks the job) and appended to `FORGE:RELEASE`. `recut` (#6829: the branch is pinned, it no longer moves to the staging tip): the same picks, plus the `main-sync` merge of a p0 that landed on the default branch after the cut. |
+| `fix_mode` | `cherry-pick` \| `recut` | No | Snapshot mode only. `cherry-pick` (default; also `forgedock release fix <id> --pr <N>`, #6830): after a fix merges to staging, the merged commits of PRs labelled `release-blocker`, or closing a `release-blocker` issue or the blocking issue the job filed, are cherry-picked onto `release/<id>` (a clean pick only; a conflict blocks the job) and appended to `FORGE:RELEASE`. `recut` (#6829: the branch is pinned, it no longer moves to the staging tip): the same picks, plus the `main-sync` merge of a p0 that landed on the default branch after the cut. |
 
 ### Managed release: nightly and budget (#5569)
 
@@ -1244,6 +1255,7 @@ These keys are rejected by `release check-config` until their phase ships:
 |---------|---------|
 | `forgedock release` | Run the staging to default release as one resumable job (`--merge`, `--watch`, `--resume <id>`). |
 | `forgedock release p0` | Hotfix lane for an issue or branch (`--units`, `--preempt`, `--yes`). |
+| `forgedock release fix` | `fix <release id> --pr <N> [--merge]` (#6830): cherry-pick a merged staging PR (a blocker fix) onto the pinned release branch, then resume the job: CI on the new head, one delta review of the pick, gate, merge on GATE_PASS. |
 | `forgedock release verify` | Verify a release sha, or re-run deploy verification of a release id. |
 | `forgedock release recover` | Recover a release that stopped mid-deploy. |
 | `forgedock release deploy` | Deploy stage engine (`deploy.engine`): `--plan [<id>] [--sha]` lists the stages that would run and why; `--resume <id> [--sha]` continues from the first failed or incomplete stage. |
