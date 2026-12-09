@@ -132,4 +132,8 @@ exit 0
     assert.ok(!out.includes("9#R9"), out);
     assert.match(out, /not planned: dup of #5 b <!-- FORGE:KEY: 11#R1 -->$/);
   });
+  it("SEC-2: a --!> comment closer ends the comment and keeps the text after it (#6856)", () => {
+    const out = applyLedgerUpdate("- [ ] R1 one <!-- FORGE:KEY: 11#R1 -->", 11, { reason: "not_planned", why: "dup <!-- FORGE:KEY: 9#R9 --!> then y" });
+    assert.match(out, /not planned: dup then y <!-- FORGE:KEY: 11#R1 -->$/);
+  });
 });
