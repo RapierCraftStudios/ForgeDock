@@ -58,6 +58,17 @@ const HUMAN = /\b(credentials?|secrets?\b.*\b(needed|missing|required)|api[ -]?k
 export const HUMAN_LABEL = /^(human[:/-].+|needs?-(credentials|spend|customer|promotion|product-decision))$/i;
 export const humanCode = (row, labels = []) => labels.some((l) => HUMAN_LABEL.test(l)) || (row?.outcome === "needs-human" && !row?.conformance && HUMAN.test(String(row?.detail ?? "")));
 
+/**
+ * #6763: batch members the selector matches again whose row says `merged`: the issue was reopened (a failed production re-probe)
+ * and no longer carries `workflow:merged`. `closed` = merged members a poll saw leave the open list, so a merge whose issue has not closed yet
+ * is not a reopen. Not pending or running; a human-code label keeps it parked.
+ * @returns {number[]}
+ */
+export function reopenedMembers({ open, results, running, pending, closed }) {
+  return open.filter((o) => closed.has(o.number) && results.get(o.number)?.outcome === "merged" && !running.has(o.number) && !pending.includes(o.number)
+    && !(o.labels ?? []).includes("workflow:merged") && !humanCode(results.get(o.number), o.labels ?? [])).map((o) => o.number);
+}
+
 /** Failure details that are environmental (VM restart, mirror, network): a breaker tripped by them may close itself (#5947 classes). */
 export const environmentalDetail = (detail) => /\b(vm (restart|reboot)|restart(ed|ing)|mirror|network|dns|econn(reset|refused)|etimedout|connection (reset|refused|timed out)|net\.transient|sandbox\.lost|unreachable)\b/i.test(String(detail ?? ""));
 

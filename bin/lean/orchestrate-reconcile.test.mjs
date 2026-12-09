@@ -4,7 +4,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { orchestrate } from "./orchestrate.mjs";
-import { freezeKind, operatorCommands, readmitDue, backoffMs, humanCode, environmentalDetail, closesManually, needsDecisionDigest, diffSelection, parseSelected, selectArgs, DEFER_CAP_MS, HELD_COOLDOWN_MS } from "./reconcile.mjs";
+import { freezeKind, operatorCommands, readmitDue, backoffMs, humanCode, environmentalDetail, closesManually, needsDecisionDigest, diffSelection, reopenedMembers, parseSelected, selectArgs, DEFER_CAP_MS, HELD_COOLDOWN_MS } from "./reconcile.mjs";
 import { decideAutoReset } from "./clear-breaker.mjs";
 import { coverage } from "./batch.mjs";
 import { makeReconcile } from "../engine-cli.mjs";
@@ -32,6 +32,12 @@ describe("selector reconcile (R2, R13)", () => {
   it("diffSelection joins matches and leaves closed pending issues, never running ones", () => {
     const d = diffSelection({ open: [{ number: 5 }, { number: 6 }], members: [5, 7, 8], pending: [7], running: new Set([8]), results: new Map() });
     assert.deepEqual(d, { join: [6], leave: [7] });
+  });
+  it("6763 reopenedMembers lists open matches with a merged row and no workflow:merged label", () => {
+    const results = new Map([[1, { outcome: "merged" }], [2, { outcome: "merged" }], [3, { outcome: "merged" }], [4, { outcome: "merged" }], [5, { outcome: "needs-human" }], [6, { outcome: "merged" }]]);
+    const open = [{ number: 1, labels: [] }, { number: 2, labels: ["workflow:merged"] }, { number: 3, labels: [] }, { number: 4, labels: ["human:credentials"] }, { number: 5, labels: [] }, { number: 6, labels: [] }, { number: 7, labels: [] }];
+    assert.deepEqual(reopenedMembers({ open, results, running: new Set([3]), pending: [6], closed: new Set([1, 2, 3, 4, 6]) }), [1]);
+    assert.deepEqual(reopenedMembers({ open, results, running: new Set(), pending: [], closed: new Set() }), [], "a merge whose issue never left the open list is not a reopen");
   });
   it("#6022 only a member the selector matched can leave: env.* issues, children, --add and argv members stay pending", () => {
     const d = diffSelection({ open: [{ number: 5 }], members: [5, 7, 9], pending: [7, 9], running: new Set(), results: new Map(), matched: new Set([5, 7]) });
