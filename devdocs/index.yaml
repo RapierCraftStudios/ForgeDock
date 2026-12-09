@@ -138,6 +138,13 @@ domains:
         authority: required
         token_cost: 900
 
+  flow:
+    description: "Dynamic per-issue workflows bin/flow/: step registry, workflow catalogue, invariant checker, FLOW_* events (flow.mode, default off)"
+    docs:
+      - path: modules/flow.md
+        authority: recommended
+        token_cost: 400
+
   decisions:
     description: "Auto-generated ADRs from TRAJECTORY decisions — prior tradeoffs with anchors. Architect injects overlapping ADRs as constraints before implementation."
     docs:
@@ -186,6 +193,12 @@ modules:
     path: modules/lean.md
     authority: required
     token_cost: 900
+
+  - name: flow
+    glob: "bin/flow/*"
+    path: modules/flow.md
+    authority: recommended
+    token_cost: 400
 
   - name: lean-transition-label
     glob: "scripts/transition-label*"

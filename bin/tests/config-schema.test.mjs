@@ -141,3 +141,11 @@ describe("ci.budget tier ceilings (#6377)", () => {
     assert.deepEqual(codes(BASE + "ci:\n  budget:\n    release_minutes: lots\n"), ["wrong-type:ci.budget.release_minutes"]);
   });
 });
+
+describe("flow.mode (#6721)", () => {
+  it("accepts a known mode and rejects an unknown one", () => {
+    assert.deepEqual(validateForgeYaml(BASE + "flow:\n  mode: shadow\n"), []);
+    assert.ok(codes(BASE + "flow:\n  mode: maybe\n").length > 0);
+    assert.ok(codes(BASE + "flow:\n  bogus: 1\n").length > 0);
+  });
+});

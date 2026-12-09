@@ -3,12 +3,12 @@
 /**
  * forge#4629: live A/B experiments. forge.yaml `experiment:` section (flat keys, the parser has one nesting level):
  *   id: light-vs-full          arms: light,full         ratio: 1,1 (weights, default equal)
- *   metrics: usd_median,wall_p50_ms,first_pass_rate,needs_human_rate (default all)
+ *   metrics: usd_median,wall_p50_ms,first_pass_rate,needs_human_rate (default: DEFAULT_EXPERIMENT_METRICS, the first four of EXPERIMENT_METRICS)
  *   targets: light.usd_median<=1.2xfull,light.first_pass_rate>=0.8   min_n: 10
  * The arm is a hash of (id, issue), so a re-run or resume keeps its arm. Pure; the stats report is bin/stats/experiment.mjs.
  * forge#5206: `<arm>.<key>: <value>` overrides a lane-shaping key for that arm only (ARM_OVERRIDE_KEYS); any other dotted
  * key or an invalid value makes the whole declaration invalid (null, reason warned), never a partial apply.
- * #6767: `until:` (ISO date, YYYY-MM-DD) and `exit_metric:` are the calibration period's end date and exit metric (NORTHSTAR #4); an invalid `until` is null.
+ * #6767: `until:` (ISO date, YYYY-MM-DD) and `exit_metric:` are the calibration period's end date and exit metric (NORTHSTAR #4); an invalid `until` or an `exit_metric` that is not a target text over declared arms is null (#6778).
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -63,6 +63,10 @@ export function parseExperiment(sec, { defaultMinN = 10, warn = () => {} } = {})
   const until = String(sec.until ?? "").trim();
   if (until && !(/^\d{4}-\d{2}-\d{2}(?:T[\d:.]+Z?)?$/.test(until) && !Number.isNaN(Date.parse(until)))) { warn(`until: "${until}" is not an ISO date`); return null; }
   const exitMetric = String(sec.exit_metric ?? "").trim();
+  if (exitMetric) { // #6778: only the target form is evaluable; anything else would silently read as not met
+    const t = parseTargetText(exitMetric), why = !t ? "is not a target" : !arms.includes(t.arm) ? `arm "${t.arm}" is not declared` : !EXPERIMENT_METRICS.includes(t.metric) ? `metric "${t.metric}" is unknown` : t.vs && !arms.includes(t.vs) ? `arm "${t.vs}" is not declared` : null;
+    if (why) { warn(`exit_metric: "${exitMetric}" ${why}; expected <arm>.<metric><=|>=<number>[x<arm>], e.g. thin.merge_rate>=0.9xcurrent (metrics: ${EXPERIMENT_METRICS.join(", ")})`); return null; }
+  }
   const overrides = Object.fromEntries(arms.map((a) => [a, {}]));
   for (const [k, raw] of Object.entries(sec)) {
     if (!k.includes(".")) continue;

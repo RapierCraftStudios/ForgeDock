@@ -334,3 +334,11 @@ describe("verify.budget (#6714)", () => {
     assert.equal("budget" in parseVerify({ budget: "x" }), false);
   });
 });
+
+describe("verifyReport thin gate wording (#6784)", () => {
+  it("with no kept probes, a failing declared check is labelled a check, not a probe", () => {
+    const g = (thin) => verifyReport({ head: "abc", thin }).gates.find((x) => x.id === "thin.probes");
+    assert.deepEqual(g({ probes: 0, failing: ["check1"] }).evidence, ["declared check check1 fails at the merge head"]);
+    assert.deepEqual(g({ probes: 2, failing: ["p1", "check1"] }).evidence, ["probe p1 fails at the merge head", "probe check1 fails at the merge head"]);
+  });
+});

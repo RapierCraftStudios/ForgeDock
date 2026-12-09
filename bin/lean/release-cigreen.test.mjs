@@ -261,6 +261,12 @@ describe("ci-green reuses a green staging result for an identical tree (#6603)",
     const r2 = await ciGreenWait(rctx(s2), 7, { noFix: true });
     assert.equal(r2.red, true); assert.deepEqual(r2.failing, ["Spec marker"]);
   });
+  it("never waits on the release's own pending deploy gate status on a reused tree", async () => {
+    const gate = { name: "forge/deploy-gate", bucket: "pending", link: "" };
+    const s = reuseSeam({ required: ["build", "CodeQL"], headSnaps: [[named("build", "pass"), named("CodeQL", "pass"), gate]], stagingChecks: green });
+    const r = await ciGreenWait(rctx(s), 7);
+    assert.equal(r.ok, true); assert.equal(s.log.filter((x) => x === "sleep").length, 0);
+  });
   it("still awaits base-relative checks on a reused tree", async () => {
     const s = reuseSeam({ headSnaps: [[named("build", "pending"), named("CodeQL", "pending")], [named("build", "pending"), named("CodeQL", "pending")], [named("build", "pending"), named("CodeQL", "pass")]], stagingChecks: green });
     const r = await ciGreenWait(rctx(s), 7);

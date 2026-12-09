@@ -2879,10 +2879,10 @@ export async function runCore(o) {
       // #4451: a light try skips the hotspots and the context pack; an upgrade computes them before the plan call
       const ffSource = fastForwardSource(o.light), ffFresh = !planOnly && ffSource === "investigation" && !frozen && !resumed && !salvagedRef && !recover; // #5426: the text verdict above is only a shadow signal then
       const lightTry = !planOnly && ffSource === "text" && elig.light && !hotLate && !frozen && !resumed && !salvagedRef && !recover;
-      // #6768: the thin lane (lean.lane_mode thin) takes a fresh lane that no other path already owns; riskPaths, a remote sandbox (the probes live on this host) and a host without a command runner stay on the current lane
+      // #6768: the thin lane (lean.lane_mode thin) takes a fresh lane that no other path already owns; riskPaths and a host without a command runner stay on the current lane; a remote-placed lane runs thin in its sandbox (#6785)
       const riskNamed = riskPathHits(namedPaths(iss.body ?? ""), riskPaths).length > 0;
-      const thinTry = laneMode === "thin" && !planOnly && !frozen && !resumed && !salvagedRef && !recover && !isSplit && !riskNamed && o.placement?.where !== "remote" && typeof io.runCommand === "function";
-      if (laneMode === "thin" && !thinTry) { const why = Object.entries({ plan_only: planOnly, frozen: Boolean(frozen), resumed: Boolean(resumed), salvaged: Boolean(salvagedRef), recover: Boolean(recover), split: isSplit, risk_path: riskNamed, remote_placement: o.placement?.where === "remote", no_command_runner: typeof io.runCommand !== "function" }).filter(([, v]) => v).map(([k]) => k); ev({ event: "THIN_SKIPPED", reasons: why }); T.decisions.push(`Thin lane mode requested: this lane takes the current path (${why.join(", ")})`); }
+      const thinTry = laneMode === "thin" && !planOnly && !frozen && !resumed && !salvagedRef && !recover && !isSplit && !riskNamed && typeof io.runCommand === "function";
+      if (laneMode === "thin" && !thinTry) { const why = Object.entries({ plan_only: planOnly, frozen: Boolean(frozen), resumed: Boolean(resumed), salvaged: Boolean(salvagedRef), recover: Boolean(recover), split: isSplit, risk_path: riskNamed, no_command_runner: typeof io.runCommand !== "function" }).filter(([, v]) => v).map(([k]) => k); ev({ event: "THIN_SKIPPED", reasons: why }); T.decisions.push(`Thin lane mode requested: this lane takes the current path (${why.join(", ")})`); }
       if (!lightTry) hotFacts = namedHot; // #4451: a light try still gives its builder no hotspot facts
       enumList = io.enumeratingTests ? ((await within(io.enumeratingTests({ cwd: wt, paths: namedPaths(iss.body ?? "") }), waitMs)) ?? []) : [];
       if (enumList === TIMED_OUT) enumList = [];
@@ -2934,8 +2934,9 @@ export async function runCore(o) {
         thinTried = true;
         if (parseProbesMode(o.verify?.probes) !== "off") { ev({ event: "THIN_CONFLICT", with: "verify.probes", mode: o.verify.probes }); T.anomalies.push("verify.probes and lean.lane_mode thin are both on: this thin lane is gated by its own independent probes; verify.probes applies only if the lane falls back to the current gates"); }
         const authorTrusted = isTrustedActor({ association: await issueAssociation(ghc, repo, issue), type: iss.author?.is_bot ? "Bot" : "User", login: iss.author?.login }); // #6756: the tester reads the issue text only for a trusted author
-        const tmpRoot = runTmp ?? process.env.TMPDIR ?? "/tmp", baseDir = `${tmpRoot}/thin-base-${issue}`, probeDir = `${tmpRoot}/thin-probes-${issue}`;
+        const tmpRoot = o.placement?.where === "remote" ? `${wt}/${LEAN_DIR}/thin` : (runTmp ?? process.env.TMPDIR ?? "/tmp"), baseDir = `${tmpRoot}/thin-base-${issue}`, probeDir = `${tmpRoot}/thin-probes-${issue}`;
         const probeMs = thinCfg.probeTimeoutS * 1000;
+        const issueHash = createHash("sha256").update(`${iss.title ?? ""}\n${iss.body ?? ""}`).digest("hex").slice(0, 12); // #6776: ties the FORGE:THIN_PROBES artifact to the issue text it was written for
         const probeRun = ({ where, entries }) => phaseLedger.during("thin_probe", async () => { // sequential: a probe is one script; the lane's own heavy slots stay free for the builder
           const out = {};
           for (const m of entries) {
@@ -2980,7 +2981,7 @@ export async function runCore(o) {
           if (snap) thinSnap = { ...thinSnap, ...snap };
           if (!thinSnap) return;
           if (thinState?.kept) thinSnap = { ...thinSnap, kept: thinState.kept.map((m) => m.id) }; // the keep list is a copy: a merge-gate ruling can drop a probe after the snapshot
-          const parts = renderThinArtifactParts({ base, ...thinSnap, ...(thinGatedHash ? { gated: thinGatedHash } : {}) });
+          const parts = renderThinArtifactParts({ base, ...thinSnap, issueHash, ...(thinGatedHash ? { gated: thinGatedHash } : {}) });
           const mine = allComments().filter((c) => /^\s*<!--\s*FORGE:THIN_PROBES\b/.test(String(c?.body ?? "")) && trustedC(c));
           for (let i = 0; i < parts.length; i++) {
             const body = capComment(parts[i]);
@@ -3000,6 +3001,7 @@ export async function runCore(o) {
             restore: async () => { // #6769: a relaunched lane rebuilds its probes from the FORGE:THIN_PROBES comment of the earlier run and never reruns the tester
               const art = readThinArtifact(allComments(), { trusted: trustedC }); // a probe is executed code: only a trusted author's comment counts
               if (!art?.probes?.length) return null;
+              if (art.issue !== issueHash) { ev({ event: "THIN_RESTORE_DISCARDED", reason: "issue_text_changed", artifact_issue: art.issue ?? null, issue: issueHash }); T.decisions.push("Thin lane: the FORGE:THIN_PROBES artifact was written for different issue text (or carries no issue hash); it is discarded and the tester runs again"); return null; } // #6776
               for (const m of art.probes) if (/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(m.file)) await io.fs.write(`${probeDir}/${m.file}`, m.code ?? "");
               T.decisions.push(`Thin lane: ${art.probes.length} probe(s) restored from the FORGE:THIN_PROBES comment; the tester was not run again`);
               return art;
@@ -3036,6 +3038,10 @@ export async function runCore(o) {
         if (!fallback && tr.stop === "no_ruling") { // #6769: a dispute the adjudicator gave no parseable ruling on is neither dropped nor sent back: a human decides
           return await needsHuman(`The thin lane's builder disputed probe(s) ${tr.unruled.join(", ")} and the adjudicator gave no parseable ruling; nothing merged. The branch holds the builder's work:\n${tr.unruled.map((id) => `- probe ${id}: ${String(tr.probeState.disputeLog[id] ?? "").split("\n")[0].slice(0, 200)}`).join("\n")}`, OUTCOME_CODES.THIN_DISPUTED);
         }
+        if (!fallback && tr.stop !== "no_ruling" && (tr.kept?.length ?? 0) === 0) { // #6784: every kept probe was ruled invalid: no oracle remains, so the lane takes today's gates (conformance review) rather than merge on declared checks alone
+          fallback = "no_oracle_after_disputes";
+          ev({ event: "THIN_SKIPPED", fallback, reasons: [fallback], dropped_invalid: Object.keys(tr.probeState?.rulings ?? {}).filter((id) => tr.probeState.rulings[id] === "invalid") });
+        }
         if (!fallback && tr.stop !== "all_pass") {
           const list = [...tr.probeFail.map((m) => `- probe ${m.id}${m.checks ? `: ${m.checks}` : ""}${tr.disputes[m.id] ? ` (disputed by the builder: ${String(tr.disputes[m.id]).split("\n")[0].slice(0, 200)})` : ""}`), ...tr.checkFail.map((c) => `- declared check \`${c.command}\` (exit ${c.rc})`)].join("\n");
           return await needsHuman(`The thin lane could not satisfy its independent acceptance probes (stopped: ${tr.stop} after ${tr.rounds} round(s)); nothing merged. The branch holds the builder's work:\n${list}`, OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED);
@@ -3051,7 +3057,8 @@ export async function runCore(o) {
         }
         if (fallback) {
           thinFallback = fallback; thinFell = true;
-          T.decisions.push(fallback === "no_oracle" ? `FORGE:DECISION: THIN_NO_ORACLE (${tr.reason}): no independent probe failed on the base tree, so none can gate this change; the lane runs today's gates (conformance review) rather than merge ungated`
+          T.decisions.push(fallback === "no_oracle_after_disputes" ? `FORGE:DECISION: THIN_NO_ORACLE_AFTER_DISPUTES: every kept probe was ruled invalid by the adjudicator, so no independent oracle remains; the lane runs today's gates (conformance review) rather than merge on declared checks alone`
+            : fallback === "no_oracle" ? `FORGE:DECISION: THIN_NO_ORACLE (${tr.reason}): no independent probe failed on the base tree, so none can gate this change; the lane runs today's gates (conformance review) rather than merge ungated`
             : `FORGE:DECISION: the thin lane fell back to today's gates (${fallback})`);
         } else {
           lightDone = true; thinGated = true; frozen = historyRows(tc); hash = contractHash(contractJson(frozen)); postContractHash = hash;
@@ -5123,6 +5130,13 @@ export async function runCore(o) {
       thinDisputes = Object.keys(thinState.disputeLog).length;
       ev({ event: "THIN_MERGE_GATE", head, reran: true, result: g.status, ...(g.stop ? { stop: g.stop } : {}), failing: g.failing ?? [] });
       thinGateResult = g.status;
+      if (g.status === "green" && (thinState?.kept?.length ?? 0) === 0) { // #6784: a dispute ruled invalid at the merge gate emptied the kept set: no oracle remains and the lane never had a conformance review, so it must not merge thin-gated
+        thinFallback = "no_oracle_after_disputes";
+        ev({ event: "THIN_SKIPPED", fallback: "no_oracle_after_disputes", reasons: ["no_oracle_after_disputes"], at: "merge_gate", dropped_invalid: Object.keys(thinState?.rulings ?? {}).filter((id) => thinState.rulings[id] === "invalid") });
+        T.decisions.push("FORGE:DECISION: THIN_NO_ORACLE_AFTER_DISPUTES: every kept probe was ruled invalid at the merge gate, so no independent oracle remains and the head never had a conformance review; nothing merged");
+        await reportVerify();
+        return await needsHuman("The thin lane's kept probes were all ruled invalid by the adjudicator at the merge gate: no independent oracle remains and the head has had no conformance review; nothing merged. A human (or a re-run on the current lane) must review it.", OUTCOME_CODES.THIN_DISPUTED);
+      }
       if (g.status === "green") { T.decisions.push(`Thin merge gate: the head moved after the probes last ran (${head.slice(0, 12)}); the kept probes and declared checks ran again and pass`); await reportVerify(); return null; }
       if (g.status === "fixed") {
         await gitPush(["push", "origin", branch]); // plain push of the builder's fix commit: never force
@@ -5438,7 +5452,7 @@ export async function runCore(o) {
 
     // #5839: with the train on every lane kind but a split hands over at PR-ready (a split is never resolved by an LLM and is re-split on the new base, so it stays in-lane).
     // The merge-time work of e2e, sequence-file and close-record lanes travels as a persisted post-merge record the train replays.
-    async function trainPlain() { return !isSplit; }
+    async function trainPlain() { return !isSplit && !thinGated; } // #6776: a thin-gated lane merges itself: the kept probes must pass at the merge head (thinGate), which a train handover would skip
     function postMergeRecord() {
       const pend = pendingRecord(), notes = [];
       const outcomeWait = Boolean(outcomeDecl) && closing.reason === "completed" && !pend.length; // #6739: the train closes the PR's part only

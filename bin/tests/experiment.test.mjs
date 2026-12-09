@@ -199,9 +199,9 @@ test("#5206 R3: the seam carries arm_overrides, stats counts per-arm applied run
 test("#6767 lane_mode is an arm override key; applyArmOverrides sets options.laneMode, and an invalid value voids the declaration", () => {
   assert.ok(Object.hasOwn(ARM_OVERRIDE_KEYS, "lean.lane_mode"));
   const w = [];
-  const e = parseExperiment({ id: "thin-vs-current", arms: "current,thin", "current.lean.lane_mode": "current", "thin.lean.lane_mode": "thin", until: "2027-01-31", exit_metric: "merge_rate" }, { warn: (m) => w.push(m) });
+  const e = parseExperiment({ id: "thin-vs-current", arms: "current,thin", "current.lean.lane_mode": "current", "thin.lean.lane_mode": "thin", until: "2027-01-31", exit_metric: "thin.merge_rate>=0.9xcurrent" }, { warn: (m) => w.push(m) });
   assert.deepEqual(w, []);
-  assert.deepEqual([e.until, e.exitMetric, e.overrides.thin, e.overrides.current], ["2027-01-31", "merge_rate", { "lean.lane_mode": "thin" }, { "lean.lane_mode": "current" }]);
+  assert.deepEqual([e.until, e.exitMetric, e.overrides.thin, e.overrides.current], ["2027-01-31", "thin.merge_rate>=0.9xcurrent", { "lean.lane_mode": "thin" }, { "lean.lane_mode": "current" }]);
   const seen = new Set();
   for (let i = 1; i <= 40; i++) {
     const { options, tag } = applyArmOverrides({ experiment: e, laneMode: "current" }, i);
@@ -224,9 +224,19 @@ test("#6767 until and exit_metric are optional; a bad until warns and voids the 
 
 test("#6767 a forge.yaml experiment block with lane_mode arms, until and exit_metric parses without warnings", () => {
   const dir = tmpDir("exp-thin-");
-  writeFileSync(join(dir, "forge.yaml"), "experiment:\n  id: thin-vs-current\n  arms: current,thin\n  current.lean.lane_mode: current\n  thin.lean.lane_mode: thin\n  until: 2027-01-31\n  exit_metric: merge_rate\n");
+  writeFileSync(join(dir, "forge.yaml"), "experiment:\n  id: thin-vs-current\n  arms: current,thin\n  current.lean.lane_mode: current\n  thin.lean.lane_mode: thin\n  until: 2027-01-31\n  exit_metric: thin.merge_rate>=0.9xcurrent\n");
   const w = [];
   const e = readExperiment(dir, (m) => w.push(m));
   assert.deepEqual(w, []);
-  assert.deepEqual([e.id, e.until, e.exitMetric, e.overrides.thin["lean.lane_mode"]], ["thin-vs-current", "2027-01-31", "merge_rate", "thin"]);
+  assert.deepEqual([e.id, e.until, e.exitMetric, e.overrides.thin["lean.lane_mode"]], ["thin-vs-current", "2027-01-31", "thin.merge_rate>=0.9xcurrent", "thin"]);
+});
+
+test("#6778 an exit_metric that is not a target over declared arms voids the declaration and names the expected form", () => {
+  for (const bad of ["merge_rate", "merge rate holds", "thin.merge_rate", "ghost.merge_rate>=1", "thin.nope>=1", "thin.merge_rate>=0.9xghost"]) {
+    const w = [];
+    assert.equal(parseExperiment({ id: "x", arms: "current,thin", exit_metric: bad }, { warn: (m) => w.push(m) }), null, bad);
+    assert.match(w[0], /exit_metric/, bad);
+    assert.match(w[0], /thin\.merge_rate>=0\.9xcurrent/, bad);
+  }
+  assert.equal(parseExperiment({ id: "x", arms: "current,thin", exit_metric: "thin.escape_rate<=0.1" })?.exitMetric, "thin.escape_rate<=0.1");
 });

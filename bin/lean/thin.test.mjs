@@ -327,10 +327,22 @@ describe("FORGE:THIN_PROBES parts and readThinArtifact (#6769)", () => {
     assert.equal(readThinArtifact([{ body: "no marker" }, null], { trusted: ok }), null);
   });
 
-  it("a single probe larger than one comment is cut with a visible note, never silently", () => {
-    const parts = renderThinArtifactParts({ base: "x", manifest: [man("p1")], code: { p1: big("p1", 2000) }, kept: ["p1"], max: 6000 });
-    assert.ok(parts.every((x) => x.length <= 6000));
-    assert.match(readThinArtifact(parts.map((body) => ({ body })), { trusted: ok }).probes[0].code, /\[truncated: this probe exceeds one comment\]/);
+  it("a single probe larger than one comment is split losslessly across parts (#6776), never cut", () => {
+    const code1 = big("p1", 2000) + "tricky `tick` <b> \\ \"q\"\n" + "x".repeat(20000);
+    const parts = renderThinArtifactParts({ base: "x", manifest: [man("p1"), man("p2")], code: { p1: code1, p2: "exit 1" }, kept: ["p1", "p2"], max: 6000, issueHash: "ih1" });
+    assert.ok(parts.length > 2);
+    assert.ok(parts.every((x) => x.length <= 6000), `every part fits: ${parts.map((x) => x.length)}`);
+    assert.ok(!parts.some((x) => /truncated: this probe/.test(x)));
+    const a = readThinArtifact(parts.map((body) => ({ body })), { trusted: ok });
+    assert.equal(a.probes[0].code, code1, "byte-identical after the join");
+    assert.equal(a.probes[1].code, "exit 1");
+    assert.equal(a.issue, "ih1");
+    assert.equal(readThinArtifact(parts.slice(0, -1).map((body) => ({ body })), { trusted: ok }), null, "a missing piece part gives no artifact");
+  });
+
+  it("the issue hash is absent from an artifact written without one", () => {
+    const parts = renderThinArtifactParts({ ...base, code: { p1: "exit 1", p2: "exit 1", p3: "exit 1" } });
+    assert.equal(readThinArtifact([{ body: parts[0] }], { trusted: ok }).issue, null);
   });
 
   it("no_ruling is a stop reason", () => assert.ok(STOP_REASONS.includes("no_ruling")));
