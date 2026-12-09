@@ -96,10 +96,17 @@ export function holdComment({ owner, reason, ttlH = DEFAULT_HOLD_TTL_H, now = Da
   return `${HOLD_MARKER} ${JSON.stringify({ owner: String(owner ?? "").trim(), reason: String(reason).trim(), expires: exp })}\n\nHeld by an operator; ForgeDock will not claim it until ${exp} (\`forgedock issue release <n>\` lifts it earlier).`;
 }
 
-/** The latest FORGE:HOLD record among comment bodies (strings or {body}), or null. */
+/** Comment author associations allowed to write a hold record: anyone else (a drive-by commenter) can neither pin nor release a hold. */
+export const TRUSTED_HOLD_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
+
+/** A raw string is internal; a gh comment object must carry a trusted authorAssociation. */
+const trustedComment = (c) => typeof c === "string" || TRUSTED_HOLD_ASSOCIATIONS.includes(String(c?.authorAssociation ?? "").toUpperCase());
+
+/** The latest FORGE:HOLD record among trusted comments (strings or gh {body, authorAssociation}), or null. */
 export function parseHold(comments) {
   let last = null;
   for (const c of comments ?? []) {
+    if (!trustedComment(c)) continue;
     const m = /^\s*FORGE:HOLD\s+(\{.*\})/m.exec(String(typeof c === "string" ? c : c?.body ?? ""));
     if (!m) continue;
     try { const j = JSON.parse(m[1]); last = { owner: String(j.owner ?? ""), reason: String(j.reason ?? ""), expires: j.expires ?? null }; } catch { /* a malformed record is ownerless */ }
