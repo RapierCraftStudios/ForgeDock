@@ -51,6 +51,11 @@ describe("promotion evidence (#6680)", () => {
     const traj = { body: `<!-- FORGE:TRAJECTORY -->\nmerged at ${SHA}`, author_association: "OWNER", user: { login: "x", type: "User" } };
     const t = await evaluateHold({ n: 7, repo: "o/r", io: io({}), def: "main", comments: [traj] });
     assert.equal(t.evidence, true, JSON.stringify(t));
+    const ghShape = { body: `<!-- FORGE:TRAJECTORY -->\nmerged at ${SHA}`, authorAssociation: "OWNER", author: { login: "x", is_bot: false } }; // `gh issue view --json comments` (issuewatch, parked-sweep)
+    const g = await evaluateHold({ n: 7, repo: "o/r", io: io({}), def: "main", comments: [ghShape] });
+    assert.equal(g.evidence, true, JSON.stringify(g));
+    const untrusted = await evaluateHold({ n: 7, repo: "o/r", io: io({}), def: "main", comments: [{ ...ghShape, authorAssociation: "NONE" }] });
+    assert.equal(untrusted.action, "clear");
   });
   it("post-release: the PR now on main clears the label (never needs-human)", async () => {
     const h = await hold({ prs: [PR], onDefault: true });

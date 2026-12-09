@@ -9,7 +9,10 @@
  */
 import { REMEDIATION_TRACKED_MARKER } from "./issuewatch-reconcile.mjs";
 import { closesRe } from "./probe.mjs";
-import { isTrustedComment } from "../engine/phases.mjs";
+import { isTrustedActor } from "../engine/phases.mjs";
+
+/** Trusted author of a comment in either shape: REST (`author_association`, `user`) or `gh --json comments` (`authorAssociation`, `author`). */
+const commentTrusted = (c) => isTrustedActor({ association: c?.authorAssociation ?? c?.author_association, type: c?.author?.is_bot ? "Bot" : c?.user?.type, login: c?.author?.login ?? c?.user?.login });
 
 export const WAITING_DEPENDENCY_LABEL = "workflow:waiting-dependency";
 
@@ -29,7 +32,7 @@ export function dependencyRefs(comments) {
 /** The sha of the newest trusted FORGE:TRAJECTORY `merged at <sha>` comment, or null. */
 function trajectorySha(comments) {
   for (const c of [...(comments ?? [])].reverse()) {
-    if (!String(c?.body ?? "").includes("FORGE:TRAJECTORY") || !isTrustedComment(c)) continue;
+    if (!String(c?.body ?? "").includes("FORGE:TRAJECTORY") || !commentTrusted(c)) continue;
     const m = /merged at ([0-9a-f]{7,40})\b/.exec(c.body);
     if (m) return m[1];
   }

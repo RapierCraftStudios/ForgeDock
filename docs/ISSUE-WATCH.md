@@ -120,7 +120,7 @@ A failed `gh` call raises an error that names the call. An HTTP 401 or 403 also 
 
 A closed issue is not taken on trust. When a claimed issue closes (in `per-issue` and `batch` modes), the watch checks:
 
-1. a PR from `feat/issue-<n>-lean` merged into the issue's lane;
+1. a PR of the fix merged into the issue's lane: the lane branch `feat/issue-<n>-lean`, any merged PR whose title or body closes the issue, or a trusted `FORGE:TRAJECTORY` `merged at <sha>` (#6849);
 2. the PR does not carry `review-degraded`;
 3. the issue's latest trusted `FORGE:REVIEW` passed: enforced `CONFORMS`, shadow `would PASS`, or a `review.trigger` skip. A shadow `would BLOCK` fails: shadow mode merges it anyway, and the watch reports that;
 4. every required check of the lane (branch protection and rulesets) is green on the merged head;
