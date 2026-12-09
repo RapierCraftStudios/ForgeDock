@@ -11674,6 +11674,31 @@ describe("thin lane (#6766)", () => {
       const rows = w.checkRuns.map((c) => JSON.parse(/```json\n([\s\S]*)\n```/.exec(c.text)[1]).gates.find((g) => g.id === "thin.probes"));
       assert.ok(rows.length && rows.every((g) => g?.ran && g.ok), "every check run of a thin lane carries a passing thin.probes row");
     });
+    it("a red merge gate is reported red on the forgedock/verify check run, never a stale green at the same head", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0, 1] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
+      w.checkRuns = []; w.io.createCheckRun = async (c) => { w.checkRuns.push(c); return { id: w.checkRuns.length, html_url: "https://github.com/o/r/runs/1" }; };
+      syncing(w);
+      const orig = w.io.runner; let builds = 0;
+      w.io.runner = async (c) => { const before = w.head, x = await orig(c); if (c.role === "builder" && c.resume && ++builds > 1) { w.head = before; return { ...x, text: "changed nothing" }; } return x; };
+      const r = await run(w, { dir, ...THIN, verify: { mode: "local", checkRun: true } });
+      assert.equal(r.code, "thin.probe_red");
+      const last = w.checkRuns.at(-1);
+      assert.notEqual(last.conclusion, "success", "the head that failed its probes is not reported green");
+      const row = JSON.parse(/```json\n([\s\S]*)\n```/.exec(last.text)[1]).gates.find((g) => g.id === "thin.probes");
+      assert.equal(row.ok, false);
+    });
+
+    it("a failing FORGE:THIN_PROBES artifact write after the step never fails the lane", async () => {
+      const w = tworld(), dir = tmpDir("thin-");
+      const gh0 = w.io.gh; let n = 0;
+      w.io.gh = async (a, opts) => {
+        const isArt = a.some((x) => /FORGE:THIN_PROBES/.test(String(x)));
+        if (isArt && ++n > 1) throw new Error("HTTP 422 body rejected");
+        return gh0(a, opts);
+      };
+      const r = await run(w, { dir, ...THIN });
+      assert.equal(r.terminalReason, "merged");
+    });
   });
 
   describe("FORGE:THIN_PROBES artifact and resume (#6769)", () => {

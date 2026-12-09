@@ -3065,7 +3065,7 @@ export async function runCore(o) {
           thinState = tr.probeState; thinProbedHead = await sessionHead(); thinVerify = { probes: tr.kept.length, failing: [] }; thinGatedHash = hash; thinGateDet = makeStuckDetector();
           const droppedInvalid = Object.keys(tr.probeState?.rulings ?? {}).filter((id) => tr.probeState.rulings[id] === "invalid");
           if (droppedInvalid.length) T.decisions.push(`FORGE:DECISION: THIN_ADJUDICATED: probe(s) ${droppedInvalid.join(", ")} ruled invalid by a fresh adjudicator and dropped from the gate (the ruling is in the FORGE:THIN_PROBES comment)`);
-          await thinPersist?.({ rounds: tr.rounds, stop: tr.stop }); // the artifact now also names the contract the probes gate
+          try { await thinPersist?.({ rounds: tr.rounds, stop: tr.stop }); } catch (e) { T.anomalies.push(`FORGE:THIN_PROBES artifact not written: ${String(e?.message ?? e).split("\n")[0].slice(0, 160)}`); } // best effort: the lane never fails for the comment; the artifact now also names the contract the probes gate
           /** One run of the kept probes and the declared checks on the lane worktree's head. -> {probeFail, checkFail, passed, results} or {done} when a base-red guard already ended the lane. */
           const thinProbeRound = async () => {
             let results, ck;
@@ -4835,8 +4835,11 @@ export async function runCore(o) {
       if (vcfg.checkRun !== true) return;
       let head = "";
       try { head = String(await git(["rev-parse", "HEAD"])).trim(); } catch { return; }
-      if (!head || verifyReported.has(head)) return;
-      verifyReported.add(head);
+      if (!head) return;
+      if (thinGated && thinProbedHead && head !== thinProbedHead) return; // #6769: the thin probes have not run at this head yet: thinGate reports it with the real result, never a stale step-time one
+      const vkey = `${head}|${thinGated && thinVerify ? JSON.stringify(thinVerify) : ""}`; // a changed thin result at the same head is reported again
+      if (verifyReported.has(vkey)) return;
+      verifyReported.add(vkey);
       const r = verifyReport({ head, ...verifyFacts, ...(thinGated && thinVerify ? { thin: thinVerify } : {}), contract: effective, result });
       let posted = false, url = null, error = null;
       try {
