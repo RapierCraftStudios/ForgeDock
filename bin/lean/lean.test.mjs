@@ -554,6 +554,20 @@ describe("core work-on", () => {
     assert.equal((await run(world({ changed: [] }))).terminalReason, "needs-human");
   });
 
+  it("#6679 a trusted FORGE:DECISION with a host-code terminal ends with at most one of host-task or none, never both", async () => {
+    const dec = { authorAssociation: "OWNER", author: { login: "op" }, url: "https://github.com/o/r/issues/7#issuecomment-9", body: "<!-- FORGE:DECISION -->\n## Decision\nSpend approved: agents do the work." };
+    const prod = { result: { status: "blocked", summary: "gated on read-only production telemetry: a host-only prod_monitor capability", block: { kind: "human", why: "credentials" } } };
+    const fin = { placement: { where: "remote", reason: "mode remote" }, recover: { code: "env.capability_remote", attempt: 2, final: true } };
+    const w = world({ ...prod, viewComments: [dec] });
+    await run(w, fin);
+    assert.ok(!w.edits.some((e) => e.some((x, i) => e[i - 1] === "--add-label" && (x === "needs-human" || x === "host-task"))), "approved decision: no blocker label: " + JSON.stringify(w.edits));
+    const n = world(prod); // no approval: host-task, and the same edit drops needs-human
+    await run(n, fin);
+    const e = n.edits.find((x) => x.includes("host-task"));
+    assert.ok(e && e.includes("--remove-label") && e[e.indexOf("--remove-label") + 1] === "needs-human", JSON.stringify(n.edits));
+    assert.ok(n.comments.some((c) => c.includes("FORGE:HOST_TASK") && c.includes("Cause:")), "the host-task names the real cause");
+  });
+
   it("#5080 a credentials block that is only read-only prod access ends host-task locally, env.capability_remote remotely, never builder.blocked; real credentials stay builder.blocked", async () => {
     const prod = { result: { status: "blocked", summary: "gated on read-only production telemetry: a host-only prod_monitor capability", block: { kind: "human", why: "credentials" } } };
     const lw = world(prod);

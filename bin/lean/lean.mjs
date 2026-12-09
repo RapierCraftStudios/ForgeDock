@@ -890,7 +890,7 @@ export async function runCore(o) {
     if (recoverUnlabelled && recover.final && (reason === "ci-pending" || reason === "budget-exceeded")) { // #4505: budget-exceeded too
       try {
         await post("FORGE:NEEDS_HUMAN", `## Needs human\n${laneRecoveryEvidence(reason, code, detail)}\n\nsig=${repeatSignature(code, detail)}\n\n_${usageLine()}_`);
-        await ghc(["issue", "edit", String(issue), "-R", repo, "--add-label", "needs-human"]);
+        await ghc(["issue", "edit", String(issue), "-R", repo, ...labelEditArgs("needs-human")]);
       } catch { /* best effort */ }
     }
     if (reason === "needs-human" || reason === "engine-error" || (recoverUnlabelled && recover.final && (reason === "ci-pending" || reason === "budget-exceeded"))) { // #6076: one version-stamped FORGE:LANE_AUDIT at the unhappy terminals; never changes how the lane ends
@@ -1003,6 +1003,7 @@ export async function runCore(o) {
       if (!(!recover && ENV_ENGINE_OWNED_CODES.includes(code)) && routed.route !== ROUTES.REPLAN && routed.route !== ROUTES.BASE_RED && routed.route !== ROUTES.AGENT_DO) {
         try { await ghc(["issue", "edit", String(issue), "-R", repo, ...labelEditArgs(routed.label ?? "needs-human")]); }
         catch (e) { labelFailed("label", e); }
+        if (routed.route === ROUTES.HOST_TASK) { try { await post("FORGE:HOST_TASK", `## Host task\nCause: ${why}\n\nA host-only capability or repo setting (for example a disabled workflow) is missing; set it on the host, then requeue.`); } catch { /* best effort */ } } // #6679: the real cause, so the host-task is actionable
       }
     } catch { /* best effort */ }
     return finish("needs-human", why, { code, ...extra, ...(recover ? { recovery: true } : {}) }, code);
