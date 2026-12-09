@@ -20,6 +20,8 @@ export const CI_GREEN_POLL_MS = 30_000;
 import { filingKeys } from "./release-subcritical.mjs";
 import { stampBody } from "./origin-stamp.mjs";
 export const CI_GREEN_MAX_WAIT_MIN = 40;
+/** Statuses the release itself resolves after ci-green (the deploy gate settles at review): never awaited here, or ci-green waits on its own later step until the deadline. */
+export const RELEASE_OWN_CHECKS = ["forge/deploy-gate", "forgedock/verify"];
 const SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
 const json = (s) => JSON.parse(String(s || "null"));
 /** `gh api --paginate --jq '.x[] | {..}'` prints one JSON object per line, across all pages. */
@@ -203,7 +205,7 @@ async function waitGreen(ctx, pr, seam) {
     }
     const st = ciState(checks, required);
     if (rec.reusedFrom) { // a PR-only check that is still running is waited for even when it is not a required one (review's pre-dispatch blocks on it)
-      const pend = checks.filter((k) => k?.bucket === "pending" && !checks.some((o) => o.name === k.name && o.bucket === "pass")).map((k) => String(k.name));
+      const pend = checks.filter((k) => k?.bucket === "pending" && !RELEASE_OWN_CHECKS.includes(String(k.name)) && !checks.some((o) => o.name === k.name && o.bucket === "pass")).map((k) => String(k.name));
       st.pending = [...new Set([...st.pending, ...pend])]; st.green = st.green && !pend.length;
     }
     if (st.green) {
