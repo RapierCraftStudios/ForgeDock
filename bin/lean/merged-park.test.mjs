@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mergedEvidence, repairMergedParked } from "./merged-park.mjs";
+import { mergedEvidence, repairMergedParked, repairReopenedTerminal, isClassSync } from "./merged-park.mjs";
 
 /** gh over a scripted issue: view, pr view, events, edit (records removals). */
 const ghFor = ({ view = {}, prs = {}, events = "", failRemove = [] } = {}) => {
@@ -60,5 +60,35 @@ describe("merged-park", () => {
     const gh = async (a) => { calls.push(a.join(" ")); return a[0] === "api" && a[1].includes("?state=open") ? JSON.stringify([{ number: 7, labels: [{ name: "workflow:merged" }, { name: "needs-human:external" }] }, { number: 9, pull_request: {}, labels: [{ name: "needs-human" }] }]) : ""; };
     const out = await repairMergedParked({ gh, repo: "o/r" });
     assert.deepEqual(out.map((r) => r.issue), [7]);
+  });
+});
+
+describe("repairReopenedTerminal (#6681)", () => {
+  const ev = (rows) => rows.map(([e, at, n = ""]) => `${e}\t${T(at)}\t${n}`).join("\n");
+  it("repairReopenedTerminal clears workflow:invalid after a later reopen", async () => {
+    const h = ghFor({ events: ev([["labeled", "2026-12-07T12:21:00Z", "workflow:invalid"], ["reopened", "2026-12-08T01:40:00Z"]]) });
+    const out = await repairReopenedTerminal({ gh: h.gh, repo: "o/r", issues: [{ number: 7, labels: [{ name: "workflow:invalid" }, { name: "source:class-sync" }] }] });
+    assert.deepEqual(out, [{ issue: 7, removed: ["workflow:invalid"] }]);
+    assert.ok(h.calls.some((c) => c.includes("--remove-label workflow:invalid")));
+  });
+  it("clears workflow:merged after a later reopen, and each label by its own labeled time", async () => {
+    const h = ghFor({ events: ev([["labeled", "2026-12-08T05:39:00Z", "workflow:merged"], ["reopened", "2026-12-08T06:00:00Z"], ["labeled", "2026-12-08T07:00:00Z", "workflow:invalid"]]) });
+    const out = await repairReopenedTerminal({ gh: h.gh, repo: "o/r", issues: [{ number: 7, labels: ["workflow:merged", "workflow:invalid"] }] });
+    assert.deepEqual(out, [{ issue: 7, removed: ["workflow:merged"] }]);
+  });
+  it("keeps a label applied after the reopen, an issue never reopened, and unreadable events", async () => {
+    const after = ghFor({ events: ev([["reopened", "2026-12-08T01:00:00Z"], ["labeled", "2026-12-08T02:00:00Z", "workflow:invalid"]]) });
+    assert.deepEqual(await repairReopenedTerminal({ gh: after.gh, repo: "o/r", issues: [{ number: 7, labels: ["workflow:invalid"] }] }), []);
+    const never = ghFor({ events: ev([["labeled", "2026-12-08T02:00:00Z", "workflow:invalid"]]) });
+    assert.deepEqual(await repairReopenedTerminal({ gh: never.gh, repo: "o/r", issues: [{ number: 7, labels: ["workflow:invalid"] }] }), []);
+    const bad = async () => { throw new Error("boom"); };
+    assert.deepEqual(await repairReopenedTerminal({ gh: bad, repo: "o/r", issues: [{ number: 7, labels: ["workflow:invalid"] }] }), []);
+    assert.ok(!after.calls.some((c) => c.includes("issue edit")));
+  });
+  it("class-sync issue is not closed on a verdict: isClassSync names only source:class-sync", () => {
+    assert.equal(isClassSync({ labels: [{ name: "source:class-sync" }] }), true);
+    assert.equal(isClassSync({ labels: ["bug", "source:class-sync"] }), true);
+    assert.equal(isClassSync({ labels: [{ name: "bug" }, { name: "class-sync" }] }), false);
+    assert.equal(isClassSync({}), false);
   });
 });

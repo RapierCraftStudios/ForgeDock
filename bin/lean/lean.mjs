@@ -5,6 +5,7 @@
  * ForgeDock registers everything on GitHub (labels, one register comment, PR, merge). No investigation, synthesis,
  * severity taxonomy, risk tiers or local CI gates. All effects are injected through `io` so it is unit-testable.
  */
+import { isClassSync } from "./merged-park.mjs";
 import { routeEscalation, ROUTES } from "./escalation-route.mjs";
 import { releaseMergeHold, ledgerIoFromGh } from "./release-merge-hold.mjs";
 import { parkedOf, parkedText } from "./parked.mjs";
@@ -3156,6 +3157,7 @@ export async function runCore(o) {
         const closes = ["invalid", "already-fixed"].includes(result?.status);
         if (closes || result?.status === "blocked") await flushStages(result, ["investigation"]); // the evidence comment for invalid/already-fixed
         T.validate = [result?.status ? String(result.status === "fixed" ? "CONFIRMED" : result.status).toUpperCase() : "CONFIRMED", `${evidence.length} evidence item(s)`];
+        if (closes && isClassSync(iss)) return await finish("invalid", `class-sync living issue: the ${result.status} verdict does not close it, only Herald does (#6681)`, {}); // left open, no terminal label
         if (closes && !evidence.length) return await needsHuman(`Builder reported "${result.status}" without evidence, so the issue is not closed automatically.\n\n${result.summary ?? "(no summary)"}`, OUTCOME_CODES.BUILDER_NO_EVIDENCE);
         const prodFail = closes ? prodFailureSignal(trustedComments) : null; // #5734: a recorded prod failure overrides ancestry
         if (prodFail) return await needsHuman(prodFailNote(result.status, prodFail), OUTCOME_CODES.BUILDER_NO_EVIDENCE);
@@ -5778,6 +5780,7 @@ export async function runCore(o) {
     const pendingKept = keepOpen; // a still-unfiled follow-up already kept it open
     const outcomeWait = Boolean(outcomeDecl) && closing.reason === "completed" && !keepOpen; // #6739: a declared outcome check closes the PR's part only
     if (outcomeWait) keepOpen = true;
+    if (isClassSync(iss)) keepOpen = true; // #6681: a Herald-owned living issue is closed only by Herald
     if (closing.checklist || closing.liveBlocked || closing.transferred || closing.held) keepOpen = true; // #5339: a transferred e2e/manual requirement is not met; // #5240: an unmet acceptance checkbox is not closed as completed; #5285: nor a default-on change with live acceptance deferred
     if (closing.liveBlocked) { // #5285: post what blocks the close
       try { await post("FORGE:TRACKED", `## Left open: live acceptance deferred on a default-on change\nMerged by PR #${pr}, but the rollout is live and these requirements still need live verification:\n${closing.blocks.map((b) => `- ${b.id} (flag ${b.flag})`).join("\n")}\n\nKeep the flag default-off until they are verified, or verify them and close.${closing.tracked.length ? ` Tracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the trajectory decision records it too */ }
