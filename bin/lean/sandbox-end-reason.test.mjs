@@ -83,6 +83,13 @@ describe("#6662: endings that carried no reason", () => {
     const r = await tr.result("s1");
     assert.deepEqual([r.terminalReason, r.code], ["deferred", "sandbox.agent_restart"]);
   });
+  it("#6772: relaunching a sandbox id forgets its earlier gone reading", async () => {
+    const tr = gone();
+    assert.equal(await tr.status("s1"), "gone");
+    await tr.launch({ id: "s1" }).catch(() => {});
+    assert.equal(await tr.result("s1"), null);
+    assert.equal(tr.endReason("s1"), null);
+  });
   it("a 404 result for a sandbox never seen gone stays null", async () => {
     assert.equal(await gone().result("s2"), null);
   });
