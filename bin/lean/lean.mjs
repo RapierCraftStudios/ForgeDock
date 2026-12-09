@@ -5130,6 +5130,13 @@ export async function runCore(o) {
       thinDisputes = Object.keys(thinState.disputeLog).length;
       ev({ event: "THIN_MERGE_GATE", head, reran: true, result: g.status, ...(g.stop ? { stop: g.stop } : {}), failing: g.failing ?? [] });
       thinGateResult = g.status;
+      if (g.status === "green" && (thinState?.kept?.length ?? 0) === 0) { // #6784: a dispute ruled invalid at the merge gate emptied the kept set: no oracle remains and the lane never had a conformance review, so it must not merge thin-gated
+        thinFallback = "no_oracle_after_disputes";
+        ev({ event: "THIN_SKIPPED", fallback: "no_oracle_after_disputes", reasons: ["no_oracle_after_disputes"], at: "merge_gate", dropped_invalid: Object.keys(thinState?.rulings ?? {}).filter((id) => thinState.rulings[id] === "invalid") });
+        T.decisions.push("FORGE:DECISION: THIN_NO_ORACLE_AFTER_DISPUTES: every kept probe was ruled invalid at the merge gate, so no independent oracle remains and the head never had a conformance review; nothing merged");
+        await reportVerify();
+        return await needsHuman("The thin lane's kept probes were all ruled invalid by the adjudicator at the merge gate: no independent oracle remains and the head has had no conformance review; nothing merged. A human (or a re-run on the current lane) must review it.", OUTCOME_CODES.THIN_DISPUTED);
+      }
       if (g.status === "green") { T.decisions.push(`Thin merge gate: the head moved after the probes last ran (${head.slice(0, 12)}); the kept probes and declared checks ran again and pass`); await reportVerify(); return null; }
       if (g.status === "fixed") {
         await gitPush(["push", "origin", branch]); // plain push of the builder's fix commit: never force

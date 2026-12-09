@@ -11699,6 +11699,19 @@ describe("thin lane (#6766)", () => {
       assert.equal(art.rulings.p1, "invalid");
     });
 
+    it("#6784 the last kept probe ruled invalid at the merge gate: no oracle and no review, so needs-human thin.disputed, never a thin-gated merge", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [0, 1, 0] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
+      syncing(w);
+      disputing(w, ["p1"], () => "RULING invalid: the issue states no such behaviour");
+      const r = await run(w, { dir, ...THIN });
+      assert.equal(r.terminalReason, "needs-human");
+      assert.equal(r.code, OUTCOME_CODES.THIN_DISPUTED);
+      assert.equal(w.merges.length, 0);
+      const sk = events(dir, "THIN_SKIPPED");
+      assert.deepEqual(sk.map((e) => [e.fallback, e.at]), [["no_oracle_after_disputes", "merge_gate"]]);
+      assert.equal(events(dir, "RUN_TERMINAL")[0].thin_fallback, "no_oracle_after_disputes");
+    });
+
     it("the gate reports through the forgedock/verify check run: a thin.probes gate row", async () => {
       const w = tworld({ probes: { p1: { base: 1, head: [1, 0] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
       w.checkRuns = []; w.io.createCheckRun = async (c) => { w.checkRuns.push(c); return { id: w.checkRuns.length, html_url: "https://github.com/o/r/runs/1" }; };
