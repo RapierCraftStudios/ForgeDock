@@ -370,6 +370,38 @@ resolve_milestone() { # sets MS_TITLE (empty = none): the parent's milestone, or
 
 [ "$TOTAL" -gt 0 ] || { finish "" 0; exit 0; }
 
+# #6686: with a declared owner tracker, per-batch aggregates of older runs (FORGE:EXTERNAL_BATCH / FORGE:HOST_BATCH) whose items are all
+# ticked or already listed in the owner tracker are closed as completed with a "rolled into #N" comment. Best effort: never changes stdout or the exit code.
+sweep_batch_trackers() {
+  [ -n "$OWNER_TRACKER" ] && [ -z "${DRY_RUN:-}" ] || return 0
+  local mk q n r body items it nm
+  gh api "repos/${REPO}/issues/${OWNER_TRACKER}" --jq '.body // ""' > "$TMP/owner.body" 2>/dev/null || return 0
+  grep -E '^- \[[ xX]\] `' "$TMP/owner.body" 2>/dev/null | sed -E 's/^- \[[ xX]\] `([^`]*)`.*/\1/' | while IFS= read -r it; do norm "$it"; echo; done > "$TMP/owner.have"
+  for mk in EXTERNAL_BATCH HOST_BATCH; do
+    q="FORGE:${mk}:"
+    for n in $(gh api -X GET search/issues -f per_page=50 -f q="\"${q}\" in:body repo:${REPO} is:issue is:open" 2>/dev/null | jq -r '[.items[].number] | sort | .[]' 2>/dev/null); do
+      [ "$n" = "$OWNER_TRACKER" ] && continue
+      r=$(gh api "repos/${REPO}/issues/${n}" 2>/dev/null) || continue
+      body=$(printf '%s' "$r" | jq -r --arg assoc "$TRUSTED_ASSOC" --arg logins "$TRUSTED_LOGINS" --arg q "$q" "$JQ_PRE"'
+        select(.pull_request == null) | select(trusted) | select(.state == "open") | select((.body // "") | contains($q)) | .body' 2>/dev/null) || continue
+      [ -n "$body" ] || continue
+      items=$(printf '%s\n' "$body" | grep -E '^- \[[ xX]\] `' | sed -E 's/^- \[([ xX])\] `([^`]*)`.*/\1\t\2/')
+      [ -n "$items" ] || continue
+      local stale=1
+      while IFS=$'\t' read -r st it; do
+        [ "$st" != " " ] && continue
+        nm=$(norm "$it"); grep -qxF -- "$nm" "$TMP/owner.have" || { stale=0; break; }
+      done <<EOF2
+$items
+EOF2
+      [ "$stale" = 1 ] || continue
+      gh issue comment "$n" -R "$REPO" --body "Rolled into #${OWNER_TRACKER}: every item here is ticked or tracked in the consolidated owner tracker." >/dev/null 2>&1 || true
+      gh issue close "$n" -R "$REPO" --reason completed >/dev/null 2>&1 || echo "file-deferred-followups: warning: could not close rolled-up tracker #${n}" >&2
+    done
+  done
+  return 0
+}
+
 # Phase 2: one aggregate per kind.
 INTO=""; FILED=0
 for CLS in $CLS_LIST; do
@@ -379,5 +411,6 @@ for CLS in $CLS_LIST; do
   FILED=$((FILED + FILED_NEW))
   while IFS="$SEP" read -r p w k fp cl; do printf '%s\t%s\n' "$p" "$FILED_N"; done < "$ITEMS_F"
 done
+sweep_batch_trackers
 finish "$INTO" "$FILED"
 exit 0

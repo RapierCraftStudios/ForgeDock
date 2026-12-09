@@ -20,7 +20,6 @@ import { makeDepCache } from "./depcache.mjs";
 import { makeHeavyIo, HEAVY_DEFER_CODE, HEAVY_DEFER_MARKER } from "./heavy.mjs";
 import { diskLow, ADMISSION_DEFAULTS } from "./admission.mjs";
 import { writeAtomic } from "./batch.mjs";
-import { sweepBatchTrackers } from "./tracker-sweep.mjs";
 import { schedDir } from "./sched.mjs";
 import { gatherContextFacts } from "./context.mjs";
 import { makePitfallStore } from "./pitfalls.mjs";
@@ -720,10 +719,6 @@ export function makeLeanIo({ repo, subagentModel = readSubagentModel() }) {
       const env = { ...process.env, ...(milestone ? { FORGE_FOLLOWUP_MILESTONE: String(milestone) } : {}), ...(defaultMilestone ? { FORGE_FOLLOWUPS_DEFAULT_MILESTONE: String(defaultMilestone) } : {}), ...(lane ? { FORGE_RELEASE_LANE: String(lane) } : {}), ...(batchId ? { FORGE_BATCH_ID: String(batchId) } : {}), ...(rollupLabel ? { FORGE_ROLLUP_LABEL: String(rollupLabel) } : {}), ...(ownerTracker ? { FORGE_OWNER_TRACKER: String(ownerTracker) } : {}), ...(postdeployRollup ? { FORGE_POSTDEPLOY_ROLLUP: String(postdeployRollup) } : {}) }; // #4724: the post-deploy rollup is one per release lane
       const out = await runWithInput("bash", [script("file-deferred-followups.sh"), "--parent", String(parent), "--repo", repo], tsv, 180000, env);
       return followupMap(out, items);
-    },
-    /** #6686: close per-batch aggregate trackers whose items are all ticked or carried by the owner tracker; best effort, never throws. */
-    async sweepBatchTrackers({ ownerTracker = null } = {}) {
-      try { return await sweepBatchTrackers({ repo, gh: run("gh"), ownerTracker }); } catch { return []; }
     },
     /**
      * forge#4163: forge.yaml env.setup, once per fresh lane worktree: `bash -c <command>` in cwd with the lane env.
