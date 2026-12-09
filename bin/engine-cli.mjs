@@ -3059,6 +3059,11 @@ async function sweepParkedFollowups({ repo, io, dryRun = false }) {
   } catch { return []; }
 }
 
+/** #6802: tick/strike ledger lines whose source issue closed; never throws. */
+async function sweepLedgerFollowups({ repo, io, dryRun = false }) {
+  try { const m = await import("./lean/ledger-sweep.mjs"); return await m.sweepLedgers({ repo, io, dryRun }); } catch { return []; }
+}
+
 /**
  * `forgedock schedd` (foreground; for a systemd-user unit: `ExecStart=forgedock schedd`) · `forgedock schedd status` (#4192)
  */
@@ -3769,6 +3774,8 @@ export async function probeFromCli(argv, deps = {}) {
     console.log(formatParkedSweepSummary(parkedRows) || "parked: nothing released");
     const orphanRows = await sweepOrphanPrFollowups({ repo, io: leanIo, dryRun: argv.includes("--dry-run") }); // #5505
     console.log((await import("./lean/orphan-pr.mjs")).formatOrphanSummary(orphanRows) || "orphan PRs: none");
+    const ledgerRows = await sweepLedgerFollowups({ repo, io: leanIo, dryRun: argv.includes("--dry-run") }); // #6802
+    console.log((await import("./lean/ledger-sweep.mjs")).formatLedgerSweepSummary(ledgerRows) || "ledgers: nothing to tick");
     try { // #6716: the post-release pass: due rollup items are measured, ticked, filed or marked stale
       const rr = await import("./lean/rollup-runner.mjs");
       console.log(`rollups: ${rr.formatRollupSummary(await rr.sweepRollups({ repo, cwd: process.cwd(), io: leanIo, dryRun: argv.includes("--dry-run"), ...(deps.spawn ? { spawn: deps.spawn } : {}) })) || "none"}`);
