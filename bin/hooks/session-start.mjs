@@ -337,7 +337,7 @@ ${nameNote}${repoNote}${descNote}${milestoneNote}
 | /analytics | Pull production analytics and create issues |
 | /autopilot | Autonomous platform improvement cycle |
 
-Hand-building an issue yourself? File it with \`/issue --hold\` (or run \`forgedock issue hold <n>\`) so watchers do not claim it; \`forgedock issue release <n>\` lifts it.
+Hand-building an issue yourself? File it with \`/issue --hold\` (or run \`forgedock issue hold <n> --reason "..."\`) so watchers do not claim it; \`forgedock issue release <n>\` lifts it.
 
 Run \`/help\` to see the full command list.
 To remove ForgeDock commands: \`npx forgedock uninstall\`${releasesBlock(dir, forgeYaml)}`;
