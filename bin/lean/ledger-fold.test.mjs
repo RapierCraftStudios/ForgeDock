@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseRows, dedupeRows, foldInto, foldFollowups } from "./ledger-fold.mjs";
+import { parseRows, dedupeRows, foldInto, foldFollowups, followupsFromCli } from "./ledger-fold.mjs";
 
 const tracker = (batch) => `## Problem\n\n### #100\n<!-- FORGE:DEFERRED_FROM: #100 -->\n\n- [ ] \`R4: measure latency\` — later\n- [x] \`R5: done\`\n- [ ] \`R6: capture\`\n\n<!-- FORGE:HOST_BATCH: ${batch} -->\n`;
 
@@ -70,4 +70,19 @@ test("fold creates exactly one ledger when missing; dry-run writes nothing", () 
   assert.equal(r.created, true);
   assert.equal(r.ledger, 900);
   assert.equal(live.calls.filter((c) => c[0] === "issue" && c[1] === "create").length, 1);
+});
+
+test("followupsFromCli rejects an unknown subcommand and a dry-run writes nothing", async () => {
+  await assert.rejects(() => followupsFromCli(["bogus"]), /usage: forgedock followups fold/);
+  const f = fakeGh([{ number: 10, body: tracker("b1"), labels: [{ name: "followup:host" }] }, { number: 5, body: "## L\n", labels: [{ name: "ledger:host" }] }]);
+  const out = [];
+  await followupsFromCli(["fold", "--dry-run", "--kind", "host"], { gh: f.gh, log: (m) => out.push(m) });
+  assert.equal(f.calls.filter((c) => ["create", "edit", "close", "comment"].includes(c[1])).length, 0);
+  assert.ok(out.some((m) => /DRY_RUN/.test(m)));
+});
+
+test("negative: a tracker without the batch marker is not folded", () => {
+  const f = fakeGh([{ number: 10, body: "- [ ] `R1: x`\n", labels: [{ name: "followup:host" }] }, { number: 5, body: "## L\n", labels: [{ name: "ledger:host" }] }]);
+  const [r] = foldFollowups({ gh: f.gh, kinds: ["host"] });
+  assert.deepEqual(r.folded, []);
 });
