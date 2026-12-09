@@ -478,3 +478,29 @@ describe("#6471: diagnoseIdleAdmission", () => {
     assert.equal(d.facts.running, 1); assert.equal(d.facts.hostedMin, 5);
   });
 });
+
+// #6666: DRAINED is its own cause, distinct from stalled.
+describe("drained (#6666)", () => {
+  const done = { order: [1], running: {}, pending: [], results: { 1: { outcome: "merged" } } };
+  it("0 running, 0 waiting and open issues excluded: a drained cause, no stalled", () => {
+    const h = evaluateHealth(done, { drained: { excluded: 52, summary: "host-task 13" } });
+    assert.deepEqual(h.causes.map((c) => c.code), ["drained"]);
+    assert.match(h.causes[0].detail, /52 open issues excluded.*host-task 13/);
+    assert.equal(h.recovery.some((r) => /--requeue/.test(r)), false);
+  });
+  it("negative: nothing excluded, running lanes, or pending work give no drained cause", () => {
+    assert.equal(evaluateHealth(done, { drained: { excluded: 0 } }).healthy, true);
+    assert.equal(evaluateHealth(done).healthy, true);
+    assert.deepEqual(evaluateHealth({ ...done, pending: [2] }, { drained: { excluded: 3 } }).causes.map((c) => c.code), ["stalled"]);
+    assert.equal(evaluateHealth({ ...done, running: { 2: {} } }, { drained: { excluded: 3 } }).healthy, true);
+  });
+  it("runCheck alerts once through drainedOf", async () => {
+    const dir = tmpDir("drained6666");
+    const batch = openBatch(dir, "b-6666");
+    batch.store.save?.(done);
+    const alerts = [];
+    const r = await runCheck({ batch, checkpoint: "T+15", drainedOf: async () => ({ excluded: 4, summary: "epic 4" }), alert: async (t) => alerts.push(t) });
+    assert.equal(r.causes[0]?.code, "drained");
+    assert.equal(alerts.length, 1);
+  });
+});
