@@ -71,4 +71,13 @@ describe("escapes: not-checked count and per-PR cache (#6778)", () => {
     await gatherEscapes({ repo: "o/r", now: NOW, gh: fakeGh([mk(1)], { calls }), cached });
     assert.equal(calls.filter((c) => c.startsWith("api")).length, 1);
   });
+  it("a record gathered with another link window is not reused", async () => {
+    const calls = [];
+    const first = await gatherEscapes({ repo: "o/r", now: NOW, windowDays: 3, gh: fakeGh([mk(1)], { calls }) });
+    assert.equal(first.records[0].windowDays, 3);
+    const cached = new Map(first.records.map((x) => [x.pr, x]));
+    calls.length = 0;
+    await gatherEscapes({ repo: "o/r", now: NOW + 1000, windowDays: 14, gh: fakeGh([mk(1)], { calls }), cached });
+    assert.equal(calls.filter((c) => c.startsWith("api")).length, 1);
+  });
 });

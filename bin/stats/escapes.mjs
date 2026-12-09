@@ -98,7 +98,7 @@ export async function gatherEscapes({ repo, days = WINDOW_DAYS, gh = defaultGh, 
   const j = async (args) => JSON.parse(await gh(args) || "[]");
   const merged = await j(["pr", "list", "-R", repo, "--state", "merged", "--search", `merged:>=${from}`, "--limit", String(PR_LIST_LIMIT), "--json", "number,title,body,headRefName,mergedAt,mergeCommit,additions,deletions,closingIssuesReferences"]);
   const allLane = merged.filter((p) => laneIssueOf(p) != null && /^feat\/issue-\d+/.test(p.headRefName ?? ""));
-  const final = (p) => { const c = cached?.get(p.number); return c && !c.unchecked && Date.parse(c.checkedAt) >= Date.parse(p.mergedAt) + windowDays * DAY; }; // checked after the window closed
+  const final = (p) => { const c = cached?.get(p.number); return c && !c.unchecked && (c.windowDays ?? WINDOW_DAYS) === windowDays && Date.parse(c.checkedAt) >= Date.parse(p.mergedAt) + windowDays * DAY; }; // checked after the window closed, with the same link window (a record gathered with another windowDays has other links)
   const lanePrs = allLane.filter((p) => !final(p)), reused = allLane.filter(final).map((p) => cached.get(p.number));
   const candFrom = from;
   const candPrs = await j(["pr", "list", "-R", repo, "--state", "all", "--search", `created:>=${candFrom}`, "--limit", "1000", "--json", "number,title,body,headRefName,createdAt"]);
@@ -120,7 +120,7 @@ export async function gatherEscapes({ repo, days = WINDOW_DAYS, gh = defaultGh, 
     const bugIssues = await j(["issue", "list", "-R", repo, "--state", "all", "--search", `created:>=${day(now - (days + 90) * DAY)}`, "--limit", "1000", "--json", "number,title,labels,state,stateReason,createdAt"]);
     blame = blameEscapes({ prs: merged, issues: bugIssues, git, now, minBlamedLines, isBug: isBugIssue, isGap: isGapIssue });
   }
-  const records = [...reused, ...linkEscapes({ lanePrs, candPrs, candIssues, reopens, windowDays, failed }).map((r) => ({ ...r, checkedAt: new Date(now).toISOString() }))];
+  const records = [...reused, ...linkEscapes({ lanePrs, candPrs, candIssues, reopens, windowDays, failed }).map((r) => ({ ...r, checkedAt: new Date(now).toISOString(), windowDays }))];
   return { upto, blame, records, unchecked: { prs: records.filter((r) => r.unchecked).length, truncated: merged.length >= PR_LIST_LIMIT } };
 }
 
