@@ -745,6 +745,20 @@ describe("#6831 release verification targets the release head, never the moving 
     assert.equal(r.stdout.trim(), `https://rc.test/${H1}/${H1}/none`);
     assert.equal((await real.runHook("exit 4", { sha: H1 })).code, 4);
   });
+  it("realSeam.runHook timeout kills the process group", async () => {
+    const real = realSeam({ repo: "o/r", def: "main", env: { PATH: process.env.PATH }, cwd: process.cwd(), io: { hookMs: 300 } });
+    const t0 = Date.now();
+    const r = await Promise.race([
+      real.runHook("sleep 30 & echo $! ; wait", { sha: H1 }),
+      new Promise((res) => setTimeout(() => res("HUNG"), 5000)),
+    ]);
+    assert.notEqual(r, "HUNG", "a grandchild holding stdout must not hang the hook");
+    assert.equal(r.code, 124);
+    assert.ok(Date.now() - t0 < 4000);
+    const pid = Number(r.stdout.trim().split("\n")[0]);
+    await new Promise((res) => setTimeout(res, 200));
+    assert.throws(() => process.kill(pid, 0), "grandchild is dead");
+  });
 });
 
 describe("#5516 makeLeanRunner fullSession", () => {
