@@ -39,6 +39,24 @@ describe("promotion evidence (#6680)", () => {
     const bad = { gh: async () => { throw new Error("rate limit"); } };
     assert.equal((await evaluateHold({ n: 7, repo: "o/r", io: bad, def: "main" })).action, "keep");
   });
+  it("a fix merged from a non-lane branch is evidence, found by its closing reference or FORGE:TRAJECTORY (#6849)", async () => {
+    const w = io({});
+    const hand = { number: 6, title: "fix: thing", body: "Closes #7", baseRefName: "staging", mergeCommit: { oid: SHA } };
+    const other = { number: 8, title: "unrelated", body: "mentions #77", baseRefName: "staging", mergeCommit: { oid: "b".repeat(40) } };
+    w.gh = ((orig) => async (a) => (a[0] === "pr" ? JSON.stringify(a.includes("--head") ? [] : [hand, other]) : orig(a)))(w.gh);
+    assert.equal((await evaluateHold({ n: 7, repo: "o/r", io: w, def: "main" })).evidence, true);
+    const none = io({});
+    none.gh = ((orig) => async (a) => (a[0] === "pr" ? JSON.stringify(a.includes("--head") ? [] : [other]) : orig(a)))(none.gh);
+    assert.equal((await evaluateHold({ n: 7, repo: "o/r", io: none, def: "main" })).action, "clear");
+    const traj = { body: `<!-- FORGE:TRAJECTORY -->\nmerged at ${SHA}`, author_association: "OWNER", user: { login: "x", type: "User" } };
+    const t = await evaluateHold({ n: 7, repo: "o/r", io: io({}), def: "main", comments: [traj] });
+    assert.equal(t.evidence, true, JSON.stringify(t));
+    const ghShape = { body: `<!-- FORGE:TRAJECTORY -->\nmerged at ${SHA}`, authorAssociation: "OWNER", author: { login: "x", is_bot: false } }; // `gh issue view --json comments` (issuewatch, parked-sweep)
+    const g = await evaluateHold({ n: 7, repo: "o/r", io: io({}), def: "main", comments: [ghShape] });
+    assert.equal(g.evidence, true, JSON.stringify(g));
+    const untrusted = await evaluateHold({ n: 7, repo: "o/r", io: io({}), def: "main", comments: [{ ...ghShape, authorAssociation: "NONE" }] });
+    assert.equal(untrusted.action, "clear");
+  });
   it("post-release: the PR now on main clears the label (never needs-human)", async () => {
     const h = await hold({ prs: [PR], onDefault: true });
     assert.equal(h.action, "clear");
