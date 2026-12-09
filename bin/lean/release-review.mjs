@@ -116,7 +116,6 @@ export function resolveSkillName(name, { configDir, read = (p) => readFileSync(p
 
 /** #6098: default reviewer fan-out on this host: max(4, cores / 2). Reviewers wait on the model API, not the CPU; 2 at a time made an 11-reviewer panel 6 serial waves. */
 export const defaultReviewParallel = (cores = cpus().length || 1) => Math.max(4, Math.floor(cores / 2));
-/** #6098: forge.yaml `review.max_parallel` (a positive integer) read from raw text; null when absent or invalid. */
 /**
  * #6850: the body of a filed review finding: the finding's own text (evidence, failure scenario, fix) under `## Problem`, so a lane
  * picking the issue up never starts blind and scripts/issue-create.sh has no section to fill with placeholders.
@@ -139,6 +138,7 @@ export function stopReason(lines) {
   return ls.length > 1 ? `${last} | after: ${ls[ls.length - 2].slice(0, 120)}` : last;
 }
 
+/** #6098: forge.yaml `review.max_parallel` (a positive integer) read from raw text; null when absent or invalid. */
 export function reviewMaxParallel(raw) {
   const lines = String(raw ?? "").split("\n");
   const at = lines.findIndex((l) => /^review:\s*(#.*)?$/.test(l));
