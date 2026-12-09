@@ -8,13 +8,14 @@
  * `gh` is injected (`(args) => stdout`), so the module is pure of the network.
  */
 import { stampBody } from "./origin-stamp.mjs";
+import { LEDGER_KEY_RE, keyParts } from "./ledger-sweep.mjs";
 
 export const FOLLOWUP_KINDS = {
   host: { tracker: "followup:host", ledger: "ledger:host", marker: "FORGE:HOST_BATCH", title: "host: consolidated host-task ledger (living)", extra: ["host-task"] },
   owner: { tracker: "followup:external", ledger: "ledger:owner", marker: "FORGE:EXTERNAL_BATCH", title: "owner: consolidated external prerequisites ledger (living)", extra: ["needs-human"] },
 };
 const ROW = /^- \[( |x|X)\] (.*)$/;
-const KEY = /<!--\s*ledger-key:\s*#(\d+)\s+(\S+)\s*-->/;
+const KEY = LEDGER_KEY_RE; // both writers' markers (#6848)
 const normText = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 
 /** Pure: rows of a tracker/ledger body as `{ idx, source, req, key, checked, text, line }`; the source is the `### #<n>` section or the marker. */
@@ -30,8 +31,8 @@ export function parseRows(body) {
     const mk = KEY.exec(line);
     const text = m[2].replace(KEY, "").trim();
     const code = /^`([^`]*)`/.exec(text)?.[1] ?? text;
-    const src = mk ? mk[1] : source;
-    const req = mk ? mk[2] : /^(R\d+)\b/.exec(code)?.[1] ?? `t:${normText(code)}`;
+    const src = mk ? String(keyParts(mk).source) : source;
+    const req = mk ? keyParts(mk).req : /^(R\d+)\b/.exec(code)?.[1] ?? `t:${normText(code)}`;
     rows.push({ idx, source: src, req, key: src ? `#${src} ${req}` : `t:${normText(code)}`, checked: m[1] !== " ", text, line });
   });
   return rows;
