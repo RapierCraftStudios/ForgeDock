@@ -22,6 +22,7 @@ import { planFiling, overflowNotes, trailingSelfFiling, DEFAULT_NONBLOCKING_BUDG
 import { parseFixConfig, collectFindings, blockingOf, compileBrief, roundsAt, recordRound, secondPush, secondPushOf, holdForOwner, jobsToRerun, inputHash, deferredOf } from "./release-fixloop.mjs";
 import { laneEnv } from "./release-credentials.mjs";
 import { ciGreenWait, addTiming, blockSetOf } from "./release-cigreen.mjs";
+import { resolveTarget, checkTargets, targetArgs, HOOK_STUCK_MS } from "./release-target.mjs";
 
 /** Delta passes after a head move: past it the job blocks for the manual path. Fix rounds are `ci.fix.max_rounds` (release-fixloop.mjs, default 1, #5567). */
 export const MAX_DELTA_PASSES = 2;
@@ -81,8 +82,8 @@ const headMoved = (lines) => /head moved since/.test((lines ?? []).join("\n"));
 /** #5516: commands/test-gate.md missing-config guard output, verbatim markers (consumed by review-staging-post.sh test-gate). */
 export const TEST_GATE_SKIP_NO_TESTS = "ADVISORY: verification.integration_tests is not configured in forge.yaml.\nNo tests to run. Emitting SKIP verdict.\n<!-- FORGE:TEST_GATE:SKIP|reason=no-tests-configured -->\n<!-- FORGE:TEST_GATE:RESULT=SKIP -->\n";
 /** #5516: the gate session's prompt names the exact Skill to invoke (prefixed on a plugin install). */
-export const testGatePrompt = (skill, bundle, def) =>
-  `Invoke the Skill "${skill}" with args: --prs "${(bundle ?? []).join(" ")}" --base ${def}\n\nPrint the complete gate output, ending with its FORGE:TEST_GATE:RESULT= marker. If the Skill cannot be invoked, say so and print no marker.`;
+export const testGatePrompt = (skill, bundle, def, target = null) =>
+  `Invoke the Skill "${skill}" with args: --prs "${(bundle ?? []).join(" ")}" --base ${def}${targetArgs(target)}\n\nPrint the complete gate output, ending with its FORGE:TEST_GATE:RESULT= marker. If the Skill cannot be invoked, say so and print no marker.`;
 /** #5516: count of `verification.integration_tests` entries in forge.yaml text; null when it cannot be read (the gate session then runs). */
 export function integrationTestCount(raw) {
   const lines = String(raw ?? "").split("\n");
@@ -138,7 +139,7 @@ export async function mapLimit(items, cap, fn) {
 }
 
 /** One review round at the current head: dispatch, test gate, head check, finalize. @returns {{moved: string}|{fail}|{ok}} */
-async function reviewRound({ seam, pr, def, delta }) {
+async function reviewRound({ seam, pr, def, delta, config = null }) {
   const pre = await seam.pre({ pr, delta });
   const m = pre.data;
   if (pre.code !== 0 || !m?.headSha) return { fail: `the pre-dispatch stopped (exit ${pre.code}): ${(pre.lines ?? []).slice(-2).join(" | ").slice(0, 300)}` };
@@ -163,8 +164,16 @@ async function reviewRound({ seam, pr, def, delta }) {
   // #5516: the missing-config guard of commands/test-gate.md is deterministic, so no session decides it; otherwise the gate
   // session gets a full tool set (Skill, Task, Bash) and the resolved skill name, never a bare `/test-gate`.
   const plan = await seam.testGatePlan();
+  // #6831: the gate verifies the release head (and the release-candidate deployment of it when `verify.deploy` is declared), never the moving staging.
+  let target = null;
+  if (plan.clusters !== 0) {
+    target = await resolveTarget({ config, sha: m.headSha, run: (cmd, o) => (seam.runHook ? seam.runHook(cmd, o) : Promise.reject(new Error("no hook runner"))) });
+    if (target.error) return { fail: `the release verification target could not be resolved: ${target.error}` };
+  }
   const gate = plan.clusters === 0 ? { text: TEST_GATE_SKIP_NO_TESTS }
-    : await seam.runAgent({ role: "release-test-gate", issue: pr, fullSession: true, prompt: testGatePrompt(plan.skill, m.bundle, def) });
+    : await seam.runAgent({ role: "release-test-gate", issue: pr, fullSession: true, prompt: testGatePrompt(plan.skill, m.bundle, def, target) });
+  const tc = target ? checkTargets({ text: gate?.text ?? "", target }) : null;
+  if (tc && !tc.ok) return { fail: `release verification did not run against the release head: ${tc.reasons.join("; ")}` };
   const gateFile = seam.saveTestGate(pr, gate?.text ?? "");
 
   // The head moved while the panel ran: finalize would refuse, and must never run at the moved head. Delta from what was reviewed.
@@ -191,14 +200,14 @@ async function reviewRound({ seam, pr, def, delta }) {
   }
   // #5567: guard failures of this round (a failed test gate), collected into the fix record next to jobs and findings
   const guards = /FORGE:TEST_GATE:RESULT=FAIL/.test(gate?.text ?? "") ? [{ name: "test-gate", why: "the release test gate reported FAIL" }] : [];
-  return { ok: { ...fin.data, guards: [...(fin.data.guards ?? []), ...guards] } };
+  return { ok: { ...fin.data, guards: [...(fin.data.guards ?? []), ...guards], ...(target ? { verifyTarget: { sha: target.sha, url: target.url, source: target.source, checks: tc.targets } } : {}) } };
 }
 
 /** The whole review of PR `pr`: rounds until one finalizes at its own head. @returns the step result or `{blocked}`. */
-async function runReview({ seam, pr, def, delta = null, green = null, blockSet = DEFAULT_BLOCK, maxDelta = 0, filing = null }) {
+async function runReview({ seam, pr, def, delta = null, green = null, blockSet = DEFAULT_BLOCK, maxDelta = 0, filing = null, config = null }) {
   let st = null;
   for (let pass = 0; ; pass++) {
-    const r = await reviewRound({ seam, pr, def, delta });
+    const r = await reviewRound({ seam, pr, def, delta, config });
     if (r.fail) return blocked(r.fail);
     if (r.ok) { st = r.ok; break; }
     // Default flow: ONE review pass on the green head. A head that moves under the review is not reviewed again in place: re-run the release (ci-green re-checks the new head).
@@ -231,7 +240,7 @@ async function runReview({ seam, pr, def, delta = null, green = null, blockSet =
   if ((st.notes ?? []).length || capNotes.length) await seam.addNotes(pr, [...(st.notes ?? []), ...capNotes]);
   const sum = await seam.summary({ pr, filed });
   if (!sum.data) return blocked(`the gate summary was not posted (exit ${sum.code}): ${(sum.lines ?? []).slice(-1).join("").slice(0, 200)}`);
-  return { pr, head: st.head, verdict: sum.data.verdict, marker: sum.data.marker, ciFailing: sum.data.ciFailing, ciCancelOnly: Boolean(sum.data.ciCancelOnly), ciPendingOnly: Boolean(sum.data.ciPendingOnly), filed, blocking, items: plan.file.map((i) => ({ ...i, blocking: blockingItem(i), filed: true })), notFiled: plan.overflow.length, selfFiling: guard, guards: st.guards ?? [], delta: st.delta?.from ?? null };
+  return { pr, head: st.head, verdict: sum.data.verdict, marker: sum.data.marker, ciFailing: sum.data.ciFailing, ciCancelOnly: Boolean(sum.data.ciCancelOnly), ciPendingOnly: Boolean(sum.data.ciPendingOnly), filed, blocking, items: plan.file.map((i) => ({ ...i, blocking: blockingItem(i), filed: true })), notFiled: plan.overflow.length, selfFiling: guard, guards: st.guards ?? [], delta: st.delta?.from ?? null, ...(st.verifyTarget ? { verifyTarget: st.verifyTarget } : {}) }; // #6831: the sha/URL each check ran against
 }
 
 /**
@@ -269,7 +278,7 @@ export async function reviewStep(ctx) {
   // #6830: after a cherry-pick of a blocker fix only the pick is reviewed: one delta review from the head the last review covered.
   const picked = ctx.state?.pick;
   const delta = picked?.from ?? null; // no reviewed head to start from (null): a full review
-  const res = await timedReview(ctx, () => runReview({ seam, pr, def: ctx.def, delta, green: () => ciGreenWait(ctx, pr), blockSet: blockSetOf(ctx.config), maxDelta: legacy || fixForwardOn(ctx) ? MAX_DELTA_PASSES : 0, filing }));
+  const res = await timedReview(ctx, () => runReview({ seam, pr, def: ctx.def, delta, green: () => ciGreenWait(ctx, pr), blockSet: blockSetOf(ctx.config), maxDelta: legacy || fixForwardOn(ctx) ? MAX_DELTA_PASSES : 0, filing, config: ctx.config }));
   if (picked && !res.blocked) { ctx.state.pickReviewed = { ...picked, reviewedHead: res.head }; delete ctx.state.pick; ctx.save?.(); }
   return res;
 }
@@ -314,7 +323,7 @@ async function secondRound(ctx, seam, r, cfg) {
   const head = await seam.headOf(r.pr);
   recordRound(ctx.state, { from: r.head, to: head, kind: "revert", failedBefore: rec.ci.map((j) => j.name) });
   ctx.save();
-  const next = await runReview({ seam, pr: r.pr, def: ctx.def, delta: r.head, maxDelta: MAX_DELTA_PASSES, filing: filingOf(ctx, seam) });
+  const next = await runReview({ seam, pr: r.pr, def: ctx.def, delta: r.head, maxDelta: MAX_DELTA_PASSES, filing: filingOf(ctx, seam), config: ctx.config });
   if (next.blocked) return next;
   ctx.state.steps.review = { ...ctx.state.steps.review, result: next };
   ctx.save();
@@ -477,7 +486,7 @@ async function legacyFixStep(ctx) {
     // The fix moved the head: ci-green first (it never starts a second fix), then ONE delta review limited to what the fix touched.
     const g = await ciGreenWait(ctx, r.pr, { noFix: true });
     if (g.blocked || g.red) return g.blocked ? g : blocked(`required checks of #${r.pr} are still red after the fix round (${g.failing.join(", ")})`);
-    const next = await timedReview(ctx, () => runReview({ seam, pr: r.pr, def: ctx.def, delta: r.head, green: () => ciGreenWait(ctx, r.pr, { noFix: true }), blockSet: blockSetOf(ctx.config), maxDelta: MAX_DELTA_PASSES, filing: filingOf(ctx, seam) }));
+    const next = await timedReview(ctx, () => runReview({ seam, pr: r.pr, def: ctx.def, delta: r.head, green: () => ciGreenWait(ctx, r.pr, { noFix: true }), blockSet: blockSetOf(ctx.config), maxDelta: MAX_DELTA_PASSES, filing: filingOf(ctx, seam), config: ctx.config }));
     if (next.blocked) return next;
     if (next.head && next.head !== head) { recordRound(ctx.state, { from: r.head, to: next.head, failedBefore: rec.ci.map((j) => j.name) }); ctx.save(); } // the reviewed head is the one the budget is keyed on
     r = next;
@@ -524,6 +533,15 @@ export function realSeam({ repo, def, env = process.env, laneStrip = [], cwd = p
       return runner({ role, issue, cwd, env: pinnedEnv(), prompt, fullSession, system: "You are an isolated reviewer of one release PR. Do only what the prompt asks.", maxMs: REVIEW_MS, idleMs: 10 * 60_000,
         onSpawn: (child) => lowerPriority(child?.pid, { level: REVIEW_NICE }) }); // #6098: reviewers run at nice 19 / ionice idle on the orchestrator host
     },
+    // #6831: the `verify.deploy` hook (default-branch policy only) gets the release sha as $1 and FORGE_RELEASE_SHA; it runs in the sandbox env, never with the driver token
+    runHook: (cmd, { sha, env: extra = {} }) => new Promise((res) => {
+      const child = spawnIn("sh", ["-c", cmd, "sh", sha], { cwd, env: { ...sandboxEnv, ...extra }, stdio: ["ignore", "pipe", "pipe"] });
+      let out = "", err = "";
+      const t = setTimeout(() => child.kill("SIGKILL"), HOOK_STUCK_MS);
+      child.stdout?.on("data", (d) => { out += d; }); child.stderr?.on("data", (d) => { err += d; });
+      child.on("error", (e) => { clearTimeout(t); res({ code: 127, stdout: out, stderr: String(e?.message ?? e) }); });
+      child.on("close", (code) => { clearTimeout(t); res({ code: code ?? 1, stdout: out, stderr: err }); });
+    }),
     testGatePlan: async () => {
       let raw = null;
       try { raw = readFileSync(env.FORGE_CONFIG || join(cwd, "forge.yaml"), "utf8"); } catch { raw = null; }

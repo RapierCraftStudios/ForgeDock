@@ -754,6 +754,13 @@ export async function releaseFromCli(argv, deps = {}) {
       config.verifySoak = pol.lanes?.[flag(argv, "--lane")]?.soak_min;
     }
   }
+  if (!config.managed) { // #6831: the release-candidate deploy hook comes from the default-branch policy only; any read failure means no hook (verification then targets the release head checkout)
+    try {
+      const { readPolicy } = await import("./release-config.mjs");
+      const hook = readPolicy({ io, defaultBranch: readBranches(cwd).default || "main", cwd }).policy?.verify?.deploy;
+      if (typeof hook === "string" && hook.trim()) config.verifyDeploy = hook.trim();
+    } catch { /* no policy file: no hook */ }
+  }
   if (resume) {
     const st = openRelease(root, resume).load();
     if (!st && !config.managed) throw new Error(`no release ${resume} in ${root}`); // managed: the ledger may hold it (another host)
