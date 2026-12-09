@@ -210,6 +210,12 @@ describe("#5314 dispatch stall and first-hour report", () => {
     assert.ok(stall(st(), { hosted: true }), "no owned wait: still a stall");
   });
 
+  it("#6799 a claimed pending issue is not a dispatch stall; an unclaimed one is", () => {
+    assert.equal(stall(st({ claims: { 2: 41, 3: 41 } }), { hosted: true }), null);
+    assert.deepEqual(stall(st({ claims: { 2: 41 } }), { hosted: true }).ready, [3]);
+    assert.equal(stall(st({ results: { 1: { outcome: "merged" }, 2: { outcome: "deferred", code: "claimed.open_pr" }, 3: { outcome: "deferred", code: "claimed.open_pr" } } }), { hosted: true }), null);
+  });
+
   it("#6572: a hosted batch is re-hosted at most once per 30 min, flagged capped", () => {
     const stl = stall(st(), { hosted: true });
     const rec = (agoMin) => ({ sig: "2", at: new Date(NOW - agoMin * MIN).toISOString(), action: "rehost", count: 1 });
