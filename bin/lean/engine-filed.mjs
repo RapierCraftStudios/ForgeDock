@@ -9,7 +9,7 @@ export const ENV_ISSUE_LABEL = "forge:env";
 /** Labels that mark an engine-filed or host/external issue; part of issuewatch-parity's DEFAULT_SKIP_LABELS. */
 export const ENGINE_FILED_LABELS = ["host-task", "followup:host", "followup:external", "external-prerequisite", ENV_ISSUE_LABEL];
 /** Hidden body markers of engine-filed issues (env issue signature, waiter list). */
-export const ENGINE_FILED_MARKERS = ["FORGE:ENVSIG", "FORGE:WAITERS"];
+export const ENGINE_FILED_MARKERS = ["FORGE:ENVSIG", "FORGE:WAITERS", "FORGE:POSTDEPLOY_ROLLUP"];
 /** The title shape of an env issue filed before it carried a label: `fix(env): env.capability_remote (...)`. */
 const ENV_TITLE = /^fix\(env\):\s*env\./i;
 /** Default per-batch cap on engine-filed issues admitted (`orchestration.max_engine_filed`). */
@@ -22,6 +22,9 @@ export function engineFiledReason({ labels = [], body = "", title = "" } = {}, s
   const have = new Set((labels ?? []).map(nameOf));
   const hit = skipLabels.find((l) => have.has(String(l).toLowerCase()));
   if (hit) return `label ${hit}`;
+  // #6804: rollup and ledger issues (every `followup:*` label) are never lane work, whatever the selector or a custom skip list says
+  const ledger = [...have].find((l) => l.startsWith("followup:"));
+  if (ledger) return `label ${ledger}`;
   const text = String(body ?? "");
   const m = ENGINE_FILED_MARKERS.find((k) => text.includes(k));
   if (m) return `marker ${m}`;
