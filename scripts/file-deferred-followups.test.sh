@@ -355,7 +355,7 @@ OUT=$(bash "$S" --parent 10 --repo o/r --items "$T/h1.tsv"); RC=$?
 check "ledger: two open ledgers -> append to the lowest, flag the other, no create" "[ $RC -eq 0 ] && ! grep -q '^issue create' '$GH_LOG' && grep -q '^issue edit 80 .*--body-file' '$GH_LOG' && grep -q '^issue edit 81 .*--add-label ledger:merge-sweep' '$GH_LOG'"
 # pinned ledger number
 reset; agg_json 55 open OWNER "pinned"; echo pinned > "$ISSUE_BODY"
-OUT=$(FORGE_LEDGER_HOST=#55 bash "$S" --parent 10 --repo o/r --items "$T/h1.tsv"); RC=$?
+OUT=$(FORGE_LEDGER_HOST="#55" bash "$S" --parent 10 --repo o/r --items "$T/h1.tsv"); RC=$?
 check "ledger: orchestrate.ledgers.host pin is appended to" "[ $RC -eq 0 ] && ! grep -q '^issue create' '$GH_LOG' && grep -q '^issue edit 55' '$GH_LOG'"
 # compare-and-swap: updated_at moved between read and write on every try -> no write, failure
 reset; agg_json 56 open OWNER "pinned"; echo pinned > "$ISSUE_BODY"
