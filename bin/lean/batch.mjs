@@ -206,6 +206,8 @@ export const dispatchOwner = (root, repo, issue, exceptId, opts = {}) => {
 };
 
 const humanReason = (row, labels) => labels.find((l) => humanCode(null, [l])) ? `label ${labels.find((l) => humanCode(null, [l]))}` : String(row?.detail ?? "needs a human decision").slice(0, 120);
+/** #6799: the open PR claiming issue `n` (persisted claims, else a claimed.open_pr row), or null. */
+const claimPr = (st, n) => st.claims?.[n] ?? (st.results?.[n]?.code === "claimed.open_pr" ? st.results[n].claimed?.open_pr ?? null : null);
 /**
  * #5978: coverage of a selector batch: every open issue the selector matches is exactly one of running, queued, backing-off (a
  * deferral or re-admission wait), waiting on deps, human-blocked (the only reason to stay unscheduled), or `unscheduled`
@@ -221,7 +223,7 @@ export function coverage({ state, open, now = Date.now() }) {
     if (st.running && Object.hasOwn(st.running, String(n))) out.running.push(n);
     else if (row && humanCode(row, labels)) { out.humanBlocked.push(n); out.reasons[n] = humanReason(row, labels); }
     else if (!row && labels.some((l) => humanCode(null, [l]))) { out.humanBlocked.push(n); out.reasons[n] = humanReason(null, labels); }
-    else if (pending.has(n) && st.claims?.[n]) { out.claimed.push(n); out.reasons[n] = `CLAIMED by PR #${st.claims[n]}`; } // #6799: refused for claimed.open_pr, not a generic queued
+    else if (pending.has(n) && claimPr(st, n)) { out.claimed.push(n); out.reasons[n] = `CLAIMED by PR #${claimPr(st, n)}`; } // #6799: refused for claimed.open_pr, not a generic queued
     else if (pending.has(n) && (st.notBefore?.[n] ?? 0) > now) out.backingOff.push(n);
     else if (pending.has(n) && deps.length) out.waitingDeps.push(n);
     else if (pending.has(n)) out.queued.push(n);
