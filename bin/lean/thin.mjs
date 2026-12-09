@@ -157,15 +157,16 @@ export function feedbackPrompt({ failing = [], maxOutputChars = null, truncateRe
   return parts.join("\n");
 }
 
-/** `DISPUTE <id>: <reason>` lines of a builder reply -> {id: reason}. Only ids in `ids` (when given) count; a later line for the same id wins. The reason runs to the next DISPUTE line. */
+/** `DISPUTE <id>: <reason>` lines of a builder reply (anywhere in a line: bullets, bold and backticks included) -> {id: reason}. Only ids in `ids` (when given) count; a later line for the same id wins. The reason runs to the next DISPUTE line. */
+const tidy = (t) => String(t).replace(/^[\s:*`]+/, "").replace(/[\s*`]+$/, "");
 export function parseDisputes(text, ids = null) {
   const known = Array.isArray(ids) ? new Set(ids.map(String)) : null;
   const out = {};
   let cur = null;
   for (const line of String(text ?? "").split("\n")) {
-    const m = /^\s*DISPUTE\s+([A-Za-z0-9_.-]+)\s*:?\s*(.*)$/.exec(line);
-    if (m) { cur = !known || known.has(m[1]) ? m[1] : null; if (cur) out[cur] = m[2].trim(); continue; }
-    if (cur && line.trim()) out[cur] = `${out[cur]}\n${line.trim()}`.trim();
+    const m = /DISPUTE\s+([A-Za-z0-9_.-]+?)[`*_\s]*:?[`*_\s]*(?::|\s|$)(.*)$/.exec(line);
+    if (m) { cur = !known || known.has(m[1]) ? m[1] : null; if (cur) out[cur] = tidy(m[2]); continue; }
+    if (cur && line.trim()) out[cur] = `${out[cur]}\n${tidy(line)}`.trim();
     else if (cur && !line.trim()) cur = null;
   }
   return out;

@@ -97,6 +97,7 @@ describe("disputes and rulings", () => {
     assert.deepEqual(Object.keys(parseDisputes(text)).sort(), ["p2", "p3", "p9"]);
     assert.deepEqual(parseDisputes("nothing", ["p1"]), {});
     assert.deepEqual(parseDisputes(null), {});
+    assert.deepEqual(parseDisputes("- DISPUTE p1: bad\n\n**DISPUTE p2**: x\n\n`DISPUTE p3: y`\n\n> DISPUTE p4 z", ["p1", "p2", "p3", "p4"]), { p1: "bad", p2: "x", p3: "y", p4: "z" });
   });
   it("adjudicatePrompt names the issue, the probe and the reason; parseRuling takes the last RULING", () => {
     const p = adjudicatePrompt({ issueText: "ISS", probe: { id: "p2", checks: "c" }, code: "exit 1", output: "out", reason: "WHY" });
