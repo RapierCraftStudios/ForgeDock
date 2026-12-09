@@ -640,6 +640,8 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     let existing = own(spec.id);
     if (existing?.drained && existing.state === "exited") { await destroy(existing.id, "drained: relaunch"); existing = null; } // #5856: the router/dispatcher rescheduled a drained lane under the same id
     if ((existing?.diskPressure || existing?.memPressure) && existing.state === "exited") { await destroy(existing.id, "host pressure: resume", { keepWork: true }); existing = null; } // #5891: the worktree stays, the lane adopts it
+    // #6772: a relaunch of an id whose container vanished (agent restart, removed) creates a fresh one; the stale exited record is not handed back
+    if (existing && !existing.fenced) { await refresh(existing).catch(() => {}); if (existing.state === "exited" && existing.endReason?.code === "sandbox.agent_restart") { await destroy(existing.id, "container missing: relaunch", { keepWork: true }); existing = null; } }
     if (existing?.fenced) return { status: 409, body: { error: "this sandbox id was fenced (re-placed elsewhere) and is preserved here", code: "pool.fenced" } }; // #6536
     if (existing) { existing.lease = now(); store.save(); return { status: 200, body: view(existing) }; }
     if (now() - lastLaunchSweep > 60000) { lastLaunchSweep = now(); await cacheSweep(now()).catch(() => {}); } // #5901: trim the depcache to its cap before this lane can write a new entry (throttled; the periodic sweep also runs)
