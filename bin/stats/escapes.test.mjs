@@ -54,6 +54,11 @@ describe("escapes: not-checked count and per-PR cache (#6778)", () => {
     assert.deepEqual(r.unchecked, { prs: 1, truncated: false });
     assert.match(renderEscapes(r.records, "o/r", 14, undefined, r.unchecked), /not checked: 1 lane PR/);
   });
+  it("summarise: an unchecked PR with a known escape counts in numerator and denominator; an unchecked non-escape in neither (#6784)", () => {
+    const rec = (pr, escaped, unchecked) => ({ pr, issue: pr, mergedAt: "2026-11-01T00:00:00Z", links: [], reopened: 0, escaped, ...(unchecked ? { unchecked: true } : {}) });
+    const s = summarise([rec(1, false, false), rec(2, true, true), rec(3, false, true)]);
+    assert.deepEqual([s.lane_prs, s.escaped, s.escape_pct, s.unchecked], [2, 1, 0.5, 2]);
+  });
   it("a list at the limit is reported as truncated", async () => {
     const r = await gatherEscapes({ repo: "o/r", now: NOW, gh: fakeGh(Array.from({ length: PR_LIST_LIMIT }, (_, i) => mk(i + 1))) });
     assert.equal(r.unchecked.truncated, true);

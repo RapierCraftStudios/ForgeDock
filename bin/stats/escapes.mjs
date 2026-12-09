@@ -124,11 +124,12 @@ export async function gatherEscapes({ repo, days = WINDOW_DAYS, gh = defaultGh, 
   return { upto, blame, records, unchecked: { prs: records.filter((r) => r.unchecked).length, truncated: merged.length >= PR_LIST_LIMIT } };
 }
 
-export function summarise(records) {
+export function summarise(all) {
+  const records = all.filter((r) => !r.unchecked || r.escaped); // #6784: an unchecked PR with no known escape is unknown, not "no escape": it leaves the denominator; a known escape stays
   const done = records.filter((r) => Date.parse(r.mergedAt) <= Date.now() - WINDOW_DAYS * DAY), esc = (rs) => rs.filter((r) => r.escaped).length;
   return { lane_prs: records.length, escaped: esc(records), escape_pct: records.length ? esc(records) / records.length : null,
     matured_prs: done.length, matured_escaped: esc(done), matured_escape_pct: done.length ? esc(done) / done.length : null,
-    by_kind: records.flatMap((r) => r.links.map((l) => l.kind)).reduce((a, k) => ({ ...a, [k]: (a[k] ?? 0) + 1 }), {}), reopened: records.filter((r) => r.reopened > 0).length, gaps_excluded: records.reduce((n, r) => n + (r.gaps?.length ?? 0), 0), unchecked: records.filter((r) => r.unchecked).length };
+    by_kind: records.flatMap((r) => r.links.map((l) => l.kind)).reduce((a, k) => ({ ...a, [k]: (a[k] ?? 0) + 1 }), {}), reopened: records.filter((r) => r.reopened > 0).length, gaps_excluded: records.reduce((n, r) => n + (r.gaps?.length ?? 0), 0), unchecked: all.filter((r) => r.unchecked).length };
 }
 
 export function renderEscapes(records, repo, days, blame, unchecked = null) {

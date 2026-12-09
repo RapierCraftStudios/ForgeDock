@@ -113,6 +113,11 @@ test("#6770 forgedock stats --experiment --by class --json end to end; --require
     assert.deepEqual(qu.escape_unchecked, { prs: 2, truncated: true });
     assert.match(renderExperiment(qu), /2 lane PR\(s\) not checked/);
     out = "";
+    const known = { ...deps, gatherEscapes: async () => ({ records: rs.filter((x) => x.arm === "thin").map((x, i) => ({ pr: i, issue: x.issue, escaped: i === 0, unchecked: i < 2 })), unchecked: { prs: 2, truncated: false } }) };
+    assert.equal(await runStats(base, known), 0); // #6784: an unchecked PR with a known escape counts in numerator and denominator; an unchecked non-escape in neither
+    const qk = JSON.parse(out).query.experiment;
+    assert.equal(qk.by_class.bug.thin.escape_rate, 1 / 3, "1 known escape of 3 counted PRs (the unchecked non-escape is out of the denominator)");
+    out = "";
     assert.equal(await runStats([...base, "--require-met"], { ...deps, localRuns: local.map((x) => (x.arm === "thin" ? { ...x, reason: "needs-human" } : x)) }), 1);
     out = "";
     assert.equal(await runStats([...base, "--days", "30"], deps), 0); assert.equal(escDays, 30);

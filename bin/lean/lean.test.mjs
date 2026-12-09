@@ -11574,6 +11574,20 @@ describe("thin lane (#6766)", () => {
     assert.ok(term.tester_usd > 0.2, "the adjudicator's cost is on the independent-session total");
   });
 
+  it("every kept probe ruled invalid: no oracle remains, so the lane runs today's gates (review) before merge and records no_oracle_after_disputes (#6784)", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [1] } } }), dir = tmpDir("thin-");
+    disputing(w, ["p1"], () => "RULING invalid: the issue states no such behaviour");
+    const r = await run(w, { dir, ...THIN });
+    assert.equal(r.terminalReason, "merged");
+    assert.equal(reviewers(w).length >= 1, true, "the current lane's conformance review ran before the merge");
+    assert.ok(events(dir, "CONFORMANCE").length >= 1, "conformance ran");
+    const sk = events(dir, "THIN_SKIPPED");
+    assert.deepEqual(sk.map((e) => [e.fallback, e.reasons]), [["no_oracle_after_disputes", ["no_oracle_after_disputes"]]]);
+    const term = events(dir, "RUN_TERMINAL")[0];
+    assert.deepEqual([term.lane_mode, term.thin_fallback, term.thin_probes_kept], ["thin", "no_oracle_after_disputes", 0]);
+    assert.match(w.comments.find((c) => c.includes("<!-- FORGE:TRAJECTORY -->")), /THIN_NO_ORACLE_AFTER_DISPUTES/);
+  });
+
   it("a valid ruling sends the probe back to the builder as a failure; a builder that then fixes it merges", async () => {
     const w = tworld({ probes: { p1: { base: 1, head: [1, 1, 0] } } }), dir = tmpDir("thin-");
     let n = 0; disputing(w, ["p1"], () => "RULING valid: the issue says foo returns null");
@@ -11685,6 +11699,19 @@ describe("thin lane (#6766)", () => {
       assert.equal(art.rulings.p1, "invalid");
     });
 
+    it("#6784 the last kept probe ruled invalid at the merge gate: no oracle and no review, so needs-human thin.disputed, never a thin-gated merge", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [0, 1, 0] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
+      syncing(w);
+      disputing(w, ["p1"], () => "RULING invalid: the issue states no such behaviour");
+      const r = await run(w, { dir, ...THIN });
+      assert.equal(r.terminalReason, "needs-human");
+      assert.equal(r.code, OUTCOME_CODES.THIN_DISPUTED);
+      assert.equal(w.merges.length, 0);
+      const sk = events(dir, "THIN_SKIPPED");
+      assert.deepEqual(sk.map((e) => [e.fallback, e.at]), [["no_oracle_after_disputes", "merge_gate"]]);
+      assert.equal(events(dir, "RUN_TERMINAL")[0].thin_fallback, "no_oracle_after_disputes");
+    });
+
     it("the gate reports through the forgedock/verify check run: a thin.probes gate row", async () => {
       const w = tworld({ probes: { p1: { base: 1, head: [1, 0] } }, prView: [OKSTATE, CONFLICTING, OKSTATE], mergeResults: ["clean"] }), dir = tmpDir("thin-");
       w.checkRuns = []; w.io.createCheckRun = async (c) => { w.checkRuns.push(c); return { id: w.checkRuns.length, html_url: "https://github.com/o/r/runs/1" }; };
@@ -11782,17 +11809,14 @@ describe("thin lane (#6766)", () => {
       assert.equal(events(dir, "THIN_RESTORE_DISCARDED").length, 0);
     });
 
-    it("#6776 zero kept probes (all ruled invalid): the verify row is not a pass of thin.probes; it says the lane fell back to declared checks", async () => {
+    it("#6776/#6784 zero kept probes (all ruled invalid): the lane leaves the thin gate, so no verify check run carries a thin.probes row", async () => {
       const w = tworld({ probes: { p1: { base: 1, head: [1] } } }), dir = tmpDir("thin-");
       w.checkRuns = []; w.io.createCheckRun = async (c) => { w.checkRuns.push(c); return { id: w.checkRuns.length, html_url: "https://github.com/o/r/runs/1" }; };
       disputing(w, ["p1"], () => "RULING invalid: the issue states no such behaviour");
       const r = await run(w, { dir, ...THIN, verify: { mode: "local", checkRun: true } });
       assert.equal(r.terminalReason, "merged");
-      const last = w.checkRuns.at(-1);
-      const row = JSON.parse(/```json\n([\s\S]*)\n```/.exec(last.text)[1]).gates.find((g) => g.id === "thin.probes");
-      assert.equal(row.ran, false, "not a pass");
-      assert.match(row.note, /fell back to its declared checks/);
-      assert.match(last.summary ?? last.output?.summary ?? JSON.stringify(last), /not run: no kept probe remains/);
+      assert.equal(events(dir, "THIN_SKIPPED")[0].fallback, "no_oracle_after_disputes");
+      for (const c of w.checkRuns) assert.ok(!JSON.parse(/```json\n([\s\S]*)\n```/.exec(c.text)[1]).gates.some((g) => g.id === "thin.probes"), "a fallen-back lane is not thin-gated");
     });
 
     it("an artifact comment from an untrusted author is never executed: the tester runs", async () => {

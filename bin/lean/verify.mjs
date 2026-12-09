@@ -336,7 +336,7 @@ export function verifyReport({ head = null, commands = null, structure = null, u
     gate("conformance.requirements", precheck !== null, details(REQUIREMENT_KINDS), reqs.map((r) => ({ id: r?.id, status: r?.status }))),
     gate("maintenance.hotspot_growth", precheck !== null && Boolean(hotspots), details(["hotspot_growth"]), "no over-threshold file grew past the limit"),
     gate("conformance.amendments", precheck !== null, (amendments ?? []).map((a) => String(a?.detail ?? a)), "ok"),
-    ...(thin ? [thin.probes > 0 || (thin.failing ?? []).length ? gate("thin.probes", true, (thin.failing ?? []).map((id) => `probe ${id} fails at the merge head`), { probes: thin.probes ?? 0, head })
+    ...(thin ? [thin.probes > 0 || (thin.failing ?? []).length ? gate("thin.probes", true, (thin.failing ?? []).map((id) => (thin.probes > 0 || !/^check\d+$/.test(String(id)) ? `probe ${id} fails at the merge head` : `declared check ${id} fails at the merge head`)), { probes: thin.probes ?? 0, head })
       : { ...gate("thin.probes", false, [], NOT_RUN), note: "no kept probe remains: the lane fell back to its declared checks" }] : []), // #6776: zero kept probes is not a pass of the probe oracle
   ];
   const ran = gates.filter((g) => g.ran), failed = ran.filter((g) => !g.ok);
