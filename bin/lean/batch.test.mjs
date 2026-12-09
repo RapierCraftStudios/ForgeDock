@@ -654,6 +654,13 @@ describe("#4408: issues added to a running batch (forgedock orchestrate --add)",
     assert.deepEqual(coverage({ state: { pending: [], results: {} }, open: [{ number: 1, state: "CLOSED" }] }).unscheduled, []);
   });
 
+  it("#6799 an issue refused for claimed.open_pr is CLAIMED by PR #X, not queued", () => {
+    const c = coverage({ state: { pending: [7, 8], results: {}, claims: { 7: 41 } }, open: [{ number: 7 }, { number: 8 }] });
+    assert.deepEqual(c.claimed, [7]);
+    assert.deepEqual(c.queued, [8]);
+    assert.equal(c.reasons[7], "CLAIMED by PR #41");
+  });
+
   it("#6633 human-blocked names its reason", () => {
     const c = coverage({ state: { pending: [], results: {} }, open: [{ number: 5, labels: ["human:credentials"] }, { number: 6 }] });
     assert.deepEqual(c.humanBlocked, [5]);

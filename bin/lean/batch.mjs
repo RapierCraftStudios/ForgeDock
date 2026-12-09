@@ -214,13 +214,14 @@ const humanReason = (row, labels) => labels.find((l) => humanCode(null, [l])) ? 
  */
 export function coverage({ state, open, now = Date.now() }) {
   const st = state ?? {}, pending = new Set(st.pending ?? []), res = st.results ?? {}, readmit = st.readmit ?? {};
-  const out = { running: [], queued: [], backingOff: [], waitingDeps: [], humanBlocked: [], unscheduled: [], reasons: {} };
+  const out = { running: [], claimed: [], queued: [], backingOff: [], waitingDeps: [], humanBlocked: [], unscheduled: [], reasons: {} };
   for (const { number: n, labels = [], state: gh } of open ?? []) {
     if (/^closed$/i.test(String(gh ?? ""))) continue; // #6633: a closed issue is no longer a match anybody must run
     const row = res[n], deps = (st.deps?.[n] ?? []).filter((d) => res[d]?.outcome !== "merged" && res[d]?.outcome !== "invalid");
     if (st.running && Object.hasOwn(st.running, String(n))) out.running.push(n);
     else if (row && humanCode(row, labels)) { out.humanBlocked.push(n); out.reasons[n] = humanReason(row, labels); }
     else if (!row && labels.some((l) => humanCode(null, [l]))) { out.humanBlocked.push(n); out.reasons[n] = humanReason(null, labels); }
+    else if (pending.has(n) && st.claims?.[n]) { out.claimed.push(n); out.reasons[n] = `CLAIMED by PR #${st.claims[n]}`; } // #6799: refused for claimed.open_pr, not a generic queued
     else if (pending.has(n) && (st.notBefore?.[n] ?? 0) > now) out.backingOff.push(n);
     else if (pending.has(n) && deps.length) out.waitingDeps.push(n);
     else if (pending.has(n)) out.queued.push(n);
