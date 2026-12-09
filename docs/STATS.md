@@ -338,6 +338,14 @@ runs per arm with the metrics of `--by version`; a metric under min n is null an
 pass. `targets_met` is true only when every target is met. `--require-met` (with `--experiment`) prints the same report but exits 1 unless `targets_met` is true (0 otherwise; 2 without `--experiment`), so a post-deploy check can gate on it (#4634). The report, `scripts/bench-lightlane.mjs aggregate` and
 `scripts/eval-gate-scorecard.mjs` share one record: `{schema: "forge.bench.v1", source, arms, targets}`.
 
+### Thin-path experiment: by class, escapes, expiry (#6770)
+
+Further metrics a declaration may name and a target may bound: `merge_rate`, `zero_rework_rate`, `escape_rate` (merged runs whose issue's lane PR a later revert, fix PR or causally citing bug issue blames within `--days N`, default 14, via the `stats escapes` linker joined by issue; merges younger than N days are not counted; n/a when the linker could not be read), and over the runs that ran the thin step (`lane_mode` thin, fallbacks included) `no_oracle_rate` (fell back with no surviving probe), `thin_stuck_rate` (stopped on `no_new_best` or `no_commit_no_dispute`) and `dispute_rate` (the builder disputed at least one probe). Omitting `metrics:` still means the original four.
+
+`forgedock stats --experiment thin-vs-current --by class [--days N] [--json]` adds, per issue class (the `type:` label of the issue, else `unclassified`, recorded as `issue_class` on `run_terminal`) and arm: `n`, `merge_rate`, `usd_median`, `wall_p50_ms`, `zero_rework_rate`, `escape_rate` and the three thin rates. A cell under min n prints `n/a` (null in JSON).
+
+`until:` and `exit_metric:` end the calibration period. `exit_metric` is a target text (`thin.merge_rate>=0.9xcurrent`). Past `until` (a bare date runs to the end of that UTC day) the report has `expired: true`; `exit_metric_met` is true, false or null (undeclared, unreadable or n/a). `--require-met` then also exits 1 when the `exit_metric` is declared and not met, and when the experiment is expired with no met `exit_metric`.
+
 ## Per-release scorecard (`forgedock scorecard`, forge#6084)
 
 `forgedock scorecard --repo owner/repo --release vX [--json] [--min-n N]` prints a per-release table computed from the

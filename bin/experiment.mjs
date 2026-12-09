@@ -15,10 +15,18 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseForgeYaml } from "./forge-utils.mjs";
 
-export const EXPERIMENT_METRICS = ["usd_median", "wall_p50_ms", "first_pass_rate", "needs_human_rate"];
+/** The metrics a declaration may name (and a target may bound). #6770: the outcome rates the thin-path A/B is judged on. */
+export const EXPERIMENT_METRICS = ["usd_median", "wall_p50_ms", "first_pass_rate", "needs_human_rate", "merge_rate", "zero_rework_rate", "escape_rate", "no_oracle_rate", "thin_stuck_rate", "dispute_rate"];
+/** What an experiment reports when it declares no `metrics:` (unchanged by #6770). */
+export const DEFAULT_EXPERIMENT_METRICS = EXPERIMENT_METRICS.slice(0, 4);
 export const BENCH_SCHEMA = "forge.bench.v1";
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const TARGET = /^([A-Za-z0-9][A-Za-z0-9._-]*)\.([a-z_0-9]+)(<=|>=)(\d+(?:\.\d+)?)(?:x([A-Za-z0-9][A-Za-z0-9._-]*))?$/;
+/** One target text (`arm.metric<=1.2xother`) as {arm, metric, op, limit, vs, text}, or null. #6770: also reads `exit_metric:`. */
+export function parseTargetText(text) {
+  const m = TARGET.exec(String(text ?? "").trim());
+  return m ? { arm: m[1], metric: m[2], op: m[3], limit: Number(m[4]), vs: m[5] ?? null, text: m[0] } : null;
+}
 const MODEL = /^[A-Za-z0-9._:[\]-]+$/;
 const oneOf = (...vals) => (v) => vals.includes(v);
 /** forge#5206: the keys an arm may override, each with its value check. `context_pack` excludes `ab` (its own arm hash). */
@@ -42,7 +50,7 @@ export function parseExperiment(sec, { defaultMinN = 10, warn = () => {} } = {})
   if (!NAME.test(id) || arms.length < 2 || new Set(arms).size !== arms.length || !arms.every((a) => NAME.test(a))) return null;
   const ratio = sec.ratio == null || sec.ratio === "" ? arms.map(() => 1) : list(sec.ratio).map((x) => (/^[1-9]\d*$/.test(x) ? Number(x) : NaN));
   if (ratio.length !== arms.length || ratio.some(Number.isNaN)) return null;
-  const metrics = sec.metrics ? list(sec.metrics) : [...EXPERIMENT_METRICS];
+  const metrics = sec.metrics ? list(sec.metrics) : [...DEFAULT_EXPERIMENT_METRICS];
   if (!metrics.length || metrics.some((m) => !EXPERIMENT_METRICS.includes(m))) return null;
   const targets = [];
   for (const t of list(sec.targets)) {
