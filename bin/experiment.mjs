@@ -8,6 +8,7 @@
  * The arm is a hash of (id, issue), so a re-run or resume keeps its arm. Pure; the stats report is bin/stats/experiment.mjs.
  * forge#5206: `<arm>.<key>: <value>` overrides a lane-shaping key for that arm only (ARM_OVERRIDE_KEYS); any other dotted
  * key or an invalid value makes the whole declaration invalid (null, reason warned), never a partial apply.
+ * #6767: `until:` (ISO date, YYYY-MM-DD) and `exit_metric:` are the calibration period's end date and exit metric (NORTHSTAR #4); an invalid `until` is null.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -25,13 +26,14 @@ export const ARM_OVERRIDE_KEYS = Object.freeze({
   "lean.explore": oneOf("on", "off"),
   "lean.explore_model": (v) => MODEL.test(v),
   "lean.light_mode": oneOf("off", "shadow", "on"),
+  "lean.lane_mode": oneOf("current", "thin"), // #6767: the thin-path lane (#6766)
   "context_pack": oneOf("shadow", "on", "off"),
   "review.verifier": oneOf("off", "shadow", "enforce"),
 });
 const list = (v) => String(v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
 /**
- * Parsed declaration {id, arms, ratio, metrics, targets, minN, overrides: {arm: {key: value}}}, or null when absent or
+ * Parsed declaration {id, arms, ratio, metrics, targets, minN, until, exitMetric, overrides: {arm: {key: value}}}, or null when absent or
  * invalid. An invalid arm override calls `warn(reason)`.
  */
 export function parseExperiment(sec, { defaultMinN = 10, warn = () => {} } = {}) {
@@ -50,6 +52,9 @@ export function parseExperiment(sec, { defaultMinN = 10, warn = () => {} } = {})
   }
   const mn = String(sec.min_n ?? "").trim();
   if (mn && !/^\d+$/.test(mn)) return null;
+  const until = String(sec.until ?? "").trim();
+  if (until && !(/^\d{4}-\d{2}-\d{2}(?:T[\d:.]+Z?)?$/.test(until) && !Number.isNaN(Date.parse(until)))) { warn(`until: "${until}" is not an ISO date`); return null; }
+  const exitMetric = String(sec.exit_metric ?? "").trim();
   const overrides = Object.fromEntries(arms.map((a) => [a, {}]));
   for (const [k, raw] of Object.entries(sec)) {
     if (!k.includes(".")) continue;
@@ -59,7 +64,7 @@ export function parseExperiment(sec, { defaultMinN = 10, warn = () => {} } = {})
     if (!ARM_OVERRIDE_KEYS[key](v)) { warn(`${k}: invalid value "${v}"`); return null; }
     overrides[arm][key] = v;
   }
-  return { id, arms, ratio, metrics, targets, minN: mn ? Number(mn) : defaultMinN, overrides };
+  return { id, arms, ratio, metrics, targets, minN: mn ? Number(mn) : defaultMinN, until: until || null, exitMetric: exitMetric || null, overrides };
 }
 
 /** forge#5206: the {key: value} overrides of one arm ({} for none, an unknown arm or no experiment). */
@@ -80,6 +85,7 @@ export function applyArmOverrides(opts, issue) {
   if (has("lean.explore") || has("lean.explore_model")) {
     options.explore = { ...(opts.explore ?? {}), ...(has("lean.explore") ? { mode: ov["lean.explore"] } : {}), ...(has("lean.explore_model") ? { model: ov["lean.explore_model"] } : {}) };
   }
+  if (has("lean.lane_mode")) options.laneMode = ov["lean.lane_mode"];
   if (has("lean.light_mode")) options.light = { ...(opts.light ?? {}), mode: ov["lean.light_mode"] };
   if (has("context_pack")) options.contextPack = { ...(opts.contextPack ?? {}), mode: ov.context_pack };
   if (has("review.verifier")) options.verifier = { ...(opts.verifier ?? {}), mode: ov["review.verifier"] };

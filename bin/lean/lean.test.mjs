@@ -3218,6 +3218,22 @@ describe("structure delta and decision provenance at merge (forge#4165)", () => 
     assert.equal(t2.conformance_mode, "enforce"); assert.equal(t2.shadow_would, undefined); assert.ok(e);
   });
 
+  it("#6767 lane_mode: RUN_TERMINAL carries lane_mode current by default and no THIN_UNWIRED; thin emits THIN_UNWIRED once and runs as current", async () => {
+    const def = world(); const dd = tmpDir("lean-lm-"); const rd = await run(def, { dir: dd });
+    assert.equal(rd.terminalReason, "merged");
+    assert.equal(readLog(dd, 7).find((e) => e.event === "RUN_TERMINAL").lane_mode, "current");
+    assert.ok(!readLog(dd, 7).some((e) => e.event === "THIN_UNWIRED"));
+    const tw = world(); const td = tmpDir("lean-lm-thin-"); const rt = await run(tw, { dir: td, laneMode: "thin", thin: { thin_tester_model: "tester-x", thin_probe_timeout_s: "42" } });
+    assert.equal(rt.terminalReason, "merged");
+    const log = readLog(td, 7), un = log.filter((e) => e.event === "THIN_UNWIRED");
+    assert.equal(un.length, 1);
+    assert.deepEqual([un[0].lane_mode, un[0].tester_model, un[0].probe_timeout_s], ["thin", "tester-x", 42]);
+    assert.equal(log.find((e) => e.event === "RUN_TERMINAL").lane_mode, "current");
+    const ex = parseExperiment({ id: "tvc", arms: "current,thin", "current.lean.lane_mode": "current", "thin.lean.lane_mode": "thin" });
+    const arm = assignArm(ex, 7); const ew = world(); const ed = tmpDir("lean-lm-exp-"); await run(ew, { dir: ed, experiment: ex });
+    assert.equal(readLog(ed, 7).some((e) => e.event === "THIN_UNWIRED"), arm === "thin");
+  });
+
   it("forge#4161: the merged lane result carries the structure record, milestone and lane for the drift fold (no extra call)", async () => {
     const w = mworld({ milestone: "Remote MCP Server", branchesOnOrigin: ["staging", "milestone/remote-mcp-server"] });
     const r = await run(w, { lane: undefined });
