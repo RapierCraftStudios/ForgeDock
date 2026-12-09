@@ -397,7 +397,7 @@ export function openBatch(root, id) {
     /** #5975: the pause record, or null when missing or invalid. */
     readPause: () => { const v = readJson(f("pause")); return v && typeof v === "object" && !Array.isArray(v) && typeof v.since === "string" ? v : null; },
     /** #5975: lift the pause. @returns {boolean} whether one was set */
-    clearPause: () => { const had = !!self.readPause(); try { rmSync(f("pause"), { force: true }); } catch { /* already gone */ } if (had) try { put(f("pause-cleared"), new Date().toISOString() + "\n"); } catch { /* advisory: the stall clock marker */ } return had; },
+    clearPause: () => { const had = !!self.readPause(); try { rmSync(f("pause"), { force: true }); } catch { /* already gone */ } if (had) { try { put(f("pause-cleared"), new Date().toISOString() + "\n"); } catch { /* advisory: the stall clock marker */ } self.store.log({ issue: null, outcome: "unpause", detail: "admission resumed" }); } return had; }, // #6696: the log ends on `unpause`, so a replay does not read the last `pause` as current
     /** #5975: lift the pause when its `expiresAt` has passed. @returns {object|null} the expired record (with `ownerGone`) */
     expirePause: (now = Date.now()) => {
       const p = self.readPause();

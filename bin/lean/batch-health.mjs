@@ -469,6 +469,14 @@ const stallStillHolds = (b, now) => {
   try { const state = b.store.peek(); if (!state) return true; return evaluateDispatchStall(state, { held: b.readHeld(), parallel: b.readParallel(), hosted: true, paused: b.readPause?.() ?? null, lastProgressMs: b.lastProgressMs() ?? now, now, windowMin: 0 }) !== null; } catch { return true; }
 };
 
+/** #6696: the `--status` lines for a paused or idle batch: `PAUSED since <t> (...)` and `runner idle since <t>`. `idleMin`: no progress for this long means no live dispatcher. */
+export function pauseIdleLines(b, { now = Date.now(), idleMin = 10 } = {}) {
+  const out = [], pz = b.readPause?.() ?? null, last = b.readReport?.() ? null : b.lastProgressMs?.() ?? null;
+  if (pz) out.push(`PAUSED since ${pz.since}: ${pausedText(pz)}; no admission until --unpause`);
+  if (last !== null && now - last > idleMin * 60000) out.push(`runner idle since ${new Date(last).toISOString()} (no progress for ${Math.round((now - last) / 60000)} min)${pz ? "" : "; if work is pending, --resume or wait for the schedd re-host"}`);
+  return out;
+}
+
 /** `sched show` lines: per unfinished batch, its first-hour summary and any dispatch stall. */
 export function summaryLines(root, { now = Date.now() } = {}) {
   const out = [];
@@ -477,7 +485,7 @@ export function summaryLines(root, { now = Date.now() } = {}) {
       const b = openBatch(root, id);
       if (b.readReport() || b.readCancel()) continue;
       const fh = readFirstHour(b.dir), h = readHealth(b.dir), pz = b.readPause?.() ?? null;
-      if (pz) out.push(`  batch ${id}: ${pausedText(pz)}`);
+      if (pz) out.push(`  batch ${id}: ${pausedText(pz)}; PAUSED since ${pz.since}, no admission until --unpause`); // #6696: explicit, not just the reason text
       if (fh?.summary) out.push(`  batch ${id}: ${fh.summary}`);
       if (h?.stall && now - Date.parse(h.stall.at) < 24 * 3600 * 1000 && stallStillHolds(b, now)) out.push(`  batch ${id}: DISPATCH STALLED since ${h.stall.at}: ${h.stall.detail}${h.stall.cause ? ` (${h.stall.cause})` : ""}`);
     } catch { /* an unreadable batch has no line */ }

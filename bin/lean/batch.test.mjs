@@ -2215,6 +2215,16 @@ describe("#5669: an upgrade handover adopts live lanes instead of requeueing the
 });
 
 describe("#5975: batch pause", () => {
+  it("#6696: pause: summaryLines shows PAUSED with its since time for a paused batch", async () => {
+    const root = tmpDir("batch-pause6696-"), b = openBatch(root, "b1");
+    const { summaryLines } = await import("./batch-health.mjs");
+    b.writePlan({ daemon: true, repo: "o/r" });
+    const rec = b.setPause({ owner: "op@h", reason: "release cut" });
+    assert.ok(summaryLines(root, { now: Date.now() }).some((l) => l.includes(`PAUSED since ${rec.since}`) && /release cut/.test(l)));
+    b.clearPause();
+    assert.ok(!summaryLines(root, { now: Date.now() }).some((l) => /PAUSED/.test(l)), "no line once unpaused");
+  });
+
   it("pause file: set, read, clear, expiry and invalid content", () => {
     const b = openBatch(tmpDir("batch-pause5975-"), "b1");
     b.writePlan({ argv: [], repo: "o/r" });
@@ -2229,6 +2239,7 @@ describe("#5975: batch pause", () => {
     b.setPause({ owner: "op@h", reason: "x" });
     assert.equal(b.expirePause(Date.now() + 1e12), null, "no expiry never expires");
     assert.equal(b.clearPause(), true);
+    assert.equal(b.readLog().at(-1)?.outcome, "unpause", "#6696: the log ends on an unpause row");
     assert.equal(b.clearPause(), false);
     writeFileSync(join(b.dir, "pause"), "not json");
     assert.equal(b.readPause(), null);
