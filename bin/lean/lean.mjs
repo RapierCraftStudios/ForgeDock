@@ -2936,6 +2936,7 @@ export async function runCore(o) {
         const authorTrusted = isTrustedActor({ association: await issueAssociation(ghc, repo, issue), type: iss.author?.is_bot ? "Bot" : "User", login: iss.author?.login }); // #6756: the tester reads the issue text only for a trusted author
         const tmpRoot = runTmp ?? process.env.TMPDIR ?? "/tmp", baseDir = `${tmpRoot}/thin-base-${issue}`, probeDir = `${tmpRoot}/thin-probes-${issue}`;
         const probeMs = thinCfg.probeTimeoutS * 1000;
+        const issueHash = createHash("sha256").update(`${iss.title ?? ""}\n${iss.body ?? ""}`).digest("hex").slice(0, 12); // #6776: ties the FORGE:THIN_PROBES artifact to the issue text it was written for
         const probeRun = ({ where, entries }) => phaseLedger.during("thin_probe", async () => { // sequential: a probe is one script; the lane's own heavy slots stay free for the builder
           const out = {};
           for (const m of entries) {
@@ -2980,7 +2981,7 @@ export async function runCore(o) {
           if (snap) thinSnap = { ...thinSnap, ...snap };
           if (!thinSnap) return;
           if (thinState?.kept) thinSnap = { ...thinSnap, kept: thinState.kept.map((m) => m.id) }; // the keep list is a copy: a merge-gate ruling can drop a probe after the snapshot
-          const parts = renderThinArtifactParts({ base, ...thinSnap, ...(thinGatedHash ? { gated: thinGatedHash } : {}) });
+          const parts = renderThinArtifactParts({ base, ...thinSnap, issueHash, ...(thinGatedHash ? { gated: thinGatedHash } : {}) });
           const mine = allComments().filter((c) => /^\s*<!--\s*FORGE:THIN_PROBES\b/.test(String(c?.body ?? "")) && trustedC(c));
           for (let i = 0; i < parts.length; i++) {
             const body = capComment(parts[i]);
@@ -3000,6 +3001,7 @@ export async function runCore(o) {
             restore: async () => { // #6769: a relaunched lane rebuilds its probes from the FORGE:THIN_PROBES comment of the earlier run and never reruns the tester
               const art = readThinArtifact(allComments(), { trusted: trustedC }); // a probe is executed code: only a trusted author's comment counts
               if (!art?.probes?.length) return null;
+              if (art.issue !== issueHash) { ev({ event: "THIN_RESTORE_DISCARDED", reason: "issue_text_changed", artifact_issue: art.issue ?? null, issue: issueHash }); T.decisions.push("Thin lane: the FORGE:THIN_PROBES artifact was written for different issue text (or carries no issue hash); it is discarded and the tester runs again"); return null; } // #6776
               for (const m of art.probes) if (/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(m.file)) await io.fs.write(`${probeDir}/${m.file}`, m.code ?? "");
               T.decisions.push(`Thin lane: ${art.probes.length} probe(s) restored from the FORGE:THIN_PROBES comment; the tester was not run again`);
               return art;
@@ -5438,7 +5440,7 @@ export async function runCore(o) {
 
     // #5839: with the train on every lane kind but a split hands over at PR-ready (a split is never resolved by an LLM and is re-split on the new base, so it stays in-lane).
     // The merge-time work of e2e, sequence-file and close-record lanes travels as a persisted post-merge record the train replays.
-    async function trainPlain() { return !isSplit; }
+    async function trainPlain() { return !isSplit && !thinGated; } // #6776: a thin-gated lane merges itself: the kept probes must pass at the merge head (thinGate), which a train handover would skip
     function postMergeRecord() {
       const pend = pendingRecord(), notes = [];
       const outcomeWait = Boolean(outcomeDecl) && closing.reason === "completed" && !pend.length; // #6739: the train closes the PR's part only
