@@ -125,7 +125,7 @@ test("#5206 parseExperiment reads <arm>.<key> overrides; armOverrides per arm", 
   assert.deepEqual(parseExperiment({ id: "x", arms: "a,b" }).overrides, { a: {}, b: {} });
   const all = parseExperiment({ id: "x", arms: "a,b", "a.lean.explore_model": "claude-haiku-5-5", "a.lean.light_mode": "on", "b.context_pack": "on", "b.review.verifier": "shadow" });
   assert.deepEqual(all.overrides, { a: { "lean.explore_model": "claude-haiku-5-5", "lean.light_mode": "on" }, b: { context_pack: "on", "review.verifier": "shadow" } });
-  assert.deepEqual(Object.keys(ARM_OVERRIDE_KEYS).sort(), ["context_pack", "lean.explore", "lean.explore_model", "lean.light_mode", "review.verifier"]);
+  assert.deepEqual(Object.keys(ARM_OVERRIDE_KEYS).sort(), ["context_pack", "lean.explore", "lean.explore_model", "lean.lane_mode", "lean.light_mode", "review.verifier"]);
 });
 
 test("#5206 R2: a key outside the allowlist, an undeclared arm or a bad value invalidates the whole declaration with a reason", () => {
