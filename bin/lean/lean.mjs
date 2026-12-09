@@ -1953,11 +1953,16 @@ export async function runCore(o) {
       try { return await io.git(args, name && args[0] !== "ls-tree" ? { ...opts, env: { ...opts?.env, ...NO_HOOKS } } : opts); } finally { if (name) { const ms = Math.max(0, now() - s0); phaseLedger.addStep("sandbox_start", name, ms); ev({ event: "SANDBOX_STEP", step: name, ms }); } }
     };
     const addWorktree = async (args, ref) => {
-      let cleaned = false;
+      let cleaned = false, detached = false;
       for (let i = 0; ; i++) {
         try { return await addLaneWorktree(timedGit, io.fs?.write, { cwd, wt, addArgs: args, ref, maxBlobBytes: sparseMaxKb * 1024 }); } catch (e) {
           const msg = String(e?.stderr ?? e?.message ?? e);
           if (!cleaned && /already exists/i.test(msg) && (await leftoverDir())) { cleaned = true; continue; }
+          // #6765: the branch is checked out in another (old) worktree: reuse is impossible, so detach at the branch tip (the lane's own push keeps the branch name)
+          if (!detached && /already (?:used by|checked out at)/i.test(msg) && args.includes("add") && !args.includes("--detach")) {
+            detached = true; ev({ event: "WORKTREE_BRANCH_IN_USE_DETACHED", branch });
+            return await addLaneWorktree(timedGit, io.fs?.write, { cwd, wt, addArgs: ["worktree", "add", "--detach", wt, ref], ref, maxBlobBytes: sparseMaxKb * 1024 });
+          }
           if (i >= 4 || !LOCK_RE.test(msg)) throw e;
           await sleep(500 * (i + 1) + Math.floor(random() * 500));
         }

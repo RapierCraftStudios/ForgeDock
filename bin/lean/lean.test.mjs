@@ -5240,6 +5240,16 @@ describe("usage limit, lease takeover, worktree setup, run tmp (#4101-#4104)", (
     }
   });
 
+  it("#6765 a branch already checked out in another worktree falls back to a detached add instead of an engine-error", async () => {
+    const msg = "fatal: 'feat/issue-7-lean' is already used by worktree at '/old/wt'";
+    const w = world(); let failed = false; const adds = [];
+    const g = w.io.git;
+    w.io.git = async (a, o2) => { if (a[0] === "worktree" && a[1] === "add") { adds.push(a); if (!failed) { failed = true; throw Object.assign(new Error(msg), { stderr: msg }); } } return g(a, o2); };
+    const r = await run(w);
+    assert.notEqual(r.terminalReason, "engine-error");
+    assert.ok(adds.some((a) => a.includes("--detach")), "the retry detaches");
+  });
+
   it("#4104 the builder and reviewer run with a per-run TMPDIR that is removed on every terminal", async () => {
     const mk = (w) => { w.tmpMade = []; w.tmpRemoved = []; w.io.runTmp = { prune: async () => { w.pruned = true; }, make: async (i, id) => { const d = `/home/x/.forge/tmp/runs/${id}`; w.tmpMade.push(d); return d; }, remove: async (d) => { w.tmpRemoved.push(d); } }; };
     const cases = {

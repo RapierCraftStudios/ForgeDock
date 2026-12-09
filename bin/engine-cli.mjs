@@ -1602,12 +1602,28 @@ export async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) 
     gh: (args) => execFileSync("gh", [...args, "-R", repo], { encoding: "utf-8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }), // #6682: sync gh for releasing expired holds
     version: () => `${ENGINE_VERSION}|${process.env.FORGE_LANE_IMAGE ?? ""}`,
     base: async () => { try { return String(await leanIo.gh(["api", `repos/${repo}/commits/${lane || flag(argv, "--lane") || "staging"}`, "--jq", ".sha"])).trim() || null; } catch { return null; } },
-    closeIssue: async (n, { lane: l }) => {
+    closeIssue: async (n, { lane: l, row }) => {
       const acc = await (await import("./lean/acceptance.mjs")).closeGuard({ io: leanIo, repo, issue: n }); // #6493
       if (!acc.ok) throw new Error(`feature acceptance holds epic #${n} open: ${acc.reasons.join("; ")}`);
       // #6764: the lane already decided to keep this issue open (FORGE:TRACKED "Left open", or an awaiting label); closing it here would contradict that comment. Resolves, so closeOnce does not retry.
       const held = await leanIo.gh(["issue", "view", String(n), "-R", repo, "--json", "comments,labels"]).then((o) => JSON.parse(String(o) || "{}"), () => null);
       if (held && (await import("./lean/conformance.mjs")).laneKeptOpen(held)) return;
+      // #6765: closed as merged only when the linked PR is MERGED into the lane; otherwise the issue stays open with a TRACKED note naming the PR.
+      let pr = Number.isInteger(row?.pr) ? row.pr : null;
+      let found = null;
+      if (!pr) { // a row without its PR number (e.g. a train event): the lane branch's newest PR decides; a failed read leaves the close as before
+        const prs = await leanIo.gh(["pr", "list", "-R", repo, "--head", `feat/issue-${n}-lean`, "--state", "all", "--json", "number,state,baseRefName"]).then((o) => JSON.parse(String(o) || "[]")).catch(() => []);
+        const mine = Array.isArray(prs) ? prs.filter((x) => Number.isInteger(x?.number)) : [];
+        if (mine.length && !mine.some((x) => x.state === "MERGED" && (!x.baseRefName || x.baseRefName === l))) { found = mine.sort((x, y) => y.number - x.number)[0]; pr = found.number; }
+      }
+      if (pr) {
+        const v = found ?? await leanIo.gh(["pr", "view", String(pr), "-R", repo, "--json", "state,baseRefName"]).then((o) => JSON.parse(String(o) || "{}"), () => null);
+        if (v?.state && (v.state !== "MERGED" || (v.baseRefName && v.baseRefName !== l))) {
+          const mark = `<!-- FORGE:TRACKED -->\n## Left open: PR #${pr} not merged\nThe batch saw this lane as merged, but PR #${pr} is ${v.state}${v.baseRefName ? ` (base \`${v.baseRefName}\`)` : ""}, not merged into \`${l}\`. The issue stays open until it is.`;
+          if (!(held?.comments ?? []).some((x) => String(x?.body ?? "").includes(`Left open: PR #${pr} not merged`))) await leanIo.gh(["issue", "comment", String(n), "-R", repo, "--body", mark]);
+          return;
+        }
+      }
       await leanIo.gh(["issue", "close", String(n), "-R", repo, "--comment", `Merged into \`${l}\`; closed by the batch (\`Closes\` does not fire on a lane branch).`]);
       if (rollup) await leanIo.gh(["issue", "comment", String(rollup), "-R", repo, "--body", `#${n} merged into \`${l}\`: its post-deploy checks are folded into this release checklist.`]);
     },
@@ -1665,6 +1681,13 @@ const unhostedFailure = (id, res, requireHost, result) => {
   if (requireHost && !res.hosted && !res.reopened) throw Object.assign(new Error(`batch ${id}: the issues are queued in the batch but NOTHING is scheduled: no schedd hosts it. Start the runner: forgedock orchestrate --resume ${id}`), { code: "batch.not-hosted", result });
 };
 
+/** #6765: a schedd that answers "hosted" while the batch's runner is dead (no progress for RUNNER_DEAD_MS and no lane running) must not read as success. `b` is read BEFORE the add/requeue file is written. */
+const RUNNER_DEAD_MS = 30 * 60_000;
+export const runnerSilence = (b, now = Date.now()) => { try { const p = b.lastProgressMs?.(); const running = Object.keys(b.store?.peek?.()?.running ?? {}).length; return p != null && running === 0 && now - p > RUNNER_DEAD_MS ? Math.round((now - p) / 60_000) : null; } catch { return null; } };
+export const deadRunnerFailure = (id, res, requireHost, silentMin, result) => {
+  if (requireHost && silentMin !== null && res.hosted && !res.reopened) throw Object.assign(new Error(`batch ${id}: the issues are queued but the runner looks dead (no progress for ${silentMin} min, no lane running). Resume it: forgedock orchestrate --resume ${id}`), { code: "batch.runner-dead", result });
+};
+
 async function addToBatch({ id, tokens, root, io, viaDaemon = null, requireHost = false, force = null, print = (l) => console.log(l) }) {
   const batchMod = await import("./lean/batch.mjs");
   const b = batchMod.openBatch(root, id);
@@ -1695,7 +1718,7 @@ async function addToBatch({ id, tokens, root, io, viaDaemon = null, requireHost 
       if (c && await recordOverride({ gh: io.gh, repo, issue: n, pr: c.pr, reason: force })) print(`forced: #${n} admitted although open PR #${c.pr} links it`);
     }
   }
-  let res = { added: [], skipped: [], requeued: [] };
+  let silent = null, res = { added: [], skipped: [], requeued: [] };
   if (open.length) { // #6658: an edge set that closes a cycle is refused before anything is stored
     const bodies = new Map(), planned = await addedEdges({ added: open, records, io, repo, deps: bodies }), g = new Map();
     for (const e of planned) { g.set(e.from, [...(g.get(e.from) ?? []), e.to]); if (!g.has(e.to)) g.set(e.to, parseDependsOn(bodies.get(e.to) ?? "", e.to)); }
@@ -1703,6 +1726,7 @@ async function addToBatch({ id, tokens, root, io, viaDaemon = null, requireHost 
     if (cyc.length) throw new Error(`batch ${id}: refused: the dependency edges form a cycle (${cyc.map((n) => `#${n}`).join(" -> ")} -> #${cyc[0]}); nothing was added`);
   }
   if (open.length) {
+    silent = runnerSilence(b);
     res = (viaDaemon ? await viaDaemon(open) : null) ?? b.addIssues(open);
     if (res.reopened === undefined && (res.added?.length || res.requeued?.length) && b.readReport()) b.clearReport(); // #4687/#5000: no daemon: the next --resume reruns it
   }
@@ -1712,7 +1736,7 @@ async function addToBatch({ id, tokens, root, io, viaDaemon = null, requireHost 
   print(`batch ${id}: added ${out.added.map((n) => `#${n}`).join(" ") || (out.requeued.length ? "" : "(none)")}${out.requeued.length ? `${out.added.length ? " " : ""}${out.requeued.map((n) => `requeued #${n}`).join(" ")}` : ""}${out.skipped.length ? `; skipped ${out.skipped.map((x) => `${/^\d+$/.test(String(x.issue)) ? "#" : ""}${x.issue} (${x.reason})`).join(", ")}` : ""}`);
   if (out.added.length || out.requeued.length) print(hostedLine(id, res));
   if (out.edges.length) print(`batch ${id}: edges ${out.edges.map((e) => `#${e.from} blocked by #${e.to}`).join(", ")}`);
-  if (out.added.length || out.requeued.length) unhostedFailure(id, res, requireHost, out);
+  if (out.added.length || out.requeued.length) { unhostedFailure(id, res, requireHost, out); deadRunnerFailure(id, res, requireHost, silent, out); }
   return out;
 }
 
@@ -1871,15 +1895,16 @@ async function requeueBatch({ id, tokens, reason, root, io, viaDaemon = null, re
     try { await clearLease({ projector: makeProjector(io, { repo: repo ?? undefined }), issue: n }); } catch { /* the lease expires */ }
   }
   const why = reason || "operator decision", by = "operator";
-  let res = { requeued: [], refused: [] };
+  let silent = null, res = { requeued: [], refused: [] };
   if (open.length) {
+    silent = runnerSilence(b);
     res = (viaDaemon ? await viaDaemon(open, why, by) : null) ?? b.requeue(open, { reason: why, by });
     if (res.reopened === undefined && res.requeued?.length && b.readReport()) b.clearReport(); // no daemon: the next --resume reruns it
   }
   const out = { ok: true, batch: id, requeued: res.requeued ?? [], refused: [...(res.refused ?? []), ...refused] };
   if (res.hosted !== undefined) { out.hosted = !!res.hosted; out.reopened = !!res.reopened; }
   print(`batch ${id}: ${out.requeued.map((n) => `requeued #${n}`).join(" ") || "requeued (none)"}${out.refused.length ? `; refused ${out.refused.map((x) => `${/^\d+$/.test(String(x.issue)) ? "#" : ""}${x.issue} (${x.reason})`).join(", ")}` : ""}`);
-  if (out.requeued.length) { print(hostedLine(id, res)); unhostedFailure(id, res, requireHost, out); }
+  if (out.requeued.length) { print(hostedLine(id, res)); unhostedFailure(id, res, requireHost, out); deadRunnerFailure(id, res, requireHost, silent, out); }
   return out;
 }
 
