@@ -2221,6 +2221,7 @@ describe("#5975: batch pause", () => {
     b.setPause({ owner: "op@h", reason: "x" });
     assert.equal(b.expirePause(Date.now() + 1e12), null, "no expiry never expires");
     assert.equal(b.clearPause(), true);
+    assert.equal(b.readLog().at(-1)?.outcome, "unpause", "#6696: the log ends on an unpause row");
     assert.equal(b.clearPause(), false);
     writeFileSync(join(b.dir, "pause"), "not json");
     assert.equal(b.readPause(), null);
