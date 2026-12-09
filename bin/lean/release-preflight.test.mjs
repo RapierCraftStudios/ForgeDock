@@ -203,14 +203,15 @@ describe("rolling staging: cut at the newest green commit (#6829)", () => {
   const [RED, G2, G1, OLD] = [sha("a"), sha("b"), sha("c"), sha("d")];
   const pkg = (v) => Buffer.from(JSON.stringify({ version: v })).toString("base64");
   /** gh fake: staging history newest first, per-commit check-runs, required contexts, package.json version per ref. */
-  const world = ({ runs, required = ["suite"], versions = {}, published = "1.0.0", history = [RED, G2, G1, OLD] }) => ({
+  const world = ({ runs, required = ["suite"], versions = {}, published = "1.0.0", history = [RED, G2, G1, OLD], compare = null }) => ({
     repo: REPO, staging: "staging", def: "main", config: { mode: "snapshot" },
     io: { gh: async (a) => {
       const p = a[a.indexOf("api") + 1] === "--paginate" ? a[a.indexOf("api") + 2] : a[1];
       if (p.includes("contents/package.json")) { const ref = p.split("ref=")[1]; return pkg(ref === "main" ? published : (versions[ref] ?? published)); }
       if (p.includes("/check-runs")) return JSON.stringify(runs[p.split("/commits/")[1].split("/")[0]] ?? []);
       if (p.includes("required_status_checks")) return required === null ? (() => { throw new Error("404"); })() : JSON.stringify(required);
-      if (p.includes("/compare/")) return history.slice().reverse().join("\n");
+      // each row is "sha first-parent" (the --jq of commitsSinceRelease); `compare` overrides with an explicit oldest-first list
+      if (p.includes("/compare/")) return (compare ?? history.map((c, i) => [c, history[i + 1] ?? sha("0")]).reverse()).map((r) => r.join(" ")).join("\n");
       if (p.includes("/commits/staging")) return `${history[0]}\n`;
       throw new Error(`unexpected gh ${a.join(" ")}`);
     } },
@@ -244,6 +245,19 @@ describe("rolling staging: cut at the newest green commit (#6829)", () => {
     assert.match(r.refused, /suite \(regression\)/);
     assert.match(r.refused, /no commit since the last release has all required checks green \(checked 4\)/);
     assert.deepEqual(r.failed.map((f) => f.name), ["suite"]);
+  });
+  it("BUG-2: a PR-branch commit (second parent of a merge) is never the cut, even when it is green and HEAD is red", async () => {
+    // staging first-parent: RED -> G2 -> G1 -> OLD; FEAT is G2's merged PR head (second parent), green, newer in the compare list than G2
+    const FEAT = sha("e");
+    const compare = [[OLD, sha("0")], [G1, OLD], [FEAT, sha("9")], [G2, G1], [RED, G2]]; // oldest first
+    const r = await stagingHealthStep(world({ compare, runs: { [RED]: red, [FEAT]: green, [G2]: red, [G1]: green } }));
+    assert.deepEqual([r.ok, r.head, r.cutBehind], [true, G1, 2]);
+  });
+  it("BUG-2: a feature commit on a pre-sync base does not stop the walk (the first-parent commit still qualifies)", async () => {
+    const FEAT = sha("e");
+    const compare = [[OLD, sha("0")], [G1, OLD], [FEAT, sha("9")], [G2, G1], [RED, G2]];
+    const r = await stagingHealthStep(world({ compare, runs: { [RED]: red, [FEAT]: green, [G2]: green }, published: "1.1.0", versions: { staging: "1.1.0", [RED]: "1.1.0", [G2]: "1.1.0", [FEAT]: "1.0.0" } }));
+    assert.deepEqual([r.ok, r.head], [true, G2]);
   });
   it("only commits that contain the previous release's version sync qualify; the walk stops where it is missing", async () => {
     const r = await stagingHealthStep(world({ runs: { [RED]: red, [G2]: green, [G1]: green }, published: "1.1.0", versions: { staging: "1.1.0", [RED]: "1.1.0", [G2]: "1.0.0", [G1]: "1.0.0" } }));

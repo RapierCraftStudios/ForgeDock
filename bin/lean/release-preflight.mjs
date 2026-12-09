@@ -106,14 +106,27 @@ async function checkRunsOf(io, repo, sha) {
 /** The required status contexts of `staging` (branch protection), or null when unreadable. */
 const requiredChecks = (io, repo, staging) => ghAsync(io, ["api", `repos/${repo}/branches/${staging}/protection/required_status_checks`, "--jq", "[.contexts[]?, .checks[]?.context]"]).then((t) => { try { const v = json(t); return Array.isArray(v) ? v : null; } catch { return null; } }, () => null);
 
-/** Staging commits not yet on the default branch, newest first (the "since the last release" window); falls back to the branch history when the compare is unavailable. */
+/**
+ * Staging commits not yet on the default branch, newest first (the "since the last release" window), FIRST-PARENT chain only (release review of #6842, BUG-2):
+ * staging uses merge commits, and commits reachable only through a merge's second parent are PR-branch commits (on their old base) that staging never had as a tree.
+ * Cutting a release there would pin a tree that was never CI'd as an integrated staging state. Falls back to the branch history when the compare is unavailable.
+ */
 async function commitsSinceRelease({ io, repo, staging, def }) {
-  const shas = (t) => String(t ?? "").split("\n").map((l) => l.trim()).filter((l) => /^[0-9a-f]{40}$/.test(l));
+  const rows = (t) => String(t ?? "").split("\n").map((l) => l.trim().split(/\s+/)).filter((r) => /^[0-9a-f]{40}$/.test(r[0]));
+  const JQ = ".[] | .sha + \" \" + (.parents[0].sha // \"\")";
+  // `tip` is the newest row; follow parents[0] from it. Stops at the first parent outside the window (the default branch side).
+  const chain = (r, tip) => {
+    const parent = new Map(r.map(([sha, p]) => [sha, p]));
+    const out = [];
+    for (let sha = tip; sha && parent.has(sha) && !out.includes(sha); sha = parent.get(sha)) out.push(sha);
+    return out;
+  };
   if (def) {
-    const c = shas(await ghAsync(io, ["api", "--paginate", `repos/${repo}/compare/${def}...${staging}?per_page=100`, "--jq", ".commits[].sha"]).catch(() => ""));
-    if (c.length) return c.reverse(); // compare lists oldest first
+    const r = rows(await ghAsync(io, ["api", "--paginate", `repos/${repo}/compare/${def}...${staging}?per_page=100`, "--jq", ".commits[] | .sha + \" \" + (.parents[0].sha // \"\")"]).catch(() => ""));
+    if (r.length) return chain(r, r[r.length - 1][0]); // compare lists oldest first; the last row is the staging tip
   }
-  return shas(await ghAsync(io, ["api", `repos/${repo}/commits?sha=${staging}&per_page=100`, "--jq", ".[].sha"]).catch(() => ""));
+  const r = rows(await ghAsync(io, ["api", `repos/${repo}/commits?sha=${staging}&per_page=100`, "--jq", JQ]).catch(() => ""));
+  return r.length ? chain(r, r[0][0]) : [];
 }
 
 /**
