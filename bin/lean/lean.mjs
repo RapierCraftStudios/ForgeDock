@@ -3020,7 +3020,8 @@ export async function runCore(o) {
           await emit({ event: "CONTRACT_FROZEN", hash, requirements: frozen.requirements.length, deferred: 0, derived: "thin", named_files: namedPaths(iss.body ?? "").length });
           T.decisions.push(`Thin lane: one builder session${tr.rounds > 1 ? ` and ${tr.rounds - 1} probe feedback round(s)` : ""}, ${tr.kept.length} independent probe(s) all passing, contract ${hash} derived from the diff; gated by the probes, no conformance review`);
           thinRecheck = async () => { // a moved head (base-sync, CI fix): the kept probes and the declared checks run again
-            const pr = await probeRun({ where: "head", entries: tr.kept }), ck = await checkRun();
+            let pr, ck;
+            try { pr = await probeRun({ where: "head", entries: tr.kept }); ck = await checkRun(); } catch (e) { if (e?.thinEnd) return { done: e.thinEnd }; throw e; } // a base-red guard already finished the lane: hand its result to the caller
             const failures = [...tr.kept.filter((m) => pr[m.id]?.rc !== 0).map((m) => ({ code: "thin.probe_failed", detail: `probe ${m.id}${m.checks ? ` (${m.checks})` : ""} exit ${pr[m.id]?.rc}. Probe code:\n${m.code ?? ""}\nFull output (nothing cut, #6734):\n${String(pr[m.id]?.output ?? "")}` })), ...ck.failing.map((c) => ({ code: "thin.check_failed", detail: `declared check ${c.command} exit ${c.rc}. Full output (nothing cut, #6734):\n${String(c.output ?? "")}` }))];
             ev({ event: "THIN_RECHECK", probes: tr.kept.length, failing: failures.length });
             return { fail: failures.length > 0, verdict: failures.length ? "NONCONFORMING" : "CONFORMS", reason: failures.map((f) => `${f.code}: ${f.detail}`).join("; "), failures };
@@ -5171,6 +5172,7 @@ export async function runCore(o) {
       else if (!isSplit && docsOnlySync && !ciFixes && !pm.fixed && !dupFixed && !sq?.renumbered) rereview = "not required (documentation-only conflicts; lane code diff unchanged)";
       else if (!isSplit && (!clean || sq?.renumbered || ciFixes || pm.fixed || dupFixed)) {
         let rv = await doReview();
+        if (rv.done) return rv.done;
         if (rv.env) return await envNeedsHuman(rv.env);
         if (rv?.fail && locatedFindings(rv.failures) && sessionId && !reviewFixRounds) { // #6276: the same session fixes located findings, once
           rv = await reviewFailFix(rv, "after base-sync", "base-sync"); if (rv.done) return rv.done;
@@ -5184,6 +5186,7 @@ export async function runCore(o) {
           // #4527: the fix round's head is CI-verified before the retry review, as in the main loop
           if (remoteVerify) { const v = await ciVerify("base-sync"); if (v.done) return v.done; }
           rv = await doReview();
+          if (rv.done) return rv.done;
           if (rv.env) return await envNeedsHuman(rv.env);
         }
         if (rv.unusable) return await needsHuman(`Reviewer returned no usable review after base-sync (${rv.unusable}).`, UNUSABLE_REVIEW_CODES[rv.unusable]);
@@ -5262,6 +5265,7 @@ export async function runCore(o) {
       if (lost.length) T.anomalies.push(`Validate result(s) ${lost.join(", ")} missing after a CI fix round on PR #${pr}: recorded, the lane continues (CI is the judge; #6083)`);
       let rv = await doReview(); // never merge an unreviewed head
       if (!rv) return await needsHuman("Reviewer returned no parseable verdict after a CI fix round.", OUTCOME_CODES.REVIEW_NO_VERDICT);
+      if (rv.done) return rv.done;
       if (rv.env) return await envNeedsHuman(rv.env);
       if (rv.fail) { rv = await reviewFailFix(rv, "after a CI fix round"); if (rv.done) return rv.done; if (rv.env) return await envNeedsHuman(rv.env); }
       if (rv.fail) return await needsHuman(`Review FAIL after a CI fix round: ${rv.reason}`, OUTCOME_CODES.REVIEW_FAILED);
@@ -5406,6 +5410,7 @@ export async function runCore(o) {
           }
           const r1 = await baseSync("stacked dependency head moved"); if (r1) return r1;
           let rv = await doReview(); // the review delta
+          if (rv.done) return rv.done;
           if (rv.env) return await envNeedsHuman(rv.env);
           if (rv.fail) { rv = await reviewFailFix(rv, "after the stacked rebase"); if (rv.done) return rv.done; if (rv.env) return await envNeedsHuman(rv.env); }
           if (rv.unusable || rv.fail) return await needsHuman(`Review ${rv.fail ? "FAIL" : "unusable"} after rebasing onto the moved head of #${stackedState.dependency}: ${rv.reason ?? rv.unusable}`, rv.fail ? OUTCOME_CODES.REVIEW_FAILED : UNUSABLE_REVIEW_CODES[rv.unusable]);
