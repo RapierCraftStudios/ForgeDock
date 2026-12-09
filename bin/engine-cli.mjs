@@ -1566,6 +1566,7 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   if (!open) throw new Error(`cannot read the issues matching '${select}'`);
   const c = batchMod.coverage({ state: st, open });
   const n = (k) => c[k].length;
+  const ex = open.excluded; if (ex && (ex.held || ex.waitingDependency || ex.invalid)) print(`excluded by the selector: ${ex.held} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid`); // #6682
   print(`batch ${id} selector '${select}': ${open.length} matching open = ${n("running")} running + ${n("queued")} queued + ${n("backingOff")} backing-off + ${n("waitingDeps")} waiting on deps + ${n("humanBlocked")} human-blocked + ${n("unscheduled")} unscheduled`);
   if (c.humanBlocked.length) print(`human-blocked: ${c.humanBlocked.map((x) => `#${x} (${c.reasons?.[x] ?? "needs a human"})`).join(", ")}; \`--requeue\` or \`--release\` lifts it`);
   stageLines();
@@ -1580,6 +1581,7 @@ async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
   return {
     everyMs: RECONCILE_MS,
     list: async () => parseSelected(await leanIo.gh(selectArgs(repo, select))),
+    gh: (args) => execFileSync("gh", [...args, "-R", repo], { encoding: "utf-8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }), // #6682: sync gh for releasing expired holds
     version: () => `${ENGINE_VERSION}|${process.env.FORGE_LANE_IMAGE ?? ""}`,
     base: async () => { try { return String(await leanIo.gh(["api", `repos/${repo}/commits/${lane || flag(argv, "--lane") || "staging"}`, "--jq", ".sha"])).trim() || null; } catch { return null; } },
     closeIssue: async (n, { lane: l }) => {

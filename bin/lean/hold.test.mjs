@@ -7,7 +7,7 @@ import { readFileSync, writeFileSync, chmodSync, existsSync } from "node:fs";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { HOLD_LABEL, HOLD_DESCRIPTION, HOLD_COLOR, ensureHoldLabel, isHeld, heldReason, closingRefs, staleHolds, prCreateRefs, releaseHeld, releaseOnPrCreate } from "./hold.mjs";
+import { HOLD_LABEL, HOLD_DESCRIPTION, HOLD_COLOR, ensureHoldLabel, isHeld, heldReason, closingRefs, staleHolds, prCreateRefs, releaseHeld, releaseOnPrCreate, holdComment, parseHold, holdStatus, expiredHolds, releaseExpired, HOLD_MARKER, DEFAULT_HOLD_TTL_H } from "./hold.mjs";
 import { parityMiss } from "./issuewatch.mjs";
 import { parseSelected } from "./reconcile.mjs";
 import { DEFAULT_SKIP_LABELS } from "./issuewatch-parity.mjs";
@@ -142,5 +142,38 @@ describe("#6426 forge:hold", () => {
         assert.match(r.calls, /issue edit 7 --remove-label forge:hold/, `managed=${managed}`);
       }
     });
+  });
+});
+
+describe("#6682 forge:hold owner and TTL", () => {
+  const T0 = Date.parse("2026-01-01T00:00:00Z");
+  const body = (o) => holdComment({ owner: "alice", reason: "building", now: T0, ...o });
+  it("the hold comment requires a reason and a positive ttl", () => {
+    assert.throws(() => holdComment({ owner: "a", reason: "  " }), /--reason/);
+    assert.throws(() => holdComment({ owner: "a" }), /--reason/);
+    assert.throws(() => holdComment({ owner: "a", reason: "x", ttlH: 0 }), /--ttl/);
+  });
+  it("round-trips owner, reason and the default 72h expiry", () => {
+    const h = parseHold([{ body: "noise" }, { body: body() }]);
+    assert.equal(h.owner, "alice");
+    assert.equal(h.expires, new Date(T0 + DEFAULT_HOLD_TTL_H * 3600000).toISOString());
+    assert.match(body(), new RegExp(`^${HOLD_MARKER} \\{`));
+  });
+  it("expires after the TTL, not before; a hold with no record is ownerless", () => {
+    const c = [{ body: body({ ttlH: 1 }) }];
+    assert.equal(holdStatus(c, { now: T0 + 3599000 }).expired, false);
+    assert.equal(holdStatus(c, { now: T0 + 3601000 }).expired, true);
+    assert.equal(holdStatus([], { now: T0 }).ownerless, true);
+    assert.equal(holdStatus([{ body: "FORGE:HOLD {bad" }], { now: T0 }).ownerless, true);
+  });
+  it("releaseExpired releases only expired holds and comments why", () => {
+    const calls = [];
+    const gh = (a) => { calls.push(a); if (a[1] === "view") return JSON.stringify({ comments: [{ body: body({ ttlH: a[2] === "1" ? 1 : 100 }) }] }); return ""; };
+    assert.deepEqual(expiredHolds([1, 2], gh, { now: T0 + 2 * 3600000 }).map((h) => h.number), [1]);
+    calls.length = 0;
+    assert.deepEqual(releaseExpired([1, 2], gh, { now: T0 + 2 * 3600000 }), [1]);
+    assert.ok(calls.some((a) => a[1] === "edit" && a[2] === "1" && a.includes("--remove-label")));
+    assert.ok(!calls.some((a) => a[1] === "edit" && a[2] === "2"));
+    assert.deepEqual(releaseExpired([3], () => { throw new Error("gh"); }, { now: T0 }), []);
   });
 });
