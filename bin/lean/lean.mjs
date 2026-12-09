@@ -3000,10 +3000,9 @@ export async function runCore(o) {
         if (!fallback && riskPathHits(thinFiles, riskPaths).length) fallback = "risk_path"; // the diff reached a risk path: the current gates judge it
         let tc = null;
         if (!fallback) {
-          const probes = tr.kept.map((m) => ({ id: m.id, command: probeCommand({ file: m.file, dir: probeDir }) }));
           const lightArgs = { title: iss.title, issueText, result: (await readResult()) ?? result, files: thinFiles, predictedFiles: null };
           const ok = (c) => validateContract(c, issueText, { repro: false, pages: pagesConfig, design: designConfig, baseFiles: null, testPlan: false })?.ok;
-          tc = thinContract({ probes, ...lightArgs }); if (!ok(tc)) tc = thinContract({ probes: [], ...lightArgs });
+          tc = thinContract({ probes: [], ...lightArgs }); // declared-check rows only: probe commands point into runTmp, which dies with the run, so a rerun of the posted contract would execute dead paths. thinRecheck runs the kept probes itself.
           if (!ok(tc)) { tc = null; fallback = "contract_invalid"; }
         }
         if (fallback) {

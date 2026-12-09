@@ -11458,6 +11458,7 @@ describe("thin lane (#6766)", () => {
     assert.ok(!log.some((e) => /^CONFORMANCE/.test(e)), "no conformance events");
     assert.deepEqual(events(dir, "CONTRACT_FROZEN").map((e) => e.derived), ["thin"]);
     assert.ok(w.comments.some((c) => c.includes("<!-- FORGE:CONTRACT -->")), "the contract is posted");
+    assert.ok(!w.comments.filter((c) => c.includes("<!-- FORGE:CONTRACT -->")).some((c) => /thin-probes-/.test(c)), "the posted contract holds no probe path: runTmp dies with the run, a rerun would execute dead commands");
     assert.equal(w.probeRuns.filter((p) => p.where === "base").length, 2, "every probe ran on the base tree");
     assert.ok(w.probeRuns.filter((p) => p.where === "head").every((p) => p.cwd === WT), "head probes run in the lane worktree");
     assert.deepEqual(w.testerPrompts.map((p) => /=== ISSUE ===\n([\s\S]*)$/.exec(p)[1].includes("foo crashes")), [true]);
