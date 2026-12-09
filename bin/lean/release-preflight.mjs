@@ -135,6 +135,8 @@ export async function findGreenCut(ctx, head) {
     const { runs, failed, pending } = await checkRunsOf(io, repo, sha);
     const scoped = (n) => (req ? req.includes(n) : true);
     if (!runs.length || failed.some((f) => scoped(f.name)) || pending.some(scoped)) continue;
+    // every required check must have reported and finished: one that has not started (or never ran) is not green
+    if (req && !req.every((n) => runs.some((c) => c.name === n && c.status === "completed"))) continue;
     const behind = await stagingVersionBehind(ctx, sha);
     if (behind) return { none: true, checked, versionBehind: behind };
     return { sha, behind: i };

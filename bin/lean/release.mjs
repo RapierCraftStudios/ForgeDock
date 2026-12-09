@@ -165,7 +165,7 @@ async function preflightStep(ctx) {
     state.knownFailures = health.failed;
     noteRound(ctx, { head: health.head, outcome: "red-staging", cause: health.failed.some((f) => f.cause === "regression") || !health.failed.length ? "regression" : "runner" });
     ctx.save(); return { refused: health.refused, failed: health.failed }; }
-  state.knownFailures = health.failed ?? [];
+  state.knownFailures = health.cutBehind ? [] : (health.failed ?? []); // behind a red HEAD the failures are not in the cut: they must not reach a fix round
   const warn = health.warning ? { warning: health.warning } : {};
   if (health.ok && !health.warning && health.head) state.stagingGreen = { sha: health.head }; // #6603: ci-green reuses it for a release head with the same tree
   if (isSnapshot(ctx.config) && health.ok && !health.warning && /^[0-9a-f]{40}$/.test(String(health.head)) && !state.release) { // #6829: the cut sha is the newest green commit, recorded before any branch exists

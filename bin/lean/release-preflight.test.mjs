@@ -229,6 +229,12 @@ describe("rolling staging: cut at the newest green commit (#6829)", () => {
     const r = await stagingHealthStep(world({ runs: { [RED]: [{ name: "suite", status: "in_progress", conclusion: null }], [G2]: red, [G1]: mixed } }));
     assert.deepEqual([r.ok, r.head, r.cutBehind], [true, G1, 2]);
   });
+  it("a commit missing a required check run is not green: the cut walks past it", async () => {
+    const lintOnly = [{ name: "lint", status: "completed", conclusion: "success" }];
+    const both = [{ name: "suite", status: "completed", conclusion: "success" }, { name: "lint", status: "completed", conclusion: "success" }];
+    const r = await stagingHealthStep(world({ required: ["suite", "lint"], runs: { [RED]: red, [G2]: lintOnly, [G1]: both } }));
+    assert.deepEqual([r.ok, r.head, r.cutBehind], [true, G1, 2]);
+  });
   it("a green HEAD is the cut as before (no walk back)", async () => {
     const r = await stagingHealthStep(world({ runs: { [RED]: green } }));
     assert.deepEqual([r.ok, r.head, r.cutBehind], [true, RED, undefined]);
@@ -262,6 +268,7 @@ describe("rolling staging: cut at the newest green commit (#6829)", () => {
     const saved = JSON.parse((await import("node:fs")).readFileSync(`${root}/${id}/state.json`, "utf8"));
     assert.deepEqual(saved.cut, { sha: G2, stagingHead: RED, behind: 1 });
     assert.equal(saved.stagingGreen.sha, G2);
+    assert.deepEqual(saved.knownFailures, []); // the HEAD failures are not in the cut: no later fix round may see them
   });
 });
 
