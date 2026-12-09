@@ -368,8 +368,6 @@ resolve_milestone() { # sets MS_TITLE (empty = none): the parent's milestone, or
             | if $next != "" then $next elif ($d != "" and ($all | map(select(.title == $d and .state == "open")) | length) > 0) then $d else "" end) end' 2>/dev/null) || MS_TITLE="$t"
 }
 
-[ "$TOTAL" -gt 0 ] || { finish "" 0; exit 0; }
-
 # #6686: with a declared owner tracker, per-batch aggregates of older runs (FORGE:EXTERNAL_BATCH / FORGE:HOST_BATCH) whose items are all
 # ticked or already listed in the owner tracker are closed as completed with a "rolled into #N" comment. Best effort: never changes stdout or the exit code.
 sweep_batch_trackers() {
@@ -401,6 +399,8 @@ EOF2
   done
   return 0
 }
+
+[ "$TOTAL" -gt 0 ] || { sweep_batch_trackers; finish "" 0; exit 0; }
 
 # Phase 2: one aggregate per kind.
 INTO=""; FILED=0
