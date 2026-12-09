@@ -204,6 +204,11 @@ describe("#5314 dispatch stall and first-hour report", () => {
   const st = (extra = {}) => ({ order: [1, 2, 3], deps: { 3: [1] }, results: { 1: { outcome: "merged" } }, running: {}, pending: [2, 3], parallel: 2, ...extra });
   const stall = (state, o = {}) => evaluateDispatchStall(state, { lastProgressMs: NOW - 12 * MIN, now: NOW, windowMin: 10, ...o });
 
+  it("#6800: an issue claimed by an open PR is not a stalled runner", () => {
+    assert.equal(stall(st({ claimed: { 2: { pr: 9 }, 3: { pr: 9 } } }), { hosted: true }), null);
+    assert.deepEqual(stall(st({ claimed: { 2: { pr: 9 } } }), { hosted: true }).ready, [3]);
+  });
+
   it("#6572: owned wait is not a stall (batch.owned / lease.held), and an unowned ready issue still is", () => {
     assert.equal(stall(st({ ownedWaits: { 2: { code: "batch.owned", count: 3 }, 3: { code: "lease.held", count: 1 } } }), { hosted: true }), null);
     assert.deepEqual(stall(st({ ownedWaits: { 2: { code: "batch.owned", count: 1 } } }), { hosted: true }).ready, [3]);
