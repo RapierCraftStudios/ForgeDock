@@ -314,10 +314,10 @@ const VALIDATE_KINDS = ["validate_missing", "validate_failed"], REQUIREMENT_KIND
  * commands: [{command, rc}] of the last declared-check round, or null (none configured); structure: the structure delta or
  * null; undeclaredEdges: package edges the contract does not name; docs: io.docsFreshness result or null; precheck: the
  * conformance precheck failures of the last gate() run (null = never ran); amendments: its amendment problems; hotspots:
- * whether hotspot facts were available. Returns {conclusion, gates: [{id, ok, ran, evidence}], title, summary, text}. A gate
+ * whether hotspot facts were available; thin (#6769): the thin lane's merge-time probe gate {probes, failing: [id], rounds} or null (not a thin lane: the gate is absent). Returns {conclusion, gates: [{id, ok, ran, evidence}], title, summary, text}. A gate
  * counts only when it ran (#4297): failure if a gate that ran failed, neutral ("no gates ran") when none ran, else success.
  */
-export function verifyReport({ head = null, commands = null, structure = null, undeclaredEdges = [], docs = null, precheck = null, amendments = [], hotspots = false, contract = null, result = null } = {}) {
+export function verifyReport({ head = null, commands = null, structure = null, undeclaredEdges = [], docs = null, precheck = null, amendments = [], hotspots = false, contract = null, result = null, thin = null } = {}) {
   const NOT_RUN = "not run";
   const pre = Array.isArray(precheck) ? precheck : [];
   const details = (kinds) => pre.filter((f) => kinds.includes(f?.kind)).map((f) => String(f.detail ?? f.code ?? ""));
@@ -336,6 +336,7 @@ export function verifyReport({ head = null, commands = null, structure = null, u
     gate("conformance.requirements", precheck !== null, details(REQUIREMENT_KINDS), reqs.map((r) => ({ id: r?.id, status: r?.status }))),
     gate("maintenance.hotspot_growth", precheck !== null && Boolean(hotspots), details(["hotspot_growth"]), "no over-threshold file grew past the limit"),
     gate("conformance.amendments", precheck !== null, (amendments ?? []).map((a) => String(a?.detail ?? a)), "ok"),
+    ...(thin ? [gate("thin.probes", true, (thin.failing ?? []).map((id) => `probe ${id} fails at the merge head`), { probes: thin.probes ?? 0, head })] : []),
   ];
   const ran = gates.filter((g) => g.ran), failed = ran.filter((g) => !g.ok);
   const conclusion = failed.length ? "failure" : ran.length ? "success" : "neutral";
