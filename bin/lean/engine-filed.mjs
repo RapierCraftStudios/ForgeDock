@@ -18,13 +18,13 @@ export const DEFAULT_ENGINE_FILED_CAP = 3;
 const nameOf = (l) => String(typeof l === "string" ? l : l?.name ?? "").toLowerCase();
 
 /** The reason an issue is engine-filed (a label, a marker, the env title), or null. `skipLabels` replaces the default label list. */
-export function engineFiledReason({ labels = [], body = "", title = "" } = {}, skipLabels = ENGINE_FILED_LABELS) {
+export function engineFiledReason({ labels = [], body = "", title = "" } = {}, skipLabels = ENGINE_FILED_LABELS, { ledger = true } = {}) {
   const have = new Set((labels ?? []).map(nameOf));
   const hit = skipLabels.find((l) => have.has(String(l).toLowerCase()));
   if (hit) return `label ${hit}`;
   // #6804: rollup and ledger issues (every `followup:*` label) are never lane work, whatever the selector or a custom skip list says
-  const ledger = [...have].find((l) => l.startsWith("followup:"));
-  if (ledger) return `label ${ledger}`;
+  const ledgerLabel = ledger ? [...have].find((l) => l.startsWith("followup:")) : null; // the watcher opts out: its include_followups decides
+  if (ledgerLabel) return `label ${ledgerLabel}`;
   const text = String(body ?? "");
   const m = ENGINE_FILED_MARKERS.find((k) => text.includes(k));
   if (m) return `marker ${m}`;
