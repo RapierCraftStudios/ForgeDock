@@ -234,7 +234,7 @@ test("attestStale (merged tree): attested only on the prechecked head that holds
 });
 
 test("release CI always runs the full suite: no release path reads an attestation", () => {
-  for (const f of ["release.mjs", "release-cigreen.mjs", "release-promote.mjs", "release-preflight.mjs"]) {
+  for (const f of ["release.mjs", "release-cigreen.mjs", "release-promote.mjs", "release-preflight.mjs", "promotion-evidence.mjs"]) {
     const src = readFileSync(new URL(`./${f}`, import.meta.url), "utf8");
     assert.doesNotMatch(src, /attestationDecision|postAttestations|attestConfigSync|attest_required/, f);
   }
