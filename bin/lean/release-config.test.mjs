@@ -128,7 +128,7 @@ describe("CLI", () => {
   });
 
   it("accepts the flake and quarantine policy keys (#5568)", () => {
-    assert.deepEqual(check(`${OK}  flake: {quarantine_after: 3, window_days: 14}\nquarantine: {days: 14, max: 15}\n`.replace("ci:\n  tiers: {T3: {jobs: [e2e]}}\n  flake", "ci:\n  tiers: {T3: {jobs: [e2e]}}\n  flake")), []);
+    assert.deepEqual(check(`${OK}  flake: {quarantine_after: 3, window_days: 14}\nquarantine: {days: 14, max: 15}\n`), []);
     assert.notDeepEqual(check(`${OK}quarantine: {max: x}\n`), []);
   });
   it("accepts the verification layer keys and rejects a bad result kind (#5562)", () => {
