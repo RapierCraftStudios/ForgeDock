@@ -3021,7 +3021,7 @@ export async function runCore(o) {
           T.decisions.push(`Thin lane: one builder session${tr.rounds > 1 ? ` and ${tr.rounds - 1} probe feedback round(s)` : ""}, ${tr.kept.length} independent probe(s) all passing, contract ${hash} derived from the diff; gated by the probes, no conformance review`);
           thinRecheck = async () => { // a moved head (base-sync, CI fix): the kept probes and the declared checks run again
             const pr = await probeRun({ where: "head", entries: tr.kept }), ck = await checkRun();
-            const failures = [...tr.kept.filter((m) => pr[m.id]?.rc !== 0).map((m) => ({ code: "thin.probe_failed", detail: `probe ${m.id}${m.checks ? ` (${m.checks})` : ""} exit ${pr[m.id]?.rc}: ${String(pr[m.id]?.output ?? "").slice(-300)}` })), ...ck.failing.map((c) => ({ code: "thin.check_failed", detail: `declared check ${c.command} exit ${c.rc}` }))];
+            const failures = [...tr.kept.filter((m) => pr[m.id]?.rc !== 0).map((m) => ({ code: "thin.probe_failed", detail: `probe ${m.id}${m.checks ? ` (${m.checks})` : ""} exit ${pr[m.id]?.rc}. Probe code:\n${m.code ?? ""}\nFull output (nothing cut, #6734):\n${String(pr[m.id]?.output ?? "")}` })), ...ck.failing.map((c) => ({ code: "thin.check_failed", detail: `declared check ${c.command} exit ${c.rc}. Full output (nothing cut, #6734):\n${String(c.output ?? "")}` }))];
             ev({ event: "THIN_RECHECK", probes: tr.kept.length, failing: failures.length });
             return { fail: failures.length > 0, verdict: failures.length ? "NONCONFORMING" : "CONFORMS", reason: failures.map((f) => `${f.code}: ${f.detail}`).join("; "), failures };
           };
