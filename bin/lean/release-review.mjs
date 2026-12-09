@@ -17,6 +17,7 @@ import { runHostPreflight } from "./release-preflight.mjs";
 import { lowerPriority } from "./hostload.mjs";
 import { reviewStagingJson, reviewStagingIo, CI_EXCLUDED_CHECKS } from "../review-staging.mjs";
 import { pickFixes, recut, revertLast } from "./release-snapshot.mjs";
+import { autoPick } from "./release-pick.mjs";
 import { planFiling, overflowNotes, trailingSelfFiling, DEFAULT_NONBLOCKING_BUDGET } from "./release-subcritical.mjs";
 import { parseFixConfig, collectFindings, blockingOf, compileBrief, roundsAt, recordRound, secondPush, secondPushOf, holdForOwner, jobsToRerun, inputHash, deferredOf } from "./release-fixloop.mjs";
 import { laneEnv } from "./release-credentials.mjs";
@@ -265,7 +266,12 @@ export async function reviewStep(ctx) {
   const prior = ctx.state?.steps?.review?.result;
   if (prior?.pr === pr && prior.marker && prior.head && prior.head === (await seam.headOf(pr))) return prior;
   const filing = filingOf(ctx, seam);
-  return timedReview(ctx, () => runReview({ seam, pr, def: ctx.def, green: () => ciGreenWait(ctx, pr), blockSet: blockSetOf(ctx.config), maxDelta: legacy || fixForwardOn(ctx) ? MAX_DELTA_PASSES : 0, filing }));
+  // #6830: after a cherry-pick of a blocker fix only the pick is reviewed: one delta review from the head the last review covered.
+  const picked = ctx.state?.pick;
+  const delta = picked?.from ?? null; // no reviewed head to start from (null): a full review
+  const res = await timedReview(ctx, () => runReview({ seam, pr, def: ctx.def, delta, green: () => ciGreenWait(ctx, pr), blockSet: blockSetOf(ctx.config), maxDelta: legacy || fixForwardOn(ctx) ? MAX_DELTA_PASSES : 0, filing }));
+  if (picked && !res.blocked) { ctx.state.pickReviewed = { ...picked, reviewedHead: res.head }; delete ctx.state.pick; ctx.save?.(); }
+  return res;
 }
 /** Review minutes and passes of this release go to `state.timing` (read by release status and the ledger). */
 async function timedReview(ctx, fn) {
@@ -385,6 +391,16 @@ export async function fixRound(ctx, seam, r) {
 export async function fixStep(ctx) {
   const r = ctx.state?.steps?.review?.result;
   if (!r?.pr) return blocked("no review result recorded by the review step");
+  // #6830: a blocker whose fix PR merged into staging is cherry-picked onto the pinned release branch (delta review of the pick only); the job
+  // re-runs from ci-green. The first visit only records the blockers (their fix cannot be merged yet); a resume looks for merged fixes.
+  if (ctx.state.release && r.marker !== "FORGE:GATE_PASS") {
+    const blockers = [...new Set([...(ctx.state.blockersSeen ?? []), ...(ctx.state.reviewBlocked?.blockers ?? []), ...(r.blocking ?? [])])];
+    if (ctx.state.blockersSeen?.length) {
+      const auto = await autoPick(ctx, blockers);
+      if (auto?.blocked) return blocked(auto.reason);
+      if (auto?.rewound) return { rewound: true, reason: `picked ${auto.picked.map((n) => `#${n}`).join(" ")} onto ${ctx.state.release.branch}` };
+    } else if (blockers.length) { ctx.state.blockersSeen = blockers; ctx.save?.(); }
+  }
   if (ctx.config?.reviewFixes) return legacyFixStep(ctx);
   const seam = seamOf(ctx);
   if (ctx.state.reviewBlocked?.head === r.head) return { blocked: true, reason: ctx.state.reviewBlocked.reason }; // a resume of a stopped release says the same thing, queues nothing twice
@@ -401,8 +417,9 @@ export async function fixStep(ctx) {
     if (fixForwardOn(ctx)) { ctx.state.steps.review = { ...ctx.state.steps.review, result: res }; return legacyFixStep(ctx); }
     const names = res.blocking?.length ? res.blocking.map((n) => `#${n}`).join(" ") : (res.guards ?? []).map((g) => g.name).join(", ");
     const queued = res.blocking?.length ? await seam.queueBlockers?.({ pr: res.pr, blockers: res.blocking }) : null;
-    const closed = await seam.holdReleasePr?.({ pr: res.pr, blockers: res.blocking ?? [], guards: res.guards ?? [], queued, verdict: res.verdict });
-    const reason = `review blockers ${names}${queued?.batch ? ` (queued in batch ${queued.batch})` : ""}; release PR #${res.pr} ${closed?.closed ? "closed" : "held"}; the next release starts fresh after they merge`;
+    // #6830: a snapshot release keeps its PR open: the fix goes to staging and is cherry-picked (forgedock release fix <id> --pr N, or at the next resume)
+    const closed = ctx.state.release ? null : await seam.holdReleasePr?.({ pr: res.pr, blockers: res.blocking ?? [], guards: res.guards ?? [], queued, verdict: res.verdict });
+    const reason = `review blockers ${names}${queued?.batch ? ` (queued in batch ${queued.batch})` : ""}; release PR #${res.pr} ${ctx.state.release ? `stays open: merge the fix into ${ctx.staging}, then \`forgedock release fix ${ctx.state.id} --pr <N>\` (or resume) cherry-picks it onto ${ctx.state.release.branch} for a delta review of the pick only` : `${closed?.closed ? "closed" : "held"}; the next release starts fresh after they merge`}`;
     ctx.state.reviewBlocked = { head: res.head, blockers: res.blocking ?? [], batch: queued?.batch ?? null, reason };
     ctx.save();
     return { blocked: true, held: true, reason };
