@@ -313,6 +313,10 @@ export function deferPolicy(r, { now, deferrals = 0, maxDeferrals = DEFAULT_MAX_
   return { delayMs: Math.min(DEFER_BACKOFF_S * 2 ** (k - 1), DEFER_BACKOFF_MAX_S) * 1000 };
 }
 
+// #6710: a deferral that says the lane's sandbox is gone (drained for owner load, stopped for disk/memory pressure, killed, restarted) leaves no holder to protect: the lease is released so the requeue is not deferred lease.held for its TTL.
+const SANDBOX_GONE_CODES = new Set(["sandbox.disk_pressure", "sandbox.mem_pressure", "sandbox.oom", "sandbox.killed", "sandbox.disk_full", "sandbox.agent_restart"]);
+const sandboxGone = (r) => SANDBOX_GONE_CODES.has(r?.code) || (r?.code === "sandbox.capacity" && /\bwas drained to free capacity\b/.test(String(r?.detail ?? "")));
+
 // #5241: a cancel re-sends a stop that was not accepted every STOP_RETRY_MS and reports a lane still running after STOP_TIMEOUT_MS.
 const STOP_RETRY_MS = 15 * 1000;
 const STOP_TIMEOUT_MS = 120 * 1000;
@@ -1126,7 +1130,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       r = { ...r, terminalReason: "deferred", code: OUTCOME_CODES.NET_TRANSIENT, retryInSeconds: Math.round(transientRetryDelayMs(k) / 1000), detail: r.detail };
     }
     // #5241: the lane ended: its lease goes with it. #5654: also an interrupted or engine-error end, which is requeued at once
-    if (releaseLease && (cancelled || (r?.terminalReason ?? "engine-error") === "engine-error" || (r?.terminalReason === "deferred" && r?.code === "run.interrupted"))) { try { await releaseLease(n, rec, { holder: rec?.leaseHolder ?? null, reason: cancelled ? "cancelled" : r?.code === "run.interrupted" ? "run.interrupted" : "engine-error" }); } catch { /* best effort: the lease expires */ } }
+    if (releaseLease && (cancelled || (r?.terminalReason ?? "engine-error") === "engine-error" || (r?.terminalReason === "deferred" && (r?.code === "run.interrupted" || sandboxGone(r))))) { try { await releaseLease(n, rec, { holder: rec?.leaseHolder ?? null, reason: cancelled ? "cancelled" : r?.terminalReason === "deferred" ? String(r.code) : "engine-error" }); } catch { /* best effort: the lease expires */ } }
     // #4304: the pre-filter runs once per issue; a recovery pass's row adds the earlier attempt's cost, which already holds it.
     const pfCost = recovering.has(n) ? 0 : (pf?.cost_usd ?? 0);
     if (!(r?.terminalReason === "deferred" && (r.code === "batch.owned" || r.code === "lease.held"))) ownedWaits.delete(n); // #6572: any other result ends the owned wait
