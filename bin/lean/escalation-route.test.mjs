@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { routeEscalation, ROUTES } from "./escalation-route.mjs";
+import { routeEscalation, labelEditArgs, ROUTES } from "./escalation-route.mjs";
 
 test("escalation-route: promotion wait routes to awaiting-promotion, no needs-human", () => {
   assert.deepEqual(routeEscalation({ promotionWait: true, code: "ci.red" }), { route: ROUTES.AWAITING_PROMOTION, label: "awaiting-promotion" });
@@ -18,4 +18,16 @@ test("escalation-route: contract.invalid routes to re-plan until the final lane"
 });
 test("escalation-route: genuine human blocks and unknown codes stay needs-human", () => {
   for (const code of ["builder.blocked", "ci.red", "engine.error", null]) assert.equal(routeEscalation({ code }).label, "needs-human");
+});
+
+test("escalation-route: an approved decision on a host-code terminal is AGENT_DO, never a blocker label (#6679)", () => {
+  const code = "env.capability_remote";
+  assert.deepEqual(routeEscalation({ code, decisionApproved: true }), { route: ROUTES.AGENT_DO, label: null });
+  assert.equal(routeEscalation({ code, decisionApproved: true, hostCapabilityMissing: true }).route, ROUTES.HOST_TASK);
+  assert.equal(routeEscalation({ code }).route, ROUTES.HOST_TASK);
+});
+
+test("escalation-route: host-task and needs-human are mutually exclusive in one edit (#6679)", () => {
+  assert.deepEqual(labelEditArgs("host-task"), ["--add-label", "host-task", "--remove-label", "needs-human"]);
+  assert.deepEqual(labelEditArgs("needs-human"), ["--add-label", "needs-human", "--remove-label", "host-task"]);
 });

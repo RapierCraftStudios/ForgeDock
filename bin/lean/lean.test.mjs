@@ -560,11 +560,11 @@ describe("core work-on", () => {
     const local = await run(lw);
     assert.equal(local.terminalReason, "host-task"); assert.equal(local.code, "env.capability_remote");
     assert.ok(lw.edits.some((e) => e.includes("--add-label") && e.includes("host-task")), JSON.stringify(lw.edits));
-    assert.ok(!lw.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), JSON.stringify(lw.edits));
+    assert.ok(!lw.edits.some((e) => e[e.indexOf("--add-label") + 1] === "needs-human"), JSON.stringify(lw.edits));
     const fw = world(prod); // #6336: a final recovery lane on a host-capability code labels host-task, never needs-human
     await run(fw, { placement: { where: "remote", reason: "mode remote" }, recover: { code: "env.capability_remote", attempt: 2, final: true } });
     assert.ok(fw.edits.some((e) => e.includes("--add-label") && e.includes("host-task")), JSON.stringify(fw.edits));
-    assert.ok(!fw.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), JSON.stringify(fw.edits));
+    assert.ok(!fw.edits.some((e) => e[e.indexOf("--add-label") + 1] === "needs-human"), JSON.stringify(fw.edits));
     const remote = await run(world(prod), { placement: { where: "remote", reason: "mode remote" } });
     assert.equal(remote.code, "env.capability_remote"); assert.notEqual(remote.terminalReason, "host-task");
     const real = await run(world({ result: { status: "blocked", summary: "needs the production API key to read prod data", block: { kind: "human", why: "credentials" } } }));
@@ -699,7 +699,7 @@ describe("core work-on", () => {
     assert.ok(!dep2.comments.some((c) => c.includes("<!-- FORGE:DEPENDENCY -->")), "same state: skipped");
   });
   const noNeedsHuman = (w) => {
-    assert.ok(!w.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), JSON.stringify(w.edits));
+    assert.ok(!w.edits.some((e) => e[e.indexOf("--add-label") + 1] === "needs-human"), JSON.stringify(w.edits));
     assert.ok(!w.comments.some((c) => c.includes("FORGE:NEEDS_HUMAN")));
   };
 
@@ -722,7 +722,7 @@ describe("core work-on", () => {
     const body = w.created[0][w.created[0].indexOf("--body") + 1];
     assert.match(body, /\*\*Parent\*\*: #7/); assert.match(body, /FORGE:REMAINDER of=#7/);
     assert.ok(!w.created[0].includes("needs-human"));
-    assert.ok(w.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")));
+    assert.ok(w.edits.some((e) => e[e.indexOf("--add-label") + 1] === "needs-human"));
     assert.ok(w.comments.some((c) => c.includes("FORGE:NEEDS_HUMAN") && c.includes("re-queued as #201")));
   });
   it("#4730 a rerun reuses the remainder issue it already filed", async () => {
@@ -1088,7 +1088,7 @@ describe("core work-on", () => {
     const l = world({ contract }); l.io.probeCommand = async (a) => ({ rc: /promtool/.test(JSON.stringify(a)) ? 127 : 0, output: "" });
     const r = await run(l, { dir: tmpDir("lean-5423b-"), ...remote });
     assert.equal(r.code, "env.tool_missing");
-    assert.ok(!l.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), JSON.stringify(l.edits));
+    assert.ok(!l.edits.some((e) => e[e.indexOf("--add-label") + 1] === "needs-human"), JSON.stringify(l.edits));
   });
 
   describe("#5727 frozen forgedock install paths", () => {
@@ -1576,7 +1576,7 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     assert.deepEqual(w.leaseWrites.at(-1).pendingFollowups, r.pendingFollowups, "the issue's FORGE:STATE carries the unfiled item");
     const note = w.comments.find((c) => c.includes("FORGE:FOLLOWUP_PENDING"));
     assert.match(note, /R2 \(defer\): Existing callers of foo keep working\..*`FORGE:DEFERRED_FROM: #7`/);
-    assert.ok(!w.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")));
+    assert.ok(!w.edits.some((e) => e[e.indexOf("--add-label") + 1] === "needs-human"));
     assert.ok(!w.comments.some((c) => /Closed as/.test(c)), "#5159: no note says the kept-open issue was closed");
     assert.match(traj(w).join("\n"), /left open \(follow-up pending\)/, "#5159: the trajectory Close row says left open");
     assert.doesNotMatch(traj(w).join("\n"), /issue closed \(/);
@@ -1696,7 +1696,7 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     assert.equal(r.quoteMismatch, true, "#4789: quote-only problems are recoverable");
     assert.equal(builders(w).length, 2, "plan + one correction, no implement call");
     assert.match(nhBody(w), /still invalid after \d+ correction\(s\)/);
-    assert.ok(!w.edits.some((e) => e.includes("--add-label") && e.includes("needs-human")), "#6336: a first contract.invalid is a re-plan, not a human ask");
+    assert.ok(!w.edits.some((e) => e[e.indexOf("--add-label") + 1] === "needs-human"), "#6336: a first contract.invalid is a re-plan, not a human ask");
     const w2 = world({ contract: bad1, fixedContract: CONTRACT });
     assert.equal((await run(w2)).terminalReason, "merged");
   });
@@ -1784,7 +1784,7 @@ describe("in-batch recovery of mechanical needs-human (#4267)", () => {
   });
 
   it("a recovery lane puts needs-human back once, with evidence, only on a final failure (ci-pending / needs-human); never on invalid, decomposed, merged, deferred, engine-error (#4297, SPEC-7/8)", async () => {
-    const add = (w) => w.edits.filter((e) => e.join(" ") === "issue edit 7 -R o/r --add-label needs-human").length;
+    const add = (w) => w.edits.filter((e) => e.join(" ").startsWith("issue edit 7 -R o/r --add-label needs-human")).length;
     const nh = (w) => w.comments.filter((c) => c.startsWith("<!-- FORGE:NEEDS_HUMAN -->"));
     const ends = {
       "ci-pending": [{ waits: Array(500).fill({ rc: 2, text: "" }) }, { ciMaxMinutes: 10, mergeWait: "all" }],
@@ -1831,7 +1831,7 @@ describe("in-batch recovery of mechanical needs-human (#4267)", () => {
   });
 
   it("#4302: a non-final recovery attempt (recover.final false) never relabels needs-human; final true or absent relabels once", async () => {
-    const add = (w) => w.edits.filter((e) => e.join(" ") === "issue edit 7 -R o/r --add-label needs-human").length;
+    const add = (w) => w.edits.filter((e) => e.join(" ").startsWith("issue edit 7 -R o/r --add-label needs-human")).length;
     const nh = (w) => w.comments.filter((c) => c.startsWith("<!-- FORGE:NEEDS_HUMAN -->")).length;
     const ends = {
       "ci-pending": [{ waits: Array(500).fill({ rc: 2, text: "" }) }, { ciMaxMinutes: 10, mergeWait: "all" }],
@@ -9023,7 +9023,7 @@ describe("#4392: implement turn budget", () => {
     assert.equal(o2.code, OUTCOME_CODES.BUDGET_EXCEEDED); assert.match(o2.detail, /No builder digest; changes so far/);
   });
 
-  const addNH = (w) => w.edits.filter((e) => e.join(" ") === "issue edit 7 -R o/r --add-label needs-human").length;
+  const addNH = (w) => w.edits.filter((e) => e.join(" ").startsWith("issue edit 7 -R o/r --add-label needs-human")).length;
   it("#4505 a turn overrun ends budget-exceeded, not needs-human: no label, no NEEDS_HUMAN comment, recoverable", async () => {
     const w = budgetWorld(stopWith("done: parser. remaining: tests")); const dir = tmpDir("core-tb-");
     const r = await run(w, { dir, turnBudgets: TB });
