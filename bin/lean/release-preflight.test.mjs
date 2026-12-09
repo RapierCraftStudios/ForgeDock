@@ -198,6 +198,73 @@ describe("staging-health gate (#6013)", () => {
   });
 });
 
+describe("rolling staging: cut at the newest green commit (#6829)", () => {
+  const sha = (c) => c.repeat(40);
+  const [RED, G2, G1, OLD] = [sha("a"), sha("b"), sha("c"), sha("d")];
+  const pkg = (v) => Buffer.from(JSON.stringify({ version: v })).toString("base64");
+  /** gh fake: staging history newest first, per-commit check-runs, required contexts, package.json version per ref. */
+  const world = ({ runs, required = ["suite"], versions = {}, published = "1.0.0", history = [RED, G2, G1, OLD] }) => ({
+    repo: REPO, staging: "staging", def: "main", config: { mode: "snapshot" },
+    io: { gh: async (a) => {
+      const p = a[a.indexOf("api") + 1] === "--paginate" ? a[a.indexOf("api") + 2] : a[1];
+      if (p.includes("contents/package.json")) { const ref = p.split("ref=")[1]; return pkg(ref === "main" ? published : (versions[ref] ?? published)); }
+      if (p.includes("/check-runs")) return JSON.stringify(runs[p.split("/commits/")[1].split("/")[0]] ?? []);
+      if (p.includes("required_status_checks")) return required === null ? (() => { throw new Error("404"); })() : JSON.stringify(required);
+      if (p.includes("/compare/")) return history.slice().reverse().join("\n");
+      if (p.includes("/commits/staging")) return `${history[0]}\n`;
+      throw new Error(`unexpected gh ${a.join(" ")}`);
+    } },
+  });
+  const run = (c, s) => ({ ...c, state: s });
+  const green = [{ name: "suite", status: "completed", conclusion: "success" }];
+  const red = [{ name: "suite", status: "completed", conclusion: "failure", text: "assertion failed" }];
+
+  it("staging HEAD red with an older green commit: the cut is the green commit, nothing is refused", async () => {
+    const r = await stagingHealthStep(world({ runs: { [RED]: red, [G2]: green, [G1]: green } }));
+    assert.deepEqual([r.ok, r.head, r.stagingHead, r.cutBehind], [true, G2, RED, 1]);
+    assert.equal(r.warning, undefined);
+  });
+  it("a red or still-pending commit is skipped; a red non-required check does not disqualify a commit", async () => {
+    const mixed = [{ name: "suite", status: "completed", conclusion: "success" }, { name: "optional", status: "completed", conclusion: "failure" }];
+    const r = await stagingHealthStep(world({ runs: { [RED]: [{ name: "suite", status: "in_progress", conclusion: null }], [G2]: red, [G1]: mixed } }));
+    assert.deepEqual([r.ok, r.head, r.cutBehind], [true, G1, 2]);
+  });
+  it("a green HEAD is the cut as before (no walk back)", async () => {
+    const r = await stagingHealthStep(world({ runs: { [RED]: green } }));
+    assert.deepEqual([r.ok, r.head, r.cutBehind], [true, RED, undefined]);
+  });
+  it("no green commit since the last release refuses with that reason and still names the HEAD failures", async () => {
+    const r = await stagingHealthStep(world({ runs: { [RED]: red, [G2]: red, [G1]: [], [OLD]: red } }));
+    assert.match(r.refused, /suite \(regression\)/);
+    assert.match(r.refused, /no commit since the last release has all required checks green \(checked 4\)/);
+    assert.deepEqual(r.failed.map((f) => f.name), ["suite"]);
+  });
+  it("only commits that contain the previous release's version sync qualify; the walk stops where it is missing", async () => {
+    const r = await stagingHealthStep(world({ runs: { [RED]: red, [G2]: green, [G1]: green }, published: "1.1.0", versions: { staging: "1.1.0", [RED]: "1.1.0", [G2]: "1.0.0", [G1]: "1.0.0" } }));
+    assert.match(r.refused, /no green commit contains the version sync of 1\.1\.0/);
+  });
+  it("allow_red_staging still proceeds at HEAD with a warning when no green commit exists", async () => {
+    const w = world({ runs: { [RED]: red } }); w.config = { mode: "snapshot", allowRedStaging: true };
+    const r = await stagingHealthStep(w);
+    assert.equal(r.ok, true); assert.match(r.warning, /allow_red_staging/);
+  });
+  it("freeze mode (no mode) is unchanged: a red HEAD is refused even when an older commit is green", async () => {
+    const w = world({ runs: { [RED]: red, [G2]: green } }); w.config = {};
+    const r = await stagingHealthStep(w);
+    assert.match(r.refused, /not green/); assert.doesNotMatch(r.refused, /no commit since/);
+  });
+  it("through the job: preflight records the cut sha in the state, runs no lane/PR/batch refusal, and holds nothing", async () => {
+    const w = world({ runs: { [RED]: red, [G2]: green } });
+    const base = { ...w.io, now: () => 1_700_000_000_000, print() {}, runningLanes: async () => [{ batch: "b", issue: 1 }], batches: async () => [{ id: "b1", k: 4 }], setParallel: async () => { throw new Error("no K change"); } };
+    const root = tmpDir("rel6829-"), id = newReleaseId();
+    const out = await runRelease({ io: base, repo: REPO, root, mounts: DISK, id, opts: {}, config: { mode: "snapshot" }, branches: { staging: "staging", default: "main" }, steps: withStubs({ "release-pr": ok, "host-preflight": ok, "ci-green": ok, review: ok, fixes: ok, "mark-ready": ok, rehearsal: ok, promotion: ok, "post-merge": ok, deploy: ok }) });
+    assert.notEqual(out.status, "refused", JSON.stringify(out));
+    const saved = JSON.parse((await import("node:fs")).readFileSync(`${root}/${id}/state.json`, "utf8"));
+    assert.deepEqual(saved.cut, { sha: G2, stagingHead: RED, behind: 1 });
+    assert.equal(saved.stagingGreen.sha, G2);
+  });
+});
+
 describe("ci.on_request at mark-ready (#6519)", () => {
   const OC = { label: "ci:run", trigger: "at_mark_ready", resignal: "draft_flip", marker: "CI not requested" };
   const names = (io) => io.calls.filter((a) => a[0] === "pr" && ["edit", "ready"].includes(a[1])).map((a) => a.slice(0, 2).concat(a.includes("--undo") ? ["--undo"] : []).join(" "));

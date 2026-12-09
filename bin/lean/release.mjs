@@ -142,7 +142,7 @@ export async function bundleList({ io, repo, head, base }) {
   // the last release into base: a staging PR or a snapshot release/* branch (a --head staging lookup never saw snapshot releases, so every bundle hit the 200 cap)
   const prior = json(await io.gh(["pr", "list", "--repo", repo, "--base", base, "--state", "merged", "--limit", "30", "--json", "mergedAt,headRefName"])) ?? [];
   const last = prior.filter((p) => p.headRefName === head || /^release\//.test(String(p.headRefName))).map((p) => p.mergedAt).sort().pop();
-  const merged = json(await io.gh(["pr", "list", "--repo", repo, "--base", head, "--state", "merged", "--limit", "200", "--json", "number,title,mergedAt,closingIssuesReferences"])) ?? [];
+  const merged = json(await io.gh(["pr", "list", "--repo", repo, "--base", head, "--state", "merged", "--limit", "200", "--json", "number,title,mergedAt,mergeCommit,closingIssuesReferences"])) ?? [];
   return merged.filter((p) => !last || p.mergedAt > last).sort((a, b) => a.number - b.number);
 }
 
@@ -168,6 +168,10 @@ async function preflightStep(ctx) {
   state.knownFailures = health.failed ?? [];
   const warn = health.warning ? { warning: health.warning } : {};
   if (health.ok && !health.warning && health.head) state.stagingGreen = { sha: health.head }; // #6603: ci-green reuses it for a release head with the same tree
+  if (isSnapshot(ctx.config) && health.ok && !health.warning && /^[0-9a-f]{40}$/.test(String(health.head)) && !state.release) { // #6829: the cut sha is the newest green commit, recorded before any branch exists
+    state.cut = { sha: health.head, stagingHead: health.stagingHead ?? health.head, behind: health.cutBehind ?? 0 };
+    if (state.cut.behind) io.print?.(`release: staging ${staging}@${String(state.cut.stagingHead).slice(0, 8)} is not green; cutting at the newest green commit ${String(health.head).slice(0, 8)} (${state.cut.behind} commit(s) behind)`);
+  }
   if (isSnapshot(ctx.config)) return { snapshot: true, held: 0, ...warn };
   const lanes = await io.runningLanes(repo);
   if (lanes.length) return { refused: `lanes of ${repo} are running (${lanes.map((l) => `${l.batch}#${l.issue}`).join(", ")}); wait or cancel them` };
@@ -200,9 +204,9 @@ async function snapshotPrStep(ctx) {
   if (!io.git) throw new Error("snapshot releases need io.git");
   if (!state.release) {
     const bundle = await bundleList({ io, repo, head: staging, base: def });
-    const cut = await cutSnapshot({ io, git: io.git, repo, staging, def, pattern: ctx.config.branchPattern ?? DEFAULT_PATTERN, id: state.id, bundle });
+    const cut = await cutSnapshot({ io, git: io.git, repo, staging, def, pattern: ctx.config.branchPattern ?? DEFAULT_PATTERN, id: state.id, bundle, ...(state.cut?.sha ? { at: state.cut.sha } : {}) });
     if (cut.refused) return { refused: cut.refused };
-    state.release = cut.record; state.releaseBundle = bundle;
+    state.release = cut.record; state.releaseBundle = bundle.filter((p) => cut.record.bundle.includes(p.number)); // PRs merged after the cut are not in this release
     ctx.save();
   }
   const { branch } = state.release;
@@ -338,7 +342,7 @@ async function promotionStep(ctx) {
   }
   if (state.release && ctx.config.managed && io.git) { // #5565: a p0 may have landed on the default branch after the cut; the merge refuses until it is in the head (recut brings it in)
     let behind = false; try { behind = defaultBehind({ git: io.git, def: ctx.def, head }); } catch { /* unreadable: the chain check above already read the repo */ }
-    if (behind) return { stopped: true, why: `${ctx.def} is not an ancestor of release head ${String(head).slice(0, 8)}: a p0 landed after the cut; recut the release (release.fix_mode: recut) to merge ${ctx.def} in`, head };
+    if (behind) return { stopped: true, why: `${ctx.def} is not an ancestor of release head ${String(head).slice(0, 8)}: a p0 landed after the cut; set release.fix_mode: recut and resume to merge ${ctx.def} into the pinned release branch`, head };
   }
   if (ctx.fence) return managedPromotion(ctx, { pr, head, headRef: view?.headRefName });
   let gate = await gateState({ io, repo, pr, head });

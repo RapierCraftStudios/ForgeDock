@@ -359,8 +359,10 @@ export async function fixRound(ctx, seam, r) {
   }
   // Snapshot mode (#5276): the fixes are merged on staging; bring exactly those onto release/<id> (or recut it) before the delta review.
   if (ctx.config?.mode === "snapshot") {
-    const moved = ctx.config.fixMode === "recut" ? await recut(ctx) : await pickFixes(ctx, { issues: [issue, ...(r.blocking ?? [])] });
+    // #6829: the release branch is pinned; `fix_mode: recut` no longer moves it to staging, it picks the fixes and takes only a default-branch p0 (main-sync).
+    const moved = await pickFixes(ctx, { issues: [issue, ...(r.blocking ?? [])] });
     if (moved.err) return blocked(moved.err);
+    if (ctx.config.fixMode === "recut") { const m = await recut(ctx); if (m.err) return blocked(m.err); }
   }
   // The host preflight re-runs on the head the fixes produced, before the delta review (the draft PR has no Actions CI yet, #5277).
   const head = await seam.headOf(r.pr);

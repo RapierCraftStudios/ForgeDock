@@ -173,17 +173,35 @@ describe("cherry-picks and the verifier (#5276)", () => {
     assert.deepEqual(s.ctx.state.release.picks, []);
   });
 
-  it("recut moves the branch to the staging tip and resets the picks", async () => {
+  it("#6829: recut never moves the branch to the staging tip: staging moving leaves the release head and record unchanged", async () => {
     const { s, c } = await blockerWorld();
     await pickFixes(s.ctx);
-    const tip = s.commit("d.txt", "d\n", "feat: d");
-    assert.deepEqual(await recut(s.ctx), { recut: true, snapshot: tip });
-    assert.deepEqual(s.ctx.state.release.picks, []);
-    assert.equal(s.git(["ls-remote", "origin", `refs/heads/${c.branch}`]).split("\t")[0], tip);
-    assert.equal(parseRecord(s.w.body).snapshot, tip);
+    const before = s.git(["ls-remote", "origin", `refs/heads/${c.branch}`]).split("\t")[0];
+    const picks = JSON.stringify(s.ctx.state.release.picks);
+    s.commit("d.txt", "d\n", "feat: d");
+    s.commit("e.txt", "e\n", "feat: e");
+    assert.deepEqual(await recut(s.ctx), { recut: false });
+    assert.deepEqual(await pickFixes(s.ctx), { picked: [] });
+    assert.equal(s.git(["ls-remote", "origin", `refs/heads/${c.branch}`]).split("\t")[0], before);
+    assert.equal(JSON.stringify(s.ctx.state.release.picks), picks);
+    assert.deepEqual(checkChain({ git: s.git, record: s.ctx.state.release, sha: before, staging: "staging", exact: true }), { ok: true, picks: 1 });
   });
 
-  it("#5565: a p0 landed on the default branch after the cut is recut in as exactly one main-sync pick; the chain verifies", async () => {
+  it("#6829: the cut is made at a given staging commit, not the tip; the bundle drops PRs merged after it", async () => {
+    const s = await setup();
+    const green = s.commit("g.txt", "g\n", "feat: green");
+    s.commit("h.txt", "h\n", "feat: red head");
+    const c = await cutSnapshot({ io: s.io, git: s.git, repo: "o/r", staging: "staging", def: "main", id: "r1", at: green, bundle: [{ number: 3, mergeCommit: { oid: green } }, { number: 4, mergeCommit: { oid: s.git(["rev-parse", "origin/staging"]).trim() } }] });
+    assert.equal(c.record.snapshot, green);
+    assert.equal(s.git(["ls-remote", "origin", `refs/heads/${c.branch}`]).split("\t")[0], green);
+    assert.deepEqual(c.record.bundle, [3]);
+    const bad = await cutSnapshot({ io: s.io, git: s.git, repo: "o/r", staging: "staging", def: "main", id: "r2", at: s.git(["rev-parse", "main"]).trim(), pattern: "other/{n}", bundle: [] });
+    assert.ok(bad.branch, "a commit older than the tip but on staging is fine");
+    s.git(["checkout", "-q", "-b", "stray", "main"]); writeFileSync(join(s.work, "z.txt"), "z\n"); s.git(["add", "."]); s.git(["commit", "-qm", "stray"]);
+    assert.match((await cutSnapshot({ io: s.io, git: s.git, repo: "o/r", staging: "staging", def: "main", id: "r3", at: s.git(["rev-parse", "HEAD"]).trim(), pattern: "third/{n}", bundle: [] })).refused, /is not on staging/);
+  });
+
+  it("#5565: a p0 landed on the default branch after the cut is merged in as exactly one main-sync pick; the chain verifies", async () => {
     const { s, c } = await blockerWorld();
     await pickFixes(s.ctx);
     s.git(["checkout", "-q", "main"]);
@@ -195,13 +213,13 @@ describe("cherry-picks and the verifier (#5276)", () => {
     const out = await recut(s.ctx);
     assert.equal(out.recut, true); assert.equal(out.mainSync, mainTip);
     const rec = s.ctx.state.release;
-    assert.deepEqual(rec.picks.map((p) => p.kind), ["main-sync"]);
+    assert.deepEqual(rec.picks.map((p) => p.kind), ["fix", "main-sync"]);
     const head = s.git(["ls-remote", "origin", `refs/heads/${c.branch}`]).split("\t")[0];
-    assert.equal(head, rec.picks[0].sha);
+    assert.equal(head, rec.picks[1].sha);
     assert.equal(defaultBehind({ git: s.git, def: "main", head }), false);
-    assert.deepEqual(checkChain({ git: s.git, record: rec, sha: head, staging: "staging", exact: true }), { ok: true, picks: 1 });
-    assert.equal((await recut(s.ctx)).recut, true); // idempotent: still exactly one main-sync pick
-    assert.equal(s.ctx.state.release.picks.length, 1);
+    assert.deepEqual(checkChain({ git: s.git, record: rec, sha: head, staging: "staging", exact: true }), { ok: true, picks: 2 });
+    assert.deepEqual(await recut(s.ctx), { recut: false }); // idempotent: still exactly one main-sync pick
+    assert.equal(s.ctx.state.release.picks.length, 2);
   });
 
   it("#5565: with nothing landed on the default branch recut adds no main-sync pick", async () => {
