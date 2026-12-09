@@ -7,7 +7,7 @@
  * (c) rows sharing a `<source>#<R>` key are deduped in the ledger. Idempotent: a second run finds no tracker and no duplicate.
  * `gh` is injected (`(args) => stdout`), so the module is pure of the network.
  */
-export const LEDGER_KINDS = {
+export const FOLLOWUP_KINDS = {
   host: { tracker: "followup:host", ledger: "ledger:host", marker: "FORGE:HOST_BATCH", title: "host: consolidated host-task ledger (living)", extra: ["host-task"] },
   owner: { tracker: "followup:external", ledger: "ledger:owner", marker: "FORGE:EXTERNAL_BATCH", title: "owner: consolidated external prerequisites ledger (living)", extra: ["needs-human"] },
 };
@@ -84,11 +84,11 @@ const listOpen = (gh, label) => parse(gh(["issue", "list", "--state", "open", "-
  * Folds every open tracker of the given kinds. `{ gh, kinds?, dryRun? }` -> `[{ kind, ledger, created, folded: [{ tracker, added }], deduped }]`.
  * The ledger is the lowest open issue labelled `ledger:<kind>`; one is created only when none exists.
  */
-export function foldFollowups({ gh, kinds = Object.keys(LEDGER_KINDS), dryRun = false, log = () => {} }) {
+export function foldFollowups({ gh, kinds = Object.keys(FOLLOWUP_KINDS), dryRun = false, log = () => {} }) {
   const out = [];
   for (const kind of kinds) {
-    const k = LEDGER_KINDS[kind];
-    if (!k) throw new Error(`unknown ledger kind: ${kind} (${Object.keys(LEDGER_KINDS).join(", ")})`);
+    const k = FOLLOWUP_KINDS[kind];
+    if (!k) throw new Error(`unknown ledger kind: ${kind} (${Object.keys(FOLLOWUP_KINDS).join(", ")})`);
     const ledgers = listOpen(gh, k.ledger).sort((a, b) => a.number - b.number);
     const ledgerNums = new Set(ledgers.map((l) => l.number));
     const trackers = listOpen(gh, k.tracker)
