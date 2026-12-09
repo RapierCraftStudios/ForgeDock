@@ -63,12 +63,18 @@ export function openRelease(root, id, mounts) {
   };
 }
 
+/** #6833: `release.promotion`: `auto` (the tool merges on GATE_PASS) or `owner` (it stops at GATE_PASS and the owner merges); anything else is unset (today's `auto_merge`/`--merge` behaviour). */
+const promotionOf = (v) => { const p = String(v ?? "").trim().toLowerCase(); return p === "auto" || p === "owner" ? p : null; };
+/** #6833: whether the promotion step may merge: `release.promotion: owner` never does, even with `--merge`; otherwise `--merge` or `release.auto_merge`/`promotion: auto`. */
+const mayMerge = (opts, config) => config.promotion !== "owner" && !!(opts.merge || config.autoMerge);
+const STOP_WHY = (config, what) => config.promotion === "owner" ? `${what}; release.promotion is owner: the owner merges` : `${what}; promotion is opt-in (--merge or release.auto_merge)`;
+
 /** forge.yaml `release.*` of `raw`: `{autoMerge, artifactCheck, versionSync, publishWorkflow, rehearsal, preflight, mode, branchPattern, fixMode}` (#5253, #5276, #5277). */
 export function readReleaseConfig(raw) {
   let r = {};
   try { r = parseForgeYaml(String(raw ?? ""))?.release ?? {}; } catch { r = {}; }
   const off = (v) => ["false", "off", "no", "0", ""].includes(String(v ?? "").trim().toLowerCase());
-  return { ...(r.scorecard !== undefined && !off(r.scorecard) ? { scorecard: true } : {}), autoMerge: !off(r.auto_merge), artifactCheck: r.artifact_check || null, versionSync: !off(r.version_sync), publishWorkflow: r.publish_workflow || null, ...(r.managed !== undefined && !off(r.managed) ? { managed: true } : {}), ...managedKeys(raw, r), ...freezeKeys(raw, r), ...optKeys(r), ...snapshotKeys(r), ...ciGreenKeys(r) };
+  return { ...(r.scorecard !== undefined && !off(r.scorecard) ? { scorecard: true } : {}), autoMerge: promotionOf(r.promotion) === "auto" ? true : promotionOf(r.promotion) === "owner" ? false : !off(r.auto_merge), ...(promotionOf(r.promotion) ? { promotion: promotionOf(r.promotion) } : {}), artifactCheck: r.artifact_check || null, versionSync: !off(r.version_sync), publishWorkflow: r.publish_workflow || null, ...(r.managed !== undefined && !off(r.managed) ? { managed: true } : {}), ...managedKeys(raw, r), ...freezeKeys(raw, r), ...optKeys(r), ...snapshotKeys(r), ...ciGreenKeys(r) };
 }
 
 /** `{nightly, budget}` (#5569) only when `release.managed` is on: the forge.yaml `nightly:` and `budget:` blocks. */
@@ -356,7 +362,7 @@ async function promotionStep(ctx) {
     if (rr.reran.length) noteRound(ctx, { pr, head, outcome: "rerun-flake", cause: "flake" }); // #6013: a rerun that clears an infra failure is a flake round
   }
   const cmd = `gh pr merge ${pr} --repo ${repo} --merge --match-head-commit ${head}`;
-  if (!opts.merge && !ctx.config.autoMerge) { io.print(`GATE_PASS on #${pr}. Merge when ready:\n  ${cmd}`); return { stopped: true, why: "GATE_PASS; promotion is opt-in (--merge or release.auto_merge)", cmd, head, gate }; }
+  if (!mayMerge(opts, ctx.config)) { io.print(`GATE_PASS on #${pr}. Merge when ready:\n  ${cmd}`); return { stopped: true, why: STOP_WHY(ctx.config, "GATE_PASS"), cmd, head, gate }; }
   if (gate.deployGate !== "success") return { stopped: true, why: `forge/deploy-gate is ${gate.deployGate ?? "absent"}, not success${gate.deployGate === "failure" ? "" : ` after ${GATE_POLLS} polls`}`, head, gate };
   const acc = await shipGuard({ io, repo, pr, headRef: view?.headRefName }); // #6493: a milestone/* head never merges past the feature-acceptance gate
   if (!acc.ok) return { stopped: true, why: `feature acceptance blocked #${pr}: ${acc.reasons.join("; ")}`, head, gate };
@@ -381,7 +387,7 @@ export async function managedPromotion(ctx, { pr, head, headRef = null }) {
   }
   const flag = MERGE_FLAG[policy.merge?.method ?? "merge-commit"];
   const cmd = `gh pr merge ${pr} --repo ${repo} ${flag} --match-head-commit ${head}`;
-  if (!opts.merge && !ctx.config.autoMerge) { io.print(`Release gate passed on #${pr}. Merge when ready:\n  ${cmd}`); return { stopped: true, why: "release gate passed; promotion is opt-in (--merge or release.auto_merge)", cmd, head }; }
+  if (!mayMerge(opts, ctx.config)) { io.print(`Release gate passed on #${pr}. Merge when ready:\n  ${cmd}`); return { stopped: true, why: STOP_WHY(ctx.config, "release gate passed"), cmd, head }; }
   const acc = await shipGuard({ io, repo, pr, headRef }); // #6493
   if (!acc.ok) return { stopped: true, why: `feature acceptance blocked #${pr}: ${acc.reasons.join("; ")}`, head };
   const f = await fenced(ctx.fence, { action: "merge", key: `merge:${pr}:${head}` }, (epoch) => io.gh(["pr", "merge", String(pr), "--repo", repo, flag, "--match-head-commit", head, "--body", [`Forge-Release: ${state.id}`, ...(epoch != null ? [epochTrailer(epoch)] : [])].join("\n")]));
