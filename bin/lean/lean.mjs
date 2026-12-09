@@ -2879,10 +2879,10 @@ export async function runCore(o) {
       // #4451: a light try skips the hotspots and the context pack; an upgrade computes them before the plan call
       const ffSource = fastForwardSource(o.light), ffFresh = !planOnly && ffSource === "investigation" && !frozen && !resumed && !salvagedRef && !recover; // #5426: the text verdict above is only a shadow signal then
       const lightTry = !planOnly && ffSource === "text" && elig.light && !hotLate && !frozen && !resumed && !salvagedRef && !recover;
-      // #6768: the thin lane (lean.lane_mode thin) takes a fresh lane that no other path already owns; riskPaths, a remote sandbox (the probes live on this host) and a host without a command runner stay on the current lane
+      // #6768: the thin lane (lean.lane_mode thin) takes a fresh lane that no other path already owns; riskPaths and a host without a command runner stay on the current lane; a remote-placed lane runs thin in its sandbox (#6785)
       const riskNamed = riskPathHits(namedPaths(iss.body ?? ""), riskPaths).length > 0;
-      const thinTry = laneMode === "thin" && !planOnly && !frozen && !resumed && !salvagedRef && !recover && !isSplit && !riskNamed && o.placement?.where !== "remote" && typeof io.runCommand === "function";
-      if (laneMode === "thin" && !thinTry) { const why = Object.entries({ plan_only: planOnly, frozen: Boolean(frozen), resumed: Boolean(resumed), salvaged: Boolean(salvagedRef), recover: Boolean(recover), split: isSplit, risk_path: riskNamed, remote_placement: o.placement?.where === "remote", no_command_runner: typeof io.runCommand !== "function" }).filter(([, v]) => v).map(([k]) => k); ev({ event: "THIN_SKIPPED", reasons: why }); T.decisions.push(`Thin lane mode requested: this lane takes the current path (${why.join(", ")})`); }
+      const thinTry = laneMode === "thin" && !planOnly && !frozen && !resumed && !salvagedRef && !recover && !isSplit && !riskNamed && typeof io.runCommand === "function";
+      if (laneMode === "thin" && !thinTry) { const why = Object.entries({ plan_only: planOnly, frozen: Boolean(frozen), resumed: Boolean(resumed), salvaged: Boolean(salvagedRef), recover: Boolean(recover), split: isSplit, risk_path: riskNamed, no_command_runner: typeof io.runCommand !== "function" }).filter(([, v]) => v).map(([k]) => k); ev({ event: "THIN_SKIPPED", reasons: why }); T.decisions.push(`Thin lane mode requested: this lane takes the current path (${why.join(", ")})`); }
       if (!lightTry) hotFacts = namedHot; // #4451: a light try still gives its builder no hotspot facts
       enumList = io.enumeratingTests ? ((await within(io.enumeratingTests({ cwd: wt, paths: namedPaths(iss.body ?? "") }), waitMs)) ?? []) : [];
       if (enumList === TIMED_OUT) enumList = [];
@@ -2934,7 +2934,7 @@ export async function runCore(o) {
         thinTried = true;
         if (parseProbesMode(o.verify?.probes) !== "off") { ev({ event: "THIN_CONFLICT", with: "verify.probes", mode: o.verify.probes }); T.anomalies.push("verify.probes and lean.lane_mode thin are both on: this thin lane is gated by its own independent probes; verify.probes applies only if the lane falls back to the current gates"); }
         const authorTrusted = isTrustedActor({ association: await issueAssociation(ghc, repo, issue), type: iss.author?.is_bot ? "Bot" : "User", login: iss.author?.login }); // #6756: the tester reads the issue text only for a trusted author
-        const tmpRoot = runTmp ?? process.env.TMPDIR ?? "/tmp", baseDir = `${tmpRoot}/thin-base-${issue}`, probeDir = `${tmpRoot}/thin-probes-${issue}`;
+        const tmpRoot = o.placement?.where === "remote" ? `${wt}/${LEAN_DIR}/thin` : (runTmp ?? process.env.TMPDIR ?? "/tmp"), baseDir = `${tmpRoot}/thin-base-${issue}`, probeDir = `${tmpRoot}/thin-probes-${issue}`;
         const probeMs = thinCfg.probeTimeoutS * 1000;
         const issueHash = createHash("sha256").update(`${iss.title ?? ""}\n${iss.body ?? ""}`).digest("hex").slice(0, 12); // #6776: ties the FORGE:THIN_PROBES artifact to the issue text it was written for
         const probeRun = ({ where, entries }) => phaseLedger.during("thin_probe", async () => { // sequential: a probe is one script; the lane's own heavy slots stay free for the builder
