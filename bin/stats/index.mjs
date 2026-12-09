@@ -547,16 +547,22 @@ export async function buildReport(opts, deps = {}) {
     const exp = deps.experiment ?? readExperiment();
     if (!exp || exp.id !== opts.experiment) throw new Error(`experiment ${opts.experiment} is not declared in forge.yaml (experiment: id, arms, ...)`);
     const runs = [...model.runs, ...local], days = opts.days ?? 14, now = deps.now?.() ?? Date.now();
-    let escapes = null; // #6770: issue -> escaped, from the escape linker; unreadable = null, so escape_rate is n/a rather than a guess
+    let escapes = null, escapeUnchecked = null; // #6770: issue -> escaped, from the escape linker; unreadable = null, so escape_rate is n/a rather than a guess
     if (opts.by === "class" || exp.metrics.includes("escape_rate") || exp.exitMetric?.includes("escape_rate")) {
       try {
         const first = Math.min(...runs.filter((r) => r.experiment === exp.id && Date.parse(r.endTs ?? "")).map((r) => Date.parse(r.endTs)));
         const lookback = Number.isFinite(first) ? Math.ceil((now - first) / 86400000) + 1 : days;
-        const { records } = await (deps.gatherEscapes ?? (await import("./escapes.mjs")).gatherEscapes)({ repo, days: Math.max(days, lookback), windowDays: days, gh: deps.gh ?? defaultGh, now });
-        escapes = new Map(); for (const r of records) if (r.issue != null) escapes.set(r.issue, escapes.get(r.issue) === true || r.escaped === true);
+        const esc = await import("./escapes.mjs"), real = !deps.gatherEscapes, home = deps.home ?? undefined; // #6778: the cache is read and written only by the real gatherer
+        const cached = real ? esc.readEscapeRecords({ home, repo }) : null;
+        const got = await (deps.gatherEscapes ?? esc.gatherEscapes)({ repo, days: Math.max(days, lookback), windowDays: days, gh: deps.gh ?? defaultGh, now, cached });
+        const { records } = got;
+        if (real && days === esc.WINDOW_DAYS) { try { esc.writeEscapeRecords({ home, repo, records }); } catch { /* the cache is an optimisation */ } }
+        escapes = new Map(); // a PR whose events could not be read is unknown (absent), not "no escape"
+        for (const r of records) if (r.issue != null && (!r.unchecked || r.escaped)) escapes.set(r.issue, escapes.get(r.issue) === true || r.escaped === true);
+        escapeUnchecked = { prs: records.filter((r) => r.unchecked).length, truncated: got.unchecked?.truncated === true };
       } catch (err) { process.stderr.write(`forgedock stats: escape rate unavailable (${String(err.message).split("\n")[0]})\n`); }
     }
-    return { repo, sources: { github: { items: gh.items.length, records: gh.records.length, cached: gh.fromCache }, local: { runs: local.length } }, query: { experiment: experimentReport(runs, { ...exp, minN: opts.minNSet ? opts.minN : exp.minN }, { byClass: opts.by === "class", escapes, days, now }) } };
+    return { repo, sources: { github: { items: gh.items.length, records: gh.records.length, cached: gh.fromCache }, local: { runs: local.length } }, query: { experiment: experimentReport(runs, { ...exp, minN: opts.minNSet ? opts.minN : exp.minN }, { byClass: opts.by === "class", escapes, days, now, escapeUnchecked }) } };
   }
   if (opts.by === "version") return { repo, sources: { github: { items: gh.items.length, records: gh.records.length, cached: gh.fromCache }, local: { runs: local.length } }, query: { release_metrics: releaseMetrics(report.groups, { minN: opts.minN, repo }) } };
   // forge#4354: fail-soft alerts from the local run logs only (no gh call)

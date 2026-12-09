@@ -13,7 +13,7 @@ export const TOP_LEVEL = [
   "hygiene", "pipeline", "execution", "engine", "prod_watch", "selftest", "release", "issue_watch", "followups", "rollouts",
   "post_deploy", "events", "lean", "stats", "verify", "ci", "env", "build", "decomposition", "services", "review", "devdocs",
   "verification", "billing", "adaptive_scripts", "branding", "marketing", "acceptance_probe", "attribution", "autopilot",
-  "deploy", "design", "gate", "experiment", "learned", "maintenance", "milestones", "pattern_feeds", "topology", "validate", "outcome_evidence", "northstar",
+  "deploy", "design", "gate", "experiment", "learned", "maintenance", "milestones", "pattern_feeds", "topology", "validate", "outcome_evidence", "northstar", "flow",
 ];
 
 /** Sections whose direct children are a closed set: another child is an unknown key. */
@@ -24,6 +24,7 @@ export const CLOSED = {
   // #5710 test engine. The one-level parser flattens these under `ci`, so every name is unique within `ci`.
   "ci.tests": ["selection", "suites", "run_all", "ignore", "test_globs", "full_branches", "graduate_after", "graduate_min_failing", "shards", "shard_target_s", "quarantine", "quarantine_after", "quarantine_window_days", "recall_ledger"],
   // #6373 tier contract: each child is a list of workflow file names. Flat names, because the parser flattens `ci`.
+  "flow": ["mode"], // #6721: bin/flow, default off
   "ci.tiers": ["pre_merge", "post_merge", "release", "nightly"],
   // #5760 CI budget gate (bin/lean/ci-gate.mjs). Flattened under `ci` too: monthly_minutes is the same key as #5278's ci.monthly_minutes.
   "ci.budget": ["max_workflows", "max_ci_jobs", "monthly_minutes", "shared_regression_job", "pre_merge_minutes", "post_merge_minutes", "release_minutes", "nightly_minutes", "auto_approve_minutes"], // #6377: per-tier runner-minute ceilings (flat names: the parser flattens `ci`)
@@ -89,6 +90,7 @@ export const TYPES = {
   "execution.job_limit": "number",
   "execution.public_default": { enum: ["actions"] }, // #5900: opt-in actions lanes for a public repo with no execution.mode
   "engine.sibling_dedupe": { enum: ["off", "shadow", "enforce"] }, // #6337: bin/lean/sibling-dup.mjs, default shadow
+  "flow.mode": { enum: ["off", "shadow", "ab", "on"] }, // #6721: bin/flow, default off
   "engine.path": { enum: ["core", "full", "lean", "auto"] },
   "deploy.engine.enabled": "bool",
   "deploy.engine.stage_timeout_s": "number",

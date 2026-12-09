@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { linkEscapes, renderEscapes, summarise } from "./escapes.mjs";
+import { gatherEscapes, linkEscapes, renderEscapes, summarise, PR_LIST_LIMIT } from "./escapes.mjs";
 
 const lane = { number: 10, headRefName: "feat/issue-5-x", mergedAt: "2026-11-01T00:00:00Z", title: "t", body: "" };
 const issue = (number, labels) => ({ number, title: "regression after #10", body: "broke", labels: labels.map((name) => ({ name })), createdAt: "2026-11-02T00:00:00Z" });
@@ -37,5 +37,52 @@ describe("escapes: blame signal (#6408)", () => {
     assert.match(out, /Precision note:.*>= 6 blamed lines/);
     assert.match(out, /per 10k lines/);
     assert.match(renderEscapes([], "o/r", 14, null), /Blame signal: n\/a/);
+  });
+});
+
+describe("escapes: not-checked count and per-PR cache (#6778)", () => {
+  const NOW = Date.parse("2026-12-01T00:00:00Z");
+  const mk = (n) => ({ number: n, headRefName: `feat/issue-${n}-x`, mergedAt: "2026-11-01T00:00:00Z", title: "t", body: "" });
+  const fakeGh = (merged, { failEvents = [], calls = [] } = {}) => async (args) => {
+    calls.push(args.join(" "));
+    if (args[0] === "api") { const n = Number(/issues\/(\d+)\/events/.exec(args[1])[1]); if (failEvents.includes(n)) throw new Error("boom"); return "[]"; }
+    return args[0] === "pr" && args.includes("merged") ? JSON.stringify(merged) : "[]";
+  };
+  it("a PR whose events cannot be read is unchecked, counted and printed, not 'no escape'", async () => {
+    const r = await gatherEscapes({ repo: "o/r", now: NOW, gh: fakeGh([mk(1), mk(2)], { failEvents: [2] }) });
+    assert.deepEqual(r.records.map((x) => !!x.unchecked), [false, true]);
+    assert.deepEqual(r.unchecked, { prs: 1, truncated: false });
+    assert.match(renderEscapes(r.records, "o/r", 14, undefined, r.unchecked), /not checked: 1 lane PR/);
+  });
+  it("summarise: an unchecked PR with a known escape counts in numerator and denominator; an unchecked non-escape in neither (#6784)", () => {
+    const rec = (pr, escaped, unchecked) => ({ pr, issue: pr, mergedAt: "2026-11-01T00:00:00Z", links: [], reopened: 0, escaped, ...(unchecked ? { unchecked: true } : {}) });
+    const s = summarise([rec(1, false, false), rec(2, true, true), rec(3, false, true)]);
+    assert.deepEqual([s.lane_prs, s.escaped, s.escape_pct, s.unchecked], [2, 1, 0.5, 2]);
+  });
+  it("a list at the limit is reported as truncated", async () => {
+    const r = await gatherEscapes({ repo: "o/r", now: NOW, gh: fakeGh(Array.from({ length: PR_LIST_LIMIT }, (_, i) => mk(i + 1))) });
+    assert.equal(r.unchecked.truncated, true);
+    assert.match(renderEscapes(r.records, "o/r", 14, undefined, r.unchecked), /reached 1000/);
+  });
+  it("a record gathered after its window closed is reused without re-reading events; an early one is not", async () => {
+    const calls = [];
+    const first = await gatherEscapes({ repo: "o/r", now: NOW, gh: fakeGh([mk(1)], { calls }) });
+    const cached = new Map(first.records.map((x) => [x.pr, x]));
+    calls.length = 0;
+    await gatherEscapes({ repo: "o/r", now: NOW + 1000, gh: fakeGh([mk(1)], { calls }), cached });
+    assert.equal(calls.filter((c) => c.startsWith("api")).length, 0);
+    calls.length = 0;
+    cached.set(1, { ...cached.get(1), checkedAt: "2026-11-03T00:00:00Z" }); // gathered before the window closed
+    await gatherEscapes({ repo: "o/r", now: NOW, gh: fakeGh([mk(1)], { calls }), cached });
+    assert.equal(calls.filter((c) => c.startsWith("api")).length, 1);
+  });
+  it("a record gathered with another link window is not reused", async () => {
+    const calls = [];
+    const first = await gatherEscapes({ repo: "o/r", now: NOW, windowDays: 3, gh: fakeGh([mk(1)], { calls }) });
+    assert.equal(first.records[0].windowDays, 3);
+    const cached = new Map(first.records.map((x) => [x.pr, x]));
+    calls.length = 0;
+    await gatherEscapes({ repo: "o/r", now: NOW + 1000, windowDays: 14, gh: fakeGh([mk(1)], { calls }), cached });
+    assert.equal(calls.filter((c) => c.startsWith("api")).length, 1);
   });
 });
