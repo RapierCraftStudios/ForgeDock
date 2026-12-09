@@ -15,7 +15,8 @@ export const ROUTES = Object.freeze({
   NEEDS_HUMAN: "needs-human",
 });
 
-const HOST_CODES = [OUTCOME_CODES.ENV_CAPABILITY_REMOTE, OUTCOME_CODES.ENV_CAPABILITY_DOCKER];
+// #6683: env.tool_missing is an engine/placement defect (the host has the tool), never an owner action, so it routes to the host too
+const HOST_CODES = [OUTCOME_CODES.ENV_CAPABILITY_REMOTE, OUTCOME_CODES.ENV_CAPABILITY_DOCKER, OUTCOME_CODES.ENV_TOOL_MISSING];
 
 /**
  * @param {{code?:string, promotionWait?:boolean, baseRed?:boolean, final?:boolean}} f
