@@ -22,8 +22,8 @@ export const DEFAULT_PRECHECK_TIMEOUT_SECONDS = 300;
 /** Total budget of one round of pre-PR check commands (#4318, `verify.precheck_total_seconds`; 10 min since #4331, and
  * forge.yaml `lean.precheck.max_minutes` overrides it). The rest of the round is deferred to CI. */
 export const DEFAULT_PRECHECK_TOTAL_SECONDS = 600;
-/** Total characters of failed-job log handed to the builder. */
-export const LOG_CAP = 12000;
+/** Safety ceiling: total characters of failed-job log handed to the builder (#6734: raised from 12000; a cut is reported by capLogs). */
+export const LOG_CAP = 400000;
 /** No run or check for the head after this long means CI is unavailable (local fallback). */
 export const DEFAULT_GRACE_MS = 5 * 60000;
 const LEAN_PREFIX = ".forge-lean/";
@@ -126,10 +126,10 @@ export function skipsCi(files, skipPaths = DEFAULT_SKIP_PATHS) {
   return fs.every((f) => skipPaths.some((g) => matchesGlob(f, g)));
 }
 
-/** Tail each log so the total stays under `cap` characters. */
+/** Tail each log so the total stays under `cap` characters; a cut log carries `dropped_chars` (#6734). */
 export function capLogs(failures, cap = LOG_CAP) {
   const per = Math.max(500, Math.floor(cap / Math.max(1, failures.length)));
-  return failures.map((f) => { const l = String(f.log ?? ""); return { ...f, log: l.length > per ? `…${l.slice(-per)}` : l }; });
+  return failures.map((f) => { const l = String(f.log ?? ""); return l.length > per ? { ...f, log: `…${l.slice(-per)}`, dropped_chars: l.length - per } : { ...f, log: l }; });
 }
 const runIdOf = (url) => /\/actions\/runs\/(\d+)/.exec(String(url ?? ""))?.[1] ?? null;
 /**
@@ -314,10 +314,10 @@ const VALIDATE_KINDS = ["validate_missing", "validate_failed"], REQUIREMENT_KIND
  * commands: [{command, rc}] of the last declared-check round, or null (none configured); structure: the structure delta or
  * null; undeclaredEdges: package edges the contract does not name; docs: io.docsFreshness result or null; precheck: the
  * conformance precheck failures of the last gate() run (null = never ran); amendments: its amendment problems; hotspots:
- * whether hotspot facts were available. Returns {conclusion, gates: [{id, ok, ran, evidence}], title, summary, text}. A gate
+ * whether hotspot facts were available; thin (#6769): the thin lane's merge-time probe gate {probes, failing: [id], rounds} or null (not a thin lane: the gate is absent). Returns {conclusion, gates: [{id, ok, ran, evidence}], title, summary, text}. A gate
  * counts only when it ran (#4297): failure if a gate that ran failed, neutral ("no gates ran") when none ran, else success.
  */
-export function verifyReport({ head = null, commands = null, structure = null, undeclaredEdges = [], docs = null, precheck = null, amendments = [], hotspots = false, contract = null, result = null } = {}) {
+export function verifyReport({ head = null, commands = null, structure = null, undeclaredEdges = [], docs = null, precheck = null, amendments = [], hotspots = false, contract = null, result = null, thin = null } = {}) {
   const NOT_RUN = "not run";
   const pre = Array.isArray(precheck) ? precheck : [];
   const details = (kinds) => pre.filter((f) => kinds.includes(f?.kind)).map((f) => String(f.detail ?? f.code ?? ""));
@@ -336,6 +336,7 @@ export function verifyReport({ head = null, commands = null, structure = null, u
     gate("conformance.requirements", precheck !== null, details(REQUIREMENT_KINDS), reqs.map((r) => ({ id: r?.id, status: r?.status }))),
     gate("maintenance.hotspot_growth", precheck !== null && Boolean(hotspots), details(["hotspot_growth"]), "no over-threshold file grew past the limit"),
     gate("conformance.amendments", precheck !== null, (amendments ?? []).map((a) => String(a?.detail ?? a)), "ok"),
+    ...(thin ? [gate("thin.probes", true, (thin.failing ?? []).map((id) => `probe ${id} fails at the merge head`), { probes: thin.probes ?? 0, head })] : []),
   ];
   const ran = gates.filter((g) => g.ran), failed = ran.filter((g) => !g.ok);
   const conclusion = failed.length ? "failure" : ran.length ? "success" : "neutral";

@@ -66,6 +66,7 @@ export function summariseLog(events, fallbackIssue = null) {
     source: "local", repo: start.repo ?? null, version: start.version ?? null, issue: start.issue ?? fallbackIssue, run: start.run ?? null,
     finished, hydrated: start.hydrated === true, usageEvents,
     reason: finished ? ev[t].reason ?? null : null, code: finished ? ev[t].code ?? null : null,
+    issueClass: typeof term?.issue_class === "string" ? term.issue_class : null, laneMode: typeof term?.lane_mode === "string" ? term.lane_mode : null, thinFallback: term?.thin_fallback ?? null, thinStop: term?.thin_stop ?? null, thinDisputes: Number.isFinite(term?.thin_disputes) ? term.thin_disputes : null, // #6770
     decisions: Array.isArray(term?.decisions) ? term.decisions : null, // #6421: logged {decision, arm, p} of the lane
     milestone: typeof term?.milestone === "string" && term.milestone ? term.milestone : null, verified: typeof term?.verified === "boolean" ? term.verified : null, // #5339
     remediated: ev.some((e) => e.event === "PHASE_COMMIT" && e.phase === "remediate"),

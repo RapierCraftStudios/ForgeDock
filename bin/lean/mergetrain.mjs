@@ -88,7 +88,7 @@ export function createMergeTrain({ gh, repo, now = () => Date.now(), saved = nul
   const postMerge = async (e) => {
     const rec = e.postMerge;
     for (const n of rec?.notes ?? []) { try { await gh(["issue", "comment", String(e.issue), "-R", repo, "--body", `<!-- ${n.marker} -->\n${n.body}`]); } catch { /* the lane result carries it too */ } }
-    if (rec?.outcome?.decl) await bindDeclared({ gh, repo, issue: e.issue, decl: rec.outcome.decl, pr: rec.outcome.pr ?? e.pr }); // #6739: awaiting-outcome, not closed
+    if (rec?.outcome?.decl) await bindDeclared({ gh, repo, issue: e.issue, decl: rec.outcome.decl, pr: rec.outcome.pr ?? e.pr, authorTrusted: rec.outcome.authorTrusted === true }); // #6739: awaiting-outcome, not closed
     if (rec?.keepOpen) { if (e.branch) { try { await gh(["api", "-X", "DELETE", `repos/${repo}/git/refs/heads/${e.branch}`]); } catch { /* already gone */ } } return; }
     await closeMergedIssue({ gh, repo, issue: e.issue, branch: e.branch }); // the lane's shared post-merge helper
   };
