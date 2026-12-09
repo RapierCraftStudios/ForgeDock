@@ -103,6 +103,20 @@ describe("release job (#5211)", () => {
     }
   });
 
+  it("#6833: release.promotion: auto merges on GATE_PASS; owner stops at GATE_PASS even with --merge; unset keeps today's behaviour", async () => {
+    const mod = await import("./release.mjs");
+    const auto = await promote({}, { config: mod.readReleaseConfig("release:\n  promotion: auto\n") });
+    assert.equal(auto.out.status, "done");
+    const owner = await promote({}, { opts: { merge: true }, config: mod.readReleaseConfig("release:\n  promotion: owner\n  auto_merge: true\n") });
+    assert.equal(owner.out.status, "stopped");
+    assert.ok(!owner.io.calls.some((a) => a[0] === "pr" && a[1] === "merge"));
+    assert.ok(owner.io.printed.some((l) => l.includes(`gh pr merge 7 --repo ${REPO}`)), "the owner gets the merge command");
+    const unset = await promote({}, { opts: { merge: true }, config: mod.readReleaseConfig("release:\n  mode: freeze\n") });
+    assert.equal(unset.out.status, "done");
+    assert.equal(mod.readReleaseConfig("release:\n  promotion: bogus\n  auto_merge: true\n").autoMerge, true);
+    assert.equal("promotion" in mod.readReleaseConfig("release:\n  promotion: bogus\n"), false);
+  });
+
   it("forge/deploy-gate posted as a commit status (gate-marker-check.yml) counts: no check run, status success -> merges", async () => {
     const ok = await promote({ gate: null, statusGate: "success" }, { opts: { merge: true } });
     assert.equal(ok.out.status, "done");

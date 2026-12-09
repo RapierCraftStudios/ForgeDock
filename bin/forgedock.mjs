@@ -3453,6 +3453,16 @@ async function doctor(fix = false, verbose = false) {
     } catch { /* no systemd here: nothing to report */ }
   }
 
+  // ── Check 15: repo release instructions vs the ForgeDock release guide (#6833) ──────────────────────────────
+  // CLAUDE.md / AGENTS.md / devdocs/WORKFLOW.md with their own release or promotion procedure (freeze staging, hand promotion,
+  // pause batches) contradict `forgedock release`. Warning only; never edits the repo.
+  try {
+    const { scanInstructionFiles, conflictDetail, RELEASE_GUIDE } = await import("./lean/release-guide.mjs");
+    const found = scanInstructionFiles(process.cwd());
+    if (found.length) warn("Release instructions", conflictDetail(found));
+    else pass("Release instructions", `no repo-local release procedure found (guide: ${RELEASE_GUIDE})`);
+  } catch { /* advisory: never fail doctor */ }
+
   // ── Outcome loop status (#6645): informational line, absent when all four features are configured ──
   try {
     const { readOutcomeLoop, outcomeLoopLine } = await import("./lean/outcome-loop.mjs");

@@ -75,6 +75,9 @@ let sanitizeContextValue;
 // syntax error) is caught and the hook still exits 0. <!-- fix: forge#1927 -->
 let resolveGitRoot;
 
+// #6833: the Releases section + conflict check. Loaded in its own try below: a missing module only drops that section.
+let releaseGuide = null;
+
 // ---------------------------------------------------------------------------
 // Main — wrapped in try/catch to guarantee fail-open
 // ---------------------------------------------------------------------------
@@ -124,6 +127,10 @@ try {
       pathToFileURL(join(FORGE_HOME, "bin", "init-detect.mjs")).href
     )
   );
+
+  try {
+    releaseGuide = await import(pathToFileURL(join(FORGE_HOME, "bin", "lean", "release-guide.mjs")).href);
+  } catch { releaseGuide = null; }
 
   const cwd = process.cwd();
   const state = resolveState(cwd);
@@ -333,7 +340,29 @@ ${nameNote}${repoNote}${descNote}${milestoneNote}
 Hand-building an issue yourself? File it with \`/issue --hold\` (or run \`forgedock issue hold <n>\`) so watchers do not claim it; \`forgedock issue release <n>\` lifts it.
 
 Run \`/help\` to see the full command list.
-To remove ForgeDock commands: \`npx forgedock uninstall\``;
+To remove ForgeDock commands: \`npx forgedock uninstall\`${releasesBlock(dir, forgeYaml)}`;
+}
+
+/**
+ * #6833: the "Releases" section (rules rendered from forge.yaml's own release config) plus one line when a repo instruction
+ * file carries its own release procedure. Best effort: any failure drops the block, never the session context.
+ */
+function releasesBlock(dir, forgeYaml) {
+  try {
+    if (!releaseGuide) return "";
+    // Config values are untrusted text (forge#450): sanitize every one that reaches the rendered block.
+    const clean = (v) => sanitizeContextValue(v ?? null, 100) ?? undefined;
+    const safe = {
+      branches: { staging: clean(forgeYaml.branches?.staging), default: clean(forgeYaml.branches?.default) },
+      release: { promotion: clean(forgeYaml.release?.promotion), auto_merge: clean(forgeYaml.release?.auto_merge), mode: clean(forgeYaml.release?.mode) },
+    };
+    let out = "\n\n" + releaseGuide.renderReleasesSection(safe, { guide: join(FORGE_HOME, releaseGuide.RELEASE_GUIDE) });
+    const line = releaseGuide.conflictLine(releaseGuide.scanInstructionFiles(dir));
+    if (line) out += "\n\n" + line;
+    return out;
+  } catch {
+    return "";
+  }
 }
 
 /**

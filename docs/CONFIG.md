@@ -889,6 +889,7 @@ Settings for `forgedock release [--repo owner/repo] [--merge] [--watch] [--resum
 ```yaml
 release:
   auto_merge: false
+  promotion: ""                # #6833: auto | owner; unset keeps auto_merge/--merge behaviour
   artifact_check: ""
   version_sync: false
   publish_workflow: publish.yml
@@ -906,6 +907,18 @@ release:
 `forgedock release verify <sha> [--repo owner/repo]` reads the `FORGE:RELEASE` record from the PR that contains `<sha>` and exits 0 only when `<sha>` is the snapshot plus recorded picks, each a clean cherry-pick of a `branches.staging` commit (same tree as `git cherry-pick`), so a repo workflow that trusted `head.ref == staging` can call it instead.
 
 `forgedock release verify <release id>` (#5562) re-runs the deploy verification of a release that passed LIVE_CHECK; a release id (`rYYYYMMDD-HHMMSS-N`) is never mistaken for a sha. Policy `verify` block (default branch, `.forge/release.yaml`): `results` (list of `{workflow, kind: smoke|edge|convergence}`, layer 1), `workflow` (verification workflow dispatched through the epoch fence, layer 2), `slis` (layer 3, entries `{name, tolerance, worse: higher|lower, abs}` read through an injected read-only metric source; without one the layer reports `sli: skipped (no host)`), `post_deploy_checks_file` (layer 4, each issue's `[check:id]` runs once; entries with `for` are windowed and become rollup follow-ups), `flags` (layer 5, `{flag, off_command}` verified in the off state, never activated) and `close_requires: verified|deployed`. With `verified` (default once the block is set) an issue is closed only after a `FORGE:VERIFIED <deploy sha>` comment; `deployed` closes without it. Soak minutes by risk class: low 10, medium 20, full 30, p0 15, overridden by `lanes.<lane>.soak_min` (a number or a map by class). An empty `verify` block leaves VERIFYING a bare transition to LIVE.
+
+### Release guide in every session (#6833)
+
+The canonical procedure is [RELEASES.md](RELEASES.md). The SessionStart hook injects a short "Releases" section into every managed-active session, rendered from this repo's `forge.yaml` (`branches.staging`, `branches.default`, `release.mode`, `release.promotion`). `forgedock doctor` (check "Release instructions") and one line of the session block warn when a repo instruction file (`CLAUDE.md`, `AGENTS.md`, `devdocs/WORKFLOW.md` and the files they `@`-import) has its own release procedure (freeze staging, hand promotion, pause batches), naming `file:line`. Warning only.
+
+`release.promotion` (forge.yaml):
+
+| Value | Behaviour |
+|---|---|
+| `auto` | The tool merges the release PR on GATE_PASS (as `auto_merge: true`). |
+| `owner` | The tool stops at GATE_PASS, prints the merge command and asks the owner to merge. `--merge` and `auto_merge` do not override it. |
+| unset or anything else | Unchanged: stops at GATE_PASS unless `--merge` or `release.auto_merge: true`. |
 
 ### Rolling staging: releases never freeze development (#6829)
 
@@ -985,6 +998,7 @@ The forge.yaml reader handles two levels, so the rehearsal block is written as t
 | Key | Type | Required | Description |
 |-----|------|----------|-------------|
 | `auto_merge` | boolean | No | `true` merges the release PR with `--match-head-commit` once `FORGE:GATE_PASS` is posted and `forge/deploy-gate` is success, as `--merge` does. Default: `false` (the job stops at GATE_PASS and prints the merge command). |
+| `promotion` | string | No | `auto` or `owner` (#6833). `auto` merges on GATE_PASS like `auto_merge: true`; `owner` stops at GATE_PASS and asks the owner to merge, ignoring `--merge` and `auto_merge`. Unset: `auto_merge` / `--merge` decide. Rendered into the SessionStart "Releases" section. |
 | `artifact_check` | string | No | Shell command that confirms the published artifact (e.g. `npm view pkg@1.2.3 version`). Post-merge retries it with a bounded exponential backoff (npm propagation delay) and blocks when it keeps failing. Default: none. |
 | `version_sync` | boolean | No | The repo pushes a `chore/sync-version-<VERSION>` branch after a release. Post-merge opens its PR to `branches.staging` if missing and merges it with `--match-head-commit` once its checks are green (no checks, or a red one, blocks the job). Default: `false`. |
 | `publish_workflow` | string | No | Workflow file post-merge looks for (and dispatches when no run appears) for the merge commit. Default: `publish.yml`. |
