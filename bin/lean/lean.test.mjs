@@ -11496,6 +11496,66 @@ describe("thin lane (#6766)", () => {
     assert.equal(events(dir, "RUN_TERMINAL")[0].thin_rounds, 1);
   });
 
+  describe("remote-placed thin lane (#6785)", () => {
+    const REMOTE = { placement: { where: "remote", reason: "mode remote" } };
+    /** Every command the lane hands to runCommand (probe and non-probe), recorded with its cwd. */
+    const record = (w) => { w.all = []; const inner = w.io.runCommand; w.io.runCommand = async (a) => { w.all.push({ command: a.command, cwd: a.cwd }); return inner(a); }; };
+    const HOST_TMP = "/home/x/.forge/tmp/runs";
+    const hostRunTmp = (w) => { w.io.runTmp = { prune: async () => {}, make: async (_i, id) => `${HOST_TMP}/${id}`, remove: async () => true }; };
+
+    it("tester, keep filter, builder loop and thinGate run through runCommand with sandbox-valid paths; no host tmp path in any command", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0] }, p2: { base: 0, head: [0] } }, prView: [{ mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" }, { mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" }, { mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" }], mergeResults: ["clean"] }), dir = tmpDir("thin-");
+      record(w); hostRunTmp(w);
+      w.io.requiredChecks = async () => ["build"]; w.io.checkStates = async () => (w.calls.some((c) => c[1] === "merge" && c[2] === "--no-edit") ? [{ name: "build", state: "success" }] : []);
+      const r = await run(w, { dir, ...THIN, ...REMOTE });
+      assert.equal(r.terminalReason, "merged");
+      assert.ok(!events(dir, "THIN_SKIPPED").length, "a remote lane is no longer skipped");
+      assert.equal(events(dir, "RUN_TERMINAL")[0].lane_mode, "thin");
+      assert.deepEqual(events(dir, "THIN_STOP").map((e) => e.reason), ["all_pass"]);
+      assert.equal(builders(w).length, 2, "one build and one feedback resume");
+      assert.equal(w.probeRuns.filter((p) => p.where === "base").length, 2, "the keep filter ran every probe on the base tree");
+      assert.ok(w.probeRuns.filter((p) => p.where === "head").length >= 3, "two thin rounds and the merge gate run on the lane worktree");
+      assert.deepEqual(events(dir, "THIN_MERGE_GATE").map((e) => [e.reran, e.result]), [[true, "green"]]);
+      const probeCmds = w.all.filter((c) => /thin-probes-7\//.test(c.command));
+      assert.ok(probeCmds.length >= 5, "every probe execution went through runCommand");
+      for (const c of w.all) {
+        assert.ok(!c.command.includes(HOST_TMP) && !(c.cwd ?? "").includes(HOST_TMP), `host tmp path in a command: ${c.command} (${c.cwd})`);
+        if (/thin-probes-7\//.test(c.command)) assert.ok(c.command.includes(`${WT}/.forge-lean/thin/thin-probes-7/`), `probe path is inside the lane worktree: ${c.command}`);
+      }
+      assert.ok(w.probeRuns.filter((p) => p.where === "base").every((p) => p.cwd.startsWith(`${WT}/.forge-lean/thin/thin-base-7`)), "the base checkout sits under the lane worktree's ignored dir");
+      assert.ok(Object.keys(w.files).some((f) => f.startsWith(`${WT}/.forge-lean/thin/thin-probes-7/`)), "the tester wrote its probes inside the sandbox worktree");
+      assert.ok(!Object.keys(w.files).some((f) => f.includes(HOST_TMP) && /thin-/.test(f)), "nothing thin was written under the host runTmp");
+    });
+
+    it("thinRecheck and the merge-time gate on a remote lane use runCommand (a moved head runs the kept probes again)", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [1, 0] } }, prView: [{ mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" }, { mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" }, { mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" }], mergeResults: ["clean"] }), dir = tmpDir("thin-");
+      record(w); hostRunTmp(w);
+      w.io.requiredChecks = async () => ["build"]; w.io.checkStates = async () => (w.calls.some((c) => c[1] === "merge" && c[2] === "--no-edit") ? [{ name: "build", state: "success" }] : []);
+      const r = await run(w, { dir, ...THIN, ...REMOTE });
+      assert.equal(r.terminalReason, "merged");
+      assert.ok(events(dir, "THIN_RECHECK").length + events(dir, "THIN_MERGE_GATE").length >= 1);
+      assert.deepEqual(events(dir, "THIN_MERGE_GATE").map((e) => e.reran), [true]);
+      const afterSync = w.all.filter((c) => /thin-probes-7\/p1\.sh/.test(c.command));
+      assert.equal(afterSync.length, 4, "the base keep run, two rounds and the gate rerun, all through runCommand");
+      assert.equal(afterSync.filter((c) => c.cwd === WT).length, 3, "three runs on the lane worktree");
+      assert.ok(afterSync.every((c) => c.cwd === WT || /thin-base-7/.test(c.cwd)));
+    });
+
+    it("FORGE:THIN_PROBES persists for a remote lane the same way", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [0] } } }), dir = tmpDir("thin-");
+      await run(w, { dir, ...THIN, ...REMOTE });
+      assert.ok(w.comments.some((c) => /^<!-- FORGE:THIN_PROBES/.test(c)), "the artifact is posted");
+    });
+
+    it("a local lane keeps its runTmp-based paths", async () => {
+      const w = tworld({ probes: { p1: { base: 1, head: [0] } } }), dir = tmpDir("thin-");
+      record(w); hostRunTmp(w);
+      const r = await run(w, { dir, ...THIN });
+      assert.equal(r.terminalReason, "merged");
+      assert.ok(w.all.some((c) => c.command.includes(`${HOST_TMP}/`) && /thin-probes-7/.test(c.command)), "local probes still live under runTmp");
+    });
+  });
+
   it("no oracle: every probe passes on base, so THIN_NO_ORACLE, a FORGE:DECISION line, the reviewer runs, tagged thin_fallback no_oracle", async () => {
     const w = tworld({ probes: { p1: { base: 0, head: [0] } } }), dir = tmpDir("thin-");
     const r = await run(w, { dir, ...THIN });

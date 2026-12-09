@@ -42,7 +42,7 @@ These are records of the per-issue run log (`~/.forge/runs/`), not lifecycle eve
 
 | Event | When | Keys |
 |-------|------|------|
-| `THIN_SKIPPED` | `lane_mode` is `thin` but this lane takes the current path. | `fallback` (#6784, `no_oracle_after_disputes`: every kept probe ruled invalid; today's gates run) or `reasons`: any of `plan_only`, `frozen`, `resumed`, `salvaged`, `recover`, `split`, `risk_path`, `remote_placement`, `no_command_runner` |
+| `THIN_SKIPPED` | `lane_mode` is `thin` but this lane takes the current path. | `fallback` (#6784, `no_oracle_after_disputes`: every kept probe ruled invalid; today's gates run) or `reasons`: any of `plan_only`, `frozen`, `resumed`, `salvaged`, `recover`, `split`, `risk_path`, `no_command_runner` |
 | `THIN_CONFLICT` | `verify.probes` is on as well; thin wins, `verify.probes` applies only after a fallback. | `with`, `mode` |
 | `THIN_START` | The tester and the builder start in parallel. | `tester_model` |
 | `THIN_TESTER` | The tester session ended (its cost is also a `PHASE_ATTEMPT_USAGE` with phase `tester`, trigger `thin_tester`). | `probes` (written), `cost_usd`, `ms`, `restored` (true: the probes came from the `FORGE:THIN_PROBES` comment of an earlier run and the tester did not run), `error` (a tester failure is no oracle, never a lane failure) |
