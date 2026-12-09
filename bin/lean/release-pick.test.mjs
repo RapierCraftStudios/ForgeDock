@@ -199,6 +199,7 @@ describe("blocker fix by cherry-pick (#6830)", () => {
     const f1 = s.commit("f1.txt", "1\n", "fix: one"); s.merged(43, f1, []);
     const f2 = s.commit("f2.txt", "2\n", "fix: two"); s.merged(44, f2, []);
     const snap = state.release.snapshot;
+    state.steps.review = { result: { head: snap, marker: "m" } };
     const call = (pr) => releaseFix({ id: ID, pr, state, save() {}, io: s.io, repo: "o/r", staging: "staging", def: "main" });
     assert.ok((await call(43)).resume);
     assert.ok((await call(44)).resume);
@@ -207,9 +208,30 @@ describe("blocker fix by cherry-pick (#6830)", () => {
     assert.deepEqual(await call(43), { exit: 0 });
   });
 
+  it("the delta base is the reviewed head, never the head at pick time: no completed review means no delta (full review)", async () => {
+    const s = world();
+    const { state } = await cut(s);
+    const f1 = s.commit("f1.txt", "1\n", "fix: one"); s.merged(45, f1, []);
+    const f2 = s.commit("f2.txt", "2\n", "fix: two"); s.merged(46, f2, []);
+    const call = (pr) => releaseFix({ id: ID, pr, state, save() {}, io: s.io, repo: "o/r", staging: "staging", def: "main" });
+    // fix-forward path: a pick landed (rec.picks has P1) while the review of the snapshot stands; the operator then runs `release fix`
+    state.steps.review = { result: { head: state.release.snapshot, marker: "m" } };
+    assert.ok((await call(45)).resume);
+    delete state.pick; // as if the first pick's review/CI never completed the pick state
+    state.steps.review = { result: { head: state.release.snapshot, marker: "m" } };
+    assert.ok((await call(46)).resume);
+    assert.equal(state.pick.from, state.release.snapshot, "reviewed head, not the unreviewed first pick");
+    // no review at all: no delta base
+    const s2 = world();
+    const c2 = await cut(s2);
+    const g = s2.commit("g.txt", "g\n", "fix: g"); s2.merged(47, g, []);
+    assert.ok((await releaseFix({ id: ID, pr: 47, state: c2.state, save() {}, io: s2.io, repo: "o/r", staging: "staging", def: "main" })).resume);
+    assert.equal(c2.state.pick.from, null);
+  });
+
   it("rewindAfterPick voids every head-bound step and the stale blocker verdict, and keeps preflight and the release PR", () => {
     const state = { steps: { preflight: { done: true }, "release-pr": { done: true }, "ci-green": { done: true }, review: { done: true }, fixes: {}, rehearsal: { done: true } }, reviewBlocked: { head: "h" }, blockersSeen: [1] };
-    rewindAfterPick({ state }, { from: "a", to: "b", prs: [1] });
+    rewindAfterPick({ state }, { to: "b", prs: [1] });
     assert.deepEqual(Object.keys(state.steps), ["preflight", "release-pr"]);
     assert.equal(state.reviewBlocked, undefined);
     assert.equal(state.blockersSeen, undefined);

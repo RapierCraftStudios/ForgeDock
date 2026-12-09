@@ -267,9 +267,10 @@ export async function reviewStep(ctx) {
   if (prior?.pr === pr && prior.marker && prior.head && prior.head === (await seam.headOf(pr))) return prior;
   const filing = filingOf(ctx, seam);
   // #6830: after a cherry-pick of a blocker fix only the pick is reviewed: one delta review from the head the last review covered.
-  const delta = ctx.state?.pick?.from ?? null;
+  const picked = ctx.state?.pick;
+  const delta = picked?.from ?? null; // no reviewed head to start from (null): a full review
   const res = await timedReview(ctx, () => runReview({ seam, pr, def: ctx.def, delta, green: () => ciGreenWait(ctx, pr), blockSet: blockSetOf(ctx.config), maxDelta: legacy || fixForwardOn(ctx) ? MAX_DELTA_PASSES : 0, filing }));
-  if (delta && !res.blocked) { ctx.state.pickReviewed = { ...ctx.state.pick, reviewedHead: res.head }; delete ctx.state.pick; ctx.save?.(); }
+  if (picked && !res.blocked) { ctx.state.pickReviewed = { ...picked, reviewedHead: res.head }; delete ctx.state.pick; ctx.save?.(); }
   return res;
 }
 /** Review minutes and passes of this release go to `state.timing` (read by release status and the ledger). */

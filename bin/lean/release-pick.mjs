@@ -9,7 +9,7 @@
  * (no conflict resolution); the fallback is a fresh cut. Never fixes review findings inside the release PR by hand.
  * Pure state handling plus `pickFixes` (release-snapshot.mjs); the CLI verb returns the argv that resumes the release job.
  */
-import { pickFixes } from "./release-snapshot.mjs";
+import { pickFixes, isAncestor } from "./release-snapshot.mjs";
 
 /** The head of the release branch the record describes: the last pick, else the cut. */
 export const releaseHead = (rec) => rec.picks.at(-1)?.sha ?? rec.snapshot;
@@ -24,13 +24,25 @@ async function pickWithRange(ctx, opts) {
 const REWIND = ["ci-green", "review", "fixes", "mark-ready", "rehearsal", "promotion"];
 
 /**
- * Record a pick in the release state and rewind the steps that depend on the head. `state.pick.from` is the head the last review covered
- * (kept across several picks), so the delta review spans exactly the picked commits.
+ * The head the delta review starts from: the head a completed review actually covered (`steps.review.result.head`, with its marker) when
+ * it is an ancestor of the new head, else the base kept from an earlier pick, else null (no usable reviewed head: the review runs in full).
+ * Never the head of the branch at pick time: an earlier pick may never have been reviewed.
  */
-export function rewindAfterPick(ctx, { from, to, prs }) {
+function deltaBase(ctx, to) {
+  const rev = ctx.state.steps?.review?.result;
+  const git = ctx.git ?? ctx.io?.git;
+  if (rev?.head && rev.marker && git && isAncestor(git, rev.head, to)) return rev.head;
+  return ctx.state.pick?.from ?? null;
+}
+
+/**
+ * Record a pick in the release state and rewind the steps that depend on the head. `state.pick.from` is the head the last review covered
+ * (kept across several picks), so the delta review spans exactly the picked commits; null when no review covered an ancestor head.
+ */
+export function rewindAfterPick(ctx, { to, prs }) {
   const { state } = ctx;
   const prior = state.pick;
-  state.pick = { from: prior?.from ?? from, to, prs: [...new Set([...(prior?.prs ?? []), ...prs])] };
+  state.pick = { from: deltaBase(ctx, to), to, prs: [...new Set([...(prior?.prs ?? []), ...prs])] };
   for (const s of REWIND) delete state.steps[s];
   delete state.reviewBlocked;
   delete state.blockersSeen; // the delta review finds its own blockers
@@ -47,7 +59,7 @@ export async function autoPick(ctx, blockers = []) {
   const out = await pickWithRange(ctx, { issues: blockers });
   if (out.err) return { blocked: true, reason: out.err };
   if (!out.picked.length) return null;
-  const pick = rewindAfterPick(ctx, { from: out.from, to: out.to, prs: out.picked });
+  const pick = rewindAfterPick(ctx, { to: out.to, prs: out.picked });
   return { rewound: true, picked: out.picked, pick };
 }
 
@@ -70,7 +82,7 @@ export async function releaseFix({ id, pr, state, save, io, repo, staging, def }
   const out = await pickWithRange(ctx, { prs: [pr] });
   if (out.err) { say(`release fix: ${out.err}`); return { exit: 1 }; }
   if (!out.picked.length) { say(`release fix: #${pr} is already on ${state.release.branch}; nothing to pick`); return { exit: 0 }; }
-  const p = rewindAfterPick(ctx, { from: out.from, to: out.to, prs: out.picked });
-  say(`release fix: picked #${out.picked.join(", #")} onto ${state.release.branch} (${String(p.from).slice(0, 8)}..${String(p.to).slice(0, 8)}); resuming: delta review of the pick only, CI on the new head, gate`);
+  const p = rewindAfterPick(ctx, { to: out.to, prs: out.picked });
+  say(`release fix: picked #${out.picked.join(", #")} onto ${state.release.branch} (${out.from ? String(out.from).slice(0, 8) : "?"}..${String(p.to).slice(0, 8)}); resuming: ${p.from ? "delta review of the pick only" : "full review (no reviewed head to delta from)"}, CI on the new head, gate`);
   return { resume: ["--resume", id, "--repo", repo] };
 }
