@@ -16,7 +16,7 @@ import {
   unlinkSync,
 } from "fs";
 import { gitignoreAdditions } from "./lean/toolstate.mjs";
-import { HOLD_LABEL, ensureHoldLabel, closingRefs, releaseHeld, staleHolds, STALE_HOLD_DAYS } from "./lean/hold.mjs";
+import { HOLD_LABEL, ensureHoldLabel, closingRefs, releaseHeld, staleHolds, STALE_HOLD_DAYS, holdComment, holdStatus, releaseExpired, DEFAULT_HOLD_TTL_H } from "./lean/hold.mjs";
 import { execSync, execFileSync, spawnSync } from "child_process";
 import { homedir } from "os";
 import https from "https";
@@ -4607,8 +4607,16 @@ switch (command) {
     const ok = Number.isInteger(Number(num)) && Number(num) > 0;
     try {
       if ((sub === "hold" || sub === "release") && ok) {
-        if (sub === "hold") ensureHoldLabel(gh); // #6524: a repo that never re-ran `labels setup` lacks the label
+        const opt = (f) => { const i = restArgs.indexOf(f); return i !== -1 ? restArgs[i + 1] : undefined; };
+        let body = null;
+        if (sub === "hold") { // #6682: the hold comment (owner, reason, expiry) is required; validated before any label change
+          let owner = opt("--owner");
+          if (!owner) { try { owner = gh(["api", "user", "--jq", ".login"]).trim(); } catch { owner = ""; } }
+          body = holdComment({ owner, reason: opt("--reason"), ttlH: opt("--ttl") ?? DEFAULT_HOLD_TTL_H });
+          ensureHoldLabel(gh); // #6524: a repo that never re-ran `labels setup` lacks the label
+        }
         gh(["issue", "edit", num, sub === "hold" ? "--add-label" : "--remove-label", HOLD_LABEL]);
+        if (body) gh(["issue", "comment", num, "--body", body]);
         console.log(`#${num}: ${sub === "hold" ? `held (${HOLD_LABEL}); ForgeDock will not claim it` : "hold released; eligible on the next poll"}`);
       } else if (sub === "pr-check" && ok) {
         const pr = JSON.parse(gh(["pr", "view", num, "--json", "body,title"]));
@@ -4618,12 +4626,22 @@ switch (command) {
         const linkedPrIssues = prs.flatMap((p) => closingRefs(`${p.title}\n${p.body}`));
         const held = JSON.parse(gh(["issue", "list", "--state", "open", "--label", HOLD_LABEL, "--limit", "100", "--json", "number,title,labels,updatedAt"]));
         const stale = staleHolds(held, { now: new Date().getTime(), linkedPrIssues });
+        const nowMs = new Date().getTime(); // #6682: expired or ownerless holds (FORGE:HOLD comment), released with --release
+        const bad = [];
+        for (const i of held) {
+          try { const st = holdStatus(JSON.parse(gh(["issue", "view", String(i.number), "--json", "comments"])).comments ?? [], { now: nowMs }); if (st.expired || st.ownerless) bad.push({ i, st }); } catch { /* unreadable: skip */ }
+        }
+        if (bad.length) {
+          console.log(`\n  ${HOLD_LABEL} expired or ownerless (record one with: forgedock issue hold <n> --reason "...")`);
+          for (const { i, st } of bad) console.log(`    #${i.number} ${st.expired ? `expired ${st.expires}` : "no owner/expiry recorded"}`);
+          if (restArgs.includes("--release")) for (const n of releaseExpired(bad.filter((b) => b.st.expired).map((b) => b.i.number), gh, { now: nowMs })) console.log(`    #${n}: released`);
+        }
         if (stale.length) {
           console.log(`\n  stale ${HOLD_LABEL} (older than ${STALE_HOLD_DAYS} days, no open PR) - release with: forgedock issue release <n>`);
           for (const i of stale) console.log(`    #${i.number} ${String(i.title).slice(0, 70)}`);
         }
       } else {
-        console.log(`Usage: ${CYAN}npx forgedock issue hold|release <n> [--repo owner/repo]${RESET} | ${CYAN}issue pr-check <pr>${RESET}`);
+        console.log(`Usage: ${CYAN}npx forgedock issue hold <n> --reason "..." [--owner u] [--ttl hours] | release <n> | stale-holds [--release] [--repo owner/repo]${RESET} | ${CYAN}issue pr-check <pr>${RESET}`);
         exitCode = 1;
       }
     } catch (err) {

@@ -128,7 +128,7 @@
  */
 import { decideClear, decideAutoReset } from "./clear-breaker.mjs";
 import { createQueueClock } from "./queuecause.mjs";
-import { isHeld } from "./hold.mjs";
+import { isHeld, releaseExpired, holdReport, holdReportLines } from "./hold.mjs";
 import { engineFiledReason, isHostCapabilityCode, DEFAULT_ENGINE_FILED_CAP } from "./engine-filed.mjs";
 import { RECONCILE_MS, BREAKER_COOLDOWN_MS, freezeKind, diffSelection, reopenedMembers, readmitDue, needsDecisionDigest, environmentalDetail, closesManually } from "./reconcile.mjs";
 import { parseDependsOn, isTrackerLabels } from "../engine/phases.mjs";
@@ -312,6 +312,10 @@ export function deferPolicy(r, { now, deferrals = 0, maxDeferrals = DEFAULT_MAX_
   if (Number.isFinite(at) && at > now) return { delayMs: Math.min(at - now + 5000, DEFER_BACKOFF_MAX_S * 1000) };
   return { delayMs: Math.min(DEFER_BACKOFF_S * 2 ** (k - 1), DEFER_BACKOFF_MAX_S) * 1000 };
 }
+
+// #6710: a deferral that says the lane's sandbox is gone (drained for owner load, stopped for disk/memory pressure, killed, restarted) leaves no holder to protect: the lease is released so the requeue is not deferred lease.held for its TTL.
+const SANDBOX_GONE_CODES = new Set(["sandbox.disk_pressure", "sandbox.mem_pressure", "sandbox.oom", "sandbox.killed", "sandbox.disk_full", "sandbox.agent_restart"]);
+const sandboxGone = (r) => SANDBOX_GONE_CODES.has(r?.code) || (r?.code === "sandbox.capacity" && /\bwas drained to free capacity\b/.test(String(r?.detail ?? "")));
 
 // #5241: a cancel re-sends a stop that was not accepted every STOP_RETRY_MS and reports a lane still running after STOP_TIMEOUT_MS.
 const STOP_RETRY_MS = 15 * 1000;
@@ -1126,7 +1130,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       r = { ...r, terminalReason: "deferred", code: OUTCOME_CODES.NET_TRANSIENT, retryInSeconds: Math.round(transientRetryDelayMs(k) / 1000), detail: r.detail };
     }
     // #5241: the lane ended: its lease goes with it. #5654: also an interrupted or engine-error end, which is requeued at once
-    if (releaseLease && (cancelled || (r?.terminalReason ?? "engine-error") === "engine-error" || (r?.terminalReason === "deferred" && r?.code === "run.interrupted"))) { try { await releaseLease(n, rec, { holder: rec?.leaseHolder ?? null, reason: cancelled ? "cancelled" : r?.code === "run.interrupted" ? "run.interrupted" : "engine-error" }); } catch { /* best effort: the lease expires */ } }
+    if (releaseLease && (cancelled || (r?.terminalReason ?? "engine-error") === "engine-error" || (r?.terminalReason === "deferred" && (r?.code === "run.interrupted" || sandboxGone(r))))) { try { await releaseLease(n, rec, { holder: rec?.leaseHolder ?? null, reason: cancelled ? "cancelled" : r?.terminalReason === "deferred" ? String(r.code) : "engine-error" }); } catch { /* best effort: the lease expires */ } }
     // #4304: the pre-filter runs once per issue; a recovery pass's row adds the earlier attempt's cost, which already holds it.
     const pfCost = recovering.has(n) ? 0 : (pf?.cost_usd ?? 0);
     if (!(r?.terminalReason === "deferred" && (r.code === "batch.owned" || r.code === "lease.held"))) ownedWaits.delete(n); // #6572: any other result ends the owned wait
@@ -1762,7 +1766,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   // #5978: standing order (`--select`): one reconcile per interval. Matching open issues and engine-filed env.* issues join through
   // the `getAdded` path below; closed or moved pending issues leave; ended deferred/held/engine-error/conformance rows are requeued
   // through `drainRequeues` by policy (reconcile.mjs). Same DAG, priority and lane rules as an operator `--add`/`--requeue`.
-  let nextReconcile = 0, parkedDigest = "";
+  let nextReconcile = 0, parkedDigest = "", lastExcluded = "", lastOwnerless = "";
   const mergedClosed = new Set(), selFresh = [], autoRequeues = []; // #6022: selMatched (declared with the restores) = issues the selector has matched
   const reconcileTick = async () => {
     if (!reconcile) return;
@@ -1772,6 +1776,13 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     let open = null;
     try { open = await reconcile.list(); } catch { open = null; } // a failed read never makes anything leave
     const labels = new Map((open ?? []).map((o) => [o.number, o.labels ?? []]));
+    const ex = open?.excluded; // #6682: surface what the selector dropped; release holds past their FORGE:HOLD expiry (needs reconcile.gh)
+    if (ex && (ex.held || ex.waitingDependency || ex.invalid)) {
+      const rel = ex.heldNumbers?.length && typeof reconcile.gh === "function" ? releaseExpired(ex.heldNumbers, reconcile.gh, { now: now() }) : [];
+      if (ex.heldNumbers?.length && typeof reconcile.gh === "function") { const ownerless = (await holdReport(ex.heldNumbers.filter((n) => !rel.includes(n)), reconcile.gh, { now: now() })).filter((h) => h.ownerless && !h.expired); const k = ownerless.map((h) => h.number).join(","); if (k !== lastOwnerless) { lastOwnerless = k; for (const l of holdReportLines(ownerless)) decided({ what: l, why: "an ownerless hold never expires: escalated to the operator" }); } }
+      const sig = `${ex.held - rel.length}/${ex.waitingDependency}/${ex.invalid}/${rel.join(",")}`;
+      if (sig !== lastExcluded) { lastExcluded = sig; decided({ what: `selector excludes ${ex.held - rel.length} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid${rel.length ? `; released expired holds ${rel.map((n) => `#${n}`).join(", ")}` : ""}`, why: "standing selectors must not silently drain" }); }
+    }
     if (open) {
       const { join, leave } = diffSelection({ open, members: [...set], pending, running, results, matched: selMatched });
       const matchedBefore = selMatched.size;

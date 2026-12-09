@@ -27,7 +27,18 @@ export function parseSelected(text, { skipLabels } = {}) {
   try { v = JSON.parse(text); } catch { return null; }
   if (!Array.isArray(v)) return null;
   // #6299 / #6278: a selector never matches an engine-filed issue (env issue, host-task tracker, external prerequisite): by label, FORGE:ENVSIG / FORGE:WAITERS marker or env title.
-  return v.filter((x) => Number.isSafeInteger(x?.number) && x.number > 0 && !/^closed$/i.test(String(x.state ?? "")) && !isEngineFiled(x, skipLabels) && !isHeld(x)).map((x) => ({ number: x.number, labels: (x.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean) }));
+  const live = v.filter((x) => Number.isSafeInteger(x?.number) && x.number > 0 && !/^closed$/i.test(String(x.state ?? "")) && !isEngineFiled(x, skipLabels));
+  const out = live.filter((x) => !isHeld(x)).map((x) => ({ number: x.number, labels: (x.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean) }));
+  Object.defineProperty(out, "excluded", { value: excludedCounts(live), enumerable: false }); // #6682: what the selector dropped, so standing batches are not silently drained
+  return out;
+}
+
+/** #6682: counts (and held numbers) of the selector rows dropped as held, waiting-dependency or invalid. */
+export function excludedCounts(rows) {
+  const names = (x) => (x?.labels ?? []).map((l) => String(typeof l === "string" ? l : l?.name ?? "").toLowerCase());
+  const held = (rows ?? []).filter(isHeld).map((x) => x.number);
+  const n = (l) => (rows ?? []).filter((x) => names(x).includes(l)).length;
+  return { held: held.length, heldNumbers: held, waitingDependency: n("workflow:waiting-dependency"), invalid: n("workflow:invalid") };
 }
 
 /**
@@ -113,3 +124,37 @@ export const operatorCommands = (rows) => (rows ?? []).filter((r) => {
   if (r?.outcome === "hold" || r?.outcome === "release") return r.issue == null && !r.freeze;
   return r?.outcome === "requeued" && r.by !== "reconcile" && r.trigger == null;
 }).length;
+
+/** #6666: every open issue (the `gh issue list` of the whole repo, selector dropped); same fields `selectArgs` reads. */
+export const allOpenArgs = (repo) => ["issue", "list", "-R", repo, "--state", "open", "--limit", "500", "--json", "number,labels,milestone,title,body,state"];
+
+const EXCLUDING_LABELS = ["host-task", "needs-human", "epic", "tracker", "awaiting-promotion", "forge:hold", "post-deploy", "design:needed"];
+
+/**
+ * #6666: why each open issue outside the batch's selector is not workable: grouped by the first excluding label, else the milestone, else
+ * "no selector match" (a clause such as `comments:>=1`). Epics/trackers whose referenced children are all closed are hinted.
+ * @param {string} text `gh issue list --json` of all open issues
+ * @param {number[]} matched numbers the selector matches
+ * @returns {{total:number, groups:Record<string,number[]>, epicHints:number[], promotion:number[]}|null}
+ */
+export function eligibility(text, matched) {
+  let v;
+  try { v = JSON.parse(text); } catch { return null; }
+  if (!Array.isArray(v)) return null;
+  const rows = v.filter((x) => Number.isSafeInteger(x?.number) && !/^closed$/i.test(String(x.state ?? "")));
+  const inSel = new Set(matched), openSet = new Set(rows.map((x) => x.number));
+  const groups = {}, epicHints = [], promotion = [];
+  for (const x of rows) {
+    if (inSel.has(x.number)) continue;
+    const labels = (x.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean);
+    const hit = EXCLUDING_LABELS.find((l) => labels.includes(l));
+    const key = hit ?? (x.milestone?.title ? "milestoned" : "no selector match");
+    (groups[key] ??= []).push(x.number);
+    if (hit === "awaiting-promotion") promotion.push(x.number);
+    if (hit === "epic" || hit === "tracker") {
+      const kids = [...new Set([...String(x.body ?? "").matchAll(/#(\d+)/g)].map((m) => Number(m[1])).filter((n) => n !== x.number))];
+      if (kids.length && kids.every((k) => !openSet.has(k))) epicHints.push(x.number);
+    }
+  }
+  return { total: Object.values(groups).reduce((a, g) => a + g.length, 0), groups, epicHints, promotion };
+}

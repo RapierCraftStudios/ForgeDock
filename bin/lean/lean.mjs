@@ -5,6 +5,7 @@
  * ForgeDock registers everything on GitHub (labels, one register comment, PR, merge). No investigation, synthesis,
  * severity taxonomy, risk tiers or local CI gates. All effects are injected through `io` so it is unit-testable.
  */
+import { isClassSync } from "./merged-park.mjs";
 import { routeEscalation, ROUTES } from "./escalation-route.mjs";
 import { releaseMergeHold, ledgerIoFromGh } from "./release-merge-hold.mjs";
 import { parkedOf, parkedText } from "./parked.mjs";
@@ -95,7 +96,7 @@ import { CHECKS_CLI, FORGEDOCK_CLI, REVIEWER_SYSTEM, LEAN_DIR, RESULT_FILE, INVE
 import { autoRepairContract } from "./contract-repair.mjs";
 import { segmentSpans, spanPromptBlock } from "./skeleton.mjs"; // #6562
 import { postMergeCommands } from "./postmerge.mjs";
-import { reportParityGaps, splitParityGaps, classifyBaseRed, diffTouchesGuard, attribute as attributeBaseRed, runOnBase, reportBaseRed, recordBaseVerdict, bypassesGuard } from "./basered.mjs"; // #5239
+import { reportParityGaps, splitParityGaps, classifyBaseRed, diffTouchesGuard, attribute as attributeBaseRed, runOnBase, reportBaseRed, recordBaseVerdict, bypassesGuard, missingTrackedFile } from "./basered.mjs"; // #5239
 import { guardAfterMerge, withHistoryRows } from "./guards.mjs";
 import { launchSurfaceNotes } from "./launchsurfaces.mjs";
 import { parseProdParity, prodParityFailures as prodParityOf } from "./prodparity.mjs";
@@ -121,7 +122,7 @@ import { pendingPitfall, pitfallRecord, foldPitfalls, selectPitfalls, failureLog
 import { unjustified } from "./enumerating.mjs";
 import { applyEnumerating, enumeratingTestCommand, renameDuplicates, verifyApplied } from "./mechfix.mjs"; // #5348
 import { settleNonMembers } from "./nonmembers.mjs"; // #6656
-import { addLaneWorktree, materializeExcluded, DEFAULT_SPARSE_MAX_KB, isSpawnError, repoMissing } from "./worktree.mjs";
+import { addLaneWorktree, materializeExcluded, restoreMissingTracked, DEFAULT_SPARSE_MAX_KB, isSpawnError, repoMissing } from "./worktree.mjs";
 import { ceilingEnv, listedWorktree } from "./laneconfine.mjs";
 import { claimWarm, refillWarm, warmTreeCount, NO_HOOKS } from "./warmtree.mjs";
 import { ciSignal, cancelDecision, eventLog } from "./ci-watch.mjs";
@@ -3156,6 +3157,7 @@ export async function runCore(o) {
         const closes = ["invalid", "already-fixed"].includes(result?.status);
         if (closes || result?.status === "blocked") await flushStages(result, ["investigation"]); // the evidence comment for invalid/already-fixed
         T.validate = [result?.status ? String(result.status === "fixed" ? "CONFIRMED" : result.status).toUpperCase() : "CONFIRMED", `${evidence.length} evidence item(s)`];
+        if (closes && isClassSync(iss)) return await finish("invalid", `class-sync living issue: the ${result.status} verdict does not close it, only Herald does (#6681)`, {}); // left open, no terminal label
         if (closes && !evidence.length) return await needsHuman(`Builder reported "${result.status}" without evidence, so the issue is not closed automatically.\n\n${result.summary ?? "(no summary)"}`, OUTCOME_CODES.BUILDER_NO_EVIDENCE);
         const prodFail = closes ? prodFailureSignal(trustedComments) : null; // #5734: a recorded prod failure overrides ancestry
         if (prodFail) return await needsHuman(prodFailNote(result.status, prodFail), OUTCOME_CODES.BUILDER_NO_EVIDENCE);
@@ -3713,6 +3715,15 @@ export async function runCore(o) {
     // #4270: the last result of each deterministic gate, as computed below; only reportVerify (verify.check_run) reads it
     const verifyFacts = { commands: null, structure: null, undeclaredEdges: [], docs: null, precheck: null, amendments: [], hotspots: false };
     if (picked.source !== "learned") T.decisions.push(`Pre-PR checks selected from ${TEST_MAP_FILE}: ${picked.selected} of ${testMap.entries.length} entries${learnedCommands.length ? `, plus ${learnedCommands.length - picked.dropped.length} learned` : ""}${picked.dropped.length ? `; ${picked.dropped.length} mapped learned command(s) not matching the changed files left to CI` : ""}`);
+    // #6694: a sparse tree leaves out tracked files >= sparseMaxKb; a check that reads one gets it fetched (the command, the script it runs, or the failure output names it)
+    const materializeFor = async (cmds, output = "") => {
+      if (!sparse) return false;
+      const texts = [...cmds, output];
+      for (const c of cmds) for (const tok of String(c).split(/\s+/)) { try { const f = join(wt, tok.replace(/^\.\//, "")); if (tok && existsSync(f) && statSync(f).isFile() && statSync(f).size < 262144) texts.push(readFileSync(f, "utf8")); } catch { /* unreadable: the command text alone */ } }
+      const added = await materializeExcluded(io.git, { wt, texts });
+      if (added.length) { ev({ event: "SPARSE_MATERIALIZED", paths: added.slice(0, 20) }); T.decisions.push(`Sparse worktree: ${added.length} left-out tracked file(s) the checks read were fetched: ${added.slice(0, 5).join(", ")}`); }
+      return added.length > 0;
+    };
     if (picked.commands.length && io.runCommand && !thinGated) {
       precheckRan = true;
       // #6106: dependencies for every package the checks touch are prepared before the checks run; a missing tool afterwards is env, not ci.red
@@ -3742,15 +3753,6 @@ export async function runCore(o) {
         }
       }
       { const unprepared = packageDirsMissingDeps(picked.commands, (rel) => existsSync(join(wt, rel))); if (unprepared.length) await reprovisionDeps(`no node_modules in ${unprepared.join(", ")}`); }
-      // #6694: a sparse tree leaves out tracked files >= sparseMaxKb; a check that reads one gets it fetched (the command, the script it runs, or the failure output names it)
-      const materializeFor = async (cmds, output = "") => {
-        if (!sparse) return false;
-        const texts = [...cmds, output];
-        for (const c of cmds) for (const tok of String(c).split(/\s+/)) { try { const f = join(wt, tok.replace(/^\.\//, "")); if (tok && existsSync(f) && statSync(f).isFile() && statSync(f).size < 262144) texts.push(readFileSync(f, "utf8")); } catch { /* unreadable: the command text alone */ } }
-        const added = await materializeExcluded(io.git, { wt, texts });
-        if (added.length) { ev({ event: "SPARSE_MATERIALIZED", paths: added.slice(0, 20) }); T.decisions.push(`Sparse worktree: ${added.length} left-out tracked file(s) the checks read were fetched: ${added.slice(0, 5).join(", ")}`); }
-        return added.length > 0;
-      };
       await materializeFor(picked.commands);
       for (let round = 0; ; round++) {
         await renew();
@@ -3799,6 +3801,17 @@ export async function runCore(o) {
         // #5749/#6107: the park names each failing check and carries the last ~40 lines of its output, secrets redacted (run log too)
         const failTail = (fs) => { const rows = fs.map((f) => ({ name: ciDerived.get(f.command)?.name ?? null, command: f.command, rc: f.rc, tail: checkFailureTail(f, { name: ciDerived.get(f.command)?.name }) })); ev({ event: "PRECHECK_FAILED", round, checks: rows.map(({ name, command, rc, tail }) => ({ name, command, rc, tail })) }); return rows.map((r) => r.tail).join(""); };
         if (await materializeFor(failed.map((f) => f.command), failed.map((f) => f.output ?? "").join("\n"))) { round--; continue; } // #6694: the failure read a left-out file: fetched, rerun with no round spent
+        if (sparse) { // #6642: a missing-file failure whose path the command never names: fetch it from the output; if a tracked file is still missing it is the worktree, not the change (never ci.red)
+          const got = (await Promise.all(failed.map((f) => restoreMissingTracked(io.git, { wt, output: f.output ?? "" })))).flat();
+          if (got.length) { ev({ event: "SPARSE_MATERIALIZED", paths: got.slice(0, 20), from: "failure_output" }); T.decisions.push(`Sparse worktree: ${got.length} left-out tracked file(s) named in a failure were fetched: ${got.slice(0, 5).join(", ")}`); round--; continue; }
+          const gone = []; for (const f of failed) { if (await missingTrackedFile({ output: String(f.output ?? ""), git: (a) => git(a), sha: "HEAD" })) gone.push(f); }
+          if (gone.length) {
+            for (const x of gone) unrunnableCmds.add(x.command);
+            ev({ event: "PRECHECK_UNRUNNABLE", code: ENV_UNRUNNABLE, phase: "missing_tracked", round, commands: gone.map((x) => ({ command: x.command, rc: x.rc })) });
+            T.anomalies.push(`${ENV_UNRUNNABLE}: check(s) read a tracked file missing from the sparse lane worktree (infra, not a code failure); left to CI: ${gone.map((x) => `\`${x.command}\``).join(", ")}`);
+            picked = pickChecks(); round--; continue;
+          }
+        }
         { // #6153: a failing check on a branch behind its base is rerun once on the merged tree before it is classified (the base may have fixed the guard script)
           const sy = await syncBaseForChecks(`after a failing check, before classifying it (the base may have fixed the check's script)`); if (sy.ended) return sy.ended;
           if (sy.merged) { picked = pickChecks(); round--; continue; }
@@ -3939,6 +3952,7 @@ export async function runCore(o) {
     /** #5235: a renumber (hand-off or base-sync) reruns the frozen validates (one fix round on failure, then an anomaly) before the merge. */
     async function revalidateRenumbered(trigger) {
       if (!io.runCommand || !frozen?.validate?.length) return;
+      await materializeFor(frozen.validate.map((v) => String(v.command))); // #6642
       const env = laneEnv();
       const runAll = () => revalidate({ validates: frozen.validate, runOne: async (v) => { const x = (await heavyStep("precheck", async () => (await runWithTimeoutRetry((timeoutMs) => io.runCommand({ command: resolveForgedockPaths(String(v.command), { exists: existsSync, checksCli: CHECKS_CLI, forgedockCli: FORGEDOCK_CLI }), cwd: wt, timeoutMs, env }), vcfg.precheckTimeoutSeconds * 1000)).r)) ?? {}; return { rc: x.rc, output: x.output }; } });
       let bad = await runAll();
@@ -4111,6 +4125,7 @@ export async function runCore(o) {
       let commands = io.runCommand && !isSplit ? [...new Set([...postMergeCommands({ configured: vcfg.postMerge, scoped: (await io.postMergeChecks?.({ cwd: wt, base }).catch(() => [])) ?? [], mode: vcfg.mode }), ...(guardOn() ? vcfg.invariants : [])])] : [];
       if (stackInvalidation) { const all = commands; commands = invalidatedChecks({ changedPaths: stackInvalidation.changedPaths, checks: commands }); if (commands.length < all.length) T.decisions.push(`Stacked lane: ${all.length - commands.length} check(s) not re-run, the dependency's final diff does not touch them`); } // #5833 // #5239: the guard set also runs on the merged tree
       let fixed = false, results = [];
+      if (commands.length) await materializeFor(commands); // #6642
       for (let round = 0; commands.length; round++) {
         await renew();
         results = [];
@@ -5778,6 +5793,7 @@ export async function runCore(o) {
     const pendingKept = keepOpen; // a still-unfiled follow-up already kept it open
     const outcomeWait = Boolean(outcomeDecl) && closing.reason === "completed" && !keepOpen; // #6739: a declared outcome check closes the PR's part only
     if (outcomeWait) keepOpen = true;
+    if (isClassSync(iss)) keepOpen = true; // #6681: a Herald-owned living issue is closed only by Herald
     if (closing.checklist || closing.liveBlocked || closing.transferred || closing.held) keepOpen = true; // #5339: a transferred e2e/manual requirement is not met; // #5240: an unmet acceptance checkbox is not closed as completed; #5285: nor a default-on change with live acceptance deferred
     if (closing.liveBlocked) { // #5285: post what blocks the close
       try { await post("FORGE:TRACKED", `## Left open: live acceptance deferred on a default-on change\nMerged by PR #${pr}, but the rollout is live and these requirements still need live verification:\n${closing.blocks.map((b) => `- ${b.id} (flag ${b.flag})`).join("\n")}\n\nKeep the flag default-off until they are verified, or verify them and close.${closing.tracked.length ? ` Tracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the trajectory decision records it too */ }

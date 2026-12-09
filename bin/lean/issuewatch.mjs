@@ -24,7 +24,7 @@ import { triageTick } from "./issuewatch-triage.mjs";
 import { releaseRoot } from "./release.mjs";
 import { loadPolicy } from "./decision-engine.mjs";
 import { decisionContext, decisionsActive, decisionStep, decisionCounts, formatDecisionDryRun, claimsUsed } from "./issuewatch-decisions.mjs";
-import { repairMergedParked } from "./merged-park.mjs";
+import { repairMergedParked, repairReopenedTerminal } from "./merged-park.mjs";
 import { reconcileClaims, remediateStep, reclaimStep, redriveStep, claimCounts, stuckClaims, formatStuck } from "./issuewatch-reconcile.mjs";
 import { APP_SLUG } from "../init-repo.mjs";
 import { noComments } from "./render.mjs";
@@ -33,6 +33,8 @@ import { heldReason } from "./hold.mjs";
 import { listAssociations } from "./gh-assoc.mjs";
 import { verifyMerge, verifyComment } from "./issuewatch-verify.mjs";
 import { percentile } from "./efficiency.mjs";
+import { hasPromotionEvidence } from "./promotion-evidence.mjs";
+import { resolveDefaultBranch } from "./probe.mjs";
 import { DEFAULT_SKIP_LABELS, isPullRequest, searchesPullRequests, skipLabelHit, closingPrIssues, releaseInFlight, watchLiveness, alertDeadWatches, resolveOnPath } from "./issuewatch-parity.mjs";
 
 const WATCH_KEYS = ["milestone", "labels", "exclude_labels", "search", "title_regex", "since", "version", "lane", "max_issues", "max_inflight", "until", "mode", "parallel", "include_followups", "postdeploy_rollup", "threshold", "immediate", "max_release_issues", "theme_map", "tracker", "sweep_needs_human", "max_launches", "trust_app", "trust_app_labels", "trust_authors", "skip_labels", "release_pause", "max_remediations", "triage.max_per_hour", "triage"];
@@ -335,7 +337,12 @@ async function verifyClosed({ n, repo, io, state, now, lane }) {
   // base mismatch is the sole failure (r.baseMismatch: green, not review-degraded); a review-degraded PR or a red check escalates whatever the label says.
   const byRoute = r.route === "promotion";
   let waiting = byRoute;
-  if (!waiting && r.baseMismatch) try { waiting = (JSON.parse(String(await io.gh(["issue", "view", String(n), "-R", repo, "--json", "labels"]))).labels ?? []).some((l) => (l?.name ?? l) === "awaiting-promotion"); } catch { waiting = false; }
+  if (!waiting && r.baseMismatch) try { // #6680: a bare label is a wait only with evidence (a merged PR off the default branch)
+    if ((JSON.parse(String(await io.gh(["issue", "view", String(n), "-R", repo, "--json", "labels"]))).labels ?? []).some((l) => (l?.name ?? l) === "awaiting-promotion")) {
+      const def = await resolveDefaultBranch({ repo, io });
+      waiting = !!def && await hasPromotionEvidence({ n, repo, io, def, comments });
+    }
+  } catch { waiting = false; }
   if (routeEscalation({ promotionWait: waiting }).route === ROUTES.AWAITING_PROMOTION) { // #6336: merged on a branch that still has to be promoted: wait, no needs-human, no reopen
     state.escalation = { ...(state.escalation ?? {}) };
     const w = (state.escalation[n] ??= {});
@@ -408,6 +415,7 @@ export async function tick({ watch, repo, io, state, dir, branches = {}, default
   }
   // #5759: an open issue with workflow:merged still carrying park labels is inconsistent; clear them
   try { for (const r of await repairMergedParked({ gh: io.gh, repo })) (state.repaired ??= []).push({ issue: r.issue, labels: r.flagged, at: now }); } catch { /* best effort */ }
+  try { for (const r of await repairReopenedTerminal({ gh: io.gh, repo })) (state.repaired ??= []).push({ issue: r.issue, labels: r.removed, at: now }); } catch { /* best effort (#6681) */ }
   if (watch.mode === "batch") {
     await remediateStep({ watch, repo, io, state, handles, now, settle, fail });
     await reclaimStep({ repo, io, state, trusted: (c) => TRUSTED.has(c?.authorAssociation), release: (n) => { releaseClaims(repoDir(repo, io.env), [n], watch.name); state.claimed = state.claimed.filter((x) => x !== n); delete state.lanes[n]; unsettle(state, n); } });

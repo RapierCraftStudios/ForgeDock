@@ -2369,3 +2369,19 @@ describe("runner claim (#6526)", () => {
 // #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.
 
 // #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.
+
+// #6666: eligibility breakdown for the open issues outside a selector batch.
+import { eligibility as eligibility6666 } from "./reconcile.mjs";
+describe("eligibility (#6666)", () => {
+  it("groups excluded open issues by label/milestone, hints finished epics, counts awaiting-promotion", () => {
+    const L = (...n) => n.map((name) => ({ name }));
+    const text = JSON.stringify([
+      { number: 1, labels: L("bug") }, { number: 2, labels: L("host-task") }, { number: 3, labels: L("epic"), body: "- [x] #10 #11" },
+      { number: 4, labels: L("awaiting-promotion") }, { number: 5, labels: [], milestone: { title: "v2" } }, { number: 6, labels: [] },
+    ]);
+    const e = eligibility6666(text, [1]);
+    assert.deepEqual(e.groups, { "host-task": [2], epic: [3], "awaiting-promotion": [4], milestoned: [5], "no selector match": [6] });
+    assert.deepEqual([e.total, e.epicHints, e.promotion], [5, [3], [4]]);
+    assert.equal(eligibility6666("nope", []), null);
+  });
+});

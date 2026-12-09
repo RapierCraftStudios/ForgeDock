@@ -7,6 +7,7 @@ import { orchestrate } from "./orchestrate.mjs";
 import { freezeKind, operatorCommands, readmitDue, backoffMs, humanCode, environmentalDetail, closesManually, needsDecisionDigest, diffSelection, reopenedMembers, parseSelected, selectArgs, DEFER_CAP_MS, HELD_COOLDOWN_MS } from "./reconcile.mjs";
 import { decideAutoReset } from "./clear-breaker.mjs";
 import { coverage } from "./batch.mjs";
+import { makeReconcile } from "../engine-cli.mjs";
 
 const harness = ({ script = {}, issues = [], reconcile, extra = {} }) => {
   let t = 1_000_000;
@@ -198,5 +199,23 @@ describe("#6676 selector joins and freezes are not operator commands", () => {
     assert.equal(freezeKind("release snapshot"), "release");
     assert.equal(freezeKind("reviewing issue 12"), null);
     assert.equal(freezeKind(undefined), null);
+  });
+});
+
+describe("#6764 closeIssue seam honours the lane's keep-open decision", () => {
+  const seam = async (view) => {
+    const calls = [];
+    const gh = async (a) => { calls.push(a); if (a[0] === "issue" && a[1] === "view") return JSON.stringify(view); return a[0] === "api" ? "{}" : ""; };
+    const r = await makeReconcile({ select: "x", repo: "o/r", leanIo: { gh }, lane: "staging", argv: [] });
+    await r.closeIssue(7, { lane: "staging" });
+    return calls;
+  };
+  it("closeIssue seam leaves a Left-open issue open", async () => {
+    const calls = await seam({ labels: [], comments: [{ body: "<!-- FORGE:TRACKED -->\n## Left open: partial\nMerged by PR #1" }] });
+    assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "close"));
+  });
+  it("closeIssue seam still closes when nothing held it open", async () => {
+    const calls = await seam({ labels: [], comments: [] });
+    assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "close"));
   });
 });
