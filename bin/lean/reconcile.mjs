@@ -27,7 +27,18 @@ export function parseSelected(text, { skipLabels } = {}) {
   try { v = JSON.parse(text); } catch { return null; }
   if (!Array.isArray(v)) return null;
   // #6299 / #6278: a selector never matches an engine-filed issue (env issue, host-task tracker, external prerequisite): by label, FORGE:ENVSIG / FORGE:WAITERS marker or env title.
-  return v.filter((x) => Number.isSafeInteger(x?.number) && x.number > 0 && !/^closed$/i.test(String(x.state ?? "")) && !isEngineFiled(x, skipLabels) && !isHeld(x)).map((x) => ({ number: x.number, labels: (x.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean) }));
+  const live = v.filter((x) => Number.isSafeInteger(x?.number) && x.number > 0 && !/^closed$/i.test(String(x.state ?? "")) && !isEngineFiled(x, skipLabels));
+  const out = live.filter((x) => !isHeld(x)).map((x) => ({ number: x.number, labels: (x.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean) }));
+  Object.defineProperty(out, "excluded", { value: excludedCounts(live), enumerable: false }); // #6682: what the selector dropped, so standing batches are not silently drained
+  return out;
+}
+
+/** #6682: counts (and held numbers) of the selector rows dropped as held, waiting-dependency or invalid. */
+export function excludedCounts(rows) {
+  const names = (x) => (x?.labels ?? []).map((l) => String(typeof l === "string" ? l : l?.name ?? "").toLowerCase());
+  const held = (rows ?? []).filter(isHeld).map((x) => x.number);
+  const n = (l) => (rows ?? []).filter((x) => names(x).includes(l)).length;
+  return { held: held.length, heldNumbers: held, waitingDependency: n("workflow:waiting-dependency"), invalid: n("workflow:invalid") };
 }
 
 /**
