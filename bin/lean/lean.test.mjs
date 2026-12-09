@@ -240,7 +240,7 @@ function world(o = {}) {
     waitCiGreen: async () => (w.waits.length ? w.waits.shift() : { rc: 0, text: `CI_GATE_HEAD: ${w.head}` }),
     transitionLabel: async (n, s) => { w.labels.push(s); w.seq.push(`label:${s}`); },
     ...(o.procs ? { proc: { inDir: async () => o.procs, alive: (pid) => w.alive.has(pid), kill: (pid, sig) => { w.kills.push([pid, sig]); w.seq.push(`kill-${sig}`); if (sig === "SIGKILL" || !o.stubborn) w.alive.delete(pid); } } } : {}),
-    fs: { ...(o.wtExists ? { exists: async (p) => posix(p).startsWith("/wt/lean-7") || posix(p) === "/repo" } : {}), stat: async (p) => (posix(p) in w.files ? { mtimeMs: w.mtimes[posix(p)] ?? 1 } : null), read: async (p) => { if (!(posix(p) in w.files)) throw new Error("ENOENT"); return w.files[posix(p)]; }, append: async (p, t) => { w.files[posix(p)] = (w.files[posix(p)] ?? "") + t; }, write: async (p, t) => { w.files[posix(p)] = t; }, list: async (d) => { const pre = `${posix(d)}/`; return Object.keys(w.files).filter((k) => k.startsWith(pre) && !k.slice(pre.length).includes("/")).map((k) => k.slice(pre.length)); }, rm: async (p) => { delete w.files[posix(p)]; }},
+    fs: { ...(o.wtExists ? { exists: async (p) => posix(p).startsWith("/wt/lean-7") || posix(p) === "/repo" } : {}), stat: async (p) => (posix(p) in w.files ? { mtimeMs: w.mtimes[posix(p)] ?? 1 } : null), read: async (p) => { if (!(posix(p) in w.files)) throw new Error("ENOENT"); return w.files[posix(p)]; }, append: async (p, t) => { w.files[posix(p)] = (w.files[posix(p)] ?? "") + t; }, write: async (p, t) => { w.files[posix(p)] = t; }},
     fileFollowups: async ({ parent, items, ownerTracker = null, postdeployRollup = null, ledgers = null }) => { w.followups.push({ parent, items, ownerTracker, postdeployRollup, ledgers }); if (o.followupError) throw Object.assign(new Error(o.followupError), { stdout: o.followupStdout ?? "" });
       if (o.followupRet) return o.followupRet(w.followups.length, items);
       if (w.followups.length <= (o.followupFailTimes ?? 0)) throw new Error("DEFERRED_LOOKUP=FAILED"); if (w.followups.length <= (o.followupMissingTimes ?? 0)) return {}; return Object.fromEntries(items.filter((i) => !(o.followupSkip ?? []).some((q) => JSON.stringify(i).includes(q))).map((i) => [i.key, o.followupIssue ?? 900])); },
@@ -11467,6 +11467,7 @@ describe("thin lane (#6766)", () => {
     const w = world({ labels: [{ name: "bug" }, { name: "type:bug" }], body: BODY, result: { ...RESULT, test_plan: TEST_PLAN }, contract: { ...CONTRACT, test_plan: TEST_PLAN, repro_test: RT }, ghApi: o.untrusted ? undefined : (a) => (a.some((x) => /author_association/.test(x)) ? "OWNER" : null), ...o });
     w.numstat = "5\t1\tsrc/foo.js\n20\t0\ttest/foo.test.js\n";
     w.probeRuns = []; w.ran = []; w.testerPrompts = []; w.headRuns = {};
+    w.io.fs.list = async (d) => { if (!/thin-probes/.test(d)) return []; const pre = `${posix(d)}/`; return Object.keys(w.files).filter((k) => k.startsWith(pre) && !k.slice(pre.length).includes("/")).map((k) => k.slice(pre.length)); }; w.io.fs.rm = async (p) => { delete w.files[posix(p)]; }; // #6796: the probe directory seal lists and removes
     w.io.redGreen = async () => ({ base: "FAILED", head: "RAN" });
     w.io.apiShape = async () => ({ status: "none", changes: [], unknown: [] });
     w.io.runCommand = async (a) => {
@@ -11572,7 +11573,7 @@ describe("thin lane (#6766)", () => {
       assert.deepEqual(events(dir, "THIN_MERGE_GATE").map((e) => [e.reran, e.result]), [[true, "green"]]);
       const probeCmds = w.all.filter((c) => /thin-probes-7\//.test(c.command));
       assert.ok(probeCmds.length >= 5, "every probe execution went through runCommand");
-      for (const c of w.all) {
+      for (const c of w.all.filter((x) => !/^chmod \+x .*\/hooks'\/\*$/.test(x.command))) { // the sign-off hook install (#5437) runs under the run tmp once the fake fs can list (#6796)
         assert.ok(!c.command.includes(HOST_TMP) && !(c.cwd ?? "").includes(HOST_TMP), `host tmp path in a command: ${c.command} (${c.cwd})`);
         if (/thin-probes-7\//.test(c.command)) assert.ok(c.command.includes(`${WT}/.forge-lean/thin/thin-probes-7/`), `probe path is inside the lane worktree: ${c.command}`);
       }
