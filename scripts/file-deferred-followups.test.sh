@@ -325,7 +325,7 @@ check "postdeploy_rollup: post-deploy item appends to the declared rollup, no is
 unset FORGE_POSTDEPLOY_ROLLUP FORGE_BATCH_ID
 reset
 OUT=$(FORGE_BATCH_ID=bC bash "$S" --parent 10 --repo o/r --items "$T/ot.tsv"); RC=$?
-check "unset keys: per-batch aggregates are still created (unchanged)" "[ $RC -eq 0 ] && [ \$(grep -c '^issue create' '$GH_LOG') -eq 2 ]"
+check "unset keys: one ledger per category is created, never a per-batch issue (#6801)" "[ $RC -eq 0 ] && [ \$(grep -c '^issue create' '$GH_LOG') -eq 2 ] && ! grep '^issue create' '$GH_LOG' | grep -q 'of batch'"
 
 # #6801: living ledgers, one per category, found by label (never by batch id)
 reset
