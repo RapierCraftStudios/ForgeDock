@@ -813,6 +813,10 @@ summary is written. `/milestone drift <slug>` prints the script's text report.
 
 `bin/lean/claimed.mjs`: an open PR whose head branch is not `feat/issue-<n>-lean` and that links the issue (closing keyword, `closingIssuesReferences`, or a plain `#N` in body or title) holds it. The batch runner (`orchestrate.mjs` `claimCheck`, one `gh pr list` per `claimEveryMs`) keeps the issue pending, logs `claimed.open_pr` with the PR once and posts one `FORGE:CLAIMED pr=N` comment; it launches when the PR closes unmerged, and `dispatchCheck` drops it once the PR merged and closed the issue. A single `run-issue` defers with `claimed.open_pr` before the admit probe (not on recover, resume, adopt or in a batch lane). `--force "<reason>"` overrides: `run-issue` and a forced batch start skip the check; `orchestrate --add --force` leaves a `FORGE:CLAIM_OVERRIDE pr=N` comment the runner honours. Gh failures fail open.
 
+## Thin-path lane mode (#6766, slice 1: #6767)
+
+`lean.lane_mode: current|thin` (default `current`; `readLaneMode` in `bin/engine-cli.mjs`, also an `experiment:` arm override key `lean.lane_mode`) selects the thin-path lane: one plain builder session gated by an independent tester's probes (kept only if they fail on base), failures fed back to the same session, closed by a stuck detector. `bin/lean/thin.mjs` is the pure core (config, manifest, keep filter, tester/feedback/adjudicate prompts, dispute and ruling parsing, `makeStuckDetector`, `thinContract`, the `FORGE:THIN_PROBES` artifact); it has no turn or token cap (#6734). Slice 1 wires nothing: a lane given `thin` emits `THIN_UNWIRED` and runs as `current`; `RUN_TERMINAL` carries `lane_mode`. New `LANE_PHASES` `thin_tester` and `thin_probe`; `thin_probe` is a `TRIGGERS` and `REWORK_TRIGGERS` member. Decision: `devdocs/decisions/6766-thin-path-lane-mode.md`.
+
 ## Other files
 
 `apishape.mjs` (public-API-shape change detector for the light lane, #4449; see its entry below),

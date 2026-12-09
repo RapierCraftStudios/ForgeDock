@@ -16,7 +16,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 
-export const LANE_PHASES = Object.freeze(["queue_wait", "sandbox_start", "deps_install", "validate", "plan", "contract", "implement", "precheck", "review", "fix", "ci_wait", "base_sync", "merge"]);
+export const LANE_PHASES = Object.freeze(["queue_wait", "sandbox_start", "deps_install", "validate", "plan", "contract", "implement", "precheck", "review", "fix", "ci_wait", "base_sync", "merge", "thin_tester", "thin_probe"]); // #6767: the thin lane's tester session and probe runs
 /** Why a lane was not in a model call: queued for a heavy slot, paused for host load, rate-limited, sandbox start, or running a command. */
 export const WAIT_CAUSES = Object.freeze(["heavy_queue", "host_load", "rate_limit", "sandbox", "command"]);
 const isNum = (x) => typeof x === "number" && Number.isFinite(x);

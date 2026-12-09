@@ -195,3 +195,38 @@ test("#5206 R3: the seam carries arm_overrides, stats counts per-arm applied run
   const txt = renderExperiment(r);
   assert.match(txt, /\| arm \| n \| applied \|/); assert.match(txt, /\| on \| 2 \| 1\/2 \|/);
 });
+
+test("#6767 lane_mode is an arm override key; applyArmOverrides sets options.laneMode, and an invalid value voids the declaration", () => {
+  assert.ok(Object.hasOwn(ARM_OVERRIDE_KEYS, "lean.lane_mode"));
+  const w = [];
+  const e = parseExperiment({ id: "thin-vs-current", arms: "current,thin", "current.lean.lane_mode": "current", "thin.lean.lane_mode": "thin", until: "2027-01-31", exit_metric: "merge_rate" }, { warn: (m) => w.push(m) });
+  assert.deepEqual(w, []);
+  assert.deepEqual([e.until, e.exitMetric, e.overrides.thin, e.overrides.current], ["2027-01-31", "merge_rate", { "lean.lane_mode": "thin" }, { "lean.lane_mode": "current" }]);
+  const seen = new Set();
+  for (let i = 1; i <= 40; i++) {
+    const { options, tag } = applyArmOverrides({ experiment: e, laneMode: "current" }, i);
+    assert.equal(options.laneMode, tag.arm); seen.add(tag.arm);
+    assert.equal(tag.arm_overrides, `lean.lane_mode=${tag.arm}`);
+  }
+  assert.equal(seen.size, 2);
+  const bad = [];
+  assert.equal(parseExperiment({ id: "x", arms: "a,b", "a.lean.lane_mode": "both" }, { warn: (m) => bad.push(m) }), null);
+  assert.match(bad[0], /invalid value "both"/);
+});
+
+test("#6767 until and exit_metric are optional; a bad until warns and voids the declaration", () => {
+  const e = parseExperiment({ id: "x", arms: "a,b" });
+  assert.deepEqual([e.until, e.exitMetric], [null, null]);
+  const w = [];
+  assert.equal(parseExperiment({ id: "x", arms: "a,b", until: "next week" }, { warn: (m) => w.push(m) }), null);
+  assert.match(w[0], /until/);
+});
+
+test("#6767 a forge.yaml experiment block with lane_mode arms, until and exit_metric parses without warnings", () => {
+  const dir = tmpDir("exp-thin-");
+  writeFileSync(join(dir, "forge.yaml"), "experiment:\n  id: thin-vs-current\n  arms: current,thin\n  current.lean.lane_mode: current\n  thin.lean.lane_mode: thin\n  until: 2027-01-31\n  exit_metric: merge_rate\n");
+  const w = [];
+  const e = readExperiment(dir, (m) => w.push(m));
+  assert.deepEqual(w, []);
+  assert.deepEqual([e.id, e.until, e.exitMetric, e.overrides.thin["lean.lane_mode"]], ["thin-vs-current", "2027-01-31", "merge_rate", "thin"]);
+});
