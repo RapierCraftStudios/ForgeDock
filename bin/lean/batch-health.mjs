@@ -470,7 +470,7 @@ export function summaryLines(root, { now = Date.now() } = {}) {
       const b = openBatch(root, id);
       if (b.readReport() || b.readCancel()) continue;
       const fh = readFirstHour(b.dir), h = readHealth(b.dir), pz = b.readPause?.() ?? null;
-      if (pz) out.push(`  batch ${id}: ${pausedText(pz)}`);
+      if (pz) out.push(`  batch ${id}: ${pausedText(pz)}; PAUSED since ${pz.since}, no admission until --unpause`); // #6696: explicit, not just the reason text
       if (fh?.summary) out.push(`  batch ${id}: ${fh.summary}`);
       if (h?.stall && now - Date.parse(h.stall.at) < 24 * 3600 * 1000 && stallStillHolds(b, now)) out.push(`  batch ${id}: DISPATCH STALLED since ${h.stall.at}: ${h.stall.detail}${h.stall.cause ? ` (${h.stall.cause})` : ""}`);
     } catch { /* an unreadable batch has no line */ }
