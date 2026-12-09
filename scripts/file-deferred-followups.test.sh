@@ -28,6 +28,8 @@ esac
 if [ "$1" = api ]; then
   case "$*" in "api repos/o/r/milestones"*) cat "$T_DIR/milestones.json"; exit 0 ;; esac
   case "$*" in "api repos/o/r/issues/10 --jq"*) cat "$T_DIR/parent.milestone"; exit 0 ;; esac
+  case "$*" in *"updated_at // \"\"), "*) echo "ts0"; cat "$ISSUE_BODY"; exit 0 ;; esac
+  case "$*" in *updated_at*) echo "ts0"; exit 0 ;; esac
   case "$*" in *--jq*) cat "$ISSUE_BODY"; exit 0 ;; esac
   case "$2" in repos/o/r/issues/*/comments*) c="${2#repos/o/r/issues/}"; c="$T_DIR/comments.${c%%/*}.json"; if [ -f "$c" ]; then cat "$c"; else echo '[]'; fi; exit 0 ;; esac
   n="${2##*/}"; [ -f "$T_DIR/issue.$n.json" ] && { cat "$T_DIR/issue.$n.json"; exit 0; }
@@ -365,12 +367,32 @@ check "ledger: orchestrate.ledgers.host pin is appended to" "[ $RC -eq 0 ] && ! 
 reset; agg_json 56 open OWNER "pinned"; echo pinned > "$ISSUE_BODY"
 cat > "$T/bin/gh.cas" <<'CAS'
 #!/usr/bin/env bash
-case "$*" in *updated_at*) echo "$RANDOM$RANDOM"; exit 0 ;; esac
+case "$*" in *"updated_at // \"\"), "*) ;; *updated_at*) echo "$RANDOM$RANDOM"; exit 0 ;; esac
 exec "$(dirname "$0")/gh" "$@"
 CAS
 chmod +x "$T/bin/gh.cas"; mkdir -p "$T/cas"; cp "$T/bin/gh.cas" "$T/cas/gh"; cp "$T/bin/gh" "$T/cas/gh.real"; sed -i.bak 's#"$(dirname "$0")/gh"#"$(dirname "$0")/gh.real"#' "$T/cas/gh"; rm -f "$T/cas/gh.bak"
 OUT=$(PATH="$T/cas:$PATH" FORGE_LEDGER_HOST=56 bash "$S" --parent 10 --repo o/r --items "$T/h1.tsv"); RC=$?
 check "ledger: updated_at changing under us never writes (rc 4)" "[ $RC -eq 4 ] && ! grep -q '^issue edit 56' '$GH_LOG'"
+# #6848 CONC-1: another lane's append lands right after our body read. The first GET is (ts0, body0); every later updated_at read is ts1.
+# The old two-call read took t1 from after the other append, so t1==t2 passed on a stale body and overwrote it. One-call read: t1=ts0 != t2 -> retry.
+reset; agg_json 57 open OWNER "pinned"; echo pinned > "$ISSUE_BODY"; rm -f "$T/race.n"
+mkdir -p "$T/race"; cp "$T/bin/gh" "$T/race/gh.real"
+cat > "$T/race/gh" <<'RACE'
+#!/usr/bin/env bash
+d="$(dirname "$0")"
+case "$*" in
+  "api repos/o/r/issues/57 --jq"*)
+    n=$(( $(cat "$d/n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$d/n"
+    case "$*" in
+      *"updated_at // \"\"), "*) [ "$n" -eq 1 ] && { echo "ts0"; echo "pinned"; exit 0; }; echo "ts1"; printf 'pinned\n### #777\n- [ ] `other lane row`\n'; exit 0 ;;
+      *) echo "ts1"; exit 0 ;;
+    esac ;;
+esac
+exec "$d/gh.real" "$@"
+RACE
+chmod +x "$T/race/gh"; rm -f "$T/race/n"
+OUT=$(PATH="$T/race:$PATH" FORGE_LEDGER_HOST=57 bash "$S" --parent 10 --repo o/r --items "$T/h1.tsv"); RC=$?
+check "ledger: an append landing between our body read and the CAS is not overwritten (one-call read)" "[ $RC -eq 0 ] && grep -q 'other lane row' '$ISSUE_BODY.edited' && grep -q 'browser capture' '$ISSUE_BODY.edited'"
 
 # #6686: with a declared owner tracker, stale per-batch trackers (every unticked item already in the owner tracker) are closed
 sweep_issue() { printf '{"number":%s,"state":"open","author_association":"OWNER","user":{"type":"User"},"body":"<!-- FORGE:EXTERNAL_BATCH: old%s -->\\n%s"}\n' "$1" "$1" "$2" > "$T/issue.$1.json"; }
