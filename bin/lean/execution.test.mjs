@@ -1569,3 +1569,4 @@ describe("#6523 lane_tool_recipes", () => {
 // #6715: sibling module "testpolicy" (bin/lean/testpolicy.mjs) is not enumerated here.
 
 // #6714: sibling module "verify-runner" (bin/lean/verify-runner.mjs) is not enumerated here.
+// #6649: sibling module "prodwatch-digest" (bin/lean/prodwatch-digest.mjs) is not enumerated here.
