@@ -9,8 +9,8 @@
  * (`(args, {env, input}) => stdout`, throws on failure) and `io.gh`, so the module is testable with a real temp repo.
  */
 const REMOTE = "origin";
-/** Head movement after the cut (#5567): the fix push, a recorded `main-sync` cherry-pick of a staging commit, or a mechanical `revert`. */
-export const PICK_KINDS = ["fix", "main-sync", "revert"];
+/** Head movement after the cut (#5567): the fix push, a recorded `main-sync` cherry-pick of a staging commit, a mechanical `revert`, or the recorded merge of a reviewed fix PR into the release branch (`release-pr`, `release.fix_branch: release`). */
+export const PICK_KINDS = ["fix", "main-sync", "revert", "release-pr"];
 import { BLOCKER_LABEL } from "./release-rehearsal.mjs";
 import { roleRefusal } from "./release-credentials.mjs";
 /** #5561 (I12): a push to release/* or train/* refuses for a lane-role context, except the one fix push; no credential given means the driver (the release host). */
@@ -245,6 +245,12 @@ export function checkChain({ git, record, sha, staging, exact = false }) {
         prev = c;
         continue;
       }
+      if (pick.kind === "release-pr") { // a reviewed fix PR merged into the release branch: the recorded merge (or squash) commit on top of the previous pick
+        const ok = pick.merge ? parents.length === 2 && parents[0] === prev && parents[1] === pick.orig : parents.length === 1 && parents[0] === prev;
+        if (!ok) return no(`commit ${c.slice(0, 12)} is not the recorded merge of release fix PR #${pick.pr} onto ${prev.slice(0, 12)}`);
+        prev = c;
+        continue;
+      }
       if (parents.length !== 1 || parents[0] !== prev) return no(`commit ${c.slice(0, 12)} is not a linear child of ${prev.slice(0, 12)}`);
       if (pick.kind && !PICK_KINDS.includes(pick.kind)) return no(`commit ${c.slice(0, 12)} has the unrecorded pick kind ${JSON.stringify(pick.kind)}`);
       if (pick.kind === "revert") { // #5567: a mechanical revert of the previous pick: same tree as before it, and it names it
@@ -270,11 +276,134 @@ export async function verifyRelease({ io, git, repo, staging, sha }) {
   const found = prs.map((p) => ({ number: p.number, record: parseRecord(p.body) })).find((p) => p.record);
   if (!found) return { ok: false, why: `no pull request with a FORGE:RELEASE record contains ${sha}` };
   try { git(["fetch", "--quiet", REMOTE, sha]); } catch { /* sha may already be local, or not fetchable by id */ }
-  return { ...checkChain({ git, record: found.record, sha, staging }), pr: found.number };
+  const chain = checkChain({ git, record: found.record, sha, staging });
+  if (chain.ok) { // the record comes from an editable PR body: a release-pr pick must be the actual merge commit of a PR merged into the release branch
+    for (const k of (found.record.picks ?? []).filter((p) => p.kind === "release-pr")) {
+      let v = null; try { v = json(await io.gh(["pr", "view", String(k.pr), "--repo", repo, "--json", "state,baseRefName,mergeCommit"])); } catch { v = null; }
+      if (v?.state !== "MERGED" || v.baseRefName !== found.record.branch || v.mergeCommit?.oid !== k.sha) return { ok: false, why: `release-pr pick ${String(k.sha).slice(0, 12)} is not the merge commit of PR #${k.pr} into ${found.record.branch}`, pr: found.number };
+    }
+  }
+  return { ...chain, pr: found.number };
 }
 
 /** Delete the release branch after post-merge; a missing branch is fine. */
 export function cleanupSnapshot({ git, branch, credential }) {
   const noPush = pushRefusal(credential, branch); if (noPush) return { deleted: false, why: noPush };
   try { git(["push", "--quiet", REMOTE, "--delete", branch]); return { deleted: true }; } catch (e) { return { deleted: false, why: String(e.message).split("\n")[0] }; }
+}
+
+/**
+ * `release.fix_branch: release`: record the merge of reviewed fix PR `pr` into the pinned release branch as a `release-pr` pick. The PR must be
+ * merged into `rec.branch`, and its merge commit must be the only new first-parent commit on the branch since the last recorded head.
+ * @returns {{pick}|{err: string}}
+ */
+export async function recordReleasePr(ctx, { pr }) {
+  const { io, git, repo, state } = ctx;
+  const rec = state.release;
+  if (!rec) return { err: "no FORGE:RELEASE record in the release state" };
+  const done = rec.picks.find((k) => k.kind === "release-pr" && k.pr === pr);
+  if (done) return { pick: done };
+  const v = json(await io.gh(["pr", "view", String(pr), "--repo", repo, "--json", "state,baseRefName,mergeCommit,headRefOid"]));
+  if (v?.state !== "MERGED" || !v.mergeCommit?.oid) return { err: `release fix PR #${pr} is not merged` };
+  if (v.baseRefName !== rec.branch) return { err: `release fix PR #${pr} was merged into ${v.baseRefName}, not ${rec.branch}` };
+  fetchRef(git, rec.branch);
+  const prev = rec.picks.at(-1)?.sha ?? rec.snapshot, c = v.mergeCommit.oid;
+  const rows = git(["rev-list", "--first-parent", "--parents", `${prev}..${tipOf(git, rec.branch)}`]).trim().split("\n").filter(Boolean).map((l) => l.split(/\s+/));
+  if (rows.length !== 1 || rows[0][0] !== c) return { err: `${rec.branch} moved by ${rows.length} commit(s) since ${prev.slice(0, 12)}; expected only the merge of release fix PR #${pr} (${c.slice(0, 12)})` };
+  const parents = rows[0].slice(1);
+  if (parents[0] !== prev) return { err: `merge of release fix PR #${pr} does not sit on ${prev.slice(0, 12)}` };
+  const pick = { sha: c, orig: parents[1] ?? v.headRefOid, pr, kind: "release-pr", merge: parents.length === 2 };
+  rec.picks.push(pick);
+  rec.range = { ...rec.range, head: c };
+  ctx.save();
+  await writeRecord(ctx);
+  return { pick };
+}
+
+/** Branch a forward-port of release fix PR `pr` is pushed to. */
+export const forwardPortBranch = (branch, pr) => `forward-port/${String(branch).replace(/[^A-Za-z0-9._-]+/g, "-")}-pr${pr}`;
+
+/**
+ * Forward-port every `release-pr` pick to staging: the pick's change (its diff against the previous pick) applied onto the staging tip as
+ * one commit on `forward-port/<branch>-pr<N>`, opened as a PR into staging (auto-merge requested, best effort). A change that does not
+ * apply cleanly is flagged instead: one `release-forward-port` issue and a comment on the release PR. Idempotent through
+ * `state.forwardPorts[pr]`; never throws (a failure is recorded and retried on the next call). @returns the forwardPorts map
+ */
+export async function forwardPorts(ctx) {
+  const { io, git, repo, staging, state } = ctx;
+  const rec = state.release;
+  const fp = (state.forwardPorts ??= {});
+  if (!rec || !git) return fp;
+  const relPr = state.steps?.["release-pr"]?.result?.pr;
+  for (const [i, pick] of rec.picks.entries()) {
+    if (pick.kind !== "release-pr" || ["conflict", "merged"].includes(fp[pick.pr]?.status)) continue;
+    if (fp[pick.pr]?.status === "opened" && fp[pick.pr].pr) { // re-read it: merged is done; closed unmerged is ported again (staging must not lose the fix)
+      let st = null; try { st = json(await io.gh(["pr", "view", String(fp[pick.pr].pr), "--repo", repo, "--json", "state"]))?.state; } catch { st = null; }
+      if (st === "MERGED") { fp[pick.pr] = { ...fp[pick.pr], status: "merged" }; ctx.save?.(); continue; }
+      if (st !== "CLOSED") continue;
+    }
+    const prev = i ? rec.picks[i - 1].sha : rec.snapshot;
+    try {
+      fetchRef(git, staging);
+      const tip = tipOf(git, staging);
+      const head = forwardPortBranch(rec.branch, pick.pr);
+      let tree = null;
+      try { tree = git(["merge-tree", "--write-tree", `--merge-base=${prev}`, tip, pick.sha]).split("\n")[0].trim(); } catch { tree = null; }
+      if (!tree) {
+        const body = `Release fix PR #${pick.pr} was merged into the pinned release branch \`${rec.branch}\` (${pick.sha.slice(0, 12)}) but does not apply cleanly onto \`${staging}\` (${tip.slice(0, 12)}). Port it by hand with a normal PR into \`${staging}\`, or staging loses this release fix.`;
+        try { await io.gh(["label", "create", "release-forward-port", "--repo", repo, "--color", "D93F0B", "--description", "A release-branch fix that must be ported to staging", "--force"]); } catch { /* best effort */ }
+        let issue = null;
+        for (const labels of [["--label", "release-forward-port"], []]) {
+          try { issue = Number(/\/issues\/(\d+)/.exec(String(await io.gh(["issue", "create", "--repo", repo, "--title", `Forward-port release fix #${pick.pr} to ${staging}`, "--body", body, ...labels])))?.[1]) || null; break; } catch { /* retry without the label */ }
+        }
+        if (relPr) { try { await io.gh(["pr", "comment", String(relPr), "--repo", repo, "--body", `Forward-port of release fix PR #${pick.pr} to \`${staging}\` conflicts${issue ? `: tracked in #${issue}` : ""}.`]); } catch { /* best effort */ } }
+        fp[pick.pr] = { status: "conflict", ...(issue ? { issue } : {}) };
+        io.print?.(`release: forward-port of release fix #${pick.pr} to ${staging} conflicts${issue ? ` (issue #${issue})` : ""}`);
+        ctx.save?.();
+        continue;
+      }
+      if (git(["rev-parse", `${tip}^{tree}`]).trim() === tree) { fp[pick.pr] = { status: "merged", already: true }; ctx.save?.(); continue; } // staging already has it
+      const msg = `${git(["log", "-1", "--format=%B", pick.sha]).trimEnd()}\n\nForward-port of release fix PR #${pick.pr} from ${rec.branch}.\n\n(cherry picked from commit ${pick.sha})\n`;
+      const sha = git(["commit-tree", tree, "-p", tip, "-F", "-"], { input: msg, env: committer(git) }).trim();
+      git(["push", "--quiet", "--force", REMOTE, `${sha}:refs/heads/${head}`]);
+      const open = json(await io.gh(["pr", "list", "--repo", repo, "--base", staging, "--head", head, "--state", "open", "--json", "number"]))?.[0];
+      let n = open?.number;
+      if (!n) {
+        const url = String(await io.gh(["pr", "create", "--repo", repo, "--base", staging, "--head", head, "--title", `fix: forward-port release fix #${pick.pr} from ${rec.branch}`, "--body", `Forward-port of release fix PR #${pick.pr}, merged into the pinned release branch \`${rec.branch}\`${relPr ? ` (release PR #${relPr})` : ""}, so ${staging} keeps the fix. Same change, applied cleanly onto ${staging}.`])).trim();
+        n = Number(/\/pull\/(\d+)/.exec(url)?.[1]) || null;
+      }
+      if (n) { try { await io.gh(["pr", "merge", String(n), "--repo", repo, "--auto", "--merge"]); } catch { /* auto-merge off for the repo: the PR waits for its normal review */ } }
+      fp[pick.pr] = { status: "opened", pr: n, branch: head };
+      io.print?.(`release: forward-ported release fix #${pick.pr} to ${staging}${n ? ` as PR #${n}` : ""}`);
+      ctx.save?.();
+    } catch (e) { fp[pick.pr] = { status: "error", why: String(e?.message ?? e).split("\n")[0] }; ctx.save?.(); }
+  }
+  return fp;
+}
+
+/**
+ * #6899 `forgedock release adopt <PR>`: derive the FORGE:RELEASE record of a release head the tool did not cut. Walking the first-parent chain
+ * back from `head`, the first commit on staging is the snapshot; every commit above it must be a clean `cherry-pick -x` of a staging commit
+ * (verified by `checkChain`). @returns {{record}|{err: string}}
+ */
+export function deriveRecord({ git, staging, def, branch, head, id }) {
+  try {
+    fetchRef(git, staging); fetchRef(git, branch);
+    const tip = tipOf(git, staging);
+    const chain = git(["rev-list", "--first-parent", head]).trim().split("\n").filter(Boolean);
+    const at = chain.findIndex((c) => isAncestor(git, c, tip));
+    if (at < 0) return { err: `no commit of ${branch} is on ${staging}: not a staging snapshot` };
+    const snapshot = chain[at];
+    const picks = [];
+    for (const c of chain.slice(0, at).reverse()) {
+      const m = /\(cherry picked from commit ([0-9a-f]{40})\)/.exec(git(["log", "-1", "--format=%B", c]));
+      if (!m) return { err: `commit ${c.slice(0, 12)} on ${branch} is not a recorded cherry-pick (no "cherry picked from commit" trailer)` };
+      picks.push({ sha: c, orig: m[1], kind: "fix" });
+    }
+    let base = null; try { fetchRef(git, def); base = tipOf(git, def); } catch { /* unreadable default: range base stays null */ }
+    const record = { v: 1, id, branch, snapshot, range: { base, head }, bundle: [], issues: [], picks, adopted: true };
+    const chk = checkChain({ git, record, sha: head, staging, exact: true });
+    if (!chk.ok) return { err: chk.why };
+    return { record };
+  } catch (e) { return { err: `could not read ${branch}: ${String(e?.message ?? e).split("\n")[0]}` }; }
 }
