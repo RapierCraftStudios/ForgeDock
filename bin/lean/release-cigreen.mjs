@@ -313,7 +313,7 @@ export async function ciGreenWait(ctx, pr, { noFix = false } = {}) {
 
 /** Fix rounds allowed with `release.fix_branch: release` when `ci.fix.max_rounds` is not set: a fuse, not a budget (a no-progress round stops first). */
 export const RELEASE_FIX_ROUNDS_FUSE = 5;
-const releaseFixBranch = (ctx) => ctx.config?.mode === "snapshot" && ctx.config?.fixBranch === "release" && !!ctx.state?.release;
+function releaseFixBranch(ctx) { return ctx.config?.mode === "snapshot" && ctx.config?.fixBranch === "release" && !!ctx.state?.release; }
 
 /**
  * `release.fix_branch: release`: whether another fix round may start on red head `w.head`. Stops when this head was already produced by a fix

@@ -105,12 +105,12 @@ export function readReleaseConfig(raw) {
 }
 
 /** `{nightly, budget}` (#5569) only when `release.managed` is on: the forge.yaml `nightly:` and `budget:` blocks. */
-const managedKeys = (raw, r) => {
+function managedKeys(raw, r) {
   if (r.managed === undefined || off2(r.managed)) return {};
   let y = {}; try { y = parseForgeYaml(String(raw ?? "")) ?? {}; } catch { y = {}; }
   return { nightly: parseNightlyConfig(y.nightly), budget: parseBudgetConfig(y.budget) };
-};
-const off2 = (v) => ["false", "off", "no", "0", ""].includes(String(v ?? "").trim().toLowerCase());
+}
+function off2(v) { return ["false", "off", "no", "0", ""].includes(String(v ?? "").trim().toLowerCase()); }
 
 /**
  * Managed gate before the first step (#5569; there is no APPROVED state, so this is where it applies): a red nightly blocks only
@@ -148,14 +148,14 @@ export async function managedGate({ io, repo, config, lane, root }) {
 }
 
 /** `{intakeAutoResume, tracker}` only when configured (#5555): forge.yaml `freeze.intake_auto_resume`, `release.tracker`. */
-const freezeKeys = (raw, r) => {
+function freezeKeys(raw, r) {
   let f = {}; try { f = parseForgeYaml(String(raw ?? ""))?.freeze ?? {}; } catch { f = {}; }
   const on = f.intake_auto_resume !== undefined && !["false", "off", "no", "0", ""].includes(String(f.intake_auto_resume).trim().toLowerCase());
   return { ...(on ? { intakeAutoResume: true } : {}), ...(r.tracker ? { tracker: r.tracker } : {}) };
-};
+}
 
 /** `{mode, branchPattern, fixMode}` only when configured (#5276): mode `snapshot` cuts release/<id>; anything else is `freeze`. */
-const snapshotKeys = (r) => {
+function snapshotKeys(r) {
   const pick = (v, ok, dflt) => (ok.includes(String(v).trim().toLowerCase()) ? String(v).trim().toLowerCase() : dflt);
   return {
     ...(r.mode ? { mode: pick(r.mode, ["snapshot", "freeze"], "freeze") } : {}),
@@ -164,11 +164,11 @@ const snapshotKeys = (r) => {
     ...(r.fix_branch ? { fixBranch: pick(r.fix_branch, ["release", "staging"], "staging") } : {}), // release: CI fixes are lanes on release/<id>, forward-ported to staging
     ...mergeBlackoutKeys(r),
   };
-};
+}
 export const isSnapshot = (config) => config?.mode === "snapshot";
 
 /** `{rehearsal}` / `{preflight}` only when configured, so the config of a repo without them keeps its shape. */
-const optKeys = (r) => { const rehearsal = parseRehearsalConfig(r), preflight = parsePreflightConfig(r); return { ...(r?.allow_red_staging === true || String(r?.allow_red_staging).toLowerCase() === "true" ? { allowRedStaging: true } : {}), ...(rehearsal ? { rehearsal } : {}), ...(preflight ? { preflight } : {}) }; };
+function optKeys(r) { const rehearsal = parseRehearsalConfig(r), preflight = parsePreflightConfig(r); return { ...(r?.allow_red_staging === true || String(r?.allow_red_staging).toLowerCase() === "true" ? { allowRedStaging: true } : {}), ...(rehearsal ? { rehearsal } : {}), ...(preflight ? { preflight } : {}) }; }
 
 const json = (s) => JSON.parse(String(s || "null"));
 
@@ -478,7 +478,7 @@ export async function adoptRelease({ io, repo, pr, root, config = {}, staging, d
   await writeRecord({ io, repo, state });
   return { id, snapshot: d.record.snapshot, picks: d.record.picks.length };
 }
-const isAncestorSafe = (git, a, b) => { try { git(["merge-base", "--is-ancestor", a, b]); return true; } catch { return false; } };
+function isAncestorSafe(git, a, b) { try { git(["merge-base", "--is-ancestor", a, b]); return true; } catch { return false; } }
 
 const OPTIONAL_STEPS = ["host-preflight", "mark-ready", "deploy"];
 
@@ -533,6 +533,7 @@ async function runReleaseLocked({ io, repo, opts, config, branches, root, id, st
     }
   }
   const holder = io.holder ?? `host-${process.pid}`;
+  let ctx; // assigned below; takeLease runs only after
   const takeLease = async () => { // #5553: the epoch fences every irreversible effect; the release PR carries the heartbeat comment
     const l = await acquireLease(lctx, { holder, release: id, issue: state.steps["release-pr"].result.pr, ttlS: config.leaseTtlS ?? 120, now: io.now() });
     if (!l.ok) return l.refused ?? "lease lost the race";
@@ -540,7 +541,7 @@ async function runReleaseLocked({ io, repo, opts, config, branches, root, id, st
     ctx.fence = { lctx, lease: l.lease, record, now: () => new Date(io.now()).toISOString() };
     return null;
   };
-  const ctx = { laneStrip: [], io, repo, opts: state.opts, config, state, staging: branches.staging || DEFAULT_STAGING_BRANCH, def: branches.default || "main", git: io.git, save: () => rel.save(state) };
+  ctx = { laneStrip: [], io, repo, opts: state.opts, config, state, staging: branches.staging || DEFAULT_STAGING_BRANCH, def: branches.default || "main", git: io.git, save: () => rel.save(state) };
   ctx.rollbackTrigger = (t) => { state.rollbackPending = { reason: t.reason, sha: t.sha }; rel.save(state); io.print?.(`release ${id}: rollback trigger recorded; run \`forgedock release rollback ${id} --reason "${String(t.reason).replace(/"/g, "'")}"\``); }; // #5563
   if (lctx) { // #5567: the fix loop's HELD goes through the control path; an infra-flake rerun through the fenced rerun
     ctx.hold = (ask) => runControl("hold", [id, "--reason", ask], { io, repo, policy: null, actor: holder, host: holder });
