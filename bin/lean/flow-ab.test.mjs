@@ -4,9 +4,9 @@
 // does (same calls, same order) and guards the call sites in lean.mjs and engine-cli.mjs.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tmpDir } from "../tests/_tmp.mjs";
 import { makeFlowLane, assignFlowArm } from "../flow/ab.mjs";
 import { readFlowKilled } from "../engine-cli.mjs";
 
@@ -28,13 +28,13 @@ describe("flow-ab lane wiring", () => {
     assert.match(s, /killed: o\.flowKilled \?\? \[\]/);
   });
   it("mode off and shadow read no history and pass no kill list", () => {
-    const dir = mkdtempSync(join(tmpdir(), "flowab-"));
+    const dir = tmpDir("flowab-");
     assert.deepEqual(readFlowKilled(dir), {});
     writeFileSync(join(dir, "forge.yaml"), "flow:\n  mode: shadow\n");
     assert.deepEqual(readFlowKilled(dir), {});
   });
   it("ab mode reverts a type whose 30 flow lanes merged worse than fixed", () => {
-    const cwd = mkdtempSync(join(tmpdir(), "flowab-")), runs = mkdtempSync(join(tmpdir(), "flowab-runs-"));
+    const cwd = tmpDir("flowab-"), runs = tmpDir("flowab-runs-");
     writeFileSync(join(cwd, "forge.yaml"), "flow:\n  mode: ab\n");
     const lane = (i, arm, outcome) => [{ event: "FLOW_SELECTED", issue: i, workflow: "measurement", mode: "ab", type: "measurement", arm }, { event: "FLOW_TERMINAL", issue: i, workflow: "measurement", outcome }];
     const logs = [...Array.from({ length: 30 }, (_, i) => lane(i, "flow", "needs-human")), ...Array.from({ length: 30 }, (_, i) => lane(100 + i, "fixed", "merged"))];
