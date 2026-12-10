@@ -39,6 +39,7 @@ import { conformanceOutcomes, gatherConformanceOutcomes, joinedNumbers, renderCo
 import { conformanceVerdicts, readBatchRows } from "./query.mjs";
 import { gitProbes } from "./compounding.mjs";
 import { DATASET_HELP, readDatasetRows, writeDataset } from "./dataset.mjs";
+import { flowTypesReport, readFlowLogs, readAgreementLabels, renderFlowTypes } from "./flow-types.mjs"; // #6722
 import { EXPORT_HELP, buildExport, writeExport } from "./export.mjs"; // #6416
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -51,6 +52,7 @@ export const HELP = `Usage: forgedock stats escapes [--days 14] [--repo <owner/r
        forgedock stats --by version [--post-metrics <pr>] [--min-n N] [--repo <owner/repo>] [--json]
        forgedock stats --pool [--window 7d,30d] [--repo <owner/repo>] [--json]
        forgedock stats --chains [--window 7d,30d] [--repo <owner/repo>] [--json]
+       forgedock stats --flow-types [--agreement <labels.json>] [--repo <owner/repo>] [--json]   (issue-type mix and per-type outcomes, local run logs)
        forgedock stats --attempts [--window 7d,30d] [--repo <owner/repo>] [--json]
        forgedock stats --ci-awareness [--repo <owner/repo>] [--since <date>] [--json]
        forgedock stats --first-review [--repo <owner/repo>] [--since <date>] [--min-n 20] [--json]
@@ -226,6 +228,8 @@ export function parseArgs(argv) {
     else if (name === "--efficiency") o.efficiency = true;
     else if (name === "--depth") o.depth = true;
     else if (name === "--pool") o.pool = true;
+    else if (name === "--flow-types") o.flowTypes = true;
+    else if (name === "--agreement") o.agreement = take();
     else if (name === "--chains") o.chains = true;
     else if (name === "--attempts") o.attempts = true;
     else if (name === "--export-dataset") o.exportDataset = take();
@@ -270,6 +274,7 @@ export function parseArgs(argv) {
   if (o.card && (o.week || o.month) && o.since) throw new Error("--week/--month and --since are mutually exclusive");
   if (o.batch && !o.efficiency) throw new Error("--batch and --window need --efficiency");
   if (o.windows && !o.efficiency && !o.pool && !o.chains && !o.attempts && !o.compounding) throw new Error("--batch and --window need --efficiency");
+  if (o.agreement && !o.flowTypes) throw new Error("--agreement needs --flow-types");
   if (o.bucket && !o.compounding) throw new Error("--bucket needs --compounding");
   if (o.compare && !o.efficiency) throw new Error("--compare and --offline need --efficiency");
   if (o.offline && !o.efficiency && !o.depth) throw new Error("--compare and --offline need --efficiency (--offline also works with --depth)");
@@ -446,6 +451,9 @@ export async function buildReport(opts, deps = {}) {
     const p = parseSince(opts.since);
     if (p.sinceVersion) throw new Error("--ci-awareness: --since must be a date (YYYY-MM-DD)");
     return { repo, query: { ci_awareness: ciAwarenessReport(readCiLogs(deps.runsDir ?? runsDir(env), repo), { sinceMs: p.sinceMs ?? null }) } };
+  }
+  if (opts.flowTypes) { // #6722: local run logs only
+    return { repo, query: { flow_types: flowTypesReport(readFlowLogs(deps.runsDir ?? runsDir(env)), { labels: opts.agreement ? readAgreementLabels(opts.agreement) : null }) } };
   }
   if (opts.pool) { // forge#4549: local batch reports only
     const pool = poolUtilisation({ batchRoot: deps.batchRoot ?? batchRoot(env), repo, windows: opts.windows ?? parseWindows("7d,30d"), now: deps.now?.() ?? Date.now() });
@@ -688,6 +696,7 @@ export async function runStats(argv, deps = {}) {
     if (report.query?.ci_awareness && !opts.json) { process.stdout.write(`${renderCiAwareness(report.query.ci_awareness)}\n`); return 0; }
     if (report.query?.attempts && !opts.json) { process.stdout.write(`${formatAttemptLines(report.query.attempts).join("\n")}\n`); return 0; }
     if (report.query?.chains && !opts.json) { process.stdout.write(`${formatChainLines(report.query.chains).join("\n")}\n`); return 0; }
+    if (report.query?.flow_types && !opts.json) { process.stdout.write(`${renderFlowTypes(report.query.flow_types)}\n`); return 0; }
     if (report.query?.pool && !opts.json) { process.stdout.write(`${formatPoolLines(report.query.pool).join("\n")}\n`); return 0; }
     if (report.query?.efficiency && !opts.json) {
       const e = report.query.efficiency;
