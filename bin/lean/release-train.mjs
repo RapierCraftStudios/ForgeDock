@@ -67,6 +67,11 @@ export async function runReleaseTrain(ctx, wave) {
   if (!pipe?.workflow) return { status: "refused", reason: "deploy.pipelines.service is not configured" };
   const name = trainBranch(policy, ctx.date, ctx.n);
   if (!name) return { status: "refused", reason: "invalid train branch name" };
+  { // release.merge_blackout: checked before the train is cut or any wave PR merged into it, so a stop leaves no half-built train; it lands on a later run
+    if (ctx.config?.mergeBlackoutError) return { status: "stopped", branch: name, reason: ctx.config.mergeBlackoutError };
+    const b = ctx.config?.mergeBlackout?.length ? inBlackout(ctx.config.mergeBlackout, io.now?.() ?? Date.now()) : null;
+    if (b) return { status: "stopped", branch: name, reason: `merges to ${ctx.def} are blacked out (${b.spec}) until ${new Date(b.untilMs).toISOString()}` };
+  }
   // CUT: recompute each issue from its PR's real files before anything is created (I3, I4)
   const kept = [], ejected = [];
   for (const w of wave) {
@@ -109,11 +114,6 @@ export async function runReleaseTrain(ctx, wave) {
   const lctx = io.api ? { io, repo: ctx.repo, credential: "driver" } : null;
   const dctx = { ...ctx, staging: ctx.def, git: io.git, config: { ...ctx.config, deployPipeline: "service", trainDispatch: { units } } };
   try { buildDispatchArgs({ workflow: pipe.workflow, repo: ctx.repo, ref: ctx.def, inputs: { ...(pipe.inputs ?? {}), merge_sha: "0".repeat(40), units: units.join(",") } }); } catch (e) { return { status: "refused", branch: name, reason: e.message }; }
-  { // release.merge_blackout: the landing merge into the default branch never runs inside a window; the train stops and lands on a later run
-    if (ctx.config?.mergeBlackoutError) return { status: "stopped", branch: name, reason: ctx.config.mergeBlackoutError };
-    const b = ctx.config?.mergeBlackout?.length ? inBlackout(ctx.config.mergeBlackout, io.now?.() ?? Date.now()) : null;
-    if (b) return { status: "stopped", branch: name, reason: `merges to ${ctx.def} are blacked out (${b.spec}) until ${new Date(b.untilMs).toISOString()}` };
-  }
   if (io.api) {
     const fl = await L.takeFence(dctx, io.holder ?? `host-${process.pid}`);
     if (fl.refused) return { status: "refused", reason: fl.refused };
