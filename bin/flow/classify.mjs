@@ -58,7 +58,7 @@ export function parseClassification(text) {
 }
 
 /** {type, confidence, source: label|model|fallback}. Never throws. */
-export async function classifyIssue({ issue, labels = issue?.labels, runner, model = DEFAULT_CLASSIFIER_MODEL, threshold = DEFAULT_THRESHOLD, cwd, maxMs = 60000 } = {}) {
+export async function classifyFlowType({ issue, labels = issue?.labels, runner, model = DEFAULT_CLASSIFIER_MODEL, threshold = DEFAULT_THRESHOLD, cwd, maxMs = 60000 } = {}) {
   const byLabel = labelType(labels);
   if (byLabel) return { type: byLabel, confidence: 1, source: "label" };
   if (typeof runner !== "function") return { type: FALLBACK_TYPE, confidence: 0, source: "fallback" };

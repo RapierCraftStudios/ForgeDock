@@ -1828,8 +1828,8 @@ export async function runCore(o) {
     ev(buildInputSnapshot(iss)); // #6420: the lane input, engine markup stripped, from this same read
     if (flowMode !== "off") { // #6722: shadow classification, logged and used for nothing else; fail open
       try {
-        const { classifyIssue } = await import("../flow/classify.mjs");
-        const c = await classifyIssue({ issue: iss, labels: iss.labels, runner: io.runner, cwd });
+        const { classifyFlowType } = await import("../flow/classify.mjs");
+        const c = await classifyFlowType({ issue: iss, labels: iss.labels, runner: io.runner, cwd });
         ev({ event: "FLOW_CLASSIFIED", issue, type: c.type, confidence: c.confidence, source: c.source, mode: flowMode });
       } catch { /* classification never blocks a lane */ }
     }

@@ -39,6 +39,6 @@ describe("flow logging (#6721)", () => {
   it("bin/lean does not import bin/flow (flow off leaves the pipeline unchanged)", () => {
     const src = readFileSync(new URL("../lean/lean.mjs", import.meta.url), "utf8");
     assert.doesNotMatch(src, /^import .*\.\.\/flow\//m); // #6722: only a dynamic import, behind the mode check
-    assert.match(src, /if \(flowMode !== "off"\)[^\n]*\n\s*try \{\n\s*const \{ classifyIssue \} = await import\("\.\.\/flow\/classify\.mjs"\)/);
+    assert.match(src, /if \(flowMode !== "off"\)[^\n]*\n\s*try \{\n\s*const \{ classifyFlowType \} = await import\("\.\.\/flow\/classify\.mjs"\)/);
   });
 });
