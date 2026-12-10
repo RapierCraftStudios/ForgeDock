@@ -8,10 +8,12 @@ import { parse } from "../../packages/protocol/src/parse.js";
 
 describe("flow logging (#6721)", () => {
   it("builds the three run-log events", () => {
+    assert.equal(flowEvent("FLOW_CLASSIFIED", { issue: 1, type: "feature", confidence: 1, source: "label", mode: "shadow" }).event, "FLOW_CLASSIFIED");
+    assert.throws(() => flowEvent("FLOW_CLASSIFIED", { issue: 1, type: "feature" }), /missing/);
     assert.deepEqual(flowEvent("FLOW_SELECTED", { issue: 1, workflow: "feature", mode: "shadow" }), { event: "FLOW_SELECTED", issue: 1, workflow: "feature", mode: "shadow" });
     assert.equal(flowEvent("FLOW_SWITCH", { issue: 1, from: "feature", to: "env", evidence: "env unrunnable" }).event, "FLOW_SWITCH");
     assert.equal(flowEvent("FLOW_TERMINAL", { issue: 1, workflow: "feature", outcome: "merged" }).event, "FLOW_TERMINAL");
-    assert.deepEqual(FLOW_EVENTS, ["FLOW_SELECTED", "FLOW_SWITCH", "FLOW_TERMINAL"]);
+    assert.deepEqual(FLOW_EVENTS, ["FLOW_SELECTED", "FLOW_SWITCH", "FLOW_TERMINAL", "FLOW_CLASSIFIED"]);
   });
   it("rejects an unknown event or a missing field", () => {
     assert.throws(() => flowEvent("FLOW_OTHER", {}), /unknown/);
@@ -35,6 +37,8 @@ describe("flow logging (#6721)", () => {
     assert.throws(() => flowAbRecord("flow", { fixed: 0.5, flow: 0.1 }), /sum to 1/);
   });
   it("bin/lean does not import bin/flow (flow off leaves the pipeline unchanged)", () => {
-    assert.doesNotMatch(readFileSync(new URL("../lean/lean.mjs", import.meta.url), "utf8"), /\.\.\/flow\//);
+    const src = readFileSync(new URL("../lean/lean.mjs", import.meta.url), "utf8");
+    assert.doesNotMatch(src, /^import .*\.\.\/flow\//m); // #6722: only a dynamic import, behind the mode check
+    assert.match(src, /if \(flowMode !== "off"\)[^\n]*\n\s*try \{\n\s*const \{ classifyIssue \} = await import\("\.\.\/flow\/classify\.mjs"\)/);
   });
 });
