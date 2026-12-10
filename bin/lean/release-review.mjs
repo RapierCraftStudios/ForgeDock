@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { runHostPreflight } from "./release-preflight.mjs";
 import { lowerPriority } from "./hostload.mjs";
 import { reviewStagingJson, reviewStagingIo, CI_EXCLUDED_CHECKS } from "../review-staging.mjs";
-import { pickFixes, recut, revertLast } from "./release-snapshot.mjs";
+import { pickFixes, recut, revertLast, recordReleasePr, forwardPorts } from "./release-snapshot.mjs";
 import { autoPick } from "./release-pick.mjs";
 import { planFiling, overflowNotes, trailingSelfFiling, DEFAULT_NONBLOCKING_BUDGET } from "./release-subcritical.mjs";
 import { parseFixConfig, collectFindings, blockingOf, compileBrief, roundsAt, recordRound, secondPush, secondPushOf, holdForOwner, jobsToRerun, inputHash, deferredOf } from "./release-fixloop.mjs";
@@ -391,18 +391,28 @@ export async function fixRound(ctx, seam, r) {
   if (!issue) return blocked(`could not file the fix issue for #${r.pr}`);
   // A resume after the fix already merged (by this job or by an intake lane): its lane would end invalid on a closed issue.
   const ended = fl.lanes?.[r.head];
-  if (!(await seam.issueMerged?.(issue, { base: ctx.staging }))) {
+  // `release.fix_branch: release`: the fix lane works in a worktree of release/<id> and its reviewed PR merges into release/<id>; the merge is
+  // recorded as a `release-pr` pick and forward-ported to staging. Staging keeps taking lane merges the whole time.
+  const onRelease = ctx.config?.mode === "snapshot" && ctx.config?.fixBranch === "release" && !!ctx.state.release;
+  if (onRelease && ended?.issue === issue && ended.pr && ended.terminalReason === "merged") { /* resume after the lane merged: record below */ }
+  else if (!(await seam.issueMerged?.(issue, { base: onRelease ? ctx.state.release.branch : ctx.staging }))) {
     // #6620: a lane that already ended for this head is not dispatched again on resume
     if (ended?.issue === issue && ended.terminalReason !== "merged") return blocked(`fix lane for #${issue} ended ${ended.terminalReason}`);
-    const lane = await seam.runLane({ issue, lane: ctx.staging });
-    (fl.lanes ??= {})[r.head] = { issue, terminalReason: lane?.terminalReason ?? "without a result" };
+    const lane = await seam.runLane({ issue, lane: onRelease ? ctx.state.release.branch : ctx.staging, ...(onRelease ? { override: true } : {}) });
+    (fl.lanes ??= {})[r.head] = { issue, terminalReason: lane?.terminalReason ?? "without a result", ...(lane?.pr ?? lane?.mergedTo?.pr ? { pr: Number(lane.pr ?? lane.mergedTo.pr) } : {}) };
     ctx.save();
     // #6620: invalid/already-fixed with the fix on staging (a hand-merged PR) counts as merged
     const onStaging = ["invalid", "already-fixed"].includes(lane?.terminalReason) && (await seam.issueMerged?.(issue, { base: ctx.staging }));
     if (lane?.terminalReason !== "merged" && !onStaging) return blocked(`fix lane for #${issue} ended ${lane?.terminalReason ?? "without a result"}`);
   }
   // Snapshot mode (#5276): the fixes are merged on staging; bring exactly those onto release/<id> (or recut it) before the delta review.
-  if (ctx.config?.mode === "snapshot") {
+  if (onRelease) {
+    const pr = fl.lanes?.[r.head]?.pr ?? (await seam.mergedFixPr?.(issue, { base: ctx.state.release.branch }));
+    if (!pr) return blocked(`fix lane for #${issue} merged, but no merged PR into ${ctx.state.release.branch} was found to record`);
+    const got = await recordReleasePr(ctx, { pr });
+    if (got.err) return blocked(got.err);
+    await forwardPorts(ctx); // never blocks the release: a conflict is filed and flagged on the release PR
+  } else if (ctx.config?.mode === "snapshot") {
     // #6829: the release branch is pinned; `fix_mode: recut` no longer moves it to staging, it picks the fixes and takes only a default-branch p0 (main-sync).
     const moved = await pickFixes(ctx, { issues: [issue, ...(r.blocking ?? [])] });
     if (moved.err) return blocked(moved.err);
@@ -700,12 +710,20 @@ export function realSeam({ repo, def, env = process.env, laneStrip = [], cwd = p
       const next = body.includes("## Non-blocking notes") ? `${body.trimEnd()}\n${list}\n` : `${body.trimEnd()}\n\n## Non-blocking notes\n${list}\n`;
       gh(["pr", "edit", String(pr), "-R", repo, "--body-file", "-"], next);
     },
-    runLane: ({ issue, lane }) => new Promise((resolve) => {
+    // `release.fix_branch: release`: the merged PR of the fix lane for `issue` into `base` (its lane branch names the issue).
+    mergedFixPr: async (issue, { base }) => {
+      try {
+        const list = JSON.parse(gh(["pr", "list", "-R", repo, "--base", base, "--state", "merged", "--limit", "50", "--json", "number,headRefName"]) || "[]");
+        const re = new RegExp(`(^|[^0-9])${Number(issue)}([^0-9]|$)`);
+        return list.find((p) => /issue-\d+/.test(String(p.headRefName)) && re.test(String(p.headRefName)))?.number ?? null; // a lane branch (`*/issue-N-*`) only, never a body mention
+      } catch { return null; }
+    },
+    runLane: ({ issue, lane, override = false }) => new Promise((resolve) => {
       const dir = mkdtempSync(join(tmpdir(), "release-lane-"));
       const rf = join(dir, "result.json");
       // #5794: FORGE_RELEASE_FIX_LANE marks the release job's own fix lane so its merge is not held on the release PR's CI
       // #5785: `lane` is the lane name; the child gets the sandbox env (a string env leaves it without PATH or auth)
-      const child = spawnIn(process.execPath, [join(ROOT, "bin", "forgedock.mjs"), "run-issue", String(issue), "--lane", lane, "--result-file", rf], { cwd, env: { ...sandboxEnv, FORGE_RELEASE_FIX_LANE: "1" }, stdio: "ignore" });
+      const child = spawnIn(process.execPath, [join(ROOT, "bin", "forgedock.mjs"), "run-issue", String(issue), "--lane", lane, ...(override ? ["--lane-override"] : []), "--result-file", rf], { cwd, env: { ...sandboxEnv, FORGE_RELEASE_FIX_LANE: "1" }, stdio: "ignore" });
       const timer = setTimeout(() => child.kill("SIGTERM"), LANE_MS);
       const done = () => { clearTimeout(timer); let r = null; try { r = JSON.parse(readFileSync(rf, "utf8")); } catch { /* no result */ } rmSync(dir, { recursive: true, force: true }); resolve(r); };
       child.on("error", done); child.on("exit", done);

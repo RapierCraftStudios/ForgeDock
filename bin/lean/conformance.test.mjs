@@ -2418,3 +2418,4 @@ describe("#6764 lane keep-open and post-promotion routing", () => {
     assert.equal(followupClass({ disposition: "defer", bucket: "owner:credentials", why: "needs the API key after promotion" }), "external");
   });
 });
+// #6649: sibling module "prodwatch-digest" (bin/lean/prodwatch-digest.mjs) is not enumerated here.

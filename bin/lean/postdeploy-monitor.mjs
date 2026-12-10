@@ -12,6 +12,8 @@ import { MONITORING_LABEL, checksAt, itemCheckIds, monitorRecord, runNamedChecks
 import { deferredFrom, isTrustedIssueComment } from "./prefilter.mjs";
 import { stampBody } from "./origin-stamp.mjs";
 import { evaluateOutcomes, pendingOutcomes } from "./outcomestate.mjs";
+import { escalateClasses, readClassConfig } from "./outcomeclass.mjs";
+import { runDigest, readDigestConfig } from "./prodwatch-digest.mjs";
 
 export const REGRESSION_MARKER = "FORGE:REGRESSION";
 const fenced = (s) => { const f = "`".repeat(Math.max(3, ...[...String(s).matchAll(/`+/g)].map((m) => m[0].length + 1))); return `${f}\n${String(s).trim() || "(no output)"}\n${f}`; };
@@ -78,7 +80,13 @@ export async function sweepDue({ repo, cwd = process.cwd(), io, dryRun = false, 
   const found = JSON.parse(String(await io.gh(["issue", "list", "-R", repo, "--state", "open", "--label", MONITORING_LABEL, "--limit", "100", "--json", "number"])));
   const list = (Array.isArray(found) ? found : []).map((i) => i.number).filter(Number.isInteger);
   const pending = await pendingOutcomes({ repo, io }); // #6654
-  if (!list.length && !pending.length) return [];
+  const escalate = async () => { // #6648: read-only, no git; never fails the sweep
+    try { return (await escalateClasses({ repo, io, cwd, dryRun })).filter((r) => r.outcome.startsWith("class-") || r.outcome === "error").map((r) => ({ issue: r.class ?? 0, ...r })); } catch { return []; }
+  };
+  const digest = async () => { // #6649: the daily owner digest; opt-in, never fails the sweep
+    try { return readDigestConfig(cwd) ? await runDigest({ repo, io, cwd, now: now(), dryRun }) : []; } catch { return []; }
+  };
+  if (!list.length && !pending.length) return [...(readClassConfig(cwd) ? await escalate() : []), ...await digest()];
   try { await io.git(["fetch", "origin", def], { cwd }); } catch { /* offline: the local ref */ }
   let defaultSha = null;
   try { defaultSha = String(await io.git(["rev-parse", `origin/${def}`], { cwd })).trim() || null; } catch { /* unknown release */ }
@@ -90,12 +98,14 @@ export async function sweepDue({ repo, cwd = process.cwd(), io, dryRun = false, 
     try { if (!dryRun) await onResult?.(rows[rows.length - 1]); } catch { /* an event sink never fails the sweep */ }
   }
   try { rows.push(...await evaluateOutcomes({ issues: pending, repo, def, cwd, io, now: now(), dryRun, config, env, spawn })); } catch { /* outcome state never fails the monitor sweep */ }
+  rows.push(...await escalate());
+  rows.push(...await digest());
   return rows;
 }
 
 /** One line, e.g. `monitoring: pass #1; regression #2; closed #3`; "" when nothing is monitored. */
 export function formatDueSummary(rows) {
-  const g = [["pass", "pass"], ["fail", "regression"], ["window-ended", "window ended"], ["due", "due"], ["not-due", "not due"], ["unrunnable", "unrunnable"], ["outcome-met", "outcome met"], ["outcome-missed", "outcome missed"], ["outcome-unknown", "outcome unknown"], ["error", "error"]];
+  const g = [["pass", "pass"], ["fail", "regression"], ["window-ended", "window ended"], ["due", "due"], ["not-due", "not due"], ["unrunnable", "unrunnable"], ["outcome-met", "outcome met"], ["outcome-missed", "outcome missed"], ["outcome-unknown", "outcome unknown"], ["class-opened", "class opened"], ["class-updated", "class updated"], ["digest-created", "digest created"], ["digest-updated", "digest updated"], ["policy-filed", "policy filed"], ["error", "error"]];
   const parts = g.map(([k, l]) => [l, (rows ?? []).filter((r) => r.outcome === k).map((r) => `#${r.issue}`)]).filter(([, a]) => a.length).map(([l, a]) => `${l} ${a.join(" ")}`);
   return parts.length ? `monitoring: ${parts.join("; ")}` : "";
 }

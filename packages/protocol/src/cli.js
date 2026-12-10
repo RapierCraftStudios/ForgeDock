@@ -119,7 +119,7 @@ function cmdEmit(argv) {
     if (type) payload.type = type.toUpperCase();
     const { inlineValue } = encodeCard(payload);
     // The colon-separator form "<!-- FORGE:CARD: v1 sha:X b64:Y -->" matches
-    // OPENING_TAG_RE so parse() can extract the inline value "v1 sha:X b64:Y".
+    // matchOpeningTag() so parse() can extract the inline value "v1 sha:X b64:Y".
     // This keeps the canonical FORGE inline-value syntax (§3.4) while adding
     // the sha8 integrity prefix and Base64url payload from the design decision.
     process.stdout.write(`<!-- FORGE:CARD: ${inlineValue} -->\n`);
