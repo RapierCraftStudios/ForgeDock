@@ -106,7 +106,7 @@ async function blockerPrs({ io, repo, staging, issues }) {
 async function namedPrs({ io, repo, staging, nums }) {
   const out = [];
   for (const n of nums) {
-    const v = json(await io.gh(["pr", "view", String(n), "--repo", repo, "--json", "number,state,baseRefName,mergeCommit,mergedAt"]));
+    const v = json(await io.gh(["pr", "view", String(n), "--repo", repo, "--json", "number,state,baseRefName,mergeCommit,mergedAt,closingIssuesReferences"]));
     if (!v) throw new Error(`PR #${n} not found`);
     if (v.state !== "MERGED" || !v.mergeCommit?.oid) throw new Error(`PR #${n} is ${String(v.state ?? "unknown").toLowerCase()}, not merged: merge the fix into ${staging} first`);
     if (v.baseRefName !== staging) throw new Error(`PR #${n} was merged into ${v.baseRefName}, not ${staging}`);

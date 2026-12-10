@@ -39,7 +39,7 @@ function world() {
       if (j.includes("--json headRefOid")) return JSON.stringify({ headRefOid: remoteHead(w.branch) });
       if (j.includes("--json comments")) return JSON.stringify({ comments: [{ body: w.mark }] });
     }
-    if (a[0] === "pr" && a[1] === "view") { const p = w.prs[a[2]]; if (!p) throw new Error(`no PR ${a[2]}`); return JSON.stringify(p); }
+    if (a[0] === "pr" && a[1] === "view") { const p = w.prs[a[2]]; if (!p) throw new Error(`no PR ${a[2]}`); return JSON.stringify({ ...p, closingIssuesReferences: (p.closes ?? []).map((number) => ({ number })) }); }
     if (a[0] === "pr" && a[1] === "edit") { w.body = a[a.indexOf("--body") + 1]; w.edits++; return ""; }
     if (a[0] === "pr" && a[1] === "merge") { w.merged.push(a); return ""; }
     if (a[0] === "pr" && a[1] === "list") return j.includes("closingIssuesReferences") ? JSON.stringify(Object.values(w.prs).filter((p) => p.state === "MERGED").map((p) => ({ ...p, labels: [], closingIssuesReferences: p.closes.map((number) => ({ number })) }))) : "[]";
@@ -183,6 +183,17 @@ describe("blocker fix by cherry-pick (#6830)", () => {
     state.blockersSeen = [101, 102];
     const auto = await autoPick(ctxOf(s, state), [101, 102]);
     assert.equal(auto.rewound, true);
+    assert.deepEqual(state.blockersSeen, [102]);
+  });
+
+  it("release fix --pr of one blocker's fix keeps the other blocker of the stopped review tracked (#6877)", async () => {
+    const s = world();
+    const { state } = await cut(s);
+    const fix = s.commit("f8.txt", "8\n", "fix: 101");
+    s.merged(61, fix, [101]);
+    state.reviewBlocked = { head: state.release.snapshot, blockers: [101, 102], reason: "x" };
+    const out = await releaseFix({ id: ID, pr: 61, state, save() {}, io: s.io, repo: "o/r", staging: "staging", def: "main" });
+    assert.ok(out.resume);
     assert.deepEqual(state.blockersSeen, [102]);
   });
 
