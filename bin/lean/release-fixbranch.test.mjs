@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
-import { checkChain, recordReleasePr, forwardPorts, deriveRecord, forwardPortBranch, parseRecord } from "./release-snapshot.mjs";
+import { checkChain, recordReleasePr, forwardPorts, deriveRecord, forwardPortBranch, parseRecord, verifyRelease, recordMarker } from "./release-snapshot.mjs";
 import { parseWindow, mergeBlackoutKeys, inBlackout } from "./release-blackout.mjs";
 import { releaseRoundStop } from "./release-cigreen.mjs";
 import { fixRound } from "./release-review.mjs";
@@ -265,5 +265,31 @@ describe("fixRound with release.fix_branch: release", () => {
     assert.equal(ctx.state.forwardPorts[78].status, "opened");
     assert.ok(w.created.some((c) => c[c.indexOf("--base") + 1] === "staging"));
     assert.equal(ctx.state.fixloop.heads[merge].parent, snapshot, "the round is keyed on the new head for the next until-green check");
+  });
+});
+
+describe("review fixes (PR #6900)", () => {
+  it("a bad merge_blackout never throws from the config read; the promotion merge refuses on it", () => {
+    const c = readReleaseConfig("release:\n  merge_blackout: \"7-9\"\n");
+    assert.deepEqual(c.mergeBlackout, []);
+    assert.match(c.mergeBlackoutError, /HH:MM/);
+    assert.match(mergeBlackoutKeys({ merge_blackout: "09:00-09:00 UTC" }).mergeBlackoutError, /empty window/);
+  });
+  it("the until-green fuse ignores the parsed config.fix default of 1 round", () => {
+    const heads = { h1: { rounds: 1, failedBefore: ["a"] } };
+    assert.equal(releaseRoundStop({ config: { mode: "snapshot", fixBranch: "release", fix: { maxRounds: 1, coStart: false } }, state: { release: {}, fixloop: { heads } } }, { head: "h1", failing: ["b"] }), null);
+    assert.match(releaseRoundStop({ config: { mode: "snapshot", fixBranch: "release", policy: { ci: { fix: { max_rounds: 1 } } } }, state: { release: {}, fixloop: { heads } } }, { head: "h1", failing: ["b"] }), /1 fix round/);
+  });
+});
+
+describe("verifyRelease confirms release-pr picks on GitHub (SEC-1)", () => {
+  it("passes only when the pick is the merge commit of a PR merged into the release branch", async () => {
+    const r = repo();
+    const { snapshot, fixHead, merge } = cutAndMergeFix(r);
+    const record = { v: 1, id: "r1", branch: "release/x", snapshot, range: {}, bundle: [], issues: [], picks: [{ sha: merge, orig: fixHead, pr: 78, kind: "release-pr", merge: true }] };
+    const io = (view) => ({ gh: async (a) => (a[0] === "api" ? JSON.stringify([{ number: 9, body: recordMarker(record) }]) : JSON.stringify(view)) });
+    assert.equal((await verifyRelease({ io: io({ state: "MERGED", baseRefName: "release/x", mergeCommit: { oid: merge } }), git: r.git, repo: "o/r", staging: "staging", sha: merge })).ok, true);
+    const forged = await verifyRelease({ io: io({ state: "OPEN", baseRefName: "release/x", mergeCommit: null }), git: r.git, repo: "o/r", staging: "staging", sha: merge });
+    assert.equal(forged.ok, false); assert.match(forged.why, /not the merge commit of PR #78/);
   });
 });

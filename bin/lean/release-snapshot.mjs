@@ -276,7 +276,14 @@ export async function verifyRelease({ io, git, repo, staging, sha }) {
   const found = prs.map((p) => ({ number: p.number, record: parseRecord(p.body) })).find((p) => p.record);
   if (!found) return { ok: false, why: `no pull request with a FORGE:RELEASE record contains ${sha}` };
   try { git(["fetch", "--quiet", REMOTE, sha]); } catch { /* sha may already be local, or not fetchable by id */ }
-  return { ...checkChain({ git, record: found.record, sha, staging }), pr: found.number };
+  const chain = checkChain({ git, record: found.record, sha, staging });
+  if (chain.ok) { // the record comes from an editable PR body: a release-pr pick must be the actual merge commit of a PR merged into the release branch
+    for (const k of (found.record.picks ?? []).filter((p) => p.kind === "release-pr")) {
+      let v = null; try { v = json(await io.gh(["pr", "view", String(k.pr), "--repo", repo, "--json", "state,baseRefName,mergeCommit"])); } catch { v = null; }
+      if (v?.state !== "MERGED" || v.baseRefName !== found.record.branch || v.mergeCommit?.oid !== k.sha) return { ok: false, why: `release-pr pick ${String(k.sha).slice(0, 12)} is not the merge commit of PR #${k.pr} into ${found.record.branch}`, pr: found.number };
+    }
+  }
+  return { ...chain, pr: found.number };
 }
 
 /** Delete the release branch after post-merge; a missing branch is fine. */
@@ -329,7 +336,12 @@ export async function forwardPorts(ctx) {
   if (!rec || !git) return fp;
   const relPr = state.steps?.["release-pr"]?.result?.pr;
   for (const [i, pick] of rec.picks.entries()) {
-    if (pick.kind !== "release-pr" || ["opened", "conflict", "merged"].includes(fp[pick.pr]?.status)) continue;
+    if (pick.kind !== "release-pr" || ["conflict", "merged"].includes(fp[pick.pr]?.status)) continue;
+    if (fp[pick.pr]?.status === "opened" && fp[pick.pr].pr) { // re-read it: merged is done; closed unmerged is ported again (staging must not lose the fix)
+      let st = null; try { st = json(await io.gh(["pr", "view", String(fp[pick.pr].pr), "--repo", repo, "--json", "state"]))?.state; } catch { st = null; }
+      if (st === "MERGED") { fp[pick.pr] = { ...fp[pick.pr], status: "merged" }; ctx.save?.(); continue; }
+      if (st !== "CLOSED") continue;
+    }
     const prev = i ? rec.picks[i - 1].sha : rec.snapshot;
     try {
       fetchRef(git, staging);

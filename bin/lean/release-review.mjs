@@ -713,9 +713,9 @@ export function realSeam({ repo, def, env = process.env, laneStrip = [], cwd = p
     // `release.fix_branch: release`: the merged PR of the fix lane for `issue` into `base` (its lane branch names the issue).
     mergedFixPr: async (issue, { base }) => {
       try {
-        const list = JSON.parse(gh(["pr", "list", "-R", repo, "--base", base, "--state", "merged", "--limit", "50", "--json", "number,headRefName,body"]) || "[]");
+        const list = JSON.parse(gh(["pr", "list", "-R", repo, "--base", base, "--state", "merged", "--limit", "50", "--json", "number,headRefName"]) || "[]");
         const re = new RegExp(`(^|[^0-9])${Number(issue)}([^0-9]|$)`);
-        return list.find((p) => re.test(String(p.headRefName)) || new RegExp(`#${Number(issue)}\\b`).test(String(p.body ?? "")))?.number ?? null;
+        return list.find((p) => /issue-\d+/.test(String(p.headRefName)) && re.test(String(p.headRefName)))?.number ?? null; // a lane branch (`*/issue-N-*`) only, never a body mention
       } catch { return null; }
     },
     runLane: ({ issue, lane, override = false }) => new Promise((resolve) => {

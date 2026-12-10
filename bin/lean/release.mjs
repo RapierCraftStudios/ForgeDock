@@ -368,6 +368,7 @@ async function awaitGate({ io, repo, pr, head, gate, fence }) {
  * from the top on the then-current head (gate, chain and head checks all re-read). @returns `{held: true}` after the wait, or null.
  */
 async function blackoutHold(ctx, pr) {
+  if (ctx.config.mergeBlackoutError) return { refused: `${ctx.config.mergeBlackoutError}; fix release.merge_blackout, then resume (no merge while the window cannot be read)` };
   if (!ctx.config.mergeBlackout?.length) return null;
   const b = inBlackout(ctx.config.mergeBlackout, ctx.io.now());
   if (!b) return null;
@@ -411,7 +412,9 @@ async function promotionStep(ctx) {
   if (gate.deployGate !== "success") return { stopped: true, why: `forge/deploy-gate is ${gate.deployGate ?? "absent"}, not success${gate.deployGate === "failure" ? "" : ` after ${GATE_POLLS} polls`}`, head, gate };
   const acc = await shipGuard({ io, repo, pr, headRef: view?.headRefName }); // #6493: a milestone/* head never merges past the feature-acceptance gate
   if (!acc.ok) return { stopped: true, why: `feature acceptance blocked #${pr}: ${acc.reasons.join("; ")}`, head, gate };
-  if (await blackoutHold(ctx, pr)) return promotionStep(ctx);
+  const bh = await blackoutHold(ctx, pr);
+  if (bh?.refused) return { stopped: true, why: bh.refused, head };
+  if (bh) return promotionStep(ctx);
   const f = await fenced(ctx.fence, { action: "merge", key: `merge:${pr}:${head}` }, (epoch) => io.gh(["pr", "merge", String(pr), "--repo", repo, "--merge", "--match-head-commit", head, ...(epoch != null ? ["--body", epochTrailer(epoch)] : [])]));
   if (f.refused) return { refused: f.refused, head, gate };
   return { merged: true, head, gate };
@@ -436,7 +439,9 @@ export async function managedPromotion(ctx, { pr, head, headRef = null }) {
   if (!mayMerge(opts, ctx.config)) { io.print(`Release gate passed on #${pr}. Merge when ready:\n  ${cmd}`); return { stopped: true, why: STOP_WHY(ctx.config, "release gate passed"), cmd, head }; }
   const acc = await shipGuard({ io, repo, pr, headRef }); // #6493
   if (!acc.ok) return { stopped: true, why: `feature acceptance blocked #${pr}: ${acc.reasons.join("; ")}`, head };
-  if (await blackoutHold(ctx, pr)) return promotionStep(ctx);
+  const bh = await blackoutHold(ctx, pr);
+  if (bh?.refused) return { stopped: true, why: bh.refused, head };
+  if (bh) return promotionStep(ctx);
   const f = await fenced(ctx.fence, { action: "merge", key: `merge:${pr}:${head}` }, (epoch) => io.gh(["pr", "merge", String(pr), "--repo", repo, flag, "--match-head-commit", head, "--body", [`Forge-Release: ${state.id}`, ...(epoch != null ? [epochTrailer(epoch)] : [])].join("\n")]));
   if (f.refused) return { refused: f.refused, head };
   return { merged: true, head };
@@ -789,7 +794,8 @@ export async function releaseFromCli(argv, deps = {}) {
     argv = [...r.resume, ...(argv.includes("--merge") ? ["--merge"] : [])];
   }
   if (argv[0] === "adopt") { // #6899: take over an open release PR the tool did not cut, then drive it like a resume
-    const pr = Number(String(argv[1] ?? "").replace(/^#/, ""));
+    const pos = argv.slice(1).find((a, i, xs) => !a.startsWith("--") && !["--repo", "--lane", "--interval"].includes(xs[i - 1]));
+    const pr = Number(String(pos ?? "").replace(/^#/, ""));
     if (!Number.isSafeInteger(pr) || pr < 1) throw new Error(`release adopt needs a release PR number; ${RELEASE_USAGE}`);
     let rawA = ""; try { rawA = readFileSync(join(cwd, "forge.yaml"), "utf8"); } catch { /* defaults */ }
     const repo = flag(argv, "--repo") ?? JSON.parse(String(await io.gh(["repo", "view", "--json", "nameWithOwner"]))).nameWithOwner;
@@ -798,7 +804,7 @@ export async function releaseFromCli(argv, deps = {}) {
     if (a.refused) { io.print(`release adopt: refused: ${a.refused}`); return 1; }
     io.print(`release adopt: #${pr} ${a.existing ? "is already" : "is now"} release ${a.id} (${a.picks} recorded cherry-pick(s) on snapshot ${String(a.snapshot).slice(0, 12)}); continuing from ci-green`);
     if (argv.includes("--no-run")) return 0;
-    argv = ["--resume", a.id, ...(flag(argv, "--repo") ? ["--repo", flag(argv, "--repo")] : []), ...(argv.includes("--merge") ? ["--merge"] : [])];
+    argv = ["--resume", a.id, ...(flag(argv, "--repo") ? ["--repo", flag(argv, "--repo")] : []), ...(argv.includes("--merge") ? ["--merge"] : []), ...(argv.includes("--watch") ? ["--watch"] : []), ...["--lane", "--interval"].flatMap((f) => (flag(argv, f) ? [f, flag(argv, f)] : []))];
   }
   if (argv[0] === "status" || argv[0] === "explain") return statusCli(argv, { io, cwd, env, deps });
   if (argv[0] === "check-config" || argv[0] === "init") { // #5551: policy file, loaded lazily (release-config imports this module)

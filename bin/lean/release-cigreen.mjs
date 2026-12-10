@@ -322,7 +322,7 @@ const releaseFixBranch = (ctx) => ctx.config?.mode === "snapshot" && ctx.config?
 export function releaseRoundStop(ctx, w) {
   const heads = ctx.state.fixloop?.heads ?? {};
   const rounds = Object.values(heads).filter((h) => !h.second).length;
-  const max = Number(ctx.config?.fix?.max_rounds ?? ctx.config?.fix?.maxRounds) || RELEASE_FIX_ROUNDS_FUSE;
+  const max = Number(ctx.config?.policy?.ci?.fix?.max_rounds ?? ctx.config?.fix?.max_rounds) || RELEASE_FIX_ROUNDS_FUSE; // only an explicit setting: the parsed config.fix defaults to 1
   const at = heads[w.head];
   const same = (a = [], b = []) => a.length === b.length && [...a].sort().every((x, i) => x === [...b].sort()[i]);
   if (at && same(at.failedBefore, w.failing)) return `fix round ${rounds} with no progress (${w.failing.join(", ")} still red)`;
