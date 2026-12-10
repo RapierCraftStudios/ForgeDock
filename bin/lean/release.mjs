@@ -27,7 +27,7 @@ import { rehearsalStep, parseRehearsalConfig } from "./release-rehearsal.mjs";
 import { budgetReportLine, releaseRuns, detectBudget, readCiPolicy } from "./ci-budget.mjs";
 import { parseNightlyConfig, readNightly, blocksRelease, fileNightlyRed } from "./release-nightly.mjs";
 import { parseBudgetConfig, applyOnExceed, waveReport, trailingMedian, historyFromRoot, gateHistoryFromRoot, releaseMinutes } from "./release-minutes.mjs";
-import { cutSnapshot, writeRecord, checkChain, verifyRelease, defaultBehind, DEFAULT_PATTERN } from "./release-snapshot.mjs";
+import { cutSnapshot, writeRecord, checkChain, verifyRelease, defaultBehind, DEFAULT_PATTERN, forwardPorts, deriveRecord, parseRecord, patternPrefix } from "./release-snapshot.mjs";
 import { createReleaseLedger, writeRelease, readLedger, acquireLease, heartbeat, recordReleaseRound } from "./release-ledger.mjs";
 import { fenced, epochTrailer } from "./release-fence.mjs";
 import { holdCheck, exemptionsSection, runControl, VERBS as CONTROL_VERBS } from "./release-control.mjs";
@@ -38,6 +38,7 @@ import { parseFixConfig } from "./release-fixloop.mjs";
 import { hostPreflightStep, markReadyStep, stagingHealthStep, parsePreflightConfig } from "./release-preflight.mjs";
 import { roleRefusal } from "./release-credentials.mjs";
 import { mergeGuard } from "./release-gate.mjs";
+import { mergeBlackoutKeys, inBlackout } from "./release-blackout.mjs";
 import { shipGuard } from "./acceptance.mjs";
 
 export const RELEASE_STEPS = ["preflight", "host-preflight", "release-pr", "ci-green", "review", "fixes", "mark-ready", "rehearsal", "promotion", "post-merge", "deploy"];
@@ -160,6 +161,8 @@ const snapshotKeys = (r) => {
     ...(r.mode ? { mode: pick(r.mode, ["snapshot", "freeze"], "freeze") } : {}),
     ...(r.branch_pattern ? { branchPattern: String(r.branch_pattern) } : {}),
     ...(r.fix_mode ? { fixMode: pick(r.fix_mode, ["cherry-pick", "recut"], "cherry-pick") } : {}),
+    ...(r.fix_branch ? { fixBranch: pick(r.fix_branch, ["release", "staging"], "staging") } : {}), // release: CI fixes are lanes on release/<id>, forward-ported to staging
+    ...mergeBlackoutKeys(r),
   };
 };
 export const isSnapshot = (config) => config?.mode === "snapshot";
@@ -360,8 +363,24 @@ async function awaitGate({ io, repo, pr, head, gate, fence }) {
   return gate;
 }
 
+/**
+ * `release.merge_blackout`: an automatic merge that falls in a window waits until it ends (`io.sleep`), then the promotion step runs again
+ * from the top on the then-current head (gate, chain and head checks all re-read). @returns `{held: true}` after the wait, or null.
+ */
+async function blackoutHold(ctx, pr) {
+  if (!ctx.config.mergeBlackout?.length) return null;
+  const b = inBlackout(ctx.config.mergeBlackout, ctx.io.now());
+  if (!b) return null;
+  const at = new Date(b.untilMs).toISOString();
+  ctx.io.print?.(`release: GATE_PASS on #${pr}, but merges to ${ctx.def} are blacked out (${b.spec}); holding the merge until ${at}`);
+  (ctx.state.blackoutHolds ??= []).push({ pr, spec: b.spec, until: at }); ctx.save?.();
+  await ctx.io.sleep(Math.max(0, b.untilMs - ctx.io.now()));
+  return { held: true };
+}
+
 async function promotionStep(ctx) {
   const { io, repo, state, opts } = ctx;
+  if (state.release && io.git && ctx.config.fixBranch === "release") { try { await forwardPorts(ctx); } catch { /* best effort: retried at the next resume */ } }
   const { pr } = state.steps["release-pr"].result;
   const view = json(await io.gh(["pr", "view", String(pr), "--repo", repo, "--json", "state,mergeCommit,headRefOid,headRefName"]));
   const head = view?.headRefOid;
@@ -392,6 +411,7 @@ async function promotionStep(ctx) {
   if (gate.deployGate !== "success") return { stopped: true, why: `forge/deploy-gate is ${gate.deployGate ?? "absent"}, not success${gate.deployGate === "failure" ? "" : ` after ${GATE_POLLS} polls`}`, head, gate };
   const acc = await shipGuard({ io, repo, pr, headRef: view?.headRefName }); // #6493: a milestone/* head never merges past the feature-acceptance gate
   if (!acc.ok) return { stopped: true, why: `feature acceptance blocked #${pr}: ${acc.reasons.join("; ")}`, head, gate };
+  if (await blackoutHold(ctx, pr)) return promotionStep(ctx);
   const f = await fenced(ctx.fence, { action: "merge", key: `merge:${pr}:${head}` }, (epoch) => io.gh(["pr", "merge", String(pr), "--repo", repo, "--merge", "--match-head-commit", head, ...(epoch != null ? ["--body", epochTrailer(epoch)] : [])]));
   if (f.refused) return { refused: f.refused, head, gate };
   return { merged: true, head, gate };
@@ -416,10 +436,44 @@ export async function managedPromotion(ctx, { pr, head, headRef = null }) {
   if (!mayMerge(opts, ctx.config)) { io.print(`Release gate passed on #${pr}. Merge when ready:\n  ${cmd}`); return { stopped: true, why: STOP_WHY(ctx.config, "release gate passed"), cmd, head }; }
   const acc = await shipGuard({ io, repo, pr, headRef }); // #6493
   if (!acc.ok) return { stopped: true, why: `feature acceptance blocked #${pr}: ${acc.reasons.join("; ")}`, head };
+  if (await blackoutHold(ctx, pr)) return promotionStep(ctx);
   const f = await fenced(ctx.fence, { action: "merge", key: `merge:${pr}:${head}` }, (epoch) => io.gh(["pr", "merge", String(pr), "--repo", repo, flag, "--match-head-commit", head, "--body", [`Forge-Release: ${state.id}`, ...(epoch != null ? [epochTrailer(epoch)] : [])].join("\n")]));
   if (f.refused) return { refused: f.refused, head };
   return { merged: true, head };
 }
+
+/**
+ * #6899 `forgedock release adopt <PR>`: an open release PR (`release/*` -> default) the tool did not cut. Its head must be a staging snapshot plus
+ * clean `cherry-pick -x` picks of staging commits (`deriveRecord`, verified by `checkChain`). Writes the FORGE:RELEASE marker into the PR body
+ * and a run state whose `preflight` and `release-pr` steps are done, so a resume continues from ci-green. A PR that already carries a record
+ * with a local run state is that release (returned with `existing`). @returns {{id, snapshot, picks, existing?}|{refused: string}}
+ */
+export async function adoptRelease({ io, repo, pr, root, config = {}, staging, def }) {
+  if (!isSnapshot(config)) return { refused: "release adopt needs release.mode: snapshot (a pinned release/<id> branch)" };
+  if (!io.git) return { refused: "release adopt needs io.git" };
+  const v = json(await io.gh(["pr", "view", String(pr), "--repo", repo, "--json", "number,state,baseRefName,headRefName,headRefOid,body,url"]));
+  if (!v) return { refused: `PR #${pr} not found` };
+  if (v.state !== "OPEN") return { refused: `PR #${pr} is ${String(v.state).toLowerCase()}, not open` };
+  if (v.baseRefName !== def) return { refused: `PR #${pr} targets ${v.baseRefName}, not ${def}` };
+  const prefix = patternPrefix(config.branchPattern ?? DEFAULT_PATTERN);
+  if (!String(v.headRefName).startsWith(prefix) && !String(v.headRefName).startsWith("release/")) return { refused: `PR #${pr} head ${v.headRefName} is not a release branch (${prefix}*)` };
+  const prior = parseRecord(v.body);
+  if (prior?.id && ID_RE.test(prior.id)) { const st = openRelease(root, prior.id).load(); if (st) return { id: prior.id, snapshot: st.release?.snapshot ?? prior.snapshot, picks: (st.release?.picks ?? prior.picks ?? []).length, existing: true }; }
+  const id = newReleaseId(io.now());
+  const d = deriveRecord({ git: io.git, staging, def, branch: v.headRefName, head: v.headRefOid, id });
+  if (d.err) return { refused: `PR #${pr} is not a staging snapshot plus clean cherry-picks: ${d.err}` };
+  const all = await bundleList({ io, repo, head: staging, base: def });
+  const bundle = all.filter((p) => p.mergeCommit?.oid && isAncestorSafe(io.git, p.mergeCommit.oid, d.record.snapshot));
+  d.record.bundle = bundle.map((p) => p.number);
+  d.record.issues = [...new Set(bundle.flatMap((p) => (p.closingIssuesReferences ?? []).map((i) => i.number)))].sort((a, b) => a - b);
+  const at = new Date(io.now()).toISOString();
+  const state = { v: 1, id, repo, startedAt: at, held: [], adoptedFrom: pr, release: d.record, releaseBundle: bundle,
+    steps: { preflight: { done: true, at, result: { snapshot: true, adopted: true } }, "release-pr": { done: true, at, result: { pr, head: v.headRefOid, url: v.url, reused: true, adopted: true, branch: v.headRefName } } } };
+  openRelease(root, id).save(state);
+  await writeRecord({ io, repo, state });
+  return { id, snapshot: d.record.snapshot, picks: d.record.picks.length };
+}
+const isAncestorSafe = (git, a, b) => { try { git(["merge-base", "--is-ancestor", a, b]); return true; } catch { return false; } };
 
 const OPTIONAL_STEPS = ["host-preflight", "mark-ready", "deploy"];
 
@@ -591,7 +645,7 @@ export function realReleaseIo({ env = process.env, exec = execFileSync, print = 
 }
 
 const flag = (argv, f) => { const i = argv.indexOf(f); return i >= 0 ? argv[i + 1] : null; };
-export const RELEASE_USAGE = "usage: forgedock release [--repo owner/repo] [--merge] [--watch] [--resume <id>] | forgedock release --request-ci <id> [--repo owner/repo] | forgedock release p0 <#issue | --branch B> [--units a,b] [--preempt] [--yes] | forgedock release fix <release id> --pr <N> [--merge] | forgedock release verify <sha | release id> [--repo owner/repo] | forgedock release recover <release id> [--repo owner/repo] | forgedock release deploy --plan [<release id>] [--sha <sha>] [--json] | forgedock release deploy --resume <release id> [--sha <sha>] | forgedock release rollback <release id> --reason <text> [--to flag|unit|full] [--later id,id] [--repo owner/repo] [--json] | forgedock release plan [--lane auto|train|release|p0] [--milestone <slug>] [--issues N,N] [--repo owner/repo] [--json] | forgedock release start [--plan <id|hash>] [--approve] [--wave train|release|all] [--milestone <slug>] [--repo owner/repo] | forgedock release go <id> [--plan|--merge|--activate <key>] [--repo owner/repo] | forgedock release status [<id>] [--watch] [--interval s] [--json] | forgedock release explain <id | #issue | PR> [--json] | forgedock release check-config [--ref <git ref>] [--coverage] | forgedock release init [--conductor] | forgedock release control <hold|resume|cancel|lane|exempt|freeze|unfreeze> ... --reason <text> [--repo owner/repo] [--json] (the verbs also work as `forgedock release <verb>`) | forgedock release gates [check [--base <ref>] | demote] [--since 30d] [--json] | forgedock release gates record <release-id> --file <jsonl> | forgedock release promote --check|--gate [--sha <sha>] [--digests <file|json>] [--json] | forgedock release promote --attest [--sha <sha>] [--digests <file|json>] [--dry-run] | forgedock release promote --observed pass|fail [--sha <sha>] [--minutes N] | forgedock release promote --report [--last N] | forgedock release promote --images [--base <ref> | --changed a,b] [--previous <file|json>] [--json] | forgedock release report";
+export const RELEASE_USAGE = "usage: forgedock release [--repo owner/repo] [--merge] [--watch] [--resume <id>] | forgedock release --request-ci <id> [--repo owner/repo] | forgedock release p0 <#issue | --branch B> [--units a,b] [--preempt] [--yes] | forgedock release fix <release id> --pr <N> [--merge] | forgedock release adopt <PR> [--repo owner/repo] [--merge] [--no-run] | forgedock release verify <sha | release id> [--repo owner/repo] | forgedock release recover <release id> [--repo owner/repo] | forgedock release deploy --plan [<release id>] [--sha <sha>] [--json] | forgedock release deploy --resume <release id> [--sha <sha>] | forgedock release rollback <release id> --reason <text> [--to flag|unit|full] [--later id,id] [--repo owner/repo] [--json] | forgedock release plan [--lane auto|train|release|p0] [--milestone <slug>] [--issues N,N] [--repo owner/repo] [--json] | forgedock release start [--plan <id|hash>] [--approve] [--wave train|release|all] [--milestone <slug>] [--repo owner/repo] | forgedock release go <id> [--plan|--merge|--activate <key>] [--repo owner/repo] | forgedock release status [<id>] [--watch] [--interval s] [--json] | forgedock release explain <id | #issue | PR> [--json] | forgedock release check-config [--ref <git ref>] [--coverage] | forgedock release init [--conductor] | forgedock release control <hold|resume|cancel|lane|exempt|freeze|unfreeze> ... --reason <text> [--repo owner/repo] [--json] (the verbs also work as `forgedock release <verb>`) | forgedock release gates [check [--base <ref>] | demote] [--since 30d] [--json] | forgedock release gates record <release-id> --file <jsonl> | forgedock release promote --check|--gate [--sha <sha>] [--digests <file|json>] [--json] | forgedock release promote --attest [--sha <sha>] [--digests <file|json>] [--dry-run] | forgedock release promote --observed pass|fail [--sha <sha>] [--minutes N] | forgedock release promote --report [--last N] | forgedock release promote --images [--base <ref> | --changed a,b] [--previous <file|json>] [--json] | forgedock release report";
 
 /** `forgedock release ...`; @returns the process exit code (0 done or stopped at GATE_PASS, 1 refused, 3 blocked on a manual step). */
 export async function releaseFromCli(argv, deps = {}) {
@@ -733,6 +787,18 @@ export async function releaseFromCli(argv, deps = {}) {
     const r = await releaseFix({ id, pr, state: st, save: () => rel.save(st), io, repo, staging: b.staging || DEFAULT_STAGING_BRANCH, def: b.default || "main" });
     if (!r.resume) return r.exit;
     argv = [...r.resume, ...(argv.includes("--merge") ? ["--merge"] : [])];
+  }
+  if (argv[0] === "adopt") { // #6899: take over an open release PR the tool did not cut, then drive it like a resume
+    const pr = Number(String(argv[1] ?? "").replace(/^#/, ""));
+    if (!Number.isSafeInteger(pr) || pr < 1) throw new Error(`release adopt needs a release PR number; ${RELEASE_USAGE}`);
+    let rawA = ""; try { rawA = readFileSync(join(cwd, "forge.yaml"), "utf8"); } catch { /* defaults */ }
+    const repo = flag(argv, "--repo") ?? JSON.parse(String(await io.gh(["repo", "view", "--json", "nameWithOwner"]))).nameWithOwner;
+    const b = readBranches(cwd);
+    const a = await adoptRelease({ io, repo, pr, root: releaseRoot(env), config: readReleaseConfig(rawA), staging: b.staging || DEFAULT_STAGING_BRANCH, def: b.default || "main" });
+    if (a.refused) { io.print(`release adopt: refused: ${a.refused}`); return 1; }
+    io.print(`release adopt: #${pr} ${a.existing ? "is already" : "is now"} release ${a.id} (${a.picks} recorded cherry-pick(s) on snapshot ${String(a.snapshot).slice(0, 12)}); continuing from ci-green`);
+    if (argv.includes("--no-run")) return 0;
+    argv = ["--resume", a.id, ...(flag(argv, "--repo") ? ["--repo", flag(argv, "--repo")] : []), ...(argv.includes("--merge") ? ["--merge"] : [])];
   }
   if (argv[0] === "status" || argv[0] === "explain") return statusCli(argv, { io, cwd, env, deps });
   if (argv[0] === "check-config" || argv[0] === "init") { // #5551: policy file, loaded lazily (release-config imports this module)

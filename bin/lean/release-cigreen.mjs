@@ -22,6 +22,8 @@ import { stampBody } from "./origin-stamp.mjs";
 export const CI_GREEN_MAX_WAIT_MIN = 40;
 /** Statuses the release itself resolves after ci-green (the deploy gate settles at review): never awaited here, or ci-green waits on its own later step until the deadline. */
 export const RELEASE_OWN_CHECKS = ["forge/deploy-gate", "forgedock/verify"];
+/** The managed release gate (#5561): only a `release.managed` repo's verdict; elsewhere ci-green never waits on it. */
+const MANAGED_GATE = "forge/release-gate";
 const SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
 const json = (s) => JSON.parse(String(s || "null"));
 /** `gh api --paginate --jq '.x[] | {..}'` prints one JSON object per line, across all pages. */
@@ -195,6 +197,7 @@ async function waitGreen(ctx, pr, seam) {
   for (;;) {
     const head = await seam.headOf(pr);
     let [checks, required] = [await seam.checks({ pr, head }), await seam.required()];
+    if (!ctx.config?.managed) { required = required.filter((n) => n !== MANAGED_GATE); checks = checks.filter((k) => k.name !== MANAGED_GATE); } // the managed gate is not the verdict here (GATE_PASS + forge/deploy-gate are)
     const rec = headRec(state, head);
     if (rec.reusedFrom === undefined) { const r = await stagingReuse(ctx, seam, head, required); rec.reusedFrom = r?.sha ?? null; rec.stagingPassed = r?.passed ?? []; }
     if (rec.reusedFrom) { // #6603: only the base-relative checks, and checks staging never ran green (#6632: pull_request-only), are awaited on this head
@@ -297,12 +300,34 @@ export async function ciGreenWait(ctx, pr, { noFix = false } = {}) {
         continue;
       }
       if (!w.red || noFix) return w;
-      if (Object.values(ctx.state.fixloop?.heads ?? {}).some((h) => !h.second)) return { blocked: true, reason: `required checks of #${pr} are red again after the fix round (${w.failing.join(", ")}); the one fix round is spent` };
+      if (releaseFixBranch(ctx)) { // `release.fix_branch: release`: fix lanes on release/<id> until CI is green; stop only when a round made no progress
+        const stop = releaseRoundStop(ctx, w);
+        if (stop) return { blocked: true, reason: `required checks of #${pr} are red after ${stop}` };
+      } else if (Object.values(ctx.state.fixloop?.heads ?? {}).some((h) => !h.second)) return { blocked: true, reason: `required checks of #${pr} are red again after the fix round (${w.failing.join(", ")}); the one fix round is spent` };
       const { fixRound, seamOf } = await import("./release-review.mjs");
       const f = await fixRound(ctx, seamOf(ctx), { pr, head: w.head, blocking: [], items: [], guards: [], ciFailing: w.failing.length });
       if (f.blocked) return f;
     }
   } finally { addTiming(ctx, "ci_green_min", Date.now() - t0); }
+}
+
+/** Fix rounds allowed with `release.fix_branch: release` when `ci.fix.max_rounds` is not set: a fuse, not a budget (a no-progress round stops first). */
+export const RELEASE_FIX_ROUNDS_FUSE = 5;
+const releaseFixBranch = (ctx) => ctx.config?.mode === "snapshot" && ctx.config?.fixBranch === "release" && !!ctx.state?.release;
+
+/**
+ * `release.fix_branch: release`: whether another fix round may start on red head `w.head`. Stops when this head was already produced by a fix
+ * round and fails exactly the checks it failed before (no progress), or at the fuse. @returns the stop reason, or null to run the round.
+ */
+export function releaseRoundStop(ctx, w) {
+  const heads = ctx.state.fixloop?.heads ?? {};
+  const rounds = Object.values(heads).filter((h) => !h.second).length;
+  const max = Number(ctx.config?.fix?.max_rounds ?? ctx.config?.fix?.maxRounds) || RELEASE_FIX_ROUNDS_FUSE;
+  const at = heads[w.head];
+  const same = (a = [], b = []) => a.length === b.length && [...a].sort().every((x, i) => x === [...b].sort()[i]);
+  if (at && same(at.failedBefore, w.failing)) return `fix round ${rounds} with no progress (${w.failing.join(", ")} still red)`;
+  if (rounds >= max) return `${rounds} fix round(s) on the release branch (${w.failing.join(", ")}); set ci.fix.max_rounds to allow more`;
+  return null;
 }
 
 /** The `ci-green` release step. A draft release PR (host preflight mode) has no Actions CI yet, so it is recorded as skipped there. */
