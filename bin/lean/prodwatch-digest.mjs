@@ -149,10 +149,11 @@ export async function runDigest({ repo, io, cwd = process.cwd(), config = readDi
     }
     if (num) {
       const body = make();
+      const stamped = stampBody(body, "prodwatch-digest");
       const same = hit && String(hit.body).replace(ORIGIN_RE, "").trim() === body.trim();
-      if (hit && !same) { await io.gh(["issue", "edit", String(num), "-R", repo, "--body", stampBody(body, "prodwatch-digest")]); rows.push({ issue: num, outcome: "digest-updated" }); }
+      if (hit && !same) { await io.gh(["issue", "edit", String(num), "-R", repo, "--body", stamped]); rows.push({ issue: num, outcome: "digest-updated" }); }
       else if (hit) rows.push({ issue: num, outcome: "digest-unchanged" });
-      else if (pending.some((k) => crossed[k])) await io.gh(["issue", "edit", String(num), "-R", repo, "--body", stampBody(body, "prodwatch-digest")]); // record the crossings of the first run
+      else if (pending.some((k) => crossed[k])) await io.gh(["issue", "edit", String(num), "-R", repo, "--body", stamped]); // record the crossings of the first run
     }
   } catch (e) { rows.push({ issue: 0, outcome: "error", detail: String(e?.message ?? e).slice(0, 160) }); }
   return rows;
