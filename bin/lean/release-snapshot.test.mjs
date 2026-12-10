@@ -95,6 +95,14 @@ describe("cherry-picks and the verifier (#5276)", () => {
     return { s, c, fix };
   };
 
+  it("pickFixes records closedIssues from PR body keywords when closingIssuesReferences is empty (#6906)", async () => {
+    const { s } = await blockerWorld();
+    s.w.prs[0].body = "Fixes #31\nRefs #32";
+    s.w.prs[0].title = "fix: blocker";
+    await pickFixes(s.ctx);
+    assert.deepEqual([...s.ctx.closedIssues], [31], "a bare Refs mention is not a closing keyword");
+  });
+
   it("R2: a merged release-blocker fix is cherry-picked onto the branch and recorded in FORGE:RELEASE (state and PR body)", async () => {
     const { s, c, fix } = await blockerWorld();
     const out = await pickFixes(s.ctx);
@@ -269,4 +277,5 @@ describe("lane role may not push release branches (#5561, I12)", () => {
 describe("fixedIssues", () => { it("reads closing keywords from the body when closingIssuesReferences is empty (#6906)", () => {
   const got = fixedIssues({ title: "fix: x", body: "Fixes #12\nRefs #13\nresolves o/r#14", closingIssuesReferences: [{ number: 5 }] });
   assert.deepEqual([...got].sort((a, b) => a - b), [5, 12, 14]);
+  assert.equal(fixedIssues({ title: "prefix #3", body: "unfixed #4, see #5" }).size, 0, "non-closing words and bare mentions do not match");
 }); });
