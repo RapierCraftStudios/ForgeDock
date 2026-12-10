@@ -24,9 +24,14 @@ export function run(cmd, args, opts = {}) {
 
 export const git = (repo, args, opts = {}) => run('git', ['-C', repo, ...args], opts);
 
+// Pure Node PATH lookup: the name never reaches a shell, so a value with `;` or `$(...)` is just a file name (#6882).
 export function commandExists(name) {
-  const r = run('sh', ['-c', 'command -v "$1" >/dev/null 2>&1', 'sh', name], { timeout: 5000 });
-  return r.code === 0;
+  const isExe = (p) => { try { if (!fs.statSync(p).isFile()) return false; fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; } };
+  const n = String(name);
+  if (!n) return false;
+  if (n.includes('/')) return isExe(n);
+  const exts = process.platform === 'win32' ? ['', ...(process.env.PATHEXT || '.EXE;.CMD;.BAT').split(';')] : [''];
+  return (process.env.PATH || '').split(path.delimiter).filter(Boolean).some((d) => exts.some((x) => isExe(path.join(d, n + x))));
 }
 
 // Memoized per process: stepKey runs for every step (twice: cost ordering and execution), and an unmemoized
@@ -151,6 +156,21 @@ export function fileHash(repo, f) {
   try { return sha256(fs.readFileSync(path.join(repo, f))); } catch { return 'missing'; }
 }
 
+// Bracket body -> RegExp class: leading '!' negates, '-' between two literals (in order) is a
+// range, everything else is escaped so it can never break out of or invalidate the class.
+function bracketClass(body) {
+  const esc = (ch) => ch.replace(/[\\\]\[^-]/g, '\\$&');
+  const neg = body.startsWith('!');
+  const cs = [...(neg ? body.slice(1) : body)];
+  let out = '';
+  for (let k = 0; k < cs.length; k++) {
+    if (cs[k + 1] === '-' && k + 2 < cs.length && cs[k].codePointAt(0) <= cs[k + 2].codePointAt(0)) {
+      out += esc(cs[k]) + '-' + esc(cs[k + 2]); k += 2;
+    } else out += esc(cs[k]);
+  }
+  return out === '' ? (neg ? '[^]' : '(?!)') : '[' + (neg ? '^' : '') + out + ']';
+}
+
 // ---- globs (GitHub path-filter semantics: * stops at /, ** crosses it) ----
 export function globToRegex(glob) {
   let re = '';
@@ -164,7 +184,7 @@ export function globToRegex(glob) {
     } else if (c === '?') re += '[^/]';
     else if (c === '[') {
       const j = glob.indexOf(']', i + 1);
-      if (j > i + 1) { re += '[' + glob.slice(i + 1, j).replace(/^!/, '^').replace(/\\/g, '\\\\') + ']'; i = j; } else re += '\\[';
+      if (j > i + 1) { re += bracketClass(glob.slice(i + 1, j)); i = j; } else re += '\\[';
     } else re += c.replace(/[.+^${}()|\\]/g, '\\$&');
   }
   return new RegExp('^' + re + '$');
