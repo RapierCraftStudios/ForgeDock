@@ -151,6 +151,21 @@ export function fileHash(repo, f) {
   try { return sha256(fs.readFileSync(path.join(repo, f))); } catch { return 'missing'; }
 }
 
+// Bracket body -> RegExp class: leading '!' negates, '-' between two literals (in order) is a
+// range, everything else is escaped so it can never break out of or invalidate the class.
+function bracketClass(body) {
+  const esc = (ch) => ch.replace(/[\\\]\[^-]/g, '\\$&');
+  const neg = body.startsWith('!');
+  const cs = [...(neg ? body.slice(1) : body)];
+  let out = '';
+  for (let k = 0; k < cs.length; k++) {
+    if (cs[k + 1] === '-' && k + 2 < cs.length && cs[k].codePointAt(0) <= cs[k + 2].codePointAt(0)) {
+      out += esc(cs[k]) + '-' + esc(cs[k + 2]); k += 2;
+    } else out += esc(cs[k]);
+  }
+  return out === '' ? (neg ? '[^]' : '(?!)') : '[' + (neg ? '^' : '') + out + ']';
+}
+
 // ---- globs (GitHub path-filter semantics: * stops at /, ** crosses it) ----
 export function globToRegex(glob) {
   let re = '';
@@ -164,7 +179,7 @@ export function globToRegex(glob) {
     } else if (c === '?') re += '[^/]';
     else if (c === '[') {
       const j = glob.indexOf(']', i + 1);
-      if (j > i + 1) { re += '[' + glob.slice(i + 1, j).replace(/^!/, '^').replace(/\\/g, '\\\\') + ']'; i = j; } else re += '\\[';
+      if (j > i + 1) { re += bracketClass(glob.slice(i + 1, j)); i = j; } else re += '\\[';
     } else re += c.replace(/[.+^${}()|\\]/g, '\\$&');
   }
   return new RegExp('^' + re + '$');
