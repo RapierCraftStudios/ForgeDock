@@ -16,6 +16,7 @@ export const CATALOGUE = Object.freeze({
   "dependency-upgrade": { kind: "issue", steps: [n("worktree"), n("upgrade", ["worktree"]), n("affected-suite", ["upgrade"]), n("risk-scan", ["upgrade"]), n("ci", ["upgrade"]), n("merge", ["affected-suite", "risk-scan", "ci"])] },
   "flaky-test": { kind: "issue", steps: [n("worktree"), n("rerun", ["worktree"]), n("quarantine", ["rerun"]), n("verify", ["quarantine"]), n("ci", ["quarantine"]), n("merge", ["verify", "ci"])] },
   "epic-tracker": { kind: "tracker", steps: chain("decompose", "report") },
+  environment: { kind: "issue", steps: [n("worktree"), n("dry-run", ["worktree"]), n("report", [])] }, // #6724: the env-unrunnable switch target; no build, no merge
   "deploy-infra": { kind: "issue", steps: [n("worktree"), n("dry-run", ["worktree"]), n("owner-gate", ["dry-run"]), n("deploy", ["owner-gate"]), n("report", [])] },
 });
 
