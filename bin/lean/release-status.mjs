@@ -162,7 +162,7 @@ const item = (rule, config_key, result, detail, would_change = []) => ({ step: +
 const resetSteps = () => { stepNo = 0; };
 const res = (ok) => (ok === null ? "n/a" : ok ? "pass" : "fail");
 
-/** The `FORGE:CLASSIFY` record of an issue (latest comment carrying it): `{files, confidence, source, set_by}` or `null`. */
+/** The `FORGE:CLASSIFY` record of an issue (latest comment carrying it): `{files, confidence, source, set_by}` or `null`. Comments are stripped to a fixed point by the shared `noComments`, so nested or `>`-containing comments cannot leave fragments. */
 function classificationOf(comments) {
   const c = (comments ?? []).map((x) => String(x?.body ?? "")).filter((b) => b.includes("FORGE:CLASSIFY")).at(-1);
   if (!c) return null;
