@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tmpDir } from "../tests/_tmp.mjs";
 import { sweepDue, formatDueSummary } from "./postdeploy-monitor.mjs";
 import { PROBE_MARKER } from "./probe.mjs";
 import { isTrustedIssueComment } from "./prefilter.mjs";
@@ -160,8 +160,8 @@ describe("outcome rows in the monitor sweep (#6654)", () => {
     assert.deepEqual(await sweep(w), []);
   });
   it("sweepDue writes the owner digest only for a repo with an owner_digest section (#6649)", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "digest-"));
-    try {
+    const dir = tmpDir("digest-");
+    {
       const w = world();
       const gh = w.io.gh; w.io.gh = async (a) => (a.slice(0, 2).join(" ") === "issue list" || a[0] === "api" ? "[]" : gh(a));
       assert.deepEqual(await sweep(w, { cwd: dir }), []);
@@ -169,7 +169,7 @@ describe("outcome rows in the monitor sweep (#6654)", () => {
       const rows = await sweep(w, { cwd: dir });
       assert.deepEqual(rows.map((r) => r.outcome), ["digest-created"]);
       assert.equal(formatDueSummary(rows), "monitoring: digest created #77");
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+    }
   });
   it("sweepDue evaluates a closed outcome:pending issue and reports its outcome", async () => {
     const w = world();
