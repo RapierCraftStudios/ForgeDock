@@ -193,6 +193,21 @@ describe("reviewStep", () => {
 describe("fixStep", () => {
   const failed = { pr: 7, head: H1, verdict: "BLOCK DEPLOY", marker: "FORGE:GATE_FAILURE", blocking: [101], filed: [101], ciFailing: 0 };
 
+  it("never passes a delta review while a blocker of the stopped review has no merged fix (#6877)", async () => {
+    const s = fakeSeam();
+    const c = ctx(s, { review: { result: { ...failed, verdict: "APPROVE FOR DEPLOY", marker: "FORGE:GATE_PASS", blocking: [] } } });
+    c.config = {};
+    c.state.id = "rel1";
+    c.state.release = { branch: "release/rel1", snapshot: H1, picks: [] };
+    c.state.blockersSeen = [102];
+    c.git = () => "";
+    c.io.gh = async () => "[]";
+    const r = await fixStep(c);
+    assert.equal(r.verdict, undefined);
+    assert.equal(r.blocked, true);
+    assert.match(r.reason, /#102/);
+  });
+
   it("does nothing on GATE_PASS", async () => {
     const s = fakeSeam();
     const r = await fixStep(ctx(s, { review: { result: { ...failed, verdict: "APPROVE FOR DEPLOY", marker: "FORGE:GATE_PASS" } } }));
