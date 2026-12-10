@@ -56,7 +56,7 @@ export function rewindAfterPick(ctx, { to, prs }) {
  */
 export async function autoPick(ctx, blockers = []) {
   if (!ctx.state?.release || !blockers.length) return null;
-  const out = await pickWithRange(ctx, { issues: blockers });
+  const out = await pickWithRange(ctx, { issues: blockers, requireAll: true }); // #6877: wait until every blocker has a merged fix; the delta review would not see the rest
   if (out.err) return { blocked: true, reason: out.err };
   if (!out.picked.length) return null;
   const pick = rewindAfterPick(ctx, { to: out.to, prs: out.picked });

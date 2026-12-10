@@ -122,7 +122,7 @@ async function namedPrs({ io, repo, staging, nums }) {
  * in the state before the push, so a kill in between is repaired by the push of the last pick at the next call.
  * @returns {{picked: number[]}|{err: string}}
  */
-export async function pickFixes(ctx, { issues = [], prs = null } = {}) {
+export async function pickFixes(ctx, { issues = [], prs = null, requireAll = false } = {}) {
   const { io, git, repo, staging, state } = ctx;
   const rec = state.release;
   if (!rec) return { err: "no FORGE:RELEASE record in the release state" };
@@ -138,6 +138,11 @@ export async function pickFixes(ctx, { issues = [], prs = null } = {}) {
   let list;
   if (prs) { try { list = await namedPrs({ io, repo, staging, nums: prs }); } catch (e) { return { err: String(e?.message ?? e) }; } }
   else list = await blockerPrs({ io, repo, staging, issues });
+  if (requireAll && !prs) { // #6877: a delta review covers only the pick, so no fix is picked until every named blocker has a merged fix
+    const closed = new Set(list.flatMap((p) => (p.closingIssuesReferences ?? []).map((i) => i.number)));
+    const missing = issues.filter((n) => !closed.has(n));
+    if (missing.length) return { picked: [], missing };
+  }
   for (const p of list) {
     const orig = p.mergeCommit.oid;
     if (rec.picks.some((k) => k.orig === orig) || isAncestor(git, orig, head)) continue;
