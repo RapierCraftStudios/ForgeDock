@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
-import { cutSnapshot, pickFixes, revertLast, recut, checkChain, verifyRelease, defaultBehind, cleanupSnapshot, parseRecord, withRecord, branchName, patternPrefix } from "./release-snapshot.mjs";
+import { cutSnapshot, pickFixes, revertLast, recut, checkChain, verifyRelease, defaultBehind, cleanupSnapshot, parseRecord, withRecord, branchName, patternPrefix, fixedIssues } from "./release-snapshot.mjs";
 
 const ENV = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
 const mk = (cwd) => (args, { env, input } = {}) => execFileSync("git", args, { cwd, encoding: "utf8", input, env: { ...process.env, ...ENV, ...env }, stdio: ["pipe", "pipe", "pipe"] });
@@ -265,3 +265,8 @@ describe("lane role may not push release branches (#5561, I12)", () => {
     assert.equal(cleanupSnapshot({ git: s.git, branch: c.branch }).deleted, true);
   });
 });
+
+describe("fixedIssues", () => { it("reads closing keywords from the body when closingIssuesReferences is empty (#6906)", () => {
+  const got = fixedIssues({ title: "fix: x", body: "Fixes #12\nRefs #13\nresolves o/r#14", closingIssuesReferences: [{ number: 5 }] });
+  assert.deepEqual([...got].sort((a, b) => a - b), [5, 12, 14]);
+}); });
