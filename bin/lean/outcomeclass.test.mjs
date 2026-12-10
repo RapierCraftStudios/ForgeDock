@@ -74,7 +74,8 @@ describe("outcome class escalation (#6648)", () => {
 
   it("is off without forge.yaml outcome_class, and reads the threshold", async () => {
     assert.deepEqual(await escalateClasses({ repo: "o/r", io: world([]).io, config: null }), []);
-    assert.equal(readClassConfig("/x", () => "name: a\n"), null);
+    assert.deepEqual(readClassConfig("/x", () => "name: a\n"), { threshold: 3 });
+    assert.equal(readClassConfig("/x", () => "outcome_class:\n  enabled: false\n"), null);
     assert.deepEqual(readClassConfig("/x", () => "outcome_class:\n  threshold: 5\n"), { threshold: 5 });
     assert.deepEqual(readClassConfig("/x", () => "outcome_class:\n  enabled: true\n"), { threshold: 3 });
   });

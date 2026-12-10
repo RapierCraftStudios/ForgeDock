@@ -79,7 +79,10 @@ export async function sweepDue({ repo, cwd = process.cwd(), io, dryRun = false, 
   const found = JSON.parse(String(await io.gh(["issue", "list", "-R", repo, "--state", "open", "--label", MONITORING_LABEL, "--limit", "100", "--json", "number"])));
   const list = (Array.isArray(found) ? found : []).map((i) => i.number).filter(Number.isInteger);
   const pending = await pendingOutcomes({ repo, io }); // #6654
-  if (!list.length && !pending.length && !readClassConfig(cwd)) return [];
+  const escalate = async () => { // #6648: read-only, no git; never fails the sweep
+    try { return (await escalateClasses({ repo, io, cwd, dryRun })).filter((r) => r.outcome.startsWith("class-") || r.outcome === "error").map((r) => ({ issue: r.class ?? 0, ...r })); } catch { return []; }
+  };
+  if (!list.length && !pending.length) return readClassConfig(cwd) ? escalate() : [];
   try { await io.git(["fetch", "origin", def], { cwd }); } catch { /* offline: the local ref */ }
   let defaultSha = null;
   try { defaultSha = String(await io.git(["rev-parse", `origin/${def}`], { cwd })).trim() || null; } catch { /* unknown release */ }
@@ -91,7 +94,7 @@ export async function sweepDue({ repo, cwd = process.cwd(), io, dryRun = false, 
     try { if (!dryRun) await onResult?.(rows[rows.length - 1]); } catch { /* an event sink never fails the sweep */ }
   }
   try { rows.push(...await evaluateOutcomes({ issues: pending, repo, def, cwd, io, now: now(), dryRun, config, env, spawn })); } catch { /* outcome state never fails the monitor sweep */ }
-  try { rows.push(...(await escalateClasses({ repo, io, cwd, dryRun })).filter((r) => r.outcome.startsWith("class-") || r.outcome === "error").map((r) => ({ issue: r.class ?? 0, ...r }))); } catch { /* #6648: class escalation never fails the monitor sweep */ }
+  rows.push(...await escalate());
   return rows;
 }
 

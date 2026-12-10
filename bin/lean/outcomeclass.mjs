@@ -21,14 +21,14 @@ export const CLASS_LINK_MARKER = "FORGE:OUTCOME_CLASS_LINK";
 export const DEFAULT_THRESHOLD = 3;
 const FIELDS = "number,title,body,state,labels,comments,closedByPullRequestsReferences,closedAt";
 
-/** forge.yaml `outcome_class`: `{threshold}` or null when off (the section absent, or `enabled: false`). */
+/** forge.yaml `outcome_class`: `{threshold}` (default 3); null only when the section says `enabled: false`. */
 export function readClassConfig(cwd, read = (p) => readFileSync(p, "utf8")) {
-  try {
-    const sec = parseForgeYaml(read(join(cwd, "forge.yaml")))?.outcome_class;
-    if (sec == null || sec === false || String(sec.enabled) === "false") return null;
-    const n = Number(sec.threshold ?? sec.n);
-    return { threshold: Number.isInteger(n) && n >= 1 ? n : DEFAULT_THRESHOLD };
-  } catch { return null; }
+  let cfg = {};
+  try { cfg = parseForgeYaml(read(join(cwd, "forge.yaml"))) ?? {}; } catch { /* no forge.yaml: the default threshold */ }
+  const sec = cfg.outcome_class ?? cfg.outcome_escalation ?? cfg.repeat_class;
+  if (sec === false || String(sec?.enabled) === "false") return null; // opt out
+  const n = Number(sec?.threshold ?? sec?.n ?? sec?.N ?? sec?.min_closures ?? sec?.escalate_after);
+  return { threshold: Number.isInteger(n) && n >= 1 ? n : DEFAULT_THRESHOLD };
 }
 
 const slug = (s) => String(s ?? "").trim().toLowerCase().replace(/[^a-z0-9._:/-]+/g, "-").replace(/^-+|-+$/g, "");
