@@ -68,6 +68,13 @@ if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; th
   [ "$got" = "BASE=SKIPPED HEAD=UNRUNNABLE" ] && ok "timeout is UNRUNNABLE" || bad "timeout: got '$got'"
 fi
 
+# 9b. #6889: base times out while head passes (hang on the defect): red, not UNRUNNABLE
+if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
+  R9="$TMP/r9"; make_repo "$R9"; fix_head "$R9"
+  got=$(bash "$RG" --repo-path "$R9" --base-ref origin/main --test-cmd 'if [ "$(bash app.sh)" = good ]; then echo "1 passed"; else sleep 5; fi' --timeout 1 2>/dev/null)
+  [ "$got" = "BASE=FAILED HEAD=RAN" ] && ok "base timeout with head RAN is FAILED" || bad "base timeout: got '$got'"
+fi
+
 # 10. usage errors print nothing and exit 2
 out=$(bash "$RG" --repo-path "$R1" 2>/dev/null); rc=$?
 { [ "$rc" -eq 2 ] && [ -z "$out" ]; } && ok "missing args exit 2, empty stdout" || bad "usage: rc=$rc out='$out'"

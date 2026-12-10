@@ -48,6 +48,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 
 // ---------------------------------------------------------------------------
 // Argument parsing
@@ -306,16 +307,27 @@ function specOptsIn(spec, { rule, negId }, strict) {
 // HTML / CSS extraction helpers (tolerant regex scanning — zero deps)
 // ---------------------------------------------------------------------------
 
-function stripComments(html) {
-  return html.replace(/<!--[\s\S]*?-->/g, "");
+// Apply a global replace until the string stops changing, so overlapping input
+// (e.g. `<!<!-- -->-- x -->`) cannot re-form a fresh match after one pass.
+function replaceUntilStable(text, re, replacement) {
+  let prev;
+  do {
+    prev = text;
+    text = text.replace(re, replacement);
+  } while (text !== prev);
+  return text;
 }
 
-function extractInlineStyles(html) {
+export function stripComments(html) {
+  return replaceUntilStable(html, /<!--[\s\S]*?-->/g, "");
+}
+
+export function extractInlineStyles(html) {
   // Concatenate <style>...</style> blocks + all style="..." attributes.
   let css = "";
   const styleBlocks = html.match(/<style[^>]*>([\s\S]*?)<\/style>/gi) || [];
   for (const block of styleBlocks) {
-    css += block.replace(/<\/?style[^>]*>/gi, "") + "\n";
+    css += replaceUntilStable(block, /<\/?style[^>]*>/gi, "") + "\n";
   }
   const styleAttrs = html.match(/style\s*=\s*"([^"]*)"/gi) || [];
   for (const attr of styleAttrs) {
@@ -990,4 +1002,9 @@ function main() {
   process.exit(0);
 }
 
-main();
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  main();
+}

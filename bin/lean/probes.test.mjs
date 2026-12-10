@@ -27,6 +27,11 @@ describe("probe schema (#6713)", () => {
     assert.equal(parseTesterOutput("here: [{\"a\":1}] done").length, 1);
     assert.equal(parseTesterOutput("no json"), null);
   });
+  it("parseTesterOutput terminates on unparsable replies (#6890)", () => {
+    assert.equal(parseTesterOutput("[1, oops]"), null);
+    assert.equal(parseTesterOutput("{\"a\": oops}"), null);
+    assert.deepEqual(parseTesterOutput("Probes for R1 [see below]:\n[{\"a\":1}]"), [{ a: 1 }]);
+  });
 });
 
 describe("tier routing (#6713)", () => {

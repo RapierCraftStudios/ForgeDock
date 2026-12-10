@@ -1271,6 +1271,19 @@ describe("per-kind modes and requirement evidence", () => {
     assert.deepEqual(u({ runs: [], ciCovered: ["V1", "V2"] }), ["R3"]);
     assert.deepEqual(u({ runs: [{ id: "V1", exit: 0 }, { id: "V2", exit: 0 }], reruns: { V2: { rc: 1 } } }), ["R2", "R3"]);
   });
+  it("greenEvidence remote-shaped run: a timed-out engine rerun does not erase the head's recorded green run (#6889)", () => {
+    const c = {
+      requirements: [{ id: "R1", disposition: "deliver" }],
+      deliverables: [{ id: "D1", path: "test/a.test.js", requirements: ["R1"] }],
+      validate: [{ id: "V1", command: "node --test test/a.test.js" }],
+    };
+    assert.deepEqual(unverifiedRequirements(c, { runs: [{ id: "V1", exit: 0 }], reruns: { V1: { rc: 124 } } }), []);
+    assert.deepEqual(unverifiedRequirements(c, { runs: [{ id: "V1", exit: "0" }] }), []);
+    // negatives: a real failing rerun, a failing or absent record still leave it unverified
+    assert.deepEqual(unverifiedRequirements(c, { runs: [{ id: "V1", exit: 0 }], reruns: { V1: { rc: 1 } } }).map((x) => x.id), ["R1"]);
+    assert.deepEqual(unverifiedRequirements(c, { runs: [{ id: "V1", exit: 1 }], reruns: { V1: { rc: 124 } } }).map((x) => x.id), ["R1"]);
+    assert.deepEqual(unverifiedRequirements(c, { runs: [{ id: "V1" }] }).map((x) => x.id), ["R1"]);
+  });
   it("#6266 a test_plan row links a requirement to a deliverable test (pytest id and node:test name), fail closed otherwise", () => {
     const mk = (row, dels) => ({
       requirements: [{ id: "R1", disposition: "deliver" }],

@@ -137,6 +137,14 @@ describe("release status / explain (#5554)", () => {
     } finally { PLANNER_RULES.length = 0; }
   });
 
+  it("R5 classify record survives nested and > containing HTML comments", async () => {
+    const rec = { files: ["a.js"], confidence: 0.9, source: "model", set_by: "bot" };
+    const body = "<!-- FORGE:CLASSIFY -->\n<!-- {x} > y -->\n<!<!-- z -->-- w -->\n" + JSON.stringify(rec);
+    const issues = { 13: { number: 13, title: "fix(api): z", body: "", labels: [{ name: "P2" }], comments: [{ body }] } };
+    const e = await explainIssue({ io: fakeIo({ issues }), repo: REPO, number: 13, state: null });
+    assert.deepEqual(e.classification, rec);
+  });
+
   it("R8: explain #N and explain <PR> JSON are byte-for-byte goldens", async () => {
     const issues = { 40: { number: 40, title: "fix(api): x", body: "", labels: [{ name: "P1" }] } };
     const e = await explainIssue({ io: fakeIo({ issues }), repo: REPO, number: 40, state: null });

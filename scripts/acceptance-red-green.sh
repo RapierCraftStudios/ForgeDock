@@ -59,6 +59,8 @@ run_in() {
   if [ -n "$OUTDIR" ] && [ -d "$OUTDIR" ]; then
     if [ "$dir" = "$REPO" ]; then cp "$out" "$OUTDIR/head.out" 2>/dev/null; elif [ ! -e "$OUTDIR/base.out" ]; then cp "$out" "$OUTDIR/base.out" 2>/dev/null; fi
   fi
+  # #6889: the base timing out while head passed (ReDoS / perf guard hanging on the defect) is the defect showing: red, not environment
+  if [ "$rc" = "124" ] && [ "$dir" != "$REPO" ]; then echo FAILED; return; fi
   case "$rc" in 124|126|127) echo UNRUNNABLE; return ;; esac
   cls=$(bash "$CLS" "$rc" "$out" 2>/dev/null)
   case "$cls" in FAILED|RAN|RAN_NOTHING) ;; *) echo UNRUNNABLE; return ;; esac

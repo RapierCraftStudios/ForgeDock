@@ -61,11 +61,12 @@ export function testerPrompt({ issueBody = "", requirements = [], repoMap = "" }
 /** Extract the probe list from the tester's reply (a bare array or {"probes":[...]}, optionally fenced). */
 export function parseTesterOutput(text) {
   const s = String(text ?? ""), m = s.match(/```(?:json)?\s*([\s\S]*?)```/), body = m ? m[1] : s;
-  const from = Math.min(...["{", "["].map((c) => body.indexOf(c)).filter((i) => i >= 0));
-  if (!Number.isFinite(from)) return null;
-  for (let end = body.length; end > from; end = Math.max(body.lastIndexOf("}", end - 1), body.lastIndexOf("]", end - 1)) + 1) {
-    try { const j = JSON.parse(body.slice(from, end)); return Array.isArray(j) ? j : Array.isArray(j?.probes) ? j.probes : null; } catch { /* shrink */ }
-    if (end <= from + 1) break;
+  const starts = [], ends = [];
+  for (let i = 0; i < body.length; i++) { if (body[i] === "{" || body[i] === "[") starts.push(i); else if (body[i] === "}" || body[i] === "]") ends.push(i); }
+  for (const from of starts) {
+    for (let k = ends.length - 1; k >= 0 && ends[k] > from; k--) {
+      try { const j = JSON.parse(body.slice(from, ends[k] + 1)); return Array.isArray(j) ? j : Array.isArray(j?.probes) ? j.probes : null; } catch { /* shrink */ }
+    }
   }
   return null;
 }

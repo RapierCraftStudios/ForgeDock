@@ -92,13 +92,23 @@ export async function writeRecord(ctx) {
   await io.gh(["pr", "edit", String(pr), "--repo", repo, "--body", withRecord(body, state.release)]);
 }
 
+/**
+ * The issues a merged PR fixes: `closingIssuesReferences` plus the closing keywords (close/fix/resolve) in its title and body.
+ * GitHub fills `closingIssuesReferences` only for PRs into the default branch, so for staging PRs it is always empty (#6906).
+ */
+export function fixedIssues(p) {
+  const out = new Set((p.closingIssuesReferences ?? []).map((i) => Number(i.number)));
+  for (const m of `${p.title ?? ""}\n${p.body ?? ""}`.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[ \t:]+(?:[\w.-]+\/[\w.-]+)?#(\d+)(?!\d)/gi)) out.add(Number(m[1]));
+  return out;
+}
+
 /** Merged staging PRs that fix a blocker: labelled `release-blocker`, or closing one of `issues` or an issue labelled so. */
 async function blockerPrs({ io, repo, staging, issues }) {
   const labelled = new Set((json(await io.gh(["issue", "list", "--repo", repo, "--label", BLOCKER_LABEL, "--state", "all", "--limit", "200", "--json", "number"])) ?? []).map((i) => i.number));
   for (const n of issues) labelled.add(n);
-  const prs = json(await io.gh(["pr", "list", "--repo", repo, "--base", staging, "--state", "merged", "--limit", "200", "--json", "number,mergeCommit,mergedAt,labels,closingIssuesReferences"])) ?? [];
+  const prs = json(await io.gh(["pr", "list", "--repo", repo, "--base", staging, "--state", "merged", "--limit", "200", "--json", "number,title,body,mergeCommit,mergedAt,labels,closingIssuesReferences"])) ?? [];
   return prs
-    .filter((p) => p.mergeCommit?.oid && ((p.labels ?? []).some((l) => l.name === BLOCKER_LABEL) || (p.closingIssuesReferences ?? []).some((i) => labelled.has(i.number))))
+    .filter((p) => p.mergeCommit?.oid && ((p.labels ?? []).some((l) => l.name === BLOCKER_LABEL) || [...fixedIssues(p)].some((n) => labelled.has(n))))
     .sort((a, b) => String(a.mergedAt).localeCompare(String(b.mergedAt)));
 }
 
@@ -106,7 +116,7 @@ async function blockerPrs({ io, repo, staging, issues }) {
 async function namedPrs({ io, repo, staging, nums }) {
   const out = [];
   for (const n of nums) {
-    const v = json(await io.gh(["pr", "view", String(n), "--repo", repo, "--json", "number,state,baseRefName,mergeCommit,mergedAt"]));
+    const v = json(await io.gh(["pr", "view", String(n), "--repo", repo, "--json", "number,title,body,state,baseRefName,mergeCommit,mergedAt,closingIssuesReferences"]));
     if (!v) throw new Error(`PR #${n} not found`);
     if (v.state !== "MERGED" || !v.mergeCommit?.oid) throw new Error(`PR #${n} is ${String(v.state ?? "unknown").toLowerCase()}, not merged: merge the fix into ${staging} first`);
     if (v.baseRefName !== staging) throw new Error(`PR #${n} was merged into ${v.baseRefName}, not ${staging}`);
@@ -138,6 +148,7 @@ export async function pickFixes(ctx, { issues = [], prs = null } = {}) {
   let list;
   if (prs) { try { list = await namedPrs({ io, repo, staging, nums: prs }); } catch (e) { return { err: String(e?.message ?? e) }; } }
   else list = await blockerPrs({ io, repo, staging, issues });
+  ctx.closedIssues = new Set(list.flatMap((p) => [...fixedIssues(p)])); // issues with a merged fix PR (#6877)
   for (const p of list) {
     const orig = p.mergeCommit.oid;
     if (rec.picks.some((k) => k.orig === orig) || isAncestor(git, orig, head)) continue;

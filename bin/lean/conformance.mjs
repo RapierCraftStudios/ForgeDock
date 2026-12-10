@@ -2126,8 +2126,8 @@ export function linkTestPlanDeliverables(c) {
 function greenEvidence(contract, tests, { runs = [], reruns = null, ciCovered = [] } = {}) {
   const green = (v) => {
     const rerun = reruns?.[v.id];
-    if (rerun) return rerun.rc === 0;
-    return (Array.isArray(runs) ? runs : []).some((x) => x?.id === v.id && x.exit === 0) || ciCovered.includes(v.id);
+    if (rerun && rerun.rc !== 124) return rerun.rc === 0; // #6889: an engine rerun that timed out (host load) is no verdict: the recorded head run stands
+    return (Array.isArray(runs) ? runs : []).some((x) => x?.id === v.id && (x.exit === 0 || x.exit === "0")) || ciCovered.includes(v.id);
   };
   return (contract.validate ?? []).filter((v) => tests.some((t) => String(v.command).includes(t) || String(v.command).includes(t.split("/").pop())) && green(v));
 }

@@ -449,6 +449,12 @@ export async function fixStep(ctx) {
     if (s.err) return blocked(s.err);
     res = s.r;
   }
+  if (res.marker === "FORGE:GATE_PASS" && ctx.state.release && ctx.state.blockersSeen?.length) { // #6877: a blocker the picks did not fix is still open: a delta review cannot pass it
+    const auto = await autoPick(ctx, ctx.state.blockersSeen);
+    if (auto?.blocked) return blocked(auto.reason);
+    if (auto?.rewound) return { rewound: true, reason: `picked ${auto.picked.map((n) => `#${n}`).join(" ")} onto ${ctx.state.release.branch}` };
+    return blockedForRerun(ctx, `review blockers ${ctx.state.blockersSeen.map((n) => `#${n}`).join(" ")} have no merged fix on ${ctx.staging}; merge the fixes, then \`forgedock release fix ${ctx.state.id} --pr <N>\` (or resume) cherry-picks them`);
+  }
   if (res.marker === "FORGE:GATE_PASS" && !res.blocking?.length && !res.guards?.length) return { verdict: res.verdict, head: res.head };
   if (res.blocking?.length || res.guards?.length) {
     // #6601: fix forward: the fix lane starts now, its commits are picked onto the release branch and one delta review covers them (no recut).

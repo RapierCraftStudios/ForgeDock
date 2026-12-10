@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
-import { cutSnapshot, pickFixes, revertLast, recut, checkChain, verifyRelease, defaultBehind, cleanupSnapshot, parseRecord, withRecord, branchName, patternPrefix } from "./release-snapshot.mjs";
+import { cutSnapshot, pickFixes, revertLast, recut, checkChain, verifyRelease, defaultBehind, cleanupSnapshot, parseRecord, withRecord, branchName, patternPrefix, fixedIssues } from "./release-snapshot.mjs";
 
 const ENV = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
 const mk = (cwd) => (args, { env, input } = {}) => execFileSync("git", args, { cwd, encoding: "utf8", input, env: { ...process.env, ...ENV, ...env }, stdio: ["pipe", "pipe", "pipe"] });
@@ -94,6 +94,14 @@ describe("cherry-picks and the verifier (#5276)", () => {
     s.w.prs = [{ number: 40, mergeCommit: { oid: fix }, mergedAt: "2026-11-10T13:00:00Z", labels: [{ name: "release-blocker" }], closingIssuesReferences: [] }];
     return { s, c, fix };
   };
+
+  it("pickFixes records closedIssues from PR body keywords when closingIssuesReferences is empty (#6906)", async () => {
+    const { s } = await blockerWorld();
+    s.w.prs[0].body = "Fixes #31\nRefs #32";
+    s.w.prs[0].title = "fix: blocker";
+    await pickFixes(s.ctx);
+    assert.deepEqual([...s.ctx.closedIssues], [31], "a bare Refs mention is not a closing keyword");
+  });
 
   it("R2: a merged release-blocker fix is cherry-picked onto the branch and recorded in FORGE:RELEASE (state and PR body)", async () => {
     const { s, c, fix } = await blockerWorld();
@@ -265,3 +273,9 @@ describe("lane role may not push release branches (#5561, I12)", () => {
     assert.equal(cleanupSnapshot({ git: s.git, branch: c.branch }).deleted, true);
   });
 });
+
+describe("fixedIssues", () => { it("reads closing keywords from the body when closingIssuesReferences is empty (#6906)", () => {
+  const got = fixedIssues({ title: "fix: x", body: "Fixes #12\nRefs #13\nresolves o/r#14", closingIssuesReferences: [{ number: 5 }] });
+  assert.deepEqual([...got].sort((a, b) => a - b), [5, 12, 14]);
+  assert.equal(fixedIssues({ title: "prefix #3", body: "unfixed #4, see #5" }).size, 0, "non-closing words and bare mentions do not match");
+}); });
