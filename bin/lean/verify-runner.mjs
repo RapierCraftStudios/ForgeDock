@@ -38,11 +38,30 @@ export function testerRunPrompt({ requirement = "", probe, dir, scratch, ref, bu
     + `\nReply with {"ran":"<command or script>","observed":"<what happened>","matches":true|false,"output":"<output excerpt>"}.`;
 }
 
-/** Parse one tester observation; null when unusable. */
+/** End index of the balanced, string-aware JSON object starting at `from`; -1 when unbalanced. */
+function objectEnd(body, from) {
+  let depth = 0, str = false;
+  for (let i = from; i < body.length; i++) {
+    const c = body[i];
+    if (str) { if (c === "\\") i++; else if (c === '"') str = false; continue; }
+    if (c === '"') str = true;
+    else if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** Parse one tester observation: the first balanced JSON object with a boolean `matches`, ignoring surrounding prose; null when unusable. */
 export function parseObservation(text) {
-  const s = String(text ?? ""), m = s.match(/```(?:json)?\s*([\s\S]*?)```/), body = m ? m[1] : s, a = body.indexOf("{"), b = body.lastIndexOf("}");
-  if (a < 0 || b < a) return null;
-  try { const j = JSON.parse(body.slice(a, b + 1)); return j && typeof j.matches === "boolean" ? { ran: cut(j.ran, 300), observed: cut(j.observed, 300), matches: j.matches, output: cut(j.output) } : null; } catch { return null; }
+  const s = String(text ?? ""), m = s.match(/```(?:json)?\s*([\s\S]*?)```/);
+  for (const body of m ? [m[1], s] : [s]) {
+    for (let a = body.indexOf("{"); a >= 0; a = body.indexOf("{", a + 1)) {
+      const e = objectEnd(body, a);
+      if (e < 0) continue;
+      try { const j = JSON.parse(body.slice(a, e + 1)); if (j && typeof j.matches === "boolean") return { ran: cut(j.ran, 300), observed: cut(j.observed, 300), matches: j.matches, output: cut(j.output) }; } catch { /* next candidate */ }
+    }
+  }
+  return null;
 }
 
 /** Verdict from the head and base observations (null = the tester gave nothing usable). A failing head is the caller's retry. */

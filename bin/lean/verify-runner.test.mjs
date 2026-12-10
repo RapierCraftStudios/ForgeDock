@@ -93,6 +93,14 @@ describe("verify runner (#6714)", () => {
     assert.equal(consolidatedReport([{ verdict: "pass" }]), ""); assert.deepEqual(reverifySet([{ requirement: "R1", verdict: "fail" }, { requirement: "R2", verdict: "pass" }]), { failed: ["R1"], regression: ["R2"] });
     assert.equal(parseObservation("no"), null); assert.equal(parseObservation('{"matches":"yes"}'), null);
   });
+  it("parseObservation tolerates braces in surrounding prose", () => {
+    const ok = '{"ran":"node x.mjs","observed":"printed {3}","matches":true,"output":"3"}';
+    assert.equal(parseObservation(ok)?.matches, true);
+    assert.equal(parseObservation(ok + "\n\nNote: the {template} path was skipped.")?.matches, true);
+    assert.equal(parseObservation("I ran {the probe} first.\n" + ok)?.matches, true);
+    assert.equal(parseObservation("I ran {the probe} first.\n" + ok)?.observed, "printed {3}");
+    assert.equal(parseObservation('{"a":1} {"matches":"yes"}'), null);
+  });
   it("renderVerify escapes backslash before pipe in the Ran cell", () => {
     const body = renderVerify({ mode: "enforce", results: [{ requirement: "R1", verdict: "pass", action: "a", head: { ran: "a\\|b", observed: "o", output: "" } }] });
     assert.ok(body.includes("| a\\\\\\|b |"), body);
