@@ -42,6 +42,7 @@ function deltaBase(ctx, to) {
 export function rewindAfterPick(ctx, { to, prs }) {
   const { state } = ctx;
   const prior = state.pick;
+  const stopped = state.reviewBlocked;
   // #6877: the delta review covers only the pick: a blocker whose fix is not picked stays tracked, and the verdict step will not pass without it
   const pending = [...new Set([...(state.blockersSeen ?? []), ...(state.reviewBlocked?.blockers ?? [])])];
   const unfixed = ctx.closedIssues ? pending.filter((n) => !ctx.closedIssues.has(n)) : [];
@@ -49,7 +50,7 @@ export function rewindAfterPick(ctx, { to, prs }) {
   for (const s of REWIND) delete state.steps[s];
   delete state.reviewBlocked;
   delete state.blockersSeen; // the delta review finds its own blockers
-  if (unfixed.length) state.blockersSeen = unfixed;
+  if (unfixed.length) { state.blockersSeen = unfixed; if (stopped) state.reviewBlocked = { ...stopped, blockers: unfixed }; } // #6877: the unfixed blockers stay on record
   ctx.save?.();
   return state.pick;
 }
