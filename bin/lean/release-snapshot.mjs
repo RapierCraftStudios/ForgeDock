@@ -13,6 +13,7 @@ const REMOTE = "origin";
 export const PICK_KINDS = ["fix", "main-sync", "revert", "release-pr"];
 import { BLOCKER_LABEL } from "./release-rehearsal.mjs";
 import { roleRefusal } from "./release-credentials.mjs";
+import { stampBody } from "./origin-stamp.mjs";
 /** #5561 (I12): a push to release/* or train/* refuses for a lane-role context, except the one fix push; no credential given means the driver (the release host). */
 const pushRefusal = (credential, branch, fixPush = false) => roleRefusal(credential ?? "driver", "push", { branch, fixPush });
 
@@ -364,7 +365,7 @@ export async function forwardPorts(ctx) {
         try { await io.gh(["label", "create", "release-forward-port", "--repo", repo, "--color", "D93F0B", "--description", "A release-branch fix that must be ported to staging", "--force"]); } catch { /* best effort */ }
         let issue = null;
         for (const labels of [["--label", "release-forward-port"], []]) {
-          try { issue = Number(/\/issues\/(\d+)/.exec(String(await io.gh(["issue", "create", "--repo", repo, "--title", `Forward-port release fix #${pick.pr} to ${staging}`, "--body", body, ...labels])))?.[1]) || null; break; } catch { /* retry without the label */ }
+          try { issue = Number(/\/issues\/(\d+)/.exec(String(await io.gh(["issue", "create", "--repo", repo, "--title", `Forward-port release fix #${pick.pr} to ${staging}`, "--body", stampBody(body, "release-forward-port"), ...labels])))?.[1]) || null; break; } catch { /* retry without the label */ }
         }
         if (relPr) { try { await io.gh(["pr", "comment", String(relPr), "--repo", repo, "--body", `Forward-port of release fix PR #${pick.pr} to \`${staging}\` conflicts${issue ? `: tracked in #${issue}` : ""}.`]); } catch { /* best effort */ } }
         fp[pick.pr] = { status: "conflict", ...(issue ? { issue } : {}) };
