@@ -175,16 +175,15 @@ describe("blocker fix by cherry-pick (#6830)", () => {
     assert.match(auto.reason, /conflicts/);
   });
 
-  it("autoPick waits while any blocker has no merged fix (#6877): nothing is picked, the state keeps the blockers", async () => {
+  it("autoPick of one blocker's fix keeps the unfixed second blocker tracked (#6877)", async () => {
     const s = world();
     const { state } = await cut(s);
     const fix = s.commit("f9.txt", "9\n", "fix: one blocker");
     s.merged(60, fix, [101]);
     state.blockersSeen = [101, 102];
-    const ctx = ctxOf(s, state);
-    assert.equal(await autoPick(ctx, [101, 102]), null);
-    assert.deepEqual(state.release.picks, []);
-    assert.deepEqual(state.blockersSeen, [101, 102]);
+    const auto = await autoPick(ctxOf(s, state), [101, 102]);
+    assert.equal(auto.rewound, true);
+    assert.deepEqual(state.blockersSeen, [102]);
   });
 
   it("refuses a PR that is not merged into staging, a non-snapshot release, an unknown release and a closed release PR", async () => {

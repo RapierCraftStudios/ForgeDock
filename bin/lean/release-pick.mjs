@@ -56,10 +56,13 @@ export function rewindAfterPick(ctx, { to, prs }) {
  */
 export async function autoPick(ctx, blockers = []) {
   if (!ctx.state?.release || !blockers.length) return null;
-  const out = await pickWithRange(ctx, { issues: blockers, requireAll: true }); // #6877: wait until every blocker has a merged fix; the delta review would not see the rest
+  const out = await pickWithRange(ctx, { issues: blockers, });
   if (out.err) return { blocked: true, reason: out.err };
   if (!out.picked.length) return null;
   const pick = rewindAfterPick(ctx, { to: out.to, prs: out.picked });
+  // #6877: the delta review covers only the pick: a blocker without a merged fix stays tracked, and the verdict step will not pass without it
+  const unfixed = blockers.filter((n) => !ctx.closedIssues?.has(n));
+  if (unfixed.length) { ctx.state.blockersSeen = unfixed; ctx.save?.(); }
   return { rewound: true, picked: out.picked, pick };
 }
 
