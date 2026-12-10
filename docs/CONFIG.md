@@ -852,6 +852,29 @@ prod_watch:
 
 ---
 
+## `owner_digest` (OPTIONAL)
+
+Daily outcome-loop digest (#6649, part of #6159): once per UTC day, after merge, `sweepDue` (schedd's timer, `forgedock probe --due`) writes one report into ONE owner digest issue per repo (found by its `FORGE:OWNER_DIGEST` marker, updated in place, never one issue per day). Sections: flags below target exposure with age, outcome-missed counts (`outcome:missed`), open repeat-class issues, and the owner-ask backlog with age. No model call and no lane; a failing adapter marks only its section "unavailable". The section's presence opts the repo in.
+
+```yaml
+owner_digest:
+  flags_command: "./scripts/flag-state.sh"   # prints a JSON list [{flag, since, mode|percent|exposure, lastSeen}]
+  exposure_flags: 3
+  outcome_missed: 5
+  repeat_classes: 2
+  owner_asks: 4
+```
+
+| Key | Type | Required | Description |
+|---|---|---|---|
+| `flags_command` | command | No | Read-only command whose JSON output lists the flags and their state. Targets come from `rollouts` (`target_exposure`, `targets`). Without it the exposure section is "unavailable". |
+| `exposure_flags`, `outcome_missed`, `repeat_classes`, `owner_asks` | integer | No | When a section's count reaches the value, one policy-level issue is filed, linking the digest, once per crossing; a rerun never refiles while that issue is open. Unset = off. |
+| `enabled` | boolean | No | `false` turns the digest off. |
+
+**Commands that use this section**: `forgedock probe --due`, schedd's due sweep
+
+---
+
 ## `selftest` (OPTIONAL)
 
 Settings for `forgedock selftest --live` (see [SELFTEST.md](SELFTEST.md)): a harness that drives the real `gh`, git and `orchestrate` against a disposable sandbox repo, and the `FORGE:SELFTEST` result the staging->main review requires.
