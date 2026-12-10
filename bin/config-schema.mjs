@@ -14,6 +14,7 @@ export const TOP_LEVEL = [
   "post_deploy", "events", "lean", "stats", "verify", "ci", "env", "build", "decomposition", "services", "review", "devdocs",
   "verification", "billing", "adaptive_scripts", "branding", "marketing", "acceptance_probe", "attribution", "autopilot",
   "deploy", "design", "gate", "experiment", "learned", "maintenance", "milestones", "pattern_feeds", "topology", "validate", "outcome_evidence", "northstar", "flow",
+  "outcome_class", "outcome_escalation", "repeat_class", // #6920: post-merge repeat-class escalation (bin/lean/outcomeclass.mjs) and its aliases
 ];
 
 /** Sections whose direct children are a closed set: another child is an unknown key. */
