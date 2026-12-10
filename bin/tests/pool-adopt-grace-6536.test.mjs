@@ -172,3 +172,18 @@ test("silent agent receives no placements", async () => {
   assert.equal(sleepy.ok, false);
   assert.ok(sleepy.silent_for_s >= 600, "the router reports how long it has been silent");
 });
+
+test("direct agent silence: silent_for_s counts from the last answered probe (#6911)", async () => {
+  const f = routerFixture();
+  await f.router.launch({ ...spec("fdrsbx-b-1") });
+  const view = async () => (await request(f.router.handle, "GET", "/agents", "fd")).body.agents.find((a) => a.name === "big");
+  assert.equal((await view()).ok, true);
+  f.up.ok = false; // the direct agent stops answering
+  f.advance(11 * 60_000);
+  const big = await view();
+  assert.equal(big.ok, false);
+  assert.ok(big.silent_for_s >= 600, "a direct agent reports how long it has been silent");
+  const fenced = await request(f.router.handle, "POST", "/sandboxes/fdrsbx-b-1/fence", "fd", {});
+  assert.equal(fenced.status, 200);
+  assert.ok(fenced.body.silent_for_s >= 600, "fence reports the silence the lane's grace check compares against");
+});
