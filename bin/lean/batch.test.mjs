@@ -2427,3 +2427,4 @@ describe("eligibility (#6666)", () => {
     assert.equal(eligibility6666("nope", []), null);
   });
 });
+// #6649: sibling module "prodwatch-digest" (bin/lean/prodwatch-digest.mjs) is not enumerated here.

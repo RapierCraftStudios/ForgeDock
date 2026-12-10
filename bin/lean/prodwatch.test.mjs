@@ -213,14 +213,14 @@ describe("roundOnce", () => {
     await roundOnce({ cfg, io: w2.io, state });
     assert.equal(w2.pages.length, 0);
   });
-  it("collects human-only clusters into one digest issue per day and never files them", async () => {
+  it("collects human-only clusters into one digest issue per repo and never files them", async () => {
     const matrix = [{ class: "credentials", re: /credential/i }];
     const state = {};
     const w = world({ alerts: [alert("Key", "P2", "rotate credential now")] });
     const r = await roundOnce({ cfg, io: w.io, state, humanMatrix: matrix });
     assert.equal(r.filed.length, 0); assert.equal(r.human.length, 1);
     assert.equal(creates(w).length, 1);
-    assert.match(creates(w)[0][3], /owner digest 2026-10-31/);
+    assert.match(creates(w)[0][3], /owner digest$/);
     const w2 = world({ alerts: [alert("Key", "P2", "rotate credential now"), alert("Key2", "P2", "credential expired elsewhere")] });
     await roundOnce({ cfg, io: w2.io, state, humanMatrix: matrix });
     assert.equal(creates(w2).length, 0);
