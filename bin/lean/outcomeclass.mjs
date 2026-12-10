@@ -40,6 +40,8 @@ export function signaturesOf(iss, rec = null) {
   const body = String(iss.body ?? "");
   for (const m of body.matchAll(/\[class:([^\]\s]+)\]/gi)) out.add(slug(m[1]));
   for (const n of names(iss)) { const m = /^(?:class|signature):(.+)$/i.exec(n); if (m) out.add(slug(m[1])); }
+  for (const m of body.matchAll(/^\W*(?:failure[ _-]?class|class|signature|outcome[ _-]?code|code)\s*[:=]\s*`?([A-Za-z][\w.-]*)`?/gim)) out.add(slug(m[1]));
+  for (const k of ["signature", "class", "code", "failure_class", "outcome_code"]) if (!out.size && typeof rec?.[k] === "string") out.add(slug(rec[k]));
   if (!out.size && rec?.check && rec.check !== "declared") out.add(slug(rec.check));
   if (!out.size) { const m = /\b[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+\b/.exec(String(iss.title ?? "")); if (m) out.add(slug(m[0])); }
   out.delete("");
@@ -93,7 +95,8 @@ export async function escalateClasses({ repo, io, cwd = process.cwd(), config = 
     for (const iss of closed) {
       if (seen.has(iss.number) || String(iss.body ?? "").includes(`<!-- ${CLASS_MARKER} -->`) || String(iss.body ?? "").includes("<!-- FORGE:OUTCOME_MISS -->")) continue;
       seen.add(iss.number);
-      const recs = recordsOf(iss), rec = recs[recs.length - 1] ?? null;
+      const recs = recordsOf(iss), lab = names(iss).map((n) => /^outcome:(met|missed)$/.exec(n)?.[1]).find(Boolean);
+      const rec = recs[recs.length - 1] ?? (lab ? { state: lab } : null); // no trusted record: the outcome label still states it
       if (!rec) continue;
       const pr = await Promise.all(prsOf(iss).map((n) => prInfo(io, repo, n, prs)));
       const sigs = new Set(signaturesOf(iss, rec));

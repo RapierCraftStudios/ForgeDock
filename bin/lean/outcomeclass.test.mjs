@@ -66,6 +66,12 @@ describe("outcome class escalation (#6648)", () => {
     assert.equal(third[0].outcome, "class-unchanged"); assert.equal(kinds(w, "issue edit").length, 1);
   });
 
+  it("label-only closures (no trusted record) with a Signature line still escalate", async () => {
+    const w = world([1, 2, 3].map((n) => ({ number: n, title: `t${n}`, body: `Signature: db.timeout`, state: "CLOSED", labels: [{ name: "outcome:missed" }], comments: [], closedAt: `2026-11-0${n}T00:00:00Z` })));
+    const rows = await escalateClasses({ repo: "o/r", io: w.io, config: cfg });
+    assert.equal(rows[0].outcome, "class-opened"); assert.equal(rows[0].signature, "db.timeout");
+  });
+
   it("is off without forge.yaml outcome_class, and reads the threshold", async () => {
     assert.deepEqual(await escalateClasses({ repo: "o/r", io: world([]).io, config: null }), []);
     assert.equal(readClassConfig("/x", () => "name: a\n"), null);
