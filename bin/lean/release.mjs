@@ -713,7 +713,7 @@ export async function releaseFromCli(argv, deps = {}) {
         const offKeys = detectNewOffKeys(rollouts, diffs.join("\n"));
         return { feature, added: offKeys, offKeys };
       },
-      train: async (w) => runReleaseTrain({ io, repo, def, state, save: () => {}, config: { deploy: rp.policy?.deploy }, policy: rp.policy, actor: deps.actor, host: deps.host, date: new Date(io.now()).toISOString().slice(0, 10), n: 1 }, await Promise.all(w.issues.map(async (n) => ({ issue: n, pr: await prOf(n), record: {} })))),
+      train: async (w) => runReleaseTrain({ io, repo, def, state, save: () => {}, config: { deploy: rp.policy?.deploy, ...(rc.mergeBlackout ? { mergeBlackout: rc.mergeBlackout } : {}), ...(rc.mergeBlackoutError ? { mergeBlackoutError: rc.mergeBlackoutError } : {}) }, policy: rp.policy, actor: deps.actor, host: deps.host, date: new Date(io.now()).toISOString().slice(0, 10), n: 1 }, await Promise.all(w.issues.map(async (n) => ({ issue: n, pr: await prOf(n), record: {} })))),
       release: async (w, o) => { const r = await runRelease({ io, repo, opts: { merge: true, lane: "release" }, config: { ...rc, policy: rp.policy, deploy: rp.policy?.deploy, verify: rp.policy?.verify, verifyRisk: o.soak }, branches: readBranches(cwd), root, id }); return { status: r.status === "done" ? "done" : r.status, reason: r.reason }; },
       verify: async (w, r) => ({ verified: r.status === "done" || (await verifyReleaseById({ io, state, save: () => {}, def, policy: rp.policy, lane: "train" })).verified }),
       mergeback: async () => ({ validated: syncValidated(state.sync) || state.sync == null }),
