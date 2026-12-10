@@ -439,3 +439,11 @@ test('parse: tag and field edge shapes keep their meaning (#6880)', () => {
   const [c] = parse('<!-- FORGE:CARD: a --> b -->');
   assert.equal(c.inlineValue, 'a --> b');
 });
+
+test('parse: mid-line line terminators match exactly as before (#6880)', () => {
+  const [a] = parse('<!-- FORGE:BUILDER -->\n**a**:\rx\n**b**: \u2028 y\n**c**: x\ry');
+  assert.deepEqual(a.fields, { a: 'x', b: 'y' });
+  const [b] = parse('<!-- FORGE:CARD:\u2028v1 -->');
+  assert.equal(b.inlineValue, 'v1');
+  assert.deepEqual(parse('<!-- FORGE:CARD: a\u2028b -->'), []);
+});

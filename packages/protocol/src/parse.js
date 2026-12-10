@@ -31,13 +31,18 @@ import { unescapeHtmlCommentDelimiters } from './html-comment-escape.js';
 // `<!--` / `-->` delimiters, then match the trimmed interior with a regex whose
 // quantifiers cannot overlap. Same result as the former single regex
 // /^\s*<!--\s*FORGE:([A-Z_]+)(?::\s*(.*?))?\s*-->\s*$/ : [whole, type, value|undefined].
-const TAG_INTERIOR_RE = /^FORGE:([A-Z_]+)(?::(.*))?$/;
+// The old regex's `.` value excluded line terminators (\n, \r, \u2028, \u2029) but its
+// surrounding `\s*` allowed them, so a value is valid iff its trimmed form has none.
+const TAG_INTERIOR_RE = /^FORGE:([A-Z_]+)(?::([\s\S]*))?$/;
+const LINE_TERMINATOR_RE = /[\n\r\u2028\u2029]/;
 function matchOpeningTag(line) {
   const t = line.trim();
   if (t.length < 7 || !t.startsWith('<!--') || !t.endsWith('-->')) return null;
   const m = t.slice(4, -3).trim().match(TAG_INTERIOR_RE);
   if (!m) return null;
-  return [line, m[1], m[2] !== undefined ? m[2].trimStart() : undefined];
+  if (m[2] === undefined) return [line, m[1], undefined];
+  const value = m[2].trim();
+  return LINE_TERMINATOR_RE.test(value) ? null : [line, m[1], value];
 }
 
 // Sentinel suffixes that appear as inline-values in tags that look like opening tags
@@ -45,9 +50,16 @@ function matchOpeningTag(line) {
 const SENTINEL_SUFFIXES = new Set(['COMPLETE', 'PARTIAL']);
 
 // Matches bold-key lines: **Key**: value  (used for field extraction)
-// Applied to a trimmed line, so the value cannot be all whitespace; callers trim it.
-// No `\s*` before the value: that overlap with `(.+)` was polynomial (#6880).
-const BOLD_FIELD_RE = /^\*\*([^*]+)\*\*\s*:(.+)$/;
+// Applied to a trimmed line. No `\s*` before the value: that overlap with `(.+)` was
+// polynomial (#6880). Same result as /^\*\*([^*]+)\*\*\s*:\s*(.+)$/ (whose `.+`
+// excluded line terminators): the trimmed value must be non-empty with none in it.
+const BOLD_FIELD_RE = /^\*\*([^*]+)\*\*\s*:([\s\S]+)$/;
+function matchBoldField(trimmedLine) {
+  const m = trimmedLine.match(BOLD_FIELD_RE);
+  if (!m) return null;
+  const value = m[2].trim();
+  return value && !LINE_TERMINATOR_RE.test(value) ? [trimmedLine, m[1], value] : null;
+}
 
 // Generic (unknown-type) sentinel patterns, anchored to a whole line — see
 // resolveSentinelState() below for why anchoring matters. (forge#1594)
@@ -154,7 +166,7 @@ function unescapeFieldValue(raw) {
 function extractFields(body) {
   const fields = {};
   for (const line of body.split('\n')) {
-    const m = line.trim().match(BOLD_FIELD_RE);
+    const m = matchBoldField(line.trim());
     if (m) {
       fields[unescapeFieldValue(m[1].trim())] = unescapeFieldValue(m[2].trim());
     }
