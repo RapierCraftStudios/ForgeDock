@@ -1605,6 +1605,15 @@ Deterministic first. No model call is made for: an issue the pre-filter closes a
 
 Shadow exit criterion. Ship in `shadow`; move to `enforce` only when the scorecard (`forgedock scorecard`) shows at least 20 hold-class verdicts (`off-direction` + `challenges-northstar`) and a false-hold rate of at most 10%, where a false hold is a hold-class issue the owner later approves (it merged). The scorecard prints `shadow exit: met | not met | insufficient (k/20)`. Shadow is a calibration period, not a permanent state.
 
+## `outcome_class` (OPTIONAL)
+
+Post-merge repeat-class escalation (#6648, `bin/lean/outcomeclass.mjs`), run by the schedd post-deploy sweep. **Opt-in**: with no `outcome_class` section nothing is escalated (#6919). When N or more closed outcome-class issues share a failure signature and the latest outcome is `missed`, one class issue is opened (or updated in place) with the prior-attempt pack, and later symptom issues of that signature get one pointer comment. Aliases: `outcome_escalation`, `repeat_class`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `outcome_class.threshold` | integer >= 1 | `3` | Closures sharing a signature before a class issue is opened. |
+| `outcome_class.enabled` | bool | `true` when the section is present | `false` turns escalation off while keeping the section. |
+
 ## `post_deploy` (OPTIONAL)
 
 Deferred follow-ups whose items are all post-deploy checks are parked (`awaiting-promotion`, no lane) until the parent's fix is on `branches.default`. Keys: `precondition_cmd` (exit 0 ready, 1 parked) and `min_age` (soak window, e.g. `24h`).

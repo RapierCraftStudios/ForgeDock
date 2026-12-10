@@ -21,12 +21,15 @@ export const CLASS_LINK_MARKER = "FORGE:OUTCOME_CLASS_LINK";
 export const DEFAULT_THRESHOLD = 3;
 const FIELDS = "number,title,body,state,labels,comments,closedByPullRequestsReferences,closedAt";
 
-/** forge.yaml `outcome_class`: `{threshold}` (default 3); null only when the section says `enabled: false`. */
+/**
+ * forge.yaml `outcome_class`: `{threshold}` (default 3). Opt-in (#6919): null when the section is absent (or empty) or says
+ * `enabled: false`, so an upgrade never starts opening class issues in a repo that did not ask for them.
+ */
 export function readClassConfig(cwd, read = (p) => readFileSync(p, "utf8")) {
   let cfg = {};
-  try { cfg = parseForgeYaml(read(join(cwd, "forge.yaml"))) ?? {}; } catch { /* no forge.yaml: the default threshold */ }
+  try { cfg = parseForgeYaml(read(join(cwd, "forge.yaml"))) ?? {}; } catch { return null; /* no forge.yaml: not opted in */ }
   const sec = cfg.outcome_class ?? cfg.outcome_escalation ?? cfg.repeat_class;
-  if (sec === false || String(sec?.enabled) === "false") return null; // opt out
+  if (sec == null || sec === "" || sec === false || String(sec?.enabled) === "false") return null; // absent or opted out
   const n = Number(sec?.threshold ?? sec?.n ?? sec?.N ?? sec?.min_closures ?? sec?.escalate_after);
   return { threshold: Number.isInteger(n) && n >= 1 ? n : DEFAULT_THRESHOLD };
 }
