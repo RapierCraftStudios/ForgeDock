@@ -71,6 +71,15 @@ const EXACT_SYMBOL_BOOST = 3.0;
 // Argument parsing
 // ---------------------------------------------------------------------------
 
+function parseNumberFlag(flag, raw, valid, expected) {
+  const n = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  if (!valid(n)) {
+    process.stderr.write(`[recall] ${flag} must be ${expected} (got ${raw === undefined ? 'nothing' : JSON.stringify(raw)})\n`);
+    process.exit(1);
+  }
+  return n;
+}
+
 function parseArgs(argv) {
   const args = {
     query: [],
@@ -94,10 +103,10 @@ function parseArgs(argv) {
         args.symbol = argv[++i];
         break;
       case '--k':
-        args.k = parseInt(argv[++i], 10) || DEFAULT_K;
+        args.k = parseNumberFlag('--k', argv[++i], n => Number.isInteger(n) && n >= 1, 'a positive integer');
         break;
       case '--min-score':
-        args.minScore = parseFloat(argv[++i]) || DEFAULT_MIN_SCORE;
+        args.minScore = parseNumberFlag('--min-score', argv[++i], Number.isFinite, 'a finite number');
         break;
       case '--kind':
         args.kind = argv[++i];
