@@ -87,4 +87,9 @@ describe("outcome class escalation (#6648)", () => {
     assert.deepEqual(signaturesOf({ title: "stuck on review.escalated again" }), ["review.escalated"]);
     assert.equal(areaOf("src/pay/a.ts"), "src/pay"); assert.equal(areaOf("README.md"), ".");
   });
+
+  it("does not invent a signature from prose, a plain version number or a bare word", () => {
+    assert.deepEqual(signaturesOf({ title: "fix the thing in v1.2 please", body: "nothing structured here" }), []);
+    assert.deepEqual(signaturesOf({ title: "x", labels: [{ name: "bug" }, { name: "outcome:missed" }] }), []);
+  });
 });
