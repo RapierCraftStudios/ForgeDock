@@ -26,14 +26,28 @@ import { unescapeHtmlCommentDelimiters } from './html-comment-escape.js';
 // FORGE tag emission (opening tags and sentinel markers alike) occupies its own line;
 // this anchor makes "is the whole line" the structural test instead of a bare substring
 // search, which previously let field-value text split/corrupt annotations. (forge#1524)
-const OPENING_TAG_RE = /^\s*<!--\s*FORGE:([A-Z_]+)(?::\s*(.*?))?\s*-->\s*$/;
+//
+// Matched in linear time (#6880, CodeQL js/polynomial-redos): trim the line, check the
+// `<!--` / `-->` delimiters, then match the trimmed interior with a regex whose
+// quantifiers cannot overlap. Same result as the former single regex
+// /^\s*<!--\s*FORGE:([A-Z_]+)(?::\s*(.*?))?\s*-->\s*$/ : [whole, type, value|undefined].
+const TAG_INTERIOR_RE = /^FORGE:([A-Z_]+)(?::(.*))?$/;
+function matchOpeningTag(line) {
+  const t = line.trim();
+  if (t.length < 7 || !t.startsWith('<!--') || !t.endsWith('-->')) return null;
+  const m = t.slice(4, -3).trim().match(TAG_INTERIOR_RE);
+  if (!m) return null;
+  return [line, m[1], m[2] !== undefined ? m[2].trimStart() : undefined];
+}
 
 // Sentinel suffixes that appear as inline-values in tags that look like opening tags
 // but are actually completion/partial markers, e.g. <!-- FORGE:CONTEXT:COMPLETE -->
 const SENTINEL_SUFFIXES = new Set(['COMPLETE', 'PARTIAL']);
 
 // Matches bold-key lines: **Key**: value  (used for field extraction)
-const BOLD_FIELD_RE = /^\*\*([^*]+)\*\*\s*:\s*(.+)$/;
+// Applied to a trimmed line, so the value cannot be all whitespace; callers trim it.
+// No `\s*` before the value: that overlap with `(.+)` was polynomial (#6880).
+const BOLD_FIELD_RE = /^\*\*([^*]+)\*\*\s*:(.+)$/;
 
 // Generic (unknown-type) sentinel patterns, anchored to a whole line — see
 // resolveSentinelState() below for why anchoring matters. (forge#1594)
@@ -51,7 +65,7 @@ function resolveSentinelState(body, typeDef) {
   if (!typeDef) {
     // Unknown type — look for generic sentinel patterns. Anchored to require the
     // sentinel to occupy its own (trimmed) line — the same structural test as
-    // OPENING_TAG_RE above. A field value that merely *mentions* sentinel-shaped
+    // matchOpeningTag() above. A field value that merely *mentions* sentinel-shaped
     // text (e.g. **Commits**: ... <!-- FORGE:BUILDER:COMPLETE -->) must not be
     // able to spoof completion; only a sentinel on its own line is real. (forge#1594)
     if (GENERIC_COMPLETE_RE.test(body)) return SentinelState.COMPLETE;
@@ -73,7 +87,7 @@ function resolveSentinelState(body, typeDef) {
   // Anchored to a whole line (with the `m` flag so `^`/`$` match at every line
   // boundary within body, not just start/end of the whole string) — a real
   // sentinel always occupies its own line (see emit.js, which always emits it
-  // that way). This is the sentinel-detection mirror of the OPENING_TAG_RE
+  // that way). This is the sentinel-detection mirror of the matchOpeningTag()
   // anchor above: an unanchored substring test previously let a field value
   // that merely *contains* the sentinel text (e.g. a **Commits** message quoting
   // it) spoof completion for an annotation that was never actually completed.
@@ -169,7 +183,7 @@ export function parse(commentBody) {
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
-    const tagMatch = line.match(OPENING_TAG_RE);
+    const tagMatch = matchOpeningTag(line);
 
     if (!tagMatch) {
       i++;
@@ -208,12 +222,12 @@ export function parse(commentBody) {
     const isReserved = RESERVED_TYPE_NAMES.has(type);
 
     // Collect body lines until the next true annotation opening tag or end of comment.
-    // Sentinel lines like <!-- FORGE:CONTEXT:COMPLETE --> match OPENING_TAG_RE but are
+    // Sentinel lines like <!-- FORGE:CONTEXT:COMPLETE --> match matchOpeningTag() but are
     // closing markers, not new annotation openings — include them in the body.
     const bodyLines = [];
     let j = i + 1;
     while (j < lines.length) {
-      const bodyLineMatch = lines[j].match(OPENING_TAG_RE);
+      const bodyLineMatch = matchOpeningTag(lines[j]);
       if (bodyLineMatch) {
         const bodyLineType = bodyLineMatch[1];
         const bodyLineInlineValue = bodyLineMatch[2] !== undefined ? bodyLineMatch[2].trim() : null;
