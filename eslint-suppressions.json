@@ -104,11 +104,6 @@
       "count": 1
     }
   },
-  "bin/lean/release.mjs": {
-    "no-use-before-define": {
-      "count": 7
-    }
-  },
   "bin/lean/sequence.mjs": {
     "no-use-before-define": {
       "count": 3

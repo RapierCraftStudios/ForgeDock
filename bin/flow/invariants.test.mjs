@@ -54,7 +54,7 @@ describe("workflow invariants (#6721)", () => {
     for (const v of r.violations) assert.ok([...INVARIANTS, "structure"].includes(v.invariant));
   });
   it("every catalogue workflow passes for its issue kind", () => {
-    assert.equal(WORKFLOW_TYPES.length, 9);
+    assert.equal(WORKFLOW_TYPES.length, 10); // #6724: the nine of #6721 plus environment
     for (const t of WORKFLOW_TYPES) assert.deepEqual(validateWorkflow(CATALOGUE[t], { issueKind: CATALOGUE[t].kind }), { ok: true, violations: [] }, t);
   });
   it("steps are codebase-agnostic data: no repo paths", () => {

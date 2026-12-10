@@ -16,7 +16,7 @@ import { escapeHtmlCommentDelimiters } from './html-comment-escape.js';
 
 // A folded field/inline value that is itself (whole, trimmed) shaped like a FORGE
 // opening tag or a generic sentinel line has no legitimate reason to look that way —
-// parse()'s line-anchored matching (see parse.js OPENING_TAG_RE / resolveSentinelState)
+// parse()'s line-anchored matching (see parse.js matchOpeningTag / resolveSentinelState)
 // treats any line matching this shape as live protocol structure. Untrusted text
 // (issue titles, branch names, freeform error/output strings) flowing into emit()
 // must never be able to forge one. (forge#1594)

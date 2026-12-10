@@ -13,6 +13,7 @@ const REQUIRED = Object.freeze({
   FLOW_SELECTED: ["issue", "workflow", "mode"],
   FLOW_SWITCH: ["issue", "from", "to", "evidence"],
   FLOW_TERMINAL: ["issue", "workflow", "outcome"],
+  FLOW_CLASSIFIED: ["issue", "type", "confidence", "source", "mode"], // #6722
 });
 export const FLOW_EVENTS = Object.freeze(Object.keys(REQUIRED));
 

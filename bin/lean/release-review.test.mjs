@@ -37,6 +37,7 @@ function fakeSeam({ heads = [H1], fins = [fin()], summary, lanes = [], jobs = []
     fileDeferred: async ({ items }) => { log.push(["deferred", items.map((i) => i.title)]); return []; },
     fileFixIssue: async () => { log.push(["fix-issue"]); return n++; },
     issueMerged: async () => false,
+    mergedFixPr: async () => null,
     addNotes: async (pr, notes) => log.push(["notes", notes]),
     selfFiling: async () => selfFilingResult,
     runLane: async (a) => { log.push(["lane", a.issue, a.lane]); return lanes[l++] ?? { terminalReason: "merged" }; },

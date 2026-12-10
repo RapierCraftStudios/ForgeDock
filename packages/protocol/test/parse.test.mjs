@@ -403,3 +403,47 @@ test('parse: CARD with inline value "COMPLETE" parses as real annotation (not dr
   assert.equal(annotations[0].type, 'CARD');
   assert.equal(annotations[0].inlineValue, 'COMPLETE');
 });
+
+// #6880: CodeQL js/polynomial-redos (#32-#34). Parsing must stay linear on
+// adversarial lines from untrusted issue/comment bodies.
+const PAD = ' '.repeat(50_000);
+const timed = (body) => { const t = process.hrtime.bigint(); const out = parse(body); return { out, ms: Number(process.hrtime.bigint() - t) / 1e6 }; };
+
+test('parse: unterminated FORGE tag + 50k spaces is linear (#6880)', () => {
+  const { out, ms } = timed(`<!-- FORGE:X:${PAD}`);
+  assert.deepEqual(out, []);
+  assert.ok(ms < 100, `took ${ms} ms`);
+});
+
+test('parse: FORGE tag whose spaces are followed by a non-closer is linear (#6880)', () => {
+  const { out, ms } = timed(`<!-- FORGE:X:${PAD}x`);
+  assert.deepEqual(out, []);
+  assert.ok(ms < 100, `took ${ms} ms`);
+});
+
+test('parse: bold-field key with 50k spaces before a missing colon is linear (#6880)', () => {
+  const { out, ms } = timed(`<!-- FORGE:BUILDER -->\n**a**${PAD}x\n**b**:${PAD}`);
+  assert.equal(out.length, 1);
+  assert.deepEqual(out[0].fields, {});
+  assert.ok(ms < 100, `took ${ms} ms`);
+});
+
+test('parse: tag and field edge shapes keep their meaning (#6880)', () => {
+  const [a] = parse('  <!--   FORGE:CARD:   v1 x -->  ');
+  assert.equal(a.type, 'CARD');
+  assert.equal(a.inlineValue, 'v1 x');
+  assert.deepEqual(parse('<!-- FORGE:X : v -->'), []);
+  assert.deepEqual(parse('text <!-- FORGE:X -->'), []);
+  const [b] = parse('<!-- FORGE:BUILDER -->\n**Key**   :   value  here  \n**Empty**:   ');
+  assert.deepEqual(b.fields, { Key: 'value  here' });
+  const [c] = parse('<!-- FORGE:CARD: a --> b -->');
+  assert.equal(c.inlineValue, 'a --> b');
+});
+
+test('parse: mid-line line terminators match exactly as before (#6880)', () => {
+  const [a] = parse('<!-- FORGE:BUILDER -->\n**a**:\rx\n**b**: \u2028 y\n**c**: x\ry');
+  assert.deepEqual(a.fields, { a: 'x', b: 'y' });
+  const [b] = parse('<!-- FORGE:CARD:\u2028v1 -->');
+  assert.equal(b.inlineValue, 'v1');
+  assert.deepEqual(parse('<!-- FORGE:CARD: a\u2028b -->'), []);
+});

@@ -8,6 +8,8 @@ import { providerLanes } from "../lean/execution.mjs";
 import { makeLedger } from "../lean/ledger.mjs";
 import { createRouter } from "../pool/router.mjs";
 import { createAgent } from "../pool/agent.mjs";
+import { remoteProvider, httpTransport } from "../lean/sandbox-remote.mjs";
+import { join } from "node:path";
 import { tmpDir } from "./_tmp.mjs";
 
 const quiet = { info() {}, warn() {}, error() {} };
@@ -171,4 +173,57 @@ test("silent agent receives no placements", async () => {
   const sleepy = agents.body.agents.find((a) => a.name === "sleepy");
   assert.equal(sleepy.ok, false);
   assert.ok(sleepy.silent_for_s >= 600, "the router reports how long it has been silent");
+});
+
+test("direct agent silence: silent_for_s counts from the last answered probe (#6911)", async () => {
+  const f = routerFixture();
+  await f.router.launch({ ...spec("fdrsbx-b-1") });
+  const view = async () => (await request(f.router.handle, "GET", "/agents", "fd")).body.agents.find((a) => a.name === "big");
+  assert.equal((await view()).ok, true);
+  f.up.ok = false; // the direct agent stops answering
+  f.advance(11 * 60_000);
+  const big = await view();
+  assert.equal(big.ok, false);
+  assert.ok(big.silent_for_s >= 600, "a direct agent reports how long it has been silent");
+  const fenced = await request(f.router.handle, "POST", "/sandboxes/fdrsbx-b-1/fence", "fd", {});
+  assert.equal(fenced.status, 200);
+  assert.ok(fenced.body.silent_for_s >= 600, "fence reports the silence the lane's grace check compares against");
+});
+
+test("direct agent stops answering: lane re-placed on another agent after the grace, old record fenced not deleted (#6911)", async () => {
+  let t = 5_000_000;
+  const hosts = { "big:7711": { up: true, boxes: new Set() }, "small:7711": { up: true, boxes: new Set() } };
+  const calls = [];
+  const fetchFn = async (url, init) => {
+    const u = new URL(url), h = hosts[u.host];
+    calls.push({ host: u.host, line: `${init.method} ${u.pathname}` });
+    if (!h.up) throw new Error("fetch failed");
+    if (u.pathname === "/capacity") return json(200, { cpus_free: 8, mem_free_gb: 16, active: 0 });
+    if (u.pathname === "/sandboxes" && init.method === "POST") { const id = JSON.parse(init.body).spec.id; h.boxes.add(id); return json(201, { id, state: "running" }); }
+    if (u.pathname.endsWith("/result")) return u.host === "small:7711" ? json(200, { terminalReason: "merged", pr: 7 }) : json(404, {});
+    return json(200, { state: "running" });
+  };
+  const router = createRouter({ state_dir: tmpDir("adopt-grace-router-"), lane: { cpus: 2, mem_gb: 3 }, enroll_token: "e", forgedock_token: "fd", abandon_after_s: 1800, repos: {} }, { fetchFn, now: () => t, log: quiet });
+  router.store.data.agents.big = { url: "http://big:7711", token: "t" };
+  // the real remote provider talks to the real router (in-process): only the agents' network and the clock are substituted
+  const routerFetch = async (url, init) => { const u = new URL(url); const r = await request(router.handle, init.method, u.pathname + u.search, "fd", init.body ? JSON.parse(init.body) : undefined); return json(r.status, r.body); };
+  const provider = remoteProvider({ batch: { id: "b", logFile: () => join(tmpDir("adopt-grace-log-"), "x.log") }, repo: "o/r", settings: {}, transport: httpTransport({ endpoint: "http://router", token: "fd", fetchFn: routerFetch }), env: {}, credentials: () => "" });
+  const h = await provider.start({ issue: 1, args: ["--lane", "staging"] });
+  assert.ok(hosts["big:7711"].boxes.has(provider.idFor(1)), "the lane starts on big");
+  const led = makeLedger({ root: tmpDir("adopt-grace-ledger6-"), batch: "b", lane: "sandbox-1", owner: "t", issue: 1 });
+  led.register("sandbox", h.id, { provider: "remote", handle: h });
+  const decisions = [];
+  const lanes = providerLanes({ provider, laneArgs: () => ["--lane", "staging"], ledgerFor: () => led, pollMs: 1, sleep: async () => {}, unreachableWindowMs: 10, adoptGraceMs: 600000, onReplaced: (d) => decisions.push(d) });
+  hosts["big:7711"].up = false; // the direct agent goes down; a healthy one joins
+  router.store.data.agents.small = { url: "http://small:7711", token: "t" };
+  t += 120_000;
+  assert.equal((await lanes.runOne(1, null)).code, "sandbox.unreachable", "inside the grace the lane is deferred and its sandbox kept");
+  assert.equal(decisions.length, 0);
+  t += 600_000; // past adopt_grace_min
+  const r = await lanes.runOne(1, null);
+  assert.equal(r.terminalReason, "merged", "the lane completes on the other agent");
+  assert.equal(decisions.length, 1);
+  assert.deepEqual([decisions[0].oldHost, decisions[0].newHost], ["big", "small"]);
+  assert.ok(hosts["small:7711"].boxes.has(provider.idFor(1)), "re-placed on the healthy agent");
+  assert.ok(!calls.some((c) => c.line.startsWith("DELETE ")), "the old record is fenced, never deleted");
 });

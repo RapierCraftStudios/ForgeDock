@@ -852,6 +852,29 @@ prod_watch:
 
 ---
 
+## `owner_digest` (OPTIONAL)
+
+Daily outcome-loop digest (#6649, part of #6159): once per UTC day, after merge, `sweepDue` (schedd's timer, `forgedock probe --due`) writes one report into ONE owner digest issue per repo (found by its `FORGE:OWNER_DIGEST` marker, updated in place, never one issue per day). Sections: flags below target exposure with age, outcome-missed counts (`outcome:missed`), open repeat-class issues, and the owner-ask backlog with age. No model call and no lane; a failing adapter marks only its section "unavailable". The section's presence opts the repo in.
+
+```yaml
+owner_digest:
+  flags_command: "./scripts/flag-state.sh"   # prints a JSON list [{flag, since, mode|percent|exposure, lastSeen}]
+  exposure_flags: 3
+  outcome_missed: 5
+  repeat_classes: 2
+  owner_asks: 4
+```
+
+| Key | Type | Required | Description |
+|---|---|---|---|
+| `flags_command` | command | No | Read-only command whose JSON output lists the flags and their state. Targets come from `rollouts` (`target_exposure`, `targets`). Without it the exposure section is "unavailable". |
+| `exposure_flags`, `outcome_missed`, `repeat_classes`, `owner_asks` | integer | No | When a section's count reaches the value, one policy-level issue is filed, linking the digest, once per crossing; a rerun never refiles while that issue is open. Unset = off. |
+| `enabled` | boolean | No | `false` turns the digest off. |
+
+**Commands that use this section**: `forgedock probe --due`, schedd's due sweep
+
+---
+
 ## `selftest` (OPTIONAL)
 
 Settings for `forgedock selftest --live` (see [SELFTEST.md](SELFTEST.md)): a harness that drives the real `gh`, git and `orchestrate` against a disposable sandbox repo, and the `FORGE:SELFTEST` result the staging->main review requires.
@@ -1013,6 +1036,8 @@ The forge.yaml reader handles two levels, so the rehearsal block is written as t
 | `mode` | `snapshot` \| `freeze` | No | `freeze` (default) is the original behaviour: the release PR head is `branches.staging`, preflight refuses while a lane runs or a PR targets staging, and every batch is held at K=1 until the job ends. `snapshot` (#5276) cuts `release/<id>` from a staging SHA and opens `release/<id>` → `branches.default`; lanes keep merging to staging and no batch K is touched. A `FORGE:RELEASE` record (snapshot SHA, base/head range, bundle PRs, issues, cherry-picks) is kept in the job state and as a hidden marker in the PR body. Only one release branch may exist at a time. Promotion is unchanged (merge commit, `--match-head-commit`) but is stopped unless the head is the snapshot plus exactly the recorded cherry-picks. The branch is deleted after post-merge; fixes are already on staging, so nothing is back-merged. The rolling-staging model of `snapshot` is described in [Rolling staging](#rolling-staging-no-freeze-6829). |
 | `branch_pattern` | string | No | Snapshot branch name; `{date}` is `YYYYMMDD`, `{n}` counts the day's release PRs. Default `release/{date}-{n}`. Everything under the pattern's prefix before `{` counts as a release in flight. |
 | `fix_mode` | `cherry-pick` \| `recut` | No | Snapshot mode only. `cherry-pick` (default; also `forgedock release fix <id> --pr <N>`, #6830): after a fix merges to staging, the merged commits of PRs labelled `release-blocker`, or closing a `release-blocker` issue or the blocking issue the job filed, are cherry-picked onto `release/<id>` (a clean pick only; a conflict blocks the job) and appended to `FORGE:RELEASE`. `recut` (#6829: the branch is pinned, it no longer moves to the staging tip): the same picks, plus the `main-sync` merge of a p0 that landed on the default branch after the cut. |
+| `fix_branch` | `staging` \| `release` | No | Snapshot mode only. `staging` (default): a red release CI is fixed by a lane on staging whose merge is cherry-picked onto `release/<id>`. `release`: the fix lane works in a worktree of `release/<id>` and opens its fix PR into `release/<id>`; the lane reviews and merges it, the merge is recorded as a `release-pr` pick in `FORGE:RELEASE` (verified by `checkChain`), and release CI reruns. Rounds repeat until CI is green; a round that leaves exactly the same checks red stops the job, as does the fuse (5 rounds, or `ci.fix.max_rounds`). Every merged release fix is forward-ported at once: its change is applied onto the staging tip as a PR into staging (`forward-port/<branch>-pr<N>`, auto-merge requested); a change that does not apply cleanly is filed as a `release-forward-port` issue and flagged on the release PR. Staging keeps taking lane merges the whole time. |
+| `merge_blackout` | string or list | No | Daily windows in which the tool never merges a release PR into the default branch, as `"HH:MM-HH:MM <IANA zone>"` (zone default UTC; a comma-separated string or a list; a window may wrap midnight), e.g. `"07:15-09:15 Asia/Kolkata"`. An automatic merge on GATE_PASS (`promotion: auto`, `auto_merge`, `--merge`) that falls in a window is held: the job waits for the window to end, re-reads the gate on the current head, then merges with `--match-head-commit`. A managed train landing inside a window stops instead and lands on a later run. An invalid entry (bad format or zone, or an empty window) never opens the window: the merge refuses until it is fixed. |
 
 ### Managed release: nightly and budget (#5569)
 
@@ -1288,6 +1313,7 @@ These keys are rejected by `release check-config` until their phase ships:
 | `forgedock release` | Run the staging to default release as one resumable job (`--merge`, `--watch`, `--resume <id>`). |
 | `forgedock release p0` | Hotfix lane for an issue or branch (`--units`, `--preempt`, `--yes`). |
 | `forgedock release fix` | `fix <release id> --pr <N> [--merge]` (#6830): cherry-pick a merged staging PR (a blocker fix) onto the pinned release branch, then resume the job: CI on the new head, one delta review of the pick, gate, merge on GATE_PASS. |
+| `forgedock release adopt` | `adopt <PR> [--repo R] [--merge] [--no-run]` (#6899, snapshot mode): take over an open release PR the tool did not cut. Its head must be a staging snapshot plus clean `cherry-pick -x` picks of staging commits; the tool writes the `FORGE:RELEASE` marker and a run state, then continues like `--resume` from `ci-green` (`--no-run` only records). Refuses, with the reason, a head carrying any other commit. |
 | `forgedock release verify` | Verify a release sha, or re-run deploy verification of a release id. |
 | `forgedock release recover` | Recover a release that stopped mid-deploy. |
 | `forgedock release deploy` | Deploy stage engine (`deploy.engine`): `--plan [<id>] [--sha]` lists the stages that would run and why; `--resume <id> [--sha]` continues from the first failed or incomplete stage. |
@@ -1578,6 +1604,15 @@ Deterministic first. No model call is made for: an issue the pre-filter closes a
 | `northstar.path` | string | `NORTHSTAR.md` | Repo-relative path of the North Star. |
 
 Shadow exit criterion. Ship in `shadow`; move to `enforce` only when the scorecard (`forgedock scorecard`) shows at least 20 hold-class verdicts (`off-direction` + `challenges-northstar`) and a false-hold rate of at most 10%, where a false hold is a hold-class issue the owner later approves (it merged). The scorecard prints `shadow exit: met | not met | insufficient (k/20)`. Shadow is a calibration period, not a permanent state.
+
+## `outcome_class` (OPTIONAL)
+
+Post-merge repeat-class escalation (#6648, `bin/lean/outcomeclass.mjs`), run by the schedd post-deploy sweep. **Opt-in**: with no `outcome_class` section nothing is escalated (#6919). When N or more closed outcome-class issues share a failure signature and the latest outcome is `missed`, one class issue is opened (or updated in place) with the prior-attempt pack, and later symptom issues of that signature get one pointer comment. Aliases: `outcome_escalation`, `repeat_class`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `outcome_class.threshold` | integer >= 1 | `3` | Closures sharing a signature before a class issue is opened. |
+| `outcome_class.enabled` | bool | `true` when the section is present | `false` turns escalation off while keeping the section. |
 
 ## `post_deploy` (OPTIONAL)
 

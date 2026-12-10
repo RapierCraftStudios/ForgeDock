@@ -137,3 +137,19 @@ describe("web wave purge gate", () => {
     assert.equal(r.status, "live"); assert.deepEqual(got.units, ["web"]); assert.equal(state.train.state, "LIVE");
   });
 });
+
+describe("release.merge_blackout stops a train before anything is cut", () => {
+  it("returns stopped with no git push or gh call inside a window, and on an invalid window", async () => {
+    const { runReleaseTrain } = await import("./release-train.mjs");
+    const { mergeBlackoutKeys } = await import("./release-blackout.mjs");
+    const calls = [];
+    const io = { now: () => Date.parse("2026-12-10T02:00:00Z"), git: (a) => { calls.push(["git", ...a]); return ""; }, gh: async (a) => { calls.push(a); return ""; } };
+    const base = { io, repo: "o/r", def: "main", state: { id: "r1" }, save() {}, policy: {}, date: "2026-12-10", n: 1 };
+    const deploy = { pipelines: { service: { workflow: "deploy.yml" } } };
+    const inWin = await runReleaseTrain({ ...base, config: { deploy, ...mergeBlackoutKeys({ merge_blackout: "07:15-09:15 Asia/Kolkata" }) } }, { prs: [] });
+    assert.equal(inWin.status, "stopped"); assert.match(inWin.reason, /blacked out/);
+    const bad = await runReleaseTrain({ ...base, config: { deploy, ...mergeBlackoutKeys({ merge_blackout: "nope" }) } }, { prs: [] });
+    assert.equal(bad.status, "stopped");
+    assert.deepEqual(calls, []);
+  });
+});

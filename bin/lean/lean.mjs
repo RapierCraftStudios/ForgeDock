@@ -416,7 +416,7 @@ export async function runCore(o) {
   const ghMeter = makeGhMeter(), ghBudgetAtStart = o.io?.ghBudget?.stats?.() ?? null; // GH_CALLS: this lane's gh calls by kind (requested) next to what reached GitHub
   if (typeof o.io?.gh === "function") { const rawIo = o.io; o = { ...o, io: new Proxy(rawIo, { get: (t, k, r) => (k === "gh" ? ghMeter.wrap(Reflect.get(t, k, r).bind(t)) : Reflect.get(t, k, r)) }) }; }
   const { issue, repo, lane: requestedLane = null, laneOverride = false, branches = {}, cwd, dir, io, builderModel = null, reviewerModel = DEFAULT_REVIEWER_MODEL, fixModel = null,
-    toolchainOverride = null, testRunners = null, coupledFiles = null, validateRecipes = null, validateRegenerate = null, validateCatalogSources = null, routeReachability = null, docsConfig = null, launchSurfaces = null, outcomeEvidenceConfig = null, ciBudget = null, pagesConfig = null, designConfig = null, prodParity = null, envSetup = null, ciMaxMinutes = 360, mergeTrain = "off", holdMergesDuringReleaseCi = true, conformance = "shadow", conformanceKinds = null, conformanceMutation = "off", reviewIncomplete = "needs-human", reviewShardFiles = 40, reviewMinCoverage = 0.8, reproTest = "prefer", reproQuality = "shadow", closeParent = false, maxRequirements = DEFAULT_MAX_REQUIREMENTS, mergeWait = "required", maxSessionLimitPauses = DEFAULT_MAX_SESSION_LIMIT_PAUSES, cliIdleMinutes = 15, cliMaxMinutes = 180, cliBusyMinutes = 45, contextCeilingTokens = null, contextWindowShare = WINDOW_SHARE, contextRestartCostUsd = RESTART_COST_USD, contextCeilingBySize = null, routeHandoffTokens: routeHandoffCfg = null, splitPlan = false, turnBudgets = null, laneLimits = null, maxMergeRetries = 5, contractMaxCorrections = 3, reviewMaxResumes = 3, sessionLimitMaxWaitMs = DEFAULT_SESSION_LIMIT_WAIT_MS, contextWaitSeconds = 5, onProgress = () => {}, emitTelemetry = null, random = Math.random } = o;
+    flowMode = "off", toolchainOverride = null, testRunners = null, coupledFiles = null, validateRecipes = null, validateRegenerate = null, validateCatalogSources = null, routeReachability = null, docsConfig = null, launchSurfaces = null, outcomeEvidenceConfig = null, ciBudget = null, pagesConfig = null, designConfig = null, prodParity = null, envSetup = null, ciMaxMinutes = 360, mergeTrain = "off", holdMergesDuringReleaseCi = true, conformance = "shadow", conformanceKinds = null, conformanceMutation = "off", reviewIncomplete = "needs-human", reviewShardFiles = 40, reviewMinCoverage = 0.8, reproTest = "prefer", reproQuality = "shadow", closeParent = false, maxRequirements = DEFAULT_MAX_REQUIREMENTS, mergeWait = "required", maxSessionLimitPauses = DEFAULT_MAX_SESSION_LIMIT_PAUSES, cliIdleMinutes = 15, cliMaxMinutes = 180, cliBusyMinutes = 45, contextCeilingTokens = null, contextWindowShare = WINDOW_SHARE, contextRestartCostUsd = RESTART_COST_USD, contextCeilingBySize = null, routeHandoffTokens: routeHandoffCfg = null, splitPlan = false, turnBudgets = null, laneLimits = null, maxMergeRetries = 5, contractMaxCorrections = 3, reviewMaxResumes = 3, sessionLimitMaxWaitMs = DEFAULT_SESSION_LIMIT_WAIT_MS, contextWaitSeconds = 5, onProgress = () => {}, emitTelemetry = null, random = Math.random } = o;
   // #6207: one builder session by default. The plan session is always resumed by the build (no digest restart); `engine.split_plan: true` restores the
   // two-session path, where a plan above engine.route_handoff_tokens (default 40000) hands the build a digest. An explicit route_handoff_tokens wins.
   const routeHandoffTokens = routeHandoffCfg ?? (splitPlan === true ? 40000 : 0);
@@ -536,6 +536,7 @@ export async function runCore(o) {
     usage.input += u.input_tokens ?? 0; usage.output += u.output_tokens ?? 0;
     usage.cache += (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
   }
+  let flowLane = null; // #6724: the flow-ab lane state (flow.mode ab only)
   let iss; // the issue as read at intake; declared early so the comment helpers below can see it
   const localPosts = []; // #5979: comments this lane created, so a second post in the same run sees them
   const allComments = () => [...(iss?.comments ?? []), ...localPosts];
@@ -876,6 +877,7 @@ export async function runCore(o) {
     const ghCalls = ghCallsEvent({ meter: ghMeter, budget: io.ghBudget, since: ghBudgetAtStart });
     ev(ghCalls);
     Object.assign(term, { gh_calls: ghCalls.requested.total, gh_graphql: ghCalls.requested.graphql, gh_rest: ghCalls.requested.rest });
+    if (flowLane) { try { ev(flowLane.terminal(reason, { ...(firstPassOf(builderTriggers) != null ? { first_pass: firstPassOf(builderTriggers) } : {}), rounds: builderTriggers.length, usd: usage.cost_usd, wall_ms: term.wall_ms })); } catch { /* #6724: logging never blocks the end */ } }
     ev({ ...term, phases });
     await emit({ ...term, ...flattenPhases(phases) });
     try { writeDigest({ issue, repo, reason, code, detail, T, usage, wallMs: term.wall_ms ?? null, placement: process.env.FORGE_PLACEMENT ?? null, files: String(await git(["diff", "--name-only", `${base}...HEAD`]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean) }); } catch { /* #6338: the digest is best effort */ }
@@ -1638,6 +1640,7 @@ export async function runCore(o) {
   }
   /** Files a split's sub-issues, posts FORGE:DECOMPOSED and ends the lane "decomposed" (the builder block of #4396 and the up-front decision of #6563). */
   async function fileSplit(b, s, refs) {
+      if (flowLane) { const sw = flowLane.switchTo("tracker", `split into ${b.subissues.length} sub-issue(s)`); if (sw) ev(sw); } // #6724: decompose only
       const filed = [];
       try {
         for (const sub of b.subissues) {
@@ -1826,6 +1829,18 @@ export async function runCore(o) {
   try {
     iss = JSON.parse(await ghc(["issue", "view", String(issue), "-R", repo, "--json", "number,title,body,state,comments,labels,updatedAt,createdAt,milestone,author"]));
     ev(buildInputSnapshot(iss)); // #6420: the lane input, engine markup stripped, from this same read
+    if (flowMode !== "off") { // #6722: shadow classification, logged and used for nothing else; fail open
+      try {
+        const { classifyFlowType } = await import("../flow/classify.mjs");
+        const c = await classifyFlowType({ issue: iss, labels: iss.labels, runner: io.runner, cwd });
+        ev({ event: "FLOW_CLASSIFIED", issue, type: c.type, confidence: c.confidence, source: c.source, mode: flowMode });
+        if (flowMode === "ab") { // #6724: the live arm: assignment (propensity logged) and FLOW_SELECTED; a killed type stays on the fixed pipeline
+          const { makeFlowLane } = await import("../flow/ab.mjs"), st = (flowLane = makeFlowLane({ issue, mode: flowMode, type: c.type, killed: o.flowKilled ?? [] })).start();
+          if (st.decision) { decisionLog.push(st.decision); ev(st.decision); await emit(st.decision); }
+          ev(st.selected);
+        }
+      } catch { /* classification never blocks a lane */ }
+    }
   } catch (e) {
     if (e?.deferCode) return finish("deferred", e.deferDetail ?? String(e.message), { code: e.deferCode, ...(e.retryInSeconds ? { retryInSeconds: e.retryInSeconds } : {}), ...(e.backendId ? { backendId: e.backendId } : {}), ...(e.cliResult != null ? { cliResult: e.cliResult } : {}), ...(typeof e.cliIsError === "boolean" ? { cliIsError: e.cliIsError } : {}), ...(e.account ? { account: e.account } : {}) }, e.deferCode); // #4662; #5168 backendId
     return finish("engine-error", `cannot read issue: ${e.message}`);
@@ -2588,6 +2603,7 @@ export async function runCore(o) {
             const key = `base.red ${base}@${head.slice(0, 12)}`;
             if (!hasAdmitComment(allComments(), key)) { try { await post("FORGE:ADMIT_PROBE", baseRedComment({ base, sha: head, failing: h.failing })); } catch (e) { T.anomalies.push(`Admit probe comment not posted: ${String(e?.message ?? e).slice(0, 160)}`); } }
             const detail = `base ${base} is red on required check(s) ${h.failing.map((f) => `${f.name}${f.url ? ` (${f.url})` : ""}`).join(", ")}, which this issue does not touch; deferred before any builder session`;
+            if (flowLane) { const sw = flowLane.switchTo("base_red", detail); if (sw) ev(sw); } // #6724
             await rec({ outcome: "base_red", code: OUTCOME_CODES.BASE_RED, detail, checks: h.failing.map((f) => ({ name: f.name, url: f.url })) });
             T.decisions.push(`Admit probe: ${detail}`);
             return await finish("deferred", detail, { code: OUTCOME_CODES.BASE_RED, retryInSeconds: 900 }, OUTCOME_CODES.BASE_RED);
@@ -3763,6 +3779,7 @@ export async function runCore(o) {
           if (bad.length) {
             for (const x of bad) unrunnableCmds.add(x.command);
             ev({ event: "PRECHECK_UNRUNNABLE", code: ENV_UNRUNNABLE, phase: "probe", commands: bad.map((x) => x.command) });
+            if (flowLane) { const sw = flowLane.switchTo("env_unrunnable", bad.map((x) => x.command).join("; ")); if (sw) ev(sw); } // #6724
             T.anomalies.push(`${ENV_UNRUNNABLE}: collection probe failed in this environment (not a code failure); left to CI: ${bad.map((x) => `\`${x.command}\``).join(", ")}`);
             picked = pickChecks();
           }

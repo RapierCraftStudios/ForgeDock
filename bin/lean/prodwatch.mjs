@@ -207,16 +207,16 @@ export async function roundOnce({ cfg, io, state = {}, dryRun = false, label = D
   return rep;
 }
 
-/** One owner digest issue per UTC day: created on the first human-only item, edited as more arrive. */
+/** One owner digest issue per repo (#6649): created on the first human-only item, then edited in place; the day only resets the item list. */
 async function digest({ rep, state, io, label, nowMs, write, dryRun }) {
   if (!rep.human.length) return;
-  const day = DAY(nowMs), d = state.digest?.date === day ? state.digest : { date: day, issue: null, items: [] };
+  const day = DAY(nowMs), d = state.digest?.date === day ? state.digest : { date: day, issue: state.digest?.issue ?? null, items: [] };
   const fresh = rep.human.filter((h) => !d.items.some((x) => x.fp === h.fp));
   const items = [...d.items, ...fresh];
   rep.digest = { date: day, items };
   if (!fresh.length || dryRun) return;
   const body = `Human-only actions prod-watch will not take (${day}):\n\n${items.map((x) => `- ${x.class}: ${neutralize(x.title)} (fp ${x.fp})`).join("\n")}\n`;
-  const title = `prod-watch owner digest ${day}`;
+  const title = "prod-watch owner digest";
   // State is persisted only after the gh write succeeds, so a failed write is retried next round.
   if (d.issue) {
     if (await write("digest edit", () => io.gh(["issue", "edit", String(d.issue), "--body", body])) !== null) state.digest = { date: day, issue: d.issue, items };

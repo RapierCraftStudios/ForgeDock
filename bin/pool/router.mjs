@@ -228,8 +228,9 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   const POLL_MAX_WAIT_S = 55, pollOfflineMs = (cfg.poll_offline_s ?? 60) * 1000;
   const pollState = (name) => { let st = pollSt.get(name); if (!st) pollSt.set(name, st = { q: [], waiter: null, seen: 0 }); return st; };
   const bootAt = now();
-  /** #6536: whole seconds since a poll-transport agent last polled (0 while a poll is open); null for any other agent. */
-  const silentFor = (name, a) => { if (a?.transport !== "poll") return null; const st = pollSt.get(name); return st?.waiter ? 0 : Math.round(Math.max(0, now() - (st?.seen || bootAt)) / 1000); };
+  const lastOk = new Map(); // #6911: direct agent -> last answered /capacity probe (its silence clock; poll agents use pollSt.seen)
+  /** #6536: whole seconds since a poll-transport agent last polled (0 while a poll is open); #6911: a direct agent counts from its last answered /capacity probe (router boot if none). */
+  const silentFor = (name, a) => { if (a?.transport !== "poll") return a ? Math.round(Math.max(0, now() - (lastOk.get(name) ?? bootAt)) / 1000) : null; const st = pollSt.get(name); return st?.waiter ? 0 : Math.round(Math.max(0, now() - (st?.seen || bootAt)) / 1000); };
   const silent = (c) => c.silent_for_s > pollOfflineMs / 1000; // #6536: no new lane on an agent past the poll window
   const pollOnline = (name) => { const st = pollSt.get(name); return Boolean(st && (st.waiter || now() - st.seen <= pollOfflineMs)); };
   function pollCall(a, method, path, body, timeoutMs = 15000) {
@@ -296,11 +297,12 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
       try {
         const r = await agentCall(a, "GET", "/capacity", undefined, 5000);
         if (r.ok && Number.isInteger(r.data?.lane_target)) reportedTarget.set(name, r.data.lane_target); else reportedTarget.delete(name);
+        if (r.ok && a.transport !== "poll") lastOk.set(name, now());
         if (!r.ok) dropPending(name);
         if (r.ok && r.data?.pending_upgrade) upgradeHold.add(name); // the agent says it drains: hold even after a router restart
         else if (r.ok) upgradeHold.delete(name); // restarted (or never pending): the configured ceiling applies again
         if (r.ok) upgradeInWindow(name, a, r.data); // #6537
-        out.push(r.ok ? { name, ok: true, ...(a.transport ? { transport: a.transport } : {}), ...r.data } : { name, ok: false, error: `HTTP ${r.status}` });
+        out.push(r.ok ? { name, ok: true, ...(a.transport ? { transport: a.transport } : {}), ...r.data } : { name, ok: false, ...(a.transport ? { transport: a.transport } : {}), ...(silentFor(name, a) !== null ? { silent_for_s: silentFor(name, a) } : {}), error: `HTTP ${r.status}` });
       } catch (e) { reportedTarget.delete(name); dropPending(name); out.push({ name, ok: false, ...(a.transport ? { transport: a.transport } : {}), ...(silentFor(name, a) !== null ? { silent_for_s: silentFor(name, a) } : {}), error: String(e.message ?? e) }); }
     }
     return out;
