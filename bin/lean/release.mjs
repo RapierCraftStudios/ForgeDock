@@ -109,7 +109,7 @@ function managedKeys(raw, r) {
   if (r.managed === undefined || off2(r.managed)) return {};
   let y = {}; try { y = parseForgeYaml(String(raw ?? "")) ?? {}; } catch { y = {}; }
   return { nightly: parseNightlyConfig(y.nightly), budget: parseBudgetConfig(y.budget) };
-};
+}
 function off2(v) { return ["false", "off", "no", "0", ""].includes(String(v ?? "").trim().toLowerCase()); }
 
 /**
@@ -152,7 +152,7 @@ function freezeKeys(raw, r) {
   let f = {}; try { f = parseForgeYaml(String(raw ?? ""))?.freeze ?? {}; } catch { f = {}; }
   const on = f.intake_auto_resume !== undefined && !["false", "off", "no", "0", ""].includes(String(f.intake_auto_resume).trim().toLowerCase());
   return { ...(on ? { intakeAutoResume: true } : {}), ...(r.tracker ? { tracker: r.tracker } : {}) };
-};
+}
 
 /** `{mode, branchPattern, fixMode}` only when configured (#5276): mode `snapshot` cuts release/<id>; anything else is `freeze`. */
 function snapshotKeys(r) {
@@ -164,11 +164,11 @@ function snapshotKeys(r) {
     ...(r.fix_branch ? { fixBranch: pick(r.fix_branch, ["release", "staging"], "staging") } : {}), // release: CI fixes are lanes on release/<id>, forward-ported to staging
     ...mergeBlackoutKeys(r),
   };
-};
+}
 export const isSnapshot = (config) => config?.mode === "snapshot";
 
 /** `{rehearsal}` / `{preflight}` only when configured, so the config of a repo without them keeps its shape. */
-function optKeys(r) { const rehearsal = parseRehearsalConfig(r), preflight = parsePreflightConfig(r); return { ...(r?.allow_red_staging === true || String(r?.allow_red_staging).toLowerCase() === "true" ? { allowRedStaging: true } : {}), ...(rehearsal ? { rehearsal } : {}), ...(preflight ? { preflight } : {}) }; };
+function optKeys(r) { const rehearsal = parseRehearsalConfig(r), preflight = parsePreflightConfig(r); return { ...(r?.allow_red_staging === true || String(r?.allow_red_staging).toLowerCase() === "true" ? { allowRedStaging: true } : {}), ...(rehearsal ? { rehearsal } : {}), ...(preflight ? { preflight } : {}) }; }
 
 const json = (s) => JSON.parse(String(s || "null"));
 
@@ -478,7 +478,7 @@ export async function adoptRelease({ io, repo, pr, root, config = {}, staging, d
   await writeRecord({ io, repo, state });
   return { id, snapshot: d.record.snapshot, picks: d.record.picks.length };
 }
-function isAncestorSafe(git, a, b) { try { git(["merge-base", "--is-ancestor", a, b]); return true; } catch { return false; } };
+function isAncestorSafe(git, a, b) { try { git(["merge-base", "--is-ancestor", a, b]); return true; } catch { return false; } }
 
 const OPTIONAL_STEPS = ["host-preflight", "mark-ready", "deploy"];
 
@@ -533,7 +533,7 @@ async function runReleaseLocked({ io, repo, opts, config, branches, root, id, st
     }
   }
   const holder = io.holder ?? `host-${process.pid}`;
-  let ctx; // assigned below; takeLease runs only after it
+  let ctx; // assigned below; takeLease runs only after
   const takeLease = async () => { // #5553: the epoch fences every irreversible effect; the release PR carries the heartbeat comment
     const l = await acquireLease(lctx, { holder, release: id, issue: state.steps["release-pr"].result.pr, ttlS: config.leaseTtlS ?? 120, now: io.now() });
     if (!l.ok) return l.refused ?? "lease lost the race";
