@@ -39,6 +39,8 @@ import { conformanceOutcomes, gatherConformanceOutcomes, joinedNumbers, renderCo
 import { conformanceVerdicts, readBatchRows } from "./query.mjs";
 import { gitProbes } from "./compounding.mjs";
 import { DATASET_HELP, readDatasetRows, writeDataset } from "./dataset.mjs";
+import { flowAbReport, renderFlowAb, escapesFromCache } from "./flow-ab.mjs"; // #6724
+import { FLOW_AB_ID } from "../flow/ab.mjs";
 import { flowTypesReport, readFlowLogs, readAgreementLabels, renderFlowTypes } from "./flow-types.mjs"; // #6722
 import { EXPORT_HELP, buildExport, writeExport } from "./export.mjs"; // #6416
 
@@ -93,6 +95,7 @@ Per-release regression rule (forge#4628):
   --by class            with --experiment: per issue class (type: label) and arm: merge rate, median cost, wall p50, zero-rework rate, escape rate and the thin-lane rates; n/a below min n (#6770)
   --days N              with --experiment: the escape window of escape_rate (default 14; stats escapes linker, merges younger than N days not counted)
   --experiment <id>     arms of the forge.yaml experiment: section (arms, ratio, metrics, targets, min_n) against its targets; n/a below min n
+                        flow-ab (built in, #6724): flow vs fixed arm per flow type on firstPassOf, rounds, cost per merge, wall time and escapes (local run logs)
   --emit-event          with --experiment: emit one experiment.verdict event (met or missed; docs/EVENTS.md)
   --by version          median cost per run, wall p50, first-pass rate and needs-human rate of each release against the
                         previous one; a metric under --min-n runs is null and its verdict null, never a pass
@@ -452,6 +455,9 @@ export async function buildReport(opts, deps = {}) {
     if (p.sinceVersion) throw new Error("--ci-awareness: --since must be a date (YYYY-MM-DD)");
     return { repo, query: { ci_awareness: ciAwarenessReport(readCiLogs(deps.runsDir ?? runsDir(env), repo), { sinceMs: p.sinceMs ?? null }) } };
   }
+  if (opts.experiment === FLOW_AB_ID) { // #6724: per flow type, local run logs; escapes from the escape-linker cache when it has them
+    return { repo, query: { flow_ab: flowAbReport(readFlowLogs(deps.runsDir ?? runsDir(env)), { minN: opts.minN, escapes: escapesFromCache((await import("./escapes.mjs")).readEscapeRecords({ home: deps.home ?? undefined, repo })) }) } };
+  }
   if (opts.flowTypes) { // #6722: local run logs only
     return { repo, query: { flow_types: flowTypesReport(readFlowLogs(deps.runsDir ?? runsDir(env)), { labels: opts.agreement ? readAgreementLabels(opts.agreement) : null }) } };
   }
@@ -696,6 +702,7 @@ export async function runStats(argv, deps = {}) {
     if (report.query?.ci_awareness && !opts.json) { process.stdout.write(`${renderCiAwareness(report.query.ci_awareness)}\n`); return 0; }
     if (report.query?.attempts && !opts.json) { process.stdout.write(`${formatAttemptLines(report.query.attempts).join("\n")}\n`); return 0; }
     if (report.query?.chains && !opts.json) { process.stdout.write(`${formatChainLines(report.query.chains).join("\n")}\n`); return 0; }
+    if (report.query?.flow_ab && !opts.json) { process.stdout.write(`${renderFlowAb(report.query.flow_ab)}\n`); return 0; }
     if (report.query?.flow_types && !opts.json) { process.stdout.write(`${renderFlowTypes(report.query.flow_types)}\n`); return 0; }
     if (report.query?.pool && !opts.json) { process.stdout.write(`${formatPoolLines(report.query.pool).join("\n")}\n`); return 0; }
     if (report.query?.efficiency && !opts.json) {
