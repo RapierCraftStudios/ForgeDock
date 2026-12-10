@@ -49,7 +49,7 @@ export function signaturesOf(iss, rec = null) {
 }
 
 /** Hot-area prefix of a changed path: its first two directory segments (one for a shallow path, `.` for a root file). */
-export const areaOf = (file) => { const d = String(file).replace(/^\.\//, "").split("/").slice(0, -1); return d.length ? d.slice(0, 2).join("/") : "."; };
+export const dirAreaOf = (file) => { const d = String(file).replace(/^\.\//, "").split("/").slice(0, -1); return d.length ? d.slice(0, 2).join("/") : "."; };
 
 const parse = (out) => { try { const j = JSON.parse(String(out)); return Array.isArray(j) ? j : []; } catch { return []; } };
 const recordsOf = (iss) => (iss.comments ?? []).filter((c) => isTrustedIssueComment(c)).map((c) => outcomeRecord(c?.body)).filter(Boolean);
@@ -100,7 +100,7 @@ export async function escalateClasses({ repo, io, cwd = process.cwd(), config = 
       if (!rec) continue;
       const pr = await Promise.all(prsOf(iss).map((n) => prInfo(io, repo, n, prs)));
       const sigs = new Set(signaturesOf(iss, rec));
-      for (const f of pr.flatMap((p) => p.files)) sigs.add(`area:${areaOf(f)}`);
+      for (const f of pr.flatMap((p) => p.files)) sigs.add(`area:${dirAreaOf(f)}`);
       const e = { number: iss.number, title: iss.title ?? "", rec, recs, prs: pr, at: Date.parse(rec.at) || Date.parse(iss.closedAt) || 0 };
       for (const s of sigs) (groups.get(s) ?? groups.set(s, []).get(s)).push(e);
     }

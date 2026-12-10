@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { escalateClasses, readClassConfig, signaturesOf, areaOf } from "./outcomeclass.mjs";
+import { escalateClasses, readClassConfig, signaturesOf, dirAreaOf } from "./outcomeclass.mjs";
 import { OUTCOME_MARKER } from "./outcomestate.mjs";
 
 const rec = (state, o = {}) => ({ authorAssociation: "OWNER", author: { login: "bot" }, body: `<!-- ${OUTCOME_MARKER} -->\n## Outcome: ${state}\n${JSON.stringify({ state, check: "x", metric: "m", baseline: 10, observed: 12, at: "2026-11-01T00:00:00Z", ...o })}\n` });
@@ -85,7 +85,7 @@ describe("outcome class escalation (#6648)", () => {
     assert.deepEqual(signaturesOf({ labels: [{ name: "class:db.timeout" }] }), ["db.timeout"]);
     assert.deepEqual(signaturesOf({ title: "x" }, { check: "lat" }), ["lat"]);
     assert.deepEqual(signaturesOf({ title: "stuck on review.escalated again" }), ["review.escalated"]);
-    assert.equal(areaOf("src/pay/a.ts"), "src/pay"); assert.equal(areaOf("README.md"), ".");
+    assert.equal(dirAreaOf("src/pay/a.ts"), "src/pay"); assert.equal(dirAreaOf("README.md"), ".");
   });
 
   it("does not invent a signature from prose, a plain version number or a bare word", () => {
