@@ -403,3 +403,20 @@ test('parse: CARD with inline value "COMPLETE" parses as real annotation (not dr
   assert.equal(annotations[0].type, 'CARD');
   assert.equal(annotations[0].inlineValue, 'COMPLETE');
 });
+
+test('parse: adversarial long lines parse in linear time', () => {
+  const n = 50000;
+  const inputs = [
+    '<!-- FORGE:X:' + ' '.repeat(n),
+    '<!-- FORGE:X: ' + 'a '.repeat(n / 2),
+    '<!--' + ' '.repeat(n) + 'x',
+    '**a**' + ' '.repeat(n),
+    '**a**:' + ' '.repeat(n) + '\n<!-- FORGE:X -->\n**a**' + ' '.repeat(n) + 'x',
+  ];
+  for (const body of inputs) {
+    const start = process.hrtime.bigint();
+    parse(body);
+    const ms = Number(process.hrtime.bigint() - start) / 1e6;
+    assert.ok(ms < 100, `parse took ${ms}ms`);
+  }
+});

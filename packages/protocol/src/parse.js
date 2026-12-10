@@ -26,14 +26,25 @@ import { unescapeHtmlCommentDelimiters } from './html-comment-escape.js';
 // FORGE tag emission (opening tags and sentinel markers alike) occupies its own line;
 // this anchor makes "is the whole line" the structural test instead of a bare substring
 // search, which previously let field-value text split/corrupt annotations. (forge#1524)
-const OPENING_TAG_RE = /^\s*<!--\s*FORGE:([A-Z_]+)(?::\s*(.*?))?\s*-->\s*$/;
+// Implemented without a backtracking-prone regex: trim, check the `<!--` / `-->` delimiters
+// literally, then match the inner text with an anchored pattern whose quantifiers never
+// overlap, so matching is linear in line length. Returns a match-like array
+// [full, type, inlineValue|undefined] or null. (CodeQL js/polynomial-redos, forge#6880)
+const OPENING_TAG_INNER_RE = /^FORGE:([A-Z_]+)(?::(.*))?$/;
+function matchOpeningTag(line) {
+  const t = line.trim();
+  if (t.length < 7 || !t.startsWith('<!--') || !t.endsWith('-->')) return null;
+  const m = OPENING_TAG_INNER_RE.exec(t.slice(4, -3).trim());
+  if (!m) return null;
+  return [t, m[1], m[2] === undefined ? undefined : m[2].trim()];
+}
 
 // Sentinel suffixes that appear as inline-values in tags that look like opening tags
 // but are actually completion/partial markers, e.g. <!-- FORGE:CONTEXT:COMPLETE -->
 const SENTINEL_SUFFIXES = new Set(['COMPLETE', 'PARTIAL']);
 
 // Matches bold-key lines: **Key**: value  (used for field extraction)
-const BOLD_FIELD_RE = /^\*\*([^*]+)\*\*\s*:\s*(.+)$/;
+const BOLD_FIELD_RE = /^\*\*([^*]+)\*\*\s*:(.+)$/;
 
 // Generic (unknown-type) sentinel patterns, anchored to a whole line — see
 // resolveSentinelState() below for why anchoring matters. (forge#1594)
@@ -169,7 +180,7 @@ export function parse(commentBody) {
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
-    const tagMatch = line.match(OPENING_TAG_RE);
+    const tagMatch = matchOpeningTag(line);
 
     if (!tagMatch) {
       i++;
@@ -208,12 +219,12 @@ export function parse(commentBody) {
     const isReserved = RESERVED_TYPE_NAMES.has(type);
 
     // Collect body lines until the next true annotation opening tag or end of comment.
-    // Sentinel lines like <!-- FORGE:CONTEXT:COMPLETE --> match OPENING_TAG_RE but are
+    // Sentinel lines like <!-- FORGE:CONTEXT:COMPLETE --> match matchOpeningTag() but are
     // closing markers, not new annotation openings — include them in the body.
     const bodyLines = [];
     let j = i + 1;
     while (j < lines.length) {
-      const bodyLineMatch = lines[j].match(OPENING_TAG_RE);
+      const bodyLineMatch = matchOpeningTag(lines[j]);
       if (bodyLineMatch) {
         const bodyLineType = bodyLineMatch[1];
         const bodyLineInlineValue = bodyLineMatch[2] !== undefined ? bodyLineMatch[2].trim() : null;
