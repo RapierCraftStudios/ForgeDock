@@ -37,6 +37,7 @@ function world(o = {}) {
       w.gh.push(a);
       const k = a.slice(0, 2).join(" ");
       if (k === "pr list") return o.openPr ?? "42\n";
+      if (k === "pr view" && a.includes("headRefName,isCrossRepository")) { if (o.headRefErr) throw new Error(o.headRefErr); return `${o.headRef ?? "staging"} ${o.cross ?? false}\n`; }
       if (k === "pr view") return `${o.head ?? HEAD}\n`;
       if (k === "pr comment") return "";
       if (a[0] === "api" && a.join(" ").includes("FORGE:SELFTEST")) { if (o.selftestErr) throw new Error(o.selftestErr); const row = (b) => JSON.stringify({ body: b, author_association: "OWNER", user: { login: "m", type: "User" } }); return o.selftest === undefined ? `${row(`<!-- FORGE:SELFTEST result=pass sha=${o.head ?? HEAD} step=none -->`)}\n` : o.selftest.split("\n").filter(Boolean).map((l) => row(JSON.parse(l))).join("\n"); }
@@ -892,4 +893,37 @@ describe("scopeSection bound (#6604)", () => {
     const s = scopeSection({ ...scope(1), unreviewed_commits: Array.from({ length: 500 }, (_, i) => `u${i}`) }, null, "h");
     assert.ok(s.includes("+300 more") && !s.includes("u499"));
   });
+});
+
+describe("review-staging bundle range is the PR head, not the lane branch", () => {
+  const stagingArg = (w, sub) => { const s = w.scripts.find((x) => x.script === "review-staging-pre.sh" && x.sub === sub); return s && s.args[s.args.indexOf("--staging") + 1]; };
+  it("a snapshot release PR bundles and scopes main..release/<id>, and records it for the later fences", async () => {
+    const w = world({ headRef: "release/2026-12-13b" });
+    assert.equal(await reviewStagingFromCli(["42"], w.io), 0, w.err.join("\n"));
+    assert.equal(stagingArg(w, "bundle"), "release/2026-12-13b");
+    assert.equal(stagingArg(w, "scope"), "release/2026-12-13b");
+    assert.equal(w.files[`${SD}/42_bundle-branch.txt`], "release/2026-12-13b\n");
+  });
+  it("a staging-head PR keeps main..staging", async () => {
+    const w = world({ headRef: "staging" });
+    assert.equal(await reviewStagingFromCli(["42"], w.io), 0, w.err.join("\n"));
+    assert.equal(stagingArg(w, "bundle"), "staging");
+  });
+  it("the --gate-only check uses the PR head too", async () => {
+    const w = world({ headRef: "release/20261214-1" });
+    assert.equal(await reviewStagingFromCli(["42", "--gate-only"], w.io), 0, w.err.join("\n"));
+    assert.equal(stagingArg(w, "bundle"), "release/20261214-1");
+  });
+  for (const [name, o, re] of [
+    ["an unreadable head", { headRefErr: "HTTP 502" }, /head branch unreadable/],
+    ["a fork head", { headRef: "staging", cross: true }, /not a branch of o\/r/],
+    ["an option-like head", { headRef: "-x" }, /not a valid branch name/],
+  ]) {
+    it(`${name} blocks before any script runs (fail closed, no lane-branch fallback)`, async () => {
+      const w = world(o);
+      assert.equal(await reviewStagingFromCli(["42"], w.io), 1);
+      assert.match(w.err.concat(w.out).join("\n"), re);
+      assert.equal(w.scripts.filter((x) => x.script === "review-staging-pre.sh").length, 0);
+    });
+  }
 });
