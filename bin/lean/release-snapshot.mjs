@@ -108,7 +108,13 @@ export function fixedIssues(p) {
 /** The numbers of `issues` that are closed on GitHub (a blocker closed as a false positive has no fix PR). */
 async function closedAmong({ io, repo, issues }) {
   const out = new Set();
+  const want = new Set(issues);
+  if (!want.size) return out;
+  try { // one listing covers every blocker; the per-issue view below covers what it misses
+    for (const i of json(await io.gh(["issue", "list", "--repo", repo, "--state", "closed", "--limit", "500", "--json", "number,state"])) ?? []) if (want.has(Number(i.number)) && (i.state === undefined || String(i.state).toUpperCase() === "CLOSED")) out.add(Number(i.number));
+  } catch { /* fall through to the per-issue view */ }
   for (const n of issues) {
+    if (out.has(n)) continue;
     try { if (String(json(await io.gh(["issue", "view", String(n), "--repo", repo, "--json", "state"]))?.state ?? "").toUpperCase() === "CLOSED") out.add(n); } catch { /* unknown state: stays a blocker */ }
   }
   return out;
@@ -162,6 +168,10 @@ export async function pickFixes(ctx, { issues = [], prs = null } = {}) {
   else list = await blockerPrs({ io, repo, staging, issues });
   ctx.closedIssues = new Set(list.flatMap((p) => [...fixedIssues(p)])); // issues with a merged fix PR (#6877)
   const open = [...new Set([...(state.blockersSeen ?? []), ...(state.reviewBlocked?.blockers ?? []), ...issues])].filter((n) => !ctx.closedIssues.has(n));
+  for (const p of list) { // #6905: a merged blocker PR that mentions a still-pending blocker (`#N`, no closing keyword) resolves it
+    const text = `${p.title ?? ""}\n${p.body ?? ""}`;
+    for (const n of open) if (new RegExp(`(?<![\\w/])#${n}(?!\\d)`).test(text)) ctx.closedIssues.add(n);
+  }
   for (const n of await closedAmong({ io, repo, issues: open })) ctx.closedIssues.add(n); // #6905: closed (e.g. a false positive) counts as resolved
   for (const p of list) {
     const orig = p.mergeCommit.oid;
