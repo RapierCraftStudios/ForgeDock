@@ -148,7 +148,10 @@ for pr_num in $ALL_PR_NUMBERS; do
   IS_REVIEW_DEGRADED=$(gh_retry gh pr view "$pr_num" -R $GH_REPO --json labels \
     --jq '[.labels[].name] | any(. == "review-degraded")' 2>/dev/null) || IS_REVIEW_DEGRADED=unreadable
   case "$IS_REVIEW_DEGRADED" in true|false) ;; *) READ_FAILURES="$READ_FAILURES #${pr_num}(labels)" ;; esac
-  if [ "$IS_REVIEW_DEGRADED" = "true" ]; then
+  # The PR under review is exempt: this full pre-dispatch is the re-review the label asks for, and a GATE_PASS clears it.
+  if [ "$IS_REVIEW_DEGRADED" = "true" ] && [ "$pr_num" = "$PR_NUMBER" ]; then
+    echo "review-degraded on PR #${pr_num}: proceeding, this full review is the re-review the label requires"
+  elif [ "$IS_REVIEW_DEGRADED" = "true" ]; then
     DEGRADED_REVIEWS="${DEGRADED_REVIEWS}
 **PR #${pr_num}** has a \`review-degraded\` label and requires a full fresh-context re-review."
   fi

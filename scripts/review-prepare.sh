@@ -499,8 +499,12 @@ if [ -n "$DELTA_FROM_OPT" ]; then
         # its .head sidecar names <from>: a later dispatch at another head rewrites the list, so it no longer describes the panel at <from>.
         _dlf="${FORGE_SCRATCHPAD:-$PWD/.forge-scratch}/${PR_NUMBER}_launched_review_agents"
         _dl="[]"
-        if [ "$(sed -n 1p "${_dlf}.head" 2>/dev/null)" = "$DELTA_FROM_OPT" ]; then
-            _dl=$(grep -E '^[a-z0-9-]+$' "$_dlf" 2>/dev/null | sort -u | jq -R -s -c 'split("\n") | map(select(length > 0))' 2>/dev/null) || _dl="[]"
+        # The per-head copy (<list>.<sha>) survives a later dispatch at another head.
+        _dlsrc=""
+        if [ "$(sed -n 1p "${_dlf}.head" 2>/dev/null)" = "$DELTA_FROM_OPT" ]; then _dlsrc="$_dlf"
+        elif [ -r "${_dlf}.${DELTA_FROM_OPT}" ]; then _dlsrc="${_dlf}.${DELTA_FROM_OPT}"; fi
+        if [ -n "$_dlsrc" ]; then
+            _dl=$(grep -E '^[a-z0-9-]+$' "$_dlsrc" 2>/dev/null | sort -u | jq -R -s -c 'split("\n") | map(select(length > 0))' 2>/dev/null) || _dl="[]"
             [ -n "$_dl" ] || _dl="[]"
         fi
         if [ -n "$TRUSTED_SCRIPT" ] && [ -n "$COMMENTS_JSON" ]; then

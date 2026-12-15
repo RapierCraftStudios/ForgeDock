@@ -109,6 +109,7 @@ describe("review-staging flow", () => {
     assert.deepEqual(man.agents.map((x) => [x.domain, x.brief]), [["security", `${SD}/review-staging-42/brief-security.md`], ["infra", `${SD}/review-staging-42/brief-infra.md`]], "manifest names = brief file names");
     for (const x of man.agents) assert.ok(w.files[`${SD}/42_launched_review_agents`].split("\n").includes(x.domain) && w.files[x.brief].includes(`<!-- FORGE:REVIEW-AGENT:${x.domain} -->`) && x.brief.endsWith(`brief-${x.domain}.md`), x.domain);
     assert.equal(w.files[`${SD}/42_launched_review_agents.head`], `${HEAD}\n`);
+    assert.equal(w.files[`${SD}/42_launched_review_agents.${HEAD}`], "security\ninfra\n", "per-head launched list survives a later dispatch (#6923)");
     assert.deepEqual(w.scripts.map((s) => s.sub && s.script === "review-staging-pre.sh" ? s.sub : s.script), ["bundle", "gate", "scope", "review-prepare.sh"]);
     const prep = w.scripts.find((s) => s.script === "review-prepare.sh").args;
     for (const f of ["--no-delta", "--build-gate", "advisory", "--out", CTX]) assert.ok(prep.includes(f), f);
@@ -788,6 +789,13 @@ describe("review-staging --post-reviewer and delivery repair (#5317)", () => {
     const body = comments(w)[0];
     assert.ok(body.startsWith(`<!-- FORGE:REVIEW-AGENT:security -->\nReviewed-SHA: ${HEAD}\n\nbody`), body);
     assert.ok(!body.includes("secuirty") && !body.includes("0123456\n"));
+  });
+  it("refuses to post when the manifest head is not the PR head (stale Reviewed-SHA)", async () => {
+    const stale = JSON.stringify({ pr: 42, head: "b".repeat(40), agents: [{ domain: "security", brief: "x" }] });
+    const w = postWorld({ files: { [`${SD}/42_review_manifest.json`]: stale, [`${SD}/42_launched_review_agents`]: "security\n", "/body.md": "body" } });
+    assert.equal(await reviewStagingFromCli(["42", "--post-reviewer", "security", "--body-file", "/body.md"], w.io), 1);
+    assert.equal(comments(w).length, 0);
+    assert.match(w.err.join("\n"), /stale Reviewed-SHA/);
   });
   it("accepts a launched spec-panel domain and refuses an unlaunched name", async () => {
     const w = pw();
