@@ -13,7 +13,7 @@ import { createCiEvents, MAX_WAIT_S } from "./ci-events.mjs";
 import { createAutoscaler } from "./ci-autoscale.mjs";
 import { jsonStore } from "./store.mjs";
 import { accountState, parseLiveLine, parseUsedLine } from "./account-pick.mjs";
-import { cmpVersion, versionOf, upgradeGate } from "./version.mjs";
+import { cmpVersion, versionOf, upgradeGate, sameVersion } from "./version.mjs";
 
 /**
  * What the router ships to pool agents (self-update and bootstrap). Every module the agent can load statically from
@@ -838,14 +838,25 @@ bash "$TMP/pool/install/install-agent-$OS.sh" "$@" --token "$CODE" --bundle "$TM
       // and an unreadable capacity is not "idle". The agent re-checks under its own count (a lane may start in between).
       const force = body?.force === true, wait = body?.wait === true;
       if (!inUpgradeWindow(a)) return { status: 423, body: { error: `agent ${name} is outside its upgrade_window; not restarted`, code: "pool.upgrade_window_closed", upgrade_window: a.upgrade_window } }; // #6537: never restarted outside the window, not even forced
+      let target = null; try { target = versionOf(cfg.repo_root); } catch { target = null; }
       if (!force) {
         const cap = await agentCall(a, "GET", "/capacity", undefined, 5000).catch(() => null);
+        // #6949: the agent already runs the target: nothing to do, no drain and no admission hold (also for agents that predate the check)
+        if (cap?.ok && sameVersion(cap.data, target)) { if (!cap.data?.pending_upgrade) upgradeHold.delete(name); return { status: 200, body: { ok: true, current: true, from: { version: cap.data.version, code: cap.data.code }, target } }; }
         const g = upgradeGate({ active: cap?.data?.active, force, wait });
         if (g.action === "refuse") return { status: 409, body: { error: g.why, active: g.active } };
       }
-      const r = await agentCall(a, "POST", "/admin/update", { force, wait });
+      const r = await agentCall(a, "POST", "/admin/update", { force, wait, ...(target ? { target } : {}) });
       if (r.data?.pending === true) { upgradeHold.add(name); log.info?.(`agent ${name}: upgrade pending, no new lanes admitted`); } // #6395: running lanes finish; only NEW launches are refused
-      return { status: r.status, body: { ...(r.data ?? {}), target: versionOf(cfg.repo_root) } };
+      return { status: r.status, body: { ...(r.data ?? {}), target: target ?? versionOf(cfg.repo_root) } };
+    })],
+    // #6949: cancel a pending --wait upgrade: the agent clears its drain flag and the router lifts the admission hold, no restart.
+    [route("DELETE", "/agents/:name/upgrade"), fd(async ({ name }) => {
+      const a = own(agents(), name);
+      if (!a) return { status: 404, body: { error: "unknown agent" } };
+      const r = await agentCall(a, "DELETE", "/admin/update");
+      if (r.ok) { upgradeHold.delete(name); log.info?.(`agent ${name}: pending upgrade cancelled, lanes admitted again`); }
+      return { status: r.status, body: r.data ?? {} };
     })],
     [route("DELETE", "/agents/:name"), fd(async ({ name }) => {
       if (!own(agents(), name)) return { status: 404, body: { error: "unknown agent" } };

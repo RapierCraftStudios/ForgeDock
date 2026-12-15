@@ -51,6 +51,16 @@ export function upgradeGate({ active, force = false, wait = false } = {}) {
   return { action: "refuse", active: n, why: `${n} active sandbox(es); retry when idle, use --wait to drain, or --now to force` };
 }
 
+/**
+ * #6949: true when an agent already runs `target` (same package version and same pool code hash; the lane-image recipe too when
+ * both sides report it). Upgrading such an agent is a no-op: no drain, no restart, no admission hold.
+ */
+export function sameVersion(running, target) {
+  if (!running || !target || typeof target.version !== "string" || typeof target.code !== "string") return false;
+  if (running.version !== target.version || running.code !== target.code) return false;
+  return !(typeof running.image === "string" && typeof target.image === "string" && running.image !== target.image);
+}
+
 /** Agents (from the router /status view) whose lane engine is below the target version: [{name, version}]. */
 export const agentsLeftBehind = (agents, target) => (agents ?? []).filter((a) => a?.ok !== false && cmpVersion(a?.engine_version, target) < 0).map((a) => ({ name: a.name, version: a.engine_version }));
 export const leftBehindLine = (rows, target) => `agents left behind on an older engine (target ${target}): ${rows.map((r) => `${r.name} ${r.version}`).join(", ")}`;
