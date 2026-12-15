@@ -121,6 +121,8 @@ export async function runReleaseTrain(ctx, wave) {
   const lctx = io.api ? { io, repo: ctx.repo, credential: "driver" } : null;
   const dctx = { ...ctx, staging: ctx.def, git: io.git, config: { ...ctx.config, deployPipeline: "service", trainDispatch: { units } } };
   try { buildDispatchArgs({ workflow: pipe.workflow, repo: ctx.repo, ref: ctx.def, inputs: { ...(pipe.inputs ?? {}), merge_sha: "0".repeat(40), units: units.join(",") } }); } catch (e) { return { status: "refused", branch: name, reason: e.message }; }
+  const late = blackout(); // a train that started before a window opened stops here, before the fence and deploy claim are taken; resumable: branch and merged wave PRs are kept
+  if (late) { tr.state = "HELD"; ctx.save(); return { status: "stopped", branch: name, reason: late }; }
   if (io.api) {
     const fl = await L.takeFence(dctx, io.holder ?? `host-${process.pid}`);
     if (fl.refused) return { status: "refused", reason: fl.refused };
@@ -132,8 +134,6 @@ export async function runReleaseTrain(ctx, wave) {
     if (c.lost) return { status: "refused", reason: "could not claim the deploy slot in the ledger" };
   }
   try { // landing: merge-then-deploy, the merge carries the lane trailers
-    const late = blackout(); // a train that started before a window opened stops here, resumable: branch and merged wave PRs are kept
-    if (late) { tr.state = "HELD"; ctx.save(); return { status: "stopped", branch: name, reason: late }; }
     const url = String(await io.gh(["pr", "create", "--repo", ctx.repo, "--base", ctx.def, "--head", name, "--title", `train: land ${name} on ${ctx.def}`, "--body", `Landing PR for train wave ${name}.`]) ?? "");
     const pr = Number(/\/pull\/(\d+)/.exec(url)?.[1]) || null;
     const head = io.git(["rev-parse", `refs/remotes/origin/${name}`]).trim();
