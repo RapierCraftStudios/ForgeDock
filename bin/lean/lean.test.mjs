@@ -19,7 +19,7 @@ import os from "node:os";
 import { syncBuiltinESMExports } from "node:module";
 import { diffTouchesGuard } from "./basered.mjs";
 import { parseManifest, readThinArtifact } from "./thin.mjs";
-import { runCore, contractHash, isProtectedLaneBranch, classifyBlock, builderFixable } from "./lean.mjs";
+import { runCore, contractHash, isProtectedLaneBranch, classifyBlock, builderFixable, poolFullReset } from "./lean.mjs";
 import { parseFactsComment, normaliseFacts, renderFactsRecord, FACTS_MARKER } from "./facts.mjs";
 import { makeLedger } from "./ledger.mjs";
 import { writeIndex } from "./guards.mjs";
@@ -5177,6 +5177,31 @@ describe("usage limit, lease takeover, worktree setup, run tmp (#4101-#4104)", (
     w2.io.rotator = null; w2.io.env = { CS_CRED_BASE: "x" }; let n = 0; w2.io.credExec = () => { n++; return { status: 1 }; };
     const r2 = await run(w2);
     assert.equal(r2.code, "rate_limited"); assert.equal(n, 1, "a 429 from the router falls through to the existing defer");
+  });
+
+  it("sandbox: every pool login full ends quota.exhausted at the earliest reset, never sleeps in the sandbox, never reports an account", async () => {
+    const at = Date.parse("2026-12-15T08:00:00.000Z");
+    // the relay's own refusal at spawn (no claude ran): no --limited report, no sleep
+    const w = world(); const calls = [], sleeps = [];
+    const s0 = w.io.sleep; w.io.sleep = async (ms) => { sleeps.push(ms); return s0(ms); };
+    captureBuilders(w, limitErr({ resetAtEpochMs: at, resetAt: "at 2026-12-15T08:00:00.000Z" }), 99);
+    w.io.rotator = null; w.io.env = { CS_CRED_BASE: "x" }; w.io.credExec = (a) => { calls.push(a); return { status: 0 }; };
+    const r = await run(w);
+    assert.equal(r.code, "quota.exhausted"); assert.equal(r.resetAtEpochMs, at);
+    assert.deepEqual(calls, []); assert.deepEqual(sleeps, []);
+    // an account's own limit, then the router has no other login: the router's earliest reset, not a 30-minute sleep loop
+    const w2 = world(); const sleeps2 = [];
+    const s2 = w2.io.sleep; w2.io.sleep = async (ms) => { sleeps2.push(ms); return s2(ms); };
+    captureBuilders(w2, limitErr({ resetAtEpochMs: 3 * 3600 * 1000, resetAt: "8:30pm" }), 99);
+    w2.io.rotator = null; w2.io.env = { CS_CRED_BASE: "x" }; w2.io.credExec = () => ({ status: 1, stderr: "usage limit hit; resets at 2026-12-15T08:00:00.000Z\n" });
+    const r2 = await run(w2);
+    assert.equal(r2.code, "quota.exhausted"); assert.equal(r2.resetAtEpochMs, at); assert.deepEqual(sleeps2, []);
+  });
+
+  it("poolFullReset reads only the relay's ISO reset, never an account's own reset text", () => {
+    assert.equal(poolFullReset("at 2026-12-15T08:00:00.000Z"), Date.parse("2026-12-15T08:00:00.000Z"));
+    assert.equal(poolFullReset("2026-12-15T08:00:00Z"), Date.parse("2026-12-15T08:00:00Z"));
+    assert.equal(poolFullReset("8:30pm (UTC)"), null); assert.equal(poolFullReset(null), null); assert.equal(poolFullReset("unknown"), null);
   });
 
   it("#5205 no rotator and no sandbox: the pause path is unchanged (no cs-cred, no rotation facts)", async () => {

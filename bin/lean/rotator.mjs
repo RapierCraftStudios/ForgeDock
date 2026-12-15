@@ -15,6 +15,7 @@ import { accessSync, constants, readFileSync, readdirSync, realpathSync, statSyn
 import { homedir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 import { backendIdentity } from "../engine.mjs";
+import { accountState, parseUsedLine, rankAccounts } from "../pool/account-pick.mjs";
 
 export const ROTATOR_KINDS = ["tokenbaton"];
 /** Env switch: `off` disables auto-detection (bin/tests/_tmp.mjs sets it for test processes, #5205). */
@@ -97,48 +98,46 @@ export function openRotator({ kind, home = undefined, env = process.env, now = (
   const dir = home === undefined && env?.TOKENBATON_HOME ? String(env.TOKENBATON_HOME) : join(home ?? homedir(), ".tokenbaton");
   const userHome = home ?? homedir();
   const current = () => { try { const n = Number(String(readFile(join(dir, "current"))).trim()); return Number.isInteger(n) && n > 0 ? n : null; } catch { return null; } };
+  const ceiling = Number(env?.TOKENBATON_SWITCH_AT) > 0 ? Number(env.TOKENBATON_SWITCH_AT) : HEADROOM_PCT;
+  // #lane-account-switching: one ranking with the pool router (bin/pool/account-pick.mjs): use = the highest of the live 5-hour,
+  // live weekly and polled figures; room below the ceiling on both windows; the most headroom first.
   const accounts = () => {
     let names = [];
     try { names = listDir(dir); } catch { return []; }
-    const out = [];
+    const out = [], t = now();
     for (const name of names) {
       const m = /^live\.(\d+)$/.exec(name);
       if (!m) continue;
       let live = null;
       try { live = parseLive(readFile(join(dir, name))); } catch { live = null; }
       if (!live) continue;
-      const aged = live.updatedMs > 0 && now() - live.updatedMs > ROTATOR_SAMPLE_MAX_AGE_MS;
-      // #5236: the polled `used.N` percent, when newer than the sample and itself fresh, replaces the 5-hour figure.
+      // `used.N` carries its fetch time; its mtime is tokenbaton's next due fetch (often future), used only for a line without one.
       let polled = null;
       try {
-        const p = Number(String(readFile(join(dir, `used.${m[1]}`))).trim().split(/\s+/)[0]), at = stat(join(dir, `used.${m[1]}`));
-        if (Number.isFinite(p) && p >= 0 && Number.isFinite(at) && at > live.updatedMs && now() - at <= ROTATOR_SAMPLE_MAX_AGE_MS) polled = p;
+        const p = join(dir, `used.${m[1]}`), x = parseUsedLine(readFile(p));
+        if (x) { let at = x.atMs; if (at === null) { const mt = stat(p); at = Number.isFinite(mt) && mt <= t + 60000 ? mt : null; } if (at !== null) polled = { pct: x.pct, atMs: at }; }
       } catch { polled = null; }
-      out.push({ n: Number(m[1]), ...live, polledPct: polled, aged: aged && polled === null, stale: live.fiveHourResetMs <= now() || live.weeklyResetMs <= now() || (aged && polled === null) });
+      const st = accountState({ n: Number(m[1]), live, polled, now: t, ceilingPct: ceiling });
+      out.push({ n: Number(m[1]), ...live, polledPct: st.polled ? polled.pct : null, use: st.use, room: st.room, until: st.until, known: st.known, weekResetMs: st.weekResetMs, five: st.five, week: st.week, polled: st.polled,
+        aged: !st.known, stale: !st.known });
     }
     return out.sort((a, b) => a.n - b.n);
   };
   if (current() === null || !accounts().length) return null;
-  // #5205: a window whose reset has passed is unknown (null), never 0%.
-  const used = (pct, resetMs) => (resetMs <= now() ? null : pct);
-  const full = (a) => { const r = []; const f = a.polledPct !== null && a.polledPct !== undefined ? a.polledPct : a.aged ? null : used(a.fiveHourPct, a.fiveHourResetMs), w = used(a.weeklyPct, a.weeklyResetMs);
-    if (f !== null && f >= HEADROOM_PCT) r.push(a.fiveHourResetMs); if (w !== null && w >= 100) r.push(a.weeklyResetMs); return r; };
-  /** "room" (fresh, under the caps), "stale" (a window unknown, none known full: worth one try), or "full". */
-  const state = (a) => (full(a).length ? "full" : a.stale ? "stale" : "room");
+  /** "room" (a current figure under the ceiling), "stale" (no current 5-hour figure, not known full: worth one try), or "full". */
+  const state = (a) => (!a.room ? "full" : a.known ? "room" : "stale");
   const resumeAt = (exclude) => {
     const ex = excludeMap(exclude), t = now();
     const at = accounts().map((a) => {
-      if (ex.has(a.n)) { const r = [ex.get(a.n), ...full(a)].filter((x) => Number.isFinite(x) && x > t); return r.length ? Math.max(...r) : NaN; }
-      return state(a) === "full" ? Math.max(...full(a)) : t;
+      if (ex.has(a.n)) { const r = [ex.get(a.n), a.room ? null : a.until].filter((x) => Number.isFinite(x) && x > t); return r.length ? Math.max(...r) : NaN; }
+      return a.room ? t : a.until;
     }).filter((x) => Number.isFinite(x) && x > 0);
     return at.length ? Math.min(...at) : null;
   };
   const localPick = (exclude) => {
     const ex = excludeMap(exclude), list = accounts().filter((a) => !ex.has(a.n));
-    const fresh = list.filter((a) => state(a) === "room").sort((a, b) => (a.polledPct ?? a.fiveHourPct) - (b.polledPct ?? b.fiveHourPct) || a.n - b.n);
-    if (fresh.length) return { account: fresh[0].n, stale: false };
-    const stale = list.filter((a) => state(a) === "stale");
-    if (stale.length) return { account: stale[0].n, stale: true };
+    const best = rankAccounts(list)[0];
+    if (best) return { account: best.n, stale: !best.known };
     return { account: null, earliestReset: resumeAt(ex) };
   };
   const childEnv = () => ({ ...process.env, ...env, TOKENBATON_HOME: dir });

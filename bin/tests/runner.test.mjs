@@ -2844,6 +2844,12 @@ describe("runCliBackend attaches resetAt to CLI_BACKEND_FAILED on a session-limi
 // ---------------------------------------------------------------------------
 
 describe("parseSessionLimitResetEpochMs (forge#2524)", () => {
+  it("reads the pool relay's exact UTC instant (`resets at <ISO>`), extracted as `at <ISO>`", () => {
+    assert.equal(parseSessionLimitResetEpochMs("at 2026-12-15T08:00:00.000Z"), Date.parse("2026-12-15T08:00:00.000Z"));
+    assert.equal(parseSessionLimitResetEpochMs("2026-12-15T08:00Z"), Date.parse("2026-12-15T08:00Z"));
+    assert.equal(parseSessionLimitResetEpochMs("at 2026-12-15T08:00:00+05:30"), undefined, "only UTC");
+  });
+
   it("resolves today's occurrence when the parsed time is still in the future relative to now", () => {
     // now = 2026-01-01T04:00:00Z = 2026-01-01 09:30 IST (Asia/Calcutta, UTC+5:30)
     const nowMs = Date.UTC(2026, 0, 1, 4, 0, 0);

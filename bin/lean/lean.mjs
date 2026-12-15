@@ -340,6 +340,12 @@ export function isProtectedLaneBranch(b, { issue, lane = null, branches = {}, de
 
 /** #5205: cap on `cs-cred claude --limited` relaunches of one phase in a sandbox. */
 export const SANDBOX_CRED_RETRIES = 8;
+/** Epoch ms of the pool credential relay's `resets at <ISO>` (every router login full), or null for any other text (an account's own limit). */
+export function poolFullReset(text) {
+  const m = /^(?:at\s+)?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?Z)\s*$/.exec(String(text ?? "").trim());
+  const t = m ? Date.parse(m[1]) : NaN;
+  return Number.isFinite(t) ? t : null;
+}
 const defaultCredExec = (args) => {
   const r = spawnSync("cs-cred", args, { encoding: "utf8", timeout: 30000, windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
   return { status: r.error ? null : r.status, stderr: String(r.stderr ?? "") };
@@ -1176,16 +1182,23 @@ export async function runCore(o) {
           }
           if (next && next.account === null) throw exhaustedStop(e, { earliestReset: Number.isFinite(next.earliestReset) ? next.earliestReset : null }, args.role); // #5236
         } else if (rotatorRetry(rotator, rotations)) { rotations++; laneRotations++; ev({ event: "PHASE_ACCOUNT_ROTATED", phase: args.role }); continue; } // #5094: same args (resume too), next account
-        else if (!rotator && sandboxCred && credTries < SANDBOX_CRED_RETRIES) { // #5205: a sandbox reports the limit; the router hands another login
-          credTries++;
-          let ok = false;
-          try { ok = (await credExec(["claude", "--limited", epoch !== null ? String(Math.round(epoch / 1000)) : "unknown"]))?.status === 0; } catch { ok = false; }
-          if (ok) { laneRotations++; ev({ event: "PHASE_ACCOUNT_ROTATED", phase: args.role, via: "cs-cred" }); continue; }
-          credTries = SANDBOX_CRED_RETRIES; // the router has no login with room (429): the existing defer
+        else if (!rotator && sandboxCred) {
+          // The relay's own refusal (`usage limit hit; resets at <ISO>`): every router login is full. No account ran, so none is
+          // reported; the lane ends quota.exhausted with the earliest reset, and the batch re-admits it then, by itself.
+          if (poolFullReset(e?.resetAt) !== null) throw exhaustedStop(e, { earliestReset: poolFullReset(e.resetAt) }, args.role);
+          if (credTries < SANDBOX_CRED_RETRIES) { // #5205: a sandbox reports the limit; the router hands the login with the most room
+            credTries++;
+            let r = null;
+            try { r = await credExec(["claude", "--limited", epoch !== null ? String(Math.round(epoch / 1000)) : "unknown"]); } catch { r = null; }
+            if (r?.status === 0) { laneRotations++; ev({ event: "PHASE_ACCOUNT_ROTATED", phase: args.role, via: "cs-cred" }); continue; }
+            const full = poolFullReset(/resets at ([^\n;]+)/i.exec(String(r?.stderr ?? ""))?.[1]);
+            if (full !== null) throw exhaustedStop(e, { earliestReset: full }, args.role); // every login full: wait for the earliest reset outside the sandbox
+            credTries = SANDBOX_CRED_RETRIES; // relay unreachable or failed: the existing wait/defer
+          }
         }
         const waitMs = epoch !== null && epoch > now() ? epoch - now() : DEFAULT_SESSION_LIMIT_WAIT_MS;
         if (pauses >= maxSessionLimitPauses || waitMs > sessionLimitMaxWaitMs) { e.deferUsageLimit = true; throw e; }
-        pauses++; pinned = null; // after the wait the shim picks again
+        pauses++; pinned = null; credTries = 0; // after the wait the shim (or the relay) picks again
         ev({ event: "PHASE_RATE_LIMITED", phase: args.role, resetAt: epoch, resetAtDisplay: e.resetAt ?? null, waitMs });
         onProgress({ event: "phase_paused", phase: args.role, reason: "session-limit", detail: `session limit hit; pausing until ${e.resetAt || new Date(now() + waitMs).toISOString()}` });
         const limitedAt = now();
