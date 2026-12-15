@@ -88,6 +88,19 @@ describe("release status / explain (#5554)", () => {
     assert.deepEqual(a, b); assert.equal(a[0], 0); assert.equal(JSON.parse(a[1]).source, "ledger");
   });
 
+  it("status ignores runs recorded for another repo and labels a run with its own repo (#6897)", async () => {
+    const OLD = "r20261112-141530-1111", NEW = "r20261210-144410-2222";
+    const runs = { [OLD]: { ...STATE, id: OLD }, [NEW]: { ...STATE, id: NEW, repo: "other/x" } };
+    const loc = { load: (id) => runs[id] ?? null, ids: () => [OLD, NEW] };
+    const cfg = { config: {}, local: loc };
+    const s = await collectStatus(base(fakeIo(), cfg));
+    assert.equal(s.id, OLD); assert.equal(s.repo, REPO);
+    const o = await collectStatus(base(fakeIo(), { ...cfg, id: NEW }));
+    assert.equal(o.repo, "other/x");
+    assert.ok(o.next_actions.every((a) => !a.includes("--repo o/r")));
+    assert.equal(await collectStatus(base(fakeIo(), { config: {}, repo: "none/here", local: loc })), null);
+  });
+
   it("R1: local cache is used when release.managed is off, with no ledger call", async () => {
     const io = fakeIo(), calls = []; const api = io.api; io.api = async (...a) => { calls.push(a); return api(...a); };
     const s = await collectStatus({ ...base(io, { config: {}, id: ID }), local: { load: () => STATE, ids: () => [ID] } });
