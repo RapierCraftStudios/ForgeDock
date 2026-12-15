@@ -620,6 +620,26 @@ test("#5236 router: a newer polled used.N figure blocks an account whose live sa
   assert.equal((await r.get()).body.account, 2, "polled 100% (newer than the sample) excludes account 1");
 });
 
+test("router: used.N is aged by its own fetch time, not its mtime (tokenbaton stamps the next due fetch, often in the future)", async () => {
+  // Live 2026-12-14: account 5's 5-hour window had reset, but a pre-reset polled 100% with a future mtime kept it "full" until
+  // its weekly reset, so the router refused every sandbox until another account's weekly reset.
+  const r = usageRouter({
+    5: { validH: 9, live: `99 ${inS(-600)} 8 ${inS(6 * 86400)} ${inS(-5 * 3600)}`, used: `100 ${inS(-1200)}` },
+    2: { validH: 9, live: `0 ${inS(3600)} 100 ${inS(86400)} ${inS(-60)}` },
+  });
+  const a = await r.get();
+  assert.equal(a.status, 200); assert.equal(a.body.account, 5, "the pre-reset polled figure is ignored; 2 is weekly-capped");
+});
+
+test("router: the most headroom on both windows wins; full only by the polled figure is re-checked in minutes, not at the weekly reset", async () => {
+  const both = usageRouter({ 1: { validH: 9, live: `5 ${inS(3600)} 90 ${inS(86400)} ${inS(-60)}` }, 2: { validH: 2, live: `40 ${inS(3600)} 20 ${inS(86400)} ${inS(-60)}` } });
+  assert.equal((await both.get()).body.account, 2);
+  const polled = usageRouter({ 1: { validH: 9, live: `10 ${inS(3600)} 8 ${inS(6 * 86400)} ${inS(-60)}`, used: `100 ${inS(-30)}` } });
+  const p = await polled.get();
+  assert.equal(p.status, 429);
+  assert.ok(Date.parse(p.body.reset_at) < Date.now() + 3600000, `re-checked soon, not days away: ${p.body.reset_at}`);
+});
+
 test("#5205 router: a reported-limited account is skipped until its reset; all limited -> 429 with the earliest reset", async () => {
   const late = inS(7200), early = inS(1800);
   const { get, post, logs } = usageRouter({ 1: { validH: 6, live: `20 ${inS(3600)} 0 ${inS(86400)} 0` }, 2: { validH: 6, live: `40 ${inS(3600)} 0 ${inS(86400)} 0` }, 3: { validH: 6, live: `97 ${late} 0 ${inS(86400)} 0` } });

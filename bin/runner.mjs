@@ -1540,6 +1540,10 @@ function wallTimeInZoneToEpochMs(y, mo, d, h, mi, s, timeZone) {
  */
 export function parseSessionLimitResetEpochMs(resetAtText, nowMs = Date.now()) {
   if (!resetAtText) return undefined;
+  // The pool's credential relay reports an exact instant: `usage limit hit; resets at 2026-12-15T08:00:00.000Z`
+  // (extracted as `at <ISO>`). Only a full UTC ISO-8601 timestamp is accepted.
+  const iso = /^(?:at\s+)?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?Z)$/i.exec(resetAtText.trim());
+  if (iso) { const t = Date.parse(iso[1]); return Number.isFinite(t) ? t : undefined; }
   const match = /^(\d{1,2})(?::(\d{2}))?\s*([ap]m)?\s*\(([^)]+)\)\s*$/i.exec(resetAtText.trim());
   if (!match) return undefined;
   const [, hourStr, minuteStr, ampm, timeZone] = match;

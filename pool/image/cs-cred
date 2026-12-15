@@ -32,6 +32,8 @@ body=$(mktemp); trap 'rm -f "$body"' EXIT
 code=$(cs_curl -sS --max-time 30 -o "$body" -w '%{http_code}' -H "authorization: Bearer ${CS_CRED_TOKEN}" "$CS_CRED_BASE/$kind") || code=000
 if [ "$code" = 429 ]; then
   # #5165: every router login is at its usage ceiling; this line is what the lane's log tail defers on.
+  # No login was handed: forget the last one, so a later --limited never re-reports it with the pool-wide reset.
+  rm -f "$cache.account"
   why=$(jq -r '.reason // empty' "$body" 2>/dev/null || true)
   echo "${why:-usage limit hit; resets at unknown}" >&2; exit 1
 fi

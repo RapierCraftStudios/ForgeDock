@@ -237,10 +237,29 @@ async function retryGh(io, args) {
   }
 }
 
+/**
+ * The branch whose commits make up the release: the PR's own head (`release/<id>` for a snapshot release, `staging` for a freeze release).
+ * `branches.staging` is the lane branch, which keeps moving after a snapshot cut: `main..<lane branch>` gated PRs merged after the cut and
+ * missed the fix PRs merged into the release branch. Fail closed: an unreadable, invalid or fork head blocks instead of falling back.
+ */
+export async function bundleBranch(io, c, pr) {
+  let out;
+  try { out = String(await io.gh(["pr", "view", String(pr), "-R", c.ghRepo, "--json", "headRefName,isCrossRepository", "--jq", '.headRefName + " " + (.isCrossRepository | tostring)'])).trim(); } catch (e) {
+    throw new Stop(1, [`REVIEW_RESULT: status: BLOCKED, blocker: PR #${pr} head branch unreadable (${String(e?.message ?? e).slice(0, 120)}); bundle PR set unknown (fail closed)`]);
+  }
+  const [ref, cross] = out.split(/\s+/);
+  if (cross !== "false") throw new Stop(1, [`REVIEW_RESULT: status: BLOCKED, blocker: PR #${pr} head is not a branch of ${c.ghRepo} (isCrossRepository=${cross ?? "unknown"}); a release head must be a branch of the repo (fail closed)`]);
+  if (!ref || ref.startsWith("-") || !/^[A-Za-z0-9._/-]+$/.test(ref)) throw new Stop(1, [`REVIEW_RESULT: status: BLOCKED, blocker: PR #${pr} head branch ${JSON.stringify(ref ?? "")} is not a valid branch name (fail closed)`]);
+  return ref;
+}
+
 /** Phase 0A: the bundle PR set, then the open review-finding gate. Throws Stop(1) on a block. @returns {{common, branches, prsFile, gate}} */
 async function bundleAndGate(io, c, pr, sd, env) {
   const common = ["--repo", c.ghRepo, "--pr", String(pr)];
-  const branches = ["--default", c.defaultBranch, "--staging", c.stagingBranch];
+  // The bundle and the 0B.1 scope are main..<PR head>: exactly the release's commits, fix PRs on the release branch included.
+  const head = await bundleBranch(io, c, pr);
+  io.writeFile(join(sd, `${pr}_bundle-branch.txt`), `${head}\n`); // later spec fences (1D secrets scan, docs check) diff the same range: scripts/lib/fence-bootstrap.sh
+  const branches = ["--default", c.defaultBranch, "--staging", head];
   const prsFile = join(sd, `${pr}_bundle-prs.txt`);
   const b = await bash(io, "review-staging-pre.sh", ["bundle", ...common, ...branches, "--sd", sd], env);
   if (b.stdout.trim()) io.err(b.stdout.trim());

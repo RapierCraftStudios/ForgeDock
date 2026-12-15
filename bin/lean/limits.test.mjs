@@ -294,6 +294,26 @@ describe("account rotator and usage-limit holds (#5094)", () => {
     assert.ok(runs.every((x) => Object.values(x.notBefore).every((v) => !(v > t0))), "no batch-wide notBefore");
   });
 
+  it("a remote lane told every pool login is full waits for the pool's earliest reset (no instant rerun), then reruns by itself", async () => {
+    // Live 2026-12-14: the dispatcher's rotator saw headroom the pool router did not, so each paused lane reran at once and
+    // was refused again; with the in-sandbox 30-minute sleeps the lanes sat until a human released them.
+    const { c, now, sleep } = fakeClock();
+    const t0 = c.t, reset = t0 + 2 * 3_600_000;
+    const limits = openLimits(storeFile(), { now });
+    const rotator = { accounts: [{ n: 1 }, { n: 2 }], headroom: () => true, resumeAt: () => now(), pick: () => ({ account: 1 }), isAccount: (id) => /^acct-/.test(id), currentIdentity: () => "acct-1" };
+    const remote = { max: 2, fallbackLocal: false, isRemote: () => true, place: () => ({ where: "remote", reason: "heavy" }), identity: () => "remote:pool" };
+    const runs = [];
+    const rows = await orchestrate({ issues: [1], parallel: 1, now, sleep, readBody: async () => "", limits, rotator, remote, identity: () => laneBackendId({}, rotator),
+      runOne: async (n) => {
+        runs.push(now());
+        return runs.length === 1 ? { terminalReason: "deferred", code: "quota.exhausted", resetAtEpochMs: reset, backendId: "remote:pool" } : { terminalReason: "merged" };
+      } });
+    assert.deepEqual(rows.map((r) => r.outcome), ["merged"], "no human step");
+    assert.equal(runs.length, 2);
+    assert.ok(runs[1] >= reset, `the rerun waits for the pool's earliest reset (${runs[1] - t0} ms after the start)`);
+    assert.ok(runs[1] - reset < 5 * 60_000, "and runs promptly once it passes");
+  });
+
   it("#5203 when every account is limited, the pool hold and notBefore are the earliest reset across accounts", async () => {
     const { c, now, sleep } = fakeClock();
     const t0 = c.t;
