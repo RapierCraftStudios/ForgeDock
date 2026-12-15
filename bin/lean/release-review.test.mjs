@@ -209,6 +209,21 @@ describe("fixStep", () => {
     assert.match(r.reason, /#102/);
   });
 
+  it("a GATE_PASS delta review with a blocker whose fix is already picked is not blocked for rerun (#6905)", async () => {
+    const s = fakeSeam();
+    const c = ctx(s, { review: { result: { ...failed, verdict: "APPROVE FOR DEPLOY", marker: "FORGE:GATE_PASS", blocking: [] } } });
+    c.config = {};
+    c.state.id = "rel1";
+    c.state.release = { branch: "release/rel1", snapshot: H1, picks: [] };
+    c.state.blockersSeen = [102];
+    c.git = () => "";
+    c.io.gh = async (a) => (a[0] === "issue" && a[1] === "list" ? JSON.stringify([{ number: 102, state: "CLOSED" }]) : "[]");
+    const r = await fixStep(c);
+    assert.equal(r.blocked, undefined);
+    assert.equal(r.verdict, "APPROVE FOR DEPLOY");
+    assert.equal(c.state.blockersSeen, undefined);
+  });
+
   it("does nothing on GATE_PASS", async () => {
     const s = fakeSeam();
     const r = await fixStep(ctx(s, { review: { result: { ...failed, verdict: "APPROVE FOR DEPLOY", marker: "FORGE:GATE_PASS" } } }));
