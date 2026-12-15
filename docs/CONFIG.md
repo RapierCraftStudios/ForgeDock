@@ -1013,7 +1013,7 @@ release:
 
 Nested release policy (`schema: 1`) lives in a committed `.forge/release.yaml`, not in the host-local forge.yaml. It is read from the default branch with `git show origin/<default>:.forge/release.yaml`, never from the PR head or the worktree, so a PR cannot weaken its own gates. The flat `release.*` keys above stay the fallback when the file is absent there. Sections: `branches`, `trust`, `state`, `units`, `couplings`, `contracts`, `forces`, `classify`, `risk`, `plan`, `lanes`, `merge`, `ci`, `preflight`, `deploy`, `verify`, `rollback`, `controls`.
 
-- `forgedock release check-config [--ref <git ref>]` parses it with the vendored, pinned YAML parser and fails (exit 1) on unknown keys, wrong types, duplicate keys, unreachable lanes (unknown pipeline, `base: integration` with no `branches.integration`, `ci_tier` not in `ci.tiers`) and keys deferred to a later phase (`plan.auto_if`, `retention_days`, `ci.forbid_per_issue_steps`, `couplings[].refine`, `ci.provider: command`, `risk.weights`).
+- `forgedock release check-config [--ref <git ref>] [--fix]` parses it with the vendored, pinned YAML parser and fails (exit 1) on unknown keys, wrong types, duplicate keys, unreachable lanes (unknown pipeline, `base: integration` with no `branches.integration`, `ci_tier` not in `ci.tiers`) and keys deferred to a later phase (`plan.auto_if`, `retention_days`, `ci.forbid_per_issue_steps`, `couplings[].refine`, `ci.provider: command`, `risk.weights`).
 - `forgedock release init` writes the zero-config profile (`schema: 1`, `branches.default: main`, `plan.approval: wait`, `lanes.release.pipeline: existing`, `merge.approval: confirm`) to `.forge/release.yaml` and nothing else; it never overwrites.
 
 The forge.yaml reader handles two levels, so the rehearsal block is written as the flat keys `rehearsal_command`, `rehearsal_timeout` and `rehearsal_blocking`.
@@ -1295,6 +1295,16 @@ lanes: {release: {pipeline: existing}}
 merge: {approval: confirm}
 ```
 
+#### Deprecated shapes (#6925)
+
+Three shapes written by live repos are accepted with a `WARN` (exit stays 0) and normalised on read; they are refused from 1.88.0:
+
+- `ci.fix.local_checks: [cmd, ...]` becomes `preflight.commands` (dropped when `preflight.commands` is already set).
+- `deploy.host_purge` is ignored (nothing reads it) and dropped.
+- `deploy.pipelines.<name>: <workflow>` (a string) becomes `{workflow: <workflow>}`.
+
+`forgedock release check-config --fix` rewrites these in the worktree `.forge/release.yaml` (never the default-branch ref, which you then commit), prints each change, is idempotent and exits 1 only on findings it cannot fix. YAML comments are not preserved. `forgedock release adopt <PR>` (#6899) takes over a hand-cut release PR.
+
 #### Deferred keys
 
 These keys are rejected by `release check-config` until their phase ships:
@@ -1323,7 +1333,7 @@ These keys are rejected by `release check-config` until their phase ships:
 | `forgedock release go` | Advance a started release (`--plan`, `--merge`, `--activate <key>`). |
 | `forgedock release status` | Read-only state of a release (`--watch`, `--json`). |
 | `forgedock release explain` | Rule trace for an id, issue or PR. |
-| `forgedock release check-config` | Validate the policy file (`--ref`, `--coverage`). |
+| `forgedock release check-config` | Validate the policy file (`--ref`, `--coverage`, `--fix` rewrites deprecated shapes in the worktree file). |
 | `forgedock release init` | Write the zero-config profile. |
 | `forgedock release control` | Audited controls: `hold`, `resume`, `cancel`, `lane`, `exempt`, `freeze`, `unfreeze`, `allow`; each also runs as `forgedock release <verb>` and needs `--reason`. `demote`, `promote`, `rollback` and `regate` are control verbs too. |
 | `forgedock release gates` | Gate telemetry (`check`, `demote`, `record`). |

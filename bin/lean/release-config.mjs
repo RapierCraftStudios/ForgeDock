@@ -9,7 +9,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
-import { load, JSON_SCHEMA } from "../vendor/js-yaml/js-yaml.mjs";
+import { load, dump, JSON_SCHEMA } from "../vendor/js-yaml/js-yaml.mjs";
 import { readReleaseConfig } from "./release.mjs";
 import { readBranches } from "./lane.mjs";
 import { catalogueFindings } from "./release-gates.mjs";
@@ -113,10 +113,39 @@ function unreachable(p, out) {
   (p.contracts ?? []).forEach((c, i) => { dangling(c?.producer ? [c.producer] : [], `contracts[${i}].producer`); dangling(c?.consumers, `contracts[${i}].consumers`); });
 }
 
-/** @returns {string[]} findings, empty when `policy` is valid. */
-export function validatePolicy(policy) {
+/** First version that refuses the legacy shapes below; until then they only warn (#6925). */
+export const LEGACY_REFUSED_FROM = "1.88.0";
+
+/**
+ * #6925: shapes committed by live repos that the closed schema never listed. Each is rewritten to its current form and reported as a
+ * deprecation warning, so a committed file keeps working for a release before it is refused. Anything not matching exactly stays and fails validation.
+ * @returns {{policy: object, warnings: string[]}} a normalised deep copy (the input is untouched) and one warning per rewrite.
+ */
+export function migrateLegacy(policy) {
+  if (kind(policy) !== "object") return { policy, warnings: [] };
+  const p = structuredClone(policy), warnings = [];
+  const note = (at, to) => warnings.push(`${at}: deprecated, ${to}; refused from ${LEGACY_REFUSED_FROM}, run release check-config --fix`);
+  const fix = p.ci?.fix;
+  if (kind(fix) === "object" && Array.isArray(fix.local_checks)) {
+    if (kind(p.preflight) === "undefined" || (kind(p.preflight) === "object" && !("commands" in p.preflight))) {
+      p.preflight = { ...p.preflight, commands: fix.local_checks };
+      note("ci.fix.local_checks", "moved to preflight.commands");
+    } else note("ci.fix.local_checks", "dropped, preflight.commands is already set");
+    delete fix.local_checks;
+  }
+  const dep = p.deploy;
+  if (kind(dep) === "object" && "host_purge" in dep) { delete dep.host_purge; note("deploy.host_purge", "dropped, nothing reads it"); }
+  if (kind(dep?.pipelines) === "object") {
+    for (const [name, v] of Object.entries(dep.pipelines)) if (typeof v === "string") { dep.pipelines[name] = { workflow: v }; note(`deploy.pipelines.${name}`, `rewritten to {workflow: ${v}}`); }
+  }
+  return { policy: p, warnings };
+}
+
+/** @returns {string[]} findings, empty when `policy` is valid (legacy shapes are normalised first, see `migrateLegacy`). */
+export function validatePolicy(raw) {
   const out = [];
-  if (kind(policy) !== "object") return [`policy: expected a mapping, got ${kind(policy)}`];
+  if (kind(raw) !== "object") return [`policy: expected a mapping, got ${kind(raw)}`];
+  const policy = migrateLegacy(raw).policy;
   for (const [test, name] of DEFERRED_AT) if (test(policy)) out.push(`${name}: deferred to a later phase, not accepted yet`);
   const rest = [];
   walk(POLICY_SCHEMA, policy, "", rest);
@@ -147,7 +176,8 @@ export function readPolicy({ io, defaultBranch, cwd = process.cwd(), ref }) {
   }
   const { policy, error } = parsePolicy(text);
   const findings = error ? [`parse: ${error}`] : validatePolicy(policy);
-  return { source: "file", policy: findings.length ? null : policy, findings, sha: createHash("sha256").update(text).digest("hex") };
+  const mig = error ? { policy: null, warnings: [] } : migrateLegacy(policy);
+  return { source: "file", policy: findings.length ? null : mig.policy, findings, warnings: mig.warnings, sha: createHash("sha256").update(text).digest("hex") };
 }
 
 const GATES_PATH_LABEL = ".forge/gates.yaml";
@@ -185,8 +215,9 @@ function coverageFindings(io, policy, ref) {
   return out;
 }
 
-/** `forgedock release check-config [--ref <git ref>] [--coverage]`: exit 0 valid (or file absent: flat keys), 1 on any finding. */
+/** `forgedock release check-config [--ref <git ref>] [--coverage] [--fix]`: exit 0 valid (or file absent: flat keys), 1 on any finding. */
 export function checkConfigFromCli(argv, { io, cwd = process.cwd() }) {
+  if (argv.includes("--fix")) return fixConfig({ io, cwd });
   const defaultBranch = readBranches(cwd).default || "main";
   const ref = flagOf(argv, "--ref");
   const gf = catalogueFindings(io, ref ?? `origin/${defaultBranch}`); // #5583: .forge/gates.yaml, validated when present
@@ -199,9 +230,27 @@ export function checkConfigFromCli(argv, { io, cwd = process.cwd() }) {
   }
   const cov = argv.includes("--coverage") && r.policy ? coverageFindings(io, r.policy, ref ?? `origin/${defaultBranch}`) : [];
   const findings = [...r.findings, ...cov, ...(gf ?? []).map((f) => `${GATES_PATH_LABEL}: ${f}`)];
+  (r.warnings ?? []).forEach((w) => io.print(`release check-config: WARN ${w}`));
   findings.forEach((f) => io.print(`release check-config: ${f}`));
   io.print(findings.length ? `release check-config: FAILED (${findings.length})` : `release check-config: ok (sha256 ${r.sha.slice(0, 12)})`);
   return findings.length ? 1 : 0;
+}
+
+/** `release check-config --fix`: rewrites the legacy shapes in the worktree `.forge/release.yaml` (never the ref, I13); YAML comments are not kept. */
+function fixConfig({ io, cwd }) {
+  const file = join(cwd, POLICY_PATH);
+  if (!existsSync(file)) { io.print(`release check-config --fix: no ${POLICY_PATH} in the worktree`); return 1; }
+  const { policy, error } = parsePolicy(readFileSync(file, "utf8"));
+  if (error) { io.print(`release check-config --fix: parse: ${error}`); return 1; }
+  const m = migrateLegacy(policy);
+  if (m.warnings.length) {
+    writeFileSync(file, dump(m.policy, { lineWidth: -1, noRefs: true }));
+    m.warnings.forEach((w) => io.print(`release check-config --fix: ${w.split(": deprecated, ")[0]}: ${w.split(": deprecated, ")[1].split(";")[0]}`));
+    io.print(`release check-config --fix: rewrote ${POLICY_PATH} (YAML comments are not preserved); commit it to the default branch`);
+  } else io.print(`release check-config --fix: nothing to rewrite in ${POLICY_PATH}`);
+  const left = validatePolicy(m.policy);
+  left.forEach((f) => io.print(`release check-config: ${f}`));
+  return left.length ? 1 : 0;
 }
 
 /** `forgedock release init [--conductor]`: writes the zero-config profile (7.4) to `.forge/release.yaml` and nothing else; never overwrites. */
