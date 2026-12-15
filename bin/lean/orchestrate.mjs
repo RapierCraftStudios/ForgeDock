@@ -1315,10 +1315,13 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
           const usage = r?.code === "rate_limited" || r?.code === "quota.exhausted";
           let poolId = null;
           if (usage) { try { poolId = remote?.identity?.() ?? null; } catch { poolId = null; } }
-          const rq = quotaRequeue({ rotator, r, prior: quota.get(n), delayMs: pol.delayMs, exclude: excluded(), poolId });
+          // A lane that already asked the pool and got "every login full" with a known reset waits for that reset (no instant
+          // rerun: this host's rotator cannot see the pool router's own exclusions, and a rerun would just be refused again).
+          const poolFull = r?.code === "quota.exhausted" && Number.isFinite(r?.resetAtEpochMs) && r.resetAtEpochMs > now() && Boolean(poolId) && (rec?.remote === true || r?.backendId === poolId);
+          const rq = poolFull ? null : quotaRequeue({ rotator, r, prior: quota.get(n), delayMs: pol.delayMs, exclude: excluded(), poolId });
           // #5205: no account with room: hold until the rotator's earliest reset (tokenbaton's, over every account), not now+delay
-          let rotAt = null;
-          if (!rq && rotator && (!r?.backendId || (poolId && r.backendId === poolId) || (() => { try { return rotator.isAccount(r.backendId); } catch { return false; } })())) { // a remote credential keeps its own reset
+          let rotAt = poolFull ? r.resetAtEpochMs : null;
+          if (!rq && !poolFull && rotator && (!r?.backendId || (poolId && r.backendId === poolId) || (() => { try { return rotator.isAccount(r.backendId); } catch { return false; } })())) { // a remote credential keeps its own reset
             try { const p = typeof rotator.pick === "function" ? rotator.pick({ exclude: excluded() }) : null; rotAt = p && p.account === null && Number.isFinite(p.earliestReset) ? p.earliestReset : rotator.resumeAt(excluded()); } catch { rotAt = null; }
             if (!(Number.isFinite(rotAt) && rotAt > now())) rotAt = null;
           }
@@ -1336,7 +1339,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
             delayMs = rq.delayMs;
             // #5095 + #5094: the pool account's own hold (not the host's) still routes hybrid lanes local until its reset.
             try { const pool = remote?.identity?.(); if (!rq.rotated && pool && r?.backendId === pool) holds.set(pool, now() + pol.delayMs, `batch ${batchId ?? "?"} #${n}`); } catch { /* fail-open */ }
-          } else if (holdMs > 0 || r?.code !== "backend.auth") try { holds.set(r?.backendId ?? identity(), rotAt ?? now() + holdMs, `batch ${batchId ?? "?"} #${n}`); delayMs = 0; } catch { /* fail-open */ }
+          } else if (holdMs > 0 || r?.code !== "backend.auth") try { holds.set(poolFull ? poolId : r?.backendId ?? identity(), rotAt ?? now() + holdMs, `batch ${batchId ?? "?"} #${n}`); delayMs = 0; } catch { /* fail-open */ }
           else delayMs = AUTH_PROBE_MS; // #5988: escalated: no hold; the lane retries as its own probe
           const q = quota.get(n) ?? { cost_usd: 0, minutes: 0, rotations: 0 };
           const resumeAt = usage ? now() + (rq ? rq.delayMs : holdMs) : Math.max(now() + (rq ? rq.delayMs : pol.delayMs), rotAt ?? 0);

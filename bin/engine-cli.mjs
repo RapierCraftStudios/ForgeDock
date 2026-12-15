@@ -3515,10 +3515,14 @@ export async function schedFromCli(argv, deps = {}) {
   const schedMod = await import("./lean/sched.mjs");
   const reg = deps.sched ?? schedMod.openSched(schedMod.schedDir());
   const health = await import("./lean/schedd-health.mjs");
-  const usage = "usage: forgedock sched show | forgedock sched cap <N>|--clear | forgedock sched weight <owner/repo> <N>|--clear";
+  const usage = "usage: forgedock sched show [--json] | forgedock sched cap <N>|--clear | forgedock sched weight <owner/repo> <N>|--clear";
   const [sub, arg, arg2] = argv;
-  if (!sub || sub === "show") {
+  if (!sub || sub === "show" || sub === "--json") {
     const st = reg.list();
+    if (sub === "--json" || arg === "--json") { // stable machine form: scripts read counts here, never by grepping the text rows
+      console.log(JSON.stringify({ cap: st.cap ?? null, running: st.slots.length, queued: st.queue.length, remote: (st.remote ?? []).length, slots: st.slots, queue: st.queue, remote_lanes: st.remote ?? [], pool_unreachable: st.pool ?? [] }));
+      return st;
+    }
     const who = (e) => `#${e.issue} ${e.repo ?? "-"} batch ${e.batch ?? "-"} P${e.priority}`;
     console.log(deps.tick ?? health.tickText(health.stallCheck({ dir: schedMod.schedDir() })));
     console.log(`host cap: ${st.cap ?? "none set here (each batch's orchestration.global_parallel applies)"}; running ${st.slots.length}, queued ${st.queue.length}, remote ${(st.remote ?? []).length}`);

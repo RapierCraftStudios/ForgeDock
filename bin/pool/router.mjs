@@ -12,6 +12,7 @@ import { bearerOk, call, readJson, route, sameSecret, send } from "./http.mjs";
 import { createCiEvents, MAX_WAIT_S } from "./ci-events.mjs";
 import { createAutoscaler } from "./ci-autoscale.mjs";
 import { jsonStore } from "./store.mjs";
+import { accountState, parseLiveLine, parseUsedLine } from "./account-pick.mjs";
 import { cmpVersion, versionOf, upgradeGate } from "./version.mjs";
 
 /**
@@ -198,9 +199,9 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
       } catch { /* no login in this dir */ }
     }
     const src = usageSource(cfg);
-    const usage = readUsage(src, logins.map((l) => l.n).filter((n) => n !== null));
+    const usage = readUsage(src, logins.map((l) => l.n).filter((n) => n !== null), undefined, undefined, now());
     for (const [k, u] of limited) if (!(u > now())) limited.delete(k);
-    const pick = pickClaudeLogin({ logins, usage, ceilingPct: cfg.usage_ceiling_pct ?? 95, now: now(), limited });
+    const pick = pickClaudeLogin({ logins, usage, ceilingPct: cfg.usage_ceiling_pct ?? (Number(process.env.TOKENBATON_SWITCH_AT) > 0 ? Number(process.env.TOKENBATON_SWITCH_AT) : 95), now: now(), limited });
     if (pick.status === 503) throw Object.assign(new Error("no Claude login on the router host with 30+ minutes left"), { status: 503 });
     if (pick.status === 429) { log.warn?.(`claude login: every account at or above the usage ceiling; ${pick.body.reason}`); return pick; }
     if (pick.fallback) log.warn?.(`claude login: no usage source (${src}), falling back to longest validity`);
@@ -919,26 +920,27 @@ export function usageSource(cfg, env = process.env) {
   return cfg.usage_source ?? env.TOKENBATON_HOME ?? join(homedir(), ".tokenbaton");
 }
 
-/** One tokenbaton `live.<n>` line (`<5h %> <5h reset s> <weekly %> <weekly reset s> [updated s]`), or null; the format of bin/lean/rotator.mjs parseLive. */
-export function parseLiveUsage(text) {
-  const f = String(text ?? "").trim().split(/\s+/).map(Number);
-  if (f.length < 4 || !f.slice(0, 4).every(Number.isFinite)) return null;
-  return { fiveHourPct: f[0], fiveHourResetMs: f[1] * 1000, weeklyPct: f[2], weeklyResetMs: f[3] * 1000, updatedMs: Number.isFinite(f[4]) && f[4] > 0 ? f[4] * 1000 : 0 };
-}
+/** One tokenbaton `live.<n>` line (`<5h %> <5h reset s> <weekly %> <weekly reset s> [updated s]`), or null (account-pick.mjs parseLiveLine). */
+export const parseLiveUsage = parseLiveLine;
 
 /** #5236: a `live.<n>` sample older than this is unknown for the 5-hour window (updated 0 or absent: age unknown). */
 export const SAMPLE_MAX_AGE_MS = 30 * 60000;
 
-/** Map account n -> parsed `live.<n>` for the given accounts; unreadable or malformed files are left out. */
-export function readUsage(dir, ns, readFile = (p) => readFileSync(p, "utf8"), mtime = (p) => statSync(p).mtimeMs) {
+/**
+ * Map account n -> parsed `live.<n>` plus the polled `used.<n>` figure (`polledPct`, `polledAtMs`) for the given accounts.
+ * The polled figure's time is its own second field (the fetch time): tokenbaton stamps the file's mtime with the next due
+ * fetch, often in the future, so the mtime is used only for a line without one and never when it is in the future.
+ */
+export function readUsage(dir, ns, readFile = (p) => readFileSync(p, "utf8"), mtime = (p) => statSync(p).mtimeMs, now = Date.now()) {
   const out = new Map();
   for (const n of ns) {
     let u = null;
-    try { u = parseLiveUsage(readFile(join(dir, `live.${n}`))); } catch { u = null; }
-    // #5236: tokenbaton's polled endpoint figure `used.<n>` (a percent; the file mtime is its age), feature-detected.
+    try { u = parseLiveLine(readFile(join(dir, `live.${n}`))); } catch { u = null; }
     try {
-      const p = join(dir, `used.${n}`), pct = Number(String(readFile(p)).trim().split(/\s+/)[0]), at = mtime(p);
-      if (Number.isFinite(pct) && pct >= 0 && Number.isFinite(at)) u = { ...(u ?? {}), polledPct: pct, polledAtMs: at };
+      const p = join(dir, `used.${n}`), x = parseUsedLine(readFile(p));
+      let at = x?.atMs ?? null;
+      if (x && at === null) { const m = mtime(p); at = Number.isFinite(m) && m <= now + 60000 ? m : null; }
+      if (x && at !== null) u = { ...(u ?? {}), polledPct: x.pct, polledAtMs: at };
     } catch { /* no polled figure for n */ }
     if (u) out.set(n, u);
   }
@@ -946,17 +948,18 @@ export function readUsage(dir, ns, readFile = (p) => readFileSync(p, "utf8"), mt
 }
 
 /**
- * Pick the Claude login to hand out (#5165). Candidates have 30+ minutes of validity. A login with known usage is
- * excluded at or above `ceilingPct` 5-hour use or 100% weekly use; the rest rank by 5-hour use, then validity. Logins
- * with unknown usage follow, including stale samples whose reset has passed (#5205: unknown, never 0%). Accounts in
- * `limited` (n -> until ms, reported by a lane) are excluded until then. No usage at all: longest validity,
- * `fallback: true`. Every candidate excluded: a typed 429 carrying the earliest reset (limited untils included).
+ * Pick the Claude login to hand out (#5165), ranked like every ForgeDock account picker (account-pick.mjs): an account's use
+ * is the highest of its live 5-hour figure, its live weekly figure and the polled figure; accounts at or above `ceilingPct`
+ * (either window) are skipped; the rest rank by use (the most headroom on both windows first), then validity. Accounts
+ * with no current 5-hour figure follow (unknown, `stale`). Candidates need 30+ minutes of validity. Accounts in `limited`
+ * (n -> until ms, reported by a lane) are excluded until then. No usage at all: longest validity, `fallback: true`.
+ * Every candidate excluded: a typed 429 carrying the earliest time one regains room (its full window's reset; a
+ * reset that cannot be known is re-checked after a few minutes, never the far weekly reset).
  * @returns {{status: 200, login, pct, fallback, stale} | {status: 429, retryAfter, body} | {status: 503}}
  */
-export function pickClaudeLogin({ logins, usage, ceilingPct = 95, now, limited = new Map(), maxAgeMs = SAMPLE_MAX_AGE_MS }) {
+export function pickClaudeLogin({ logins, usage, ceilingPct = 95, now, limited = new Map() }) {
   const valid = logins.filter((l) => l.accessToken && l.expiresAt > now + 30 * 60000);
   if (!valid.length) return { status: 503 };
-  const used = (pct, resetMs) => (resetMs <= now ? null : pct); // #5205: a passed reset is unknown
   const byValidity = (a, b) => b.expiresAt - a.expiresAt;
   const known = [], unknown = [], blocked = [];
   for (const l of valid) {
@@ -964,31 +967,22 @@ export function pickClaudeLogin({ logins, usage, ceilingPct = 95, now, limited =
     if (Number.isFinite(lim) && lim > now) { blocked.push(lim); continue; }
     const u = l.n !== null && l.n !== undefined ? usage.get(l.n) : undefined;
     if (!u) { unknown.push({ l, stale: false }); continue; }
-    // #5236: a 5-hour figure older than maxAgeMs is unknown (a future reset does not make an old sample fresh); the
-    // weekly figure holds until its reset. A newer polled `used.<n>` replaces the 5-hour figure.
-    const has = Number.isFinite(u.fiveHourPct) && Number.isFinite(u.weeklyPct);
-    const aged = has && u.updatedMs > 0 && now - u.updatedMs > maxAgeMs;
-    const polled = Number.isFinite(u.polledPct) && now - u.polledAtMs <= maxAgeMs && u.polledAtMs > (u.updatedMs ?? 0) ? u.polledPct : null;
-    const five = polled !== null ? polled : has && !aged ? used(u.fiveHourPct, u.fiveHourResetMs) : null;
-    const week = has ? used(u.weeklyPct, u.weeklyResetMs) : null;
-    const fiveFull = five !== null && five >= ceilingPct, weekFull = week !== null && week >= 100;
-    if (fiveFull || weekFull) {
-      const r = [];
-      if (fiveFull) r.push(has && u.fiveHourResetMs > now ? u.fiveHourResetMs : has && u.weeklyResetMs > now ? u.weeklyResetMs : now + 3600000);
-      if (weekFull) r.push(u.weeklyResetMs);
-      blocked.push(Math.max(...r));
-    } else if (five === null || week === null) unknown.push({ l, stale: true });
-    else known.push({ l, pct: five });
+    const live = Number.isFinite(u.fiveHourPct) && Number.isFinite(u.weeklyPct) ? u : null;
+    const polled = Number.isFinite(u.polledPct) ? { pct: u.polledPct, atMs: u.polledAtMs } : null;
+    const s = accountState({ n: l.n, live, polled, now, ceilingPct });
+    if (!s.room) { blocked.push(s.until); continue; }
+    if (!s.known) unknown.push({ l, stale: true, use: s.use });
+    else known.push({ l, pct: s.use });
   }
   if (known.length) {
     known.sort((a, b) => a.pct - b.pct || byValidity(a.l, b.l));
     return { status: 200, login: known[0].l, pct: known[0].pct, fallback: false, stale: false };
   }
   if (unknown.length) {
-    unknown.sort((a, b) => byValidity(a.l, b.l));
+    unknown.sort((a, b) => (a.use ?? 0) - (b.use ?? 0) || byValidity(a.l, b.l));
     return { status: 200, login: unknown[0].l, pct: null, fallback: !blocked.length && !unknown.some((x) => x.stale), stale: unknown[0].stale };
   }
-  const resetMs = Math.min(...blocked), at = new Date(resetMs).toISOString();
+  const resetMs = Math.max(now + 1000, Math.min(...blocked)), at = new Date(resetMs).toISOString();
   return { status: 429, retryAfter: Math.max(1, Math.ceil((resetMs - now) / 1000)),
     body: { error: "usage limit", code: "rate_limited", reason: `usage limit hit; resets at ${at}`, reset_at: at } };
 }
