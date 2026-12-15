@@ -655,15 +655,11 @@ export async function ciNotGreen(io, c, pr, env) {
   checks = await settleStuckChecks(checks, async (id) => {
     const rr = await io.run("gh", ["api", `repos/${c.ghRepo}/actions/runs/${id}`], { env, cwd: io.cwd });
     const jr = await io.run("gh", ["api", `repos/${c.ghRepo}/actions/runs/${id}/jobs?per_page=100`], { env, cwd: io.cwd });
-    if (rr.code !== 0) return null;
-    const j = (t) => { try { return JSON.parse(t); } catch { return null; } };
-    const run = j(rr.stdout);
-    let jobs = run?.jobs;
-    if (!jobs && jr.code === 0) { const v = j(jr.stdout); jobs = Array.isArray(v) ? v : v?.jobs ?? String(jr.stdout).split("\n").filter(Boolean).map(j).filter(Boolean); }
-    return { status: run?.status, jobs: jobs ?? [] };
+    if (rr.code !== 0 || jr.code !== 0) return null;
+    try { return { status: JSON.parse(rr.stdout)?.status, jobs: JSON.parse(jr.stdout)?.jobs ?? [] }; } catch { return null; }
   });
   const read = await requiredChecksRead({ gh: io.gh, repo: c.ghRepo, lane: c.defaultBranch });
-  const st = ciState(checks,requiredSet(read, c.extraRequiredChecks));
+  const st = ciState(checks, requiredSet(read, c.extraRequiredChecks));
   const pend = pendingCheckNames(checks);
   st.pending = [...new Set([...st.pending, ...pend])]; st.green = st.green && !pend.length;
   return st.green ? null : st;
