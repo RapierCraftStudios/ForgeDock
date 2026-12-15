@@ -1925,6 +1925,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       // (a decomposed dependency resolves to its sub-issues); an unreadable body keeps the edges it had.
       const edited = [];
       for (const m of moved) {
+        // #6929: a requeued issue re-resolves its lane from the current forge.yaml/milestone; the cached row may name a branch that has since changed
+        if (resolveLane) { let l; try { l = await resolveLane(m); } catch (err) { l = { ok: false, code: "lane.unresolved", detail: err?.message ?? String(err), transient: true }; } lanes.set(m, l); }
         const d = await reread(m);
         if (!d) continue;
         const before = deps.get(m) ?? [], after = throughDecomposed(d);
@@ -2297,6 +2299,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       const b = blockerOf(n);
       readmitted.add(`${n}:${b}`);
       results.delete(n);
+      if (resolveLane) { let l; try { l = await resolveLane(n); } catch (err) { l = { ok: false, code: "lane.unresolved", detail: err?.message ?? String(err), transient: true }; } lanes.set(n, l); } // #6929
       pending.push(n);
       update({ issue: n, outcome: "readmitted", detail: `dependency #${b} merged or closed`, trigger: b }); // #4687
       decided({ issue: n, what: `re-admitted: dependency #${b} merged or closed after this issue was skipped`, why: "the blocker was finished outside this batch lane",
