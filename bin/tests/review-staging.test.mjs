@@ -5,7 +5,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { scopeSection, reviewStagingFromCli, parseArgs, renderBrief, buildManifest, stagingVerdict, classifyChecks, cancelOnlyChecks, requiredSet, readConfig, CI_EXCLUDED_CHECKS, ciState } from "../review-staging.mjs";
+import { scopeSection, reviewStagingFromCli, parseArgs, renderBrief, buildManifest, stagingVerdict, classifyChecks, cancelOnlyChecks, requiredSet, readConfig, CI_EXCLUDED_CHECKS, ciState, settleStuckChecks, ciNotGreen } from "../review-staging.mjs";
 
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const FROM = "fedcba9876543210fedcba9876543210fedcba98";
@@ -926,4 +926,39 @@ describe("review-staging bundle range is the PR head, not the lane branch", () =
       assert.equal(w.scripts.filter((x) => x.script === "review-staging-pre.sh").length, 0);
     });
   }
+});
+
+describe("settleStuckChecks (#6914)", () => {
+  const link = "https://github.com/o/r/actions/runs/9/job/77";
+  const stuck = [{ name: "Shell portability lint", bucket: "pending", link }, { name: "other", bucket: "pass", link: "" }];
+  it("counts a pending check as pass when its run completed and the job succeeded", async () => {
+    const out = await settleStuckChecks(stuck, async () => ({ status: "completed", jobs: [{ id: 77, name: "Shell portability lint", conclusion: "success" }] }));
+    assert.equal(out[0].bucket, "pass");
+  });
+  it("stays pending while the run is in progress, the job failed, or the run is unreadable", async () => {
+    for (const run of [{ status: "in_progress", jobs: [{ id: 77, name: "x", conclusion: "success" }] }, { status: "completed", jobs: [{ id: 77, name: "x", conclusion: "failure" }] }, null]) {
+      assert.equal((await settleStuckChecks(stuck, async () => run))[0].bucket, "pending");
+    }
+  });
+});
+
+describe("ciNotGreen settles a stuck check-run (#6914)", () => {
+  const link = "https://github.com/o/r/actions/runs/9/job/77";
+  const mk = (runStatus, conclusion) => ({
+    cwd: ".",
+    gh: async () => { throw new Error("404 not found"); },
+    run: async (_c, args) => {
+      const a = args.join(" ");
+      if (a.startsWith("pr checks")) return { code: 8, stdout: JSON.stringify([{ name: "Lint", bucket: "pending", link }]), stderr: "" };
+      if (a.includes("/jobs")) return { code: 0, stdout: JSON.stringify({ jobs: [{ id: 77, name: "Lint", conclusion }] }), stderr: "" };
+      return { code: 0, stdout: JSON.stringify({ status: runStatus }), stderr: "" };
+    },
+  });
+  const cfg = { ghRepo: "o/r", defaultBranch: "main", extraRequiredChecks: [] };
+  it("is green when the run completed and the job succeeded", async () => {
+    assert.equal(await ciNotGreen(mk("completed", "success"), cfg, 1, {}), null);
+  });
+  it("stays blocked while the run is in progress", async () => {
+    assert.deepEqual((await ciNotGreen(mk("in_progress", "success"), cfg, 1, {})).pending, ["Lint"]);
+  });
 });
