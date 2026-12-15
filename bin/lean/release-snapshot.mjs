@@ -160,6 +160,16 @@ async function namedPrs({ io, repo, staging, nums }) {
  */
 export async function pickFixes(ctx, { issues = [], prs = null } = {}) {
   const { io, git, repo, staging, state } = ctx;
+  let list = [], listErr = null;
+  if (prs) { try { list = await namedPrs({ io, repo, staging, nums: prs }); } catch (e) { listErr = String(e?.message ?? e); } }
+  else list = await blockerPrs({ io, repo, staging, issues });
+  ctx.closedIssues = new Set(list.flatMap((p) => [...fixedIssues(p)])); // issues with a merged fix PR (#6877)
+  const open = [...new Set([...(state?.blockersSeen ?? []), ...(state?.reviewBlocked?.blockers ?? []), ...issues])].filter((n) => !ctx.closedIssues.has(n));
+  for (const p of list) { // #6905: a merged blocker PR that mentions a still-pending blocker (`#N`, no closing keyword) resolves it
+    for (const n of open) if (mentions(p, n)) ctx.closedIssues.add(n);
+  }
+  for (const n of await closedAmong({ io, repo, issues: open })) ctx.closedIssues.add(n); // #6905: closed (e.g. a false positive) counts as resolved
+  if (listErr) return { err: listErr };
   const rec = state.release;
   if (!rec) return { err: "no FORGE:RELEASE record in the release state" };
   const noPush = pushRefusal(ctx.fence?.lctx?.credential ?? ctx.credential, rec.branch, true); if (noPush) return { err: noPush };
@@ -171,15 +181,6 @@ export async function pickFixes(ctx, { issues = [], prs = null } = {}) {
   let head = from;
   const had = rec.picks.length;
   const picked = [];
-  let list;
-  if (prs) { try { list = await namedPrs({ io, repo, staging, nums: prs }); } catch (e) { return { err: String(e?.message ?? e) }; } }
-  else list = await blockerPrs({ io, repo, staging, issues });
-  ctx.closedIssues = new Set(list.flatMap((p) => [...fixedIssues(p)])); // issues with a merged fix PR (#6877)
-  const open = [...new Set([...(state.blockersSeen ?? []), ...(state.reviewBlocked?.blockers ?? []), ...issues])].filter((n) => !ctx.closedIssues.has(n));
-  for (const p of list) { // #6905: a merged blocker PR that mentions a still-pending blocker (`#N`, no closing keyword) resolves it
-    for (const n of open) if (mentions(p, n)) ctx.closedIssues.add(n);
-  }
-  for (const n of await closedAmong({ io, repo, issues: open })) ctx.closedIssues.add(n); // #6905: closed (e.g. a false positive) counts as resolved
   for (const p of list) {
     const orig = p.mergeCommit.oid;
     if (rec.picks.some((k) => k.orig === orig) || isAncestor(git, orig, head)) continue;
