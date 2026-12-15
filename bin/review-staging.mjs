@@ -623,6 +623,26 @@ export function pendingCheckNames(checks) {
   return [...new Set(checks.filter((k) => k?.bucket === "pending" && !CI_EXCLUDED_CHECKS.includes(String(k.name)) && !checks.some((o) => o.name === k.name && o.bucket === "pass")).map((k) => String(k.name)))];
 }
 
+/**
+ * #6914: GitHub sometimes leaves a check-run `in_progress` after its workflow run completed. A pending row whose run
+ * (from its Actions link) is completed and whose matching job concluded success counts as `pass`; it stays pending
+ * while the run itself is still running. `readRun(runId)` returns `{status, jobs: [{id, name, conclusion}]}` or null.
+ */
+export async function settleStuckChecks(checks, readRun) {
+  const cache = new Map();
+  const out = [];
+  for (const k of checks) {
+    const m = k?.bucket === "pending" ? /\/actions\/runs\/(\d+)(?:\/jobs?\/(\d+))?/.exec(String(k.link ?? "")) : null;
+    if (!m) { out.push(k); continue; }
+    if (!cache.has(m[1])) { try { cache.set(m[1], await readRun(m[1])); } catch { cache.set(m[1], null); } }
+    const run = cache.get(m[1]);
+    const jobs = run?.jobs ?? [];
+    const job = (m[2] && jobs.find((j) => String(j.id) === m[2])) || jobs.find((j) => j.name === k.name);
+    out.push(run?.status === "completed" && job && ["success", "neutral", "skipped"].includes(job.conclusion) ? { ...k, bucket: "pass" } : k);
+  }
+  return out;
+}
+
 /** Pre-dispatch CI read: `null` when green (or no checks are required), else `{pending, failing}`. An unreadable read fails closed. */
 export async function ciNotGreen(io, c, pr, env) {
   const r = await io.run("gh", ["pr", "checks", String(pr), "-R", c.ghRepo, "--json", "name,bucket,link"], { env, cwd: io.cwd });
@@ -632,8 +652,14 @@ export async function ciNotGreen(io, c, pr, env) {
   if (!checks) {
     return { pending: [], failing: ["checks unreadable"] };
   }
+  checks = await settleStuckChecks(checks, async (id) => {
+    const rr = await io.run("gh", ["api", `repos/${c.ghRepo}/actions/runs/${id}`, "--jq", "{status}"], { env, cwd: io.cwd });
+    const jr = await io.run("gh", ["api", "--paginate", `repos/${c.ghRepo}/actions/runs/${id}/jobs?per_page=100`, "--jq", ".jobs[] | {id, name, conclusion}"], { env, cwd: io.cwd });
+    if (rr.code !== 0 || jr.code !== 0) return null;
+    return { status: JSON.parse(rr.stdout).status, jobs: String(jr.stdout).split("\n").filter(Boolean).map((l) => JSON.parse(l)) };
+  });
   const read = await requiredChecksRead({ gh: io.gh, repo: c.ghRepo, lane: c.defaultBranch });
-  const st = ciState(checks, requiredSet(read, c.extraRequiredChecks));
+  const st = ciState(checks,requiredSet(read, c.extraRequiredChecks));
   const pend = pendingCheckNames(checks);
   st.pending = [...new Set([...st.pending, ...pend])]; st.green = st.green && !pend.length;
   return st.green ? null : st;
