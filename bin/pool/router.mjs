@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
@@ -12,7 +12,7 @@ import { bearerOk, call, readJson, route, sameSecret, send } from "./http.mjs";
 import { createCiEvents, MAX_WAIT_S } from "./ci-events.mjs";
 import { createAutoscaler } from "./ci-autoscale.mjs";
 import { jsonStore } from "./store.mjs";
-import { accountState, parseLiveLine, parseUsedLine } from "./account-pick.mjs";
+import { accountState, parseLiveLine, parseUsedLine, RECHECK_MS } from "./account-pick.mjs";
 import { cmpVersion, versionOf, upgradeGate } from "./version.mjs";
 
 /**
@@ -188,7 +188,23 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   // #5205: the account last handed to each agent, and accounts a lane reported limited (n -> until ms), excluded until then.
   const handed = new Map(), limited = new Map(); // handed: agent -> accounts handed to it
   const MAX_LIMIT_MS = 7 * 86400000; // a reported reset is clamped to now+7d
-  function claudeToken(req = null) {
+  // tokenbaton picks the account: the same choice its windows switch to (room on the 5-hour and weekly meters with a
+  // margin, weekly caps, quota at risk). Accounts a lane reported limited and logins with under 30 minutes left are passed as
+  // --not. Its answer is reused for TB_PICK_CACHE_MS for the same exclusions, so a burst of lanes runs it once.
+  let tbCache = null;
+  async function tokenbatonChoice(logins, src) {
+    const bin = tokenbatonBin(cfg);
+    if (!bin) return null;
+    const t = now(), ok = new Set(logins.filter((l) => l.n !== null && l.expiresAt > t + 30 * 60000).map((l) => l.n));
+    const not = [...new Set([...limited.keys(), ...logins.filter((l) => l.n !== null && !ok.has(l.n)).map((l) => l.n)])].sort((a, b) => a - b);
+    const key = not.join(",");
+    if (tbCache && tbCache.key === key && t - tbCache.at < TB_PICK_CACHE_MS) return tbCache.r;
+    const env = { ...process.env, TOKENBATON_HOME: src, ...(cfg.usage_ceiling_pct ? { TOKENBATON_SWITCH_AT: String(cfg.usage_ceiling_pct) } : {}) };
+    const r = await tokenbatonPick(bin, not, { env, log });
+    if (r) tbCache = { at: t, key, r };
+    return r;
+  }
+  async function claudeToken(req = null) {
     const dirs = cfg.claude_config_dirs ?? readdirSync(homedir()).filter((d) => /^\.claude(-\d+)?$/.test(d)).map((d) => join(homedir(), d));
     const logins = [];
     for (const d of dirs) {
@@ -201,12 +217,29 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
     const src = usageSource(cfg);
     const usage = readUsage(src, logins.map((l) => l.n).filter((n) => n !== null), undefined, undefined, now());
     for (const [k, u] of limited) if (!(u > now())) limited.delete(k);
+    const tb = await tokenbatonChoice(logins, src);
+    if (tb) {
+      const login = tb.account !== null ? logins.find((l) => l.n === tb.account && l.expiresAt > now() + 30 * 60000) : null;
+      if (login) return handOut(req, login, `account=${login.n} usage=${tb.usage ?? "unknown"}% (tokenbaton)`);
+      if (tb.account === null) {
+        // No account has room: the earliest of tokenbaton's next reset and the lane-reported limits; unknown: look again soon.
+        const t = now(), at = [tb.next_reset * 1000, ...limited.values()].filter((x) => Number.isFinite(x) && x > t);
+        const resetMs = at.length ? Math.min(...at) : t + RECHECK_MS, iso = new Date(resetMs).toISOString();
+        log.warn?.(`claude login: tokenbaton finds no account with room; resets at ${iso}`);
+        return { status: 429, retryAfter: Math.max(1, Math.ceil((resetMs - t) / 1000)),
+          body: { error: "usage limit", code: "rate_limited", reason: `usage limit hit; resets at ${iso}`, reset_at: iso } };
+      }
+      log.warn?.(`claude login: tokenbaton picked account ${tb.account}, which has no login here with 30+ minutes left; using the router's own ranking`);
+    }
     const pick = pickClaudeLogin({ logins, usage, ceilingPct: cfg.usage_ceiling_pct ?? (Number(process.env.TOKENBATON_SWITCH_AT) > 0 ? Number(process.env.TOKENBATON_SWITCH_AT) : 95), now: now(), limited });
     if (pick.status === 503) throw Object.assign(new Error("no Claude login on the router host with 30+ minutes left"), { status: 503 });
     if (pick.status === 429) { log.warn?.(`claude login: every account at or above the usage ceiling; ${pick.body.reason}`); return pick; }
     if (pick.fallback) log.warn?.(`claude login: no usage source (${src}), falling back to longest validity`);
     const { login, pct } = pick;
-    log.info?.(`claude login selected: account=${login.n ?? "default"} usage=${pct ?? "unknown"}%${pick.stale ? " (stale)" : ""} expires_at=${new Date(login.expiresAt).toISOString()}`);
+    return handOut(req, login, `account=${login.n ?? "default"} usage=${pct ?? "unknown"}%${pick.stale ? " (stale)" : ""}`);
+  }
+  function handOut(req, login, what) {
+    log.info?.(`claude login selected: ${what} expires_at=${new Date(login.expiresAt).toISOString()}`);
     const agent = req ? agentFor(req) : null;
     if (agent && login.n !== null) handed.set(agent, (handed.get(agent) ?? new Set()).add(login.n));
     return { status: 200, body: { token: login.accessToken, expires_at: new Date(login.expiresAt).toISOString(), account: login.n ?? null } };
@@ -913,6 +946,46 @@ bash "$TMP/pool/install/install-agent-$OS.sh" "$@" --token "$CODE" --bundle "$TM
   }
 
   return { handle, launch, claim, tick, autoscale, enroll, issueCode, capacities, status, store, forward, forwardRead };
+}
+
+/** A tokenbaton pick is reused this long for the same exclusions. */
+export const TB_PICK_CACHE_MS = 30000;
+/** tokenbaton may fetch each account's usage before it answers; past this the router ranks by itself. */
+export const TB_PICK_TIMEOUT_MS = 20000;
+
+/**
+ * The tokenbaton executable the router asks for its pick: router.json `tokenbaton_bin` (false: never), else, when the
+ * router scans the default `~/.claude[-N]` logins (tokenbaton's own account numbering), `$TOKENBATON_BIN`, `tokenbaton` on
+ * PATH or `~/.local/bin/tokenbaton`. null: rank with pickClaudeLogin.
+ */
+export function tokenbatonBin(cfg, env = process.env, exists = existsSync, home = homedir()) {
+  if (cfg.tokenbaton_bin === false) return null;
+  if (cfg.tokenbaton_bin) return String(cfg.tokenbaton_bin);
+  if (cfg.claude_config_dirs) return null;
+  const dirs = [...String(env.PATH ?? "").split(":").filter(Boolean), join(home, ".local", "bin")];
+  const found = [env.TOKENBATON_BIN, ...dirs.map((d) => join(d, "tokenbaton"))].find((p) => p && exists(p));
+  return found ?? null;
+}
+
+/**
+ * Run `tokenbaton --pick --json [--not N,...]`. Returns {account, usage} (account null and next_reset epoch s when no
+ * account has room; tokenbaton exits 1 then), or null when it cannot answer (missing, too old for --json, timed out,
+ * malformed): the caller ranks by itself.
+ */
+export async function tokenbatonPick(bin, not = [], { env = process.env, log = console, exec = run, timeoutMs = TB_PICK_TIMEOUT_MS } = {}) {
+  const args = ["--pick", "--json", ...(not.length ? ["--not", not.join(",")] : [])];
+  let out;
+  try { out = (await exec(bin, args, { env, timeout: timeoutMs, encoding: "utf8" })).stdout; }
+  catch (e) {
+    if (e?.code !== 1 || !e.stdout) { log.warn?.(`claude login: tokenbaton --pick failed (${e?.killed ? "timed out" : e?.code ?? e?.message}); using the router's own ranking`); return null; }
+    out = e.stdout;
+  }
+  let r = null;
+  try { r = JSON.parse(String(out).trim().split("\n").pop()); } catch { r = null; }
+  const okAccount = r && typeof r === "object" && Number.isInteger(r.account) && r.account > 0;
+  const okNone = r && typeof r === "object" && r.account === null && Number.isFinite(Number(r.next_reset));
+  if (!okAccount && !okNone) { log.warn?.("claude login: tokenbaton --pick --json gave no usable answer (tokenbaton too old?); using the router's own ranking"); return null; }
+  return okAccount ? { account: r.account, usage: Number.isFinite(r.usage) ? r.usage : null } : { account: null, next_reset: Number(r.next_reset) };
 }
 
 /** tokenbaton's usage dir (#5165): router.json `usage_source`, else `$TOKENBATON_HOME`, else `~/.tokenbaton`. */
