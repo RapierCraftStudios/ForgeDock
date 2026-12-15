@@ -102,6 +102,8 @@ export function summariseLog(events, fallbackIssue = null) {
     reachedReview: reviewCalls > 0 || typeof term?.shadow_would === "string",
     // #4394: routes of earlier runs in this log that ended merged: a later run of the same issue is post-merge rework
     reworkedMerges: earlierMergedRoutes(events.slice(0, s)),
+    // #6936: the finished runs before this slice in log order, so an experiment can read an issue's first run, not its recovery
+    earlierRuns: earlierRunsOf(events.slice(0, s)),
     // first pass: merged off one plan + one implement call, at most one review, no CI fix round
     firstPass: finished && term?.reason === "merged" && builderCalls.length <= 2 && reviewCalls <= 1 && !ev.some((e) => e.event === "CI_FIX_ROUND"),
     // #4436: the lane profile (#4395) of this slice's sessions ("mixed" when they differ, null before the field) and the
@@ -109,6 +111,23 @@ export function summariseLog(events, fallbackIssue = null) {
     laneProfile: profileOf(usage),
     baselines: usage.reduce((acc, e) => { if (Number.isFinite(e.baseline_tokens)) (acc[e.phase ?? "other"] ??= []).push(e.baseline_tokens); return acc; }, {}),
   };
+}
+
+/**
+ * #6936: {reason, experiment, arm} of each finished RUN_START..RUN_TERMINAL slice of `events` (the runs before the summarised one),
+ * in log order. A slice with no RUN_TERMINAL is skipped: it never ended, so it has no outcome to count.
+ */
+export function earlierRunsOf(events) {
+  const out = [];
+  let open = false;
+  for (const e of events) {
+    if (e.event === "RUN_START") { open = true; continue; }
+    if (e.event === "RUN_TERMINAL" && open) {
+      out.push({ reason: e.reason ?? null, experiment: e.experiment ?? null, arm: e.arm ?? null });
+      open = false;
+    }
+  }
+  return out;
 }
 
 /** #5210: failure codes of the slice's last CONFORMANCE_SHADOW event, else its last CONFORMANCE event; null when neither ran. */

@@ -132,12 +132,18 @@ export function runsFromRecords(records) {
     if (id === "remediate") run.remediated = true;
     if (id === "implement") run.builderAttempts.push({ attempt: num(r.attempt), trigger: r.trigger ?? null, restart_of: r.restart_of ?? null, cost_usd: usd, _ts: r.ts ?? "" }); // #4362
   }
-  const latest = new Map();
+  const latest = new Map(), byIssue = new Map();
+  const before = (x, y) => { const a = x._first ?? "", b = y._first ?? ""; return a < b || (a === b && (x.run ?? "") < (y.run ?? "")); };
   for (const run of byRun.values()) {
     const k = `${run.repo}#${run.issue}`;
     const cur = latest.get(k);
-    const a = run._first ?? "", b = cur?._first ?? "";
-    if (!cur || a > b || (a === b && (run.run ?? "") > (cur.run ?? ""))) latest.set(k, run);
+    if (!cur || before(cur, run)) latest.set(k, run);
+    byIssue.set(k, [...(byIssue.get(k) ?? []), run]);
+  }
+  // #6936: the finished runs before the latest one, oldest first, so an experiment can read an issue's first run, not its recovery
+  for (const [k, run] of latest) {
+    run.earlierRuns = byIssue.get(k).filter((x) => x !== run && x.finished).sort((x, y) => (before(x, y) ? -1 : before(y, x) ? 1 : 0))
+      .map((x) => ({ reason: x.reason, experiment: x.experiment, arm: x.arm }));
   }
   // #4362: attempt order (a timeout restart reuses its number: then record time); stable for equal keys
   const order = (a, b) => (a.attempt ?? 0) - (b.attempt ?? 0) || (a._ts < b._ts ? -1 : a._ts > b._ts ? 1 : 0);
