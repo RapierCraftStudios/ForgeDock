@@ -7,6 +7,7 @@
  * The reviewer supplies per-row judgements; the engine computes the verdict. A review without rows (a generic
  * "PASS") is incomplete, and incomplete never merges.
  */
+import { isTestPolicyConflict } from "./envgap.mjs";
 import { spawnSync } from "node:child_process";
 import { OUTCOME_CODES, ENV_VALIDATE_TIMEOUT } from "../engine/outcome-codes.mjs";
 import { noComments } from "./context.mjs";
@@ -1002,11 +1003,8 @@ export function describesUnrunnableCommand(text) {
   const t = String(text ?? "");
   return BLOCK_VALIDATE_RE.test(t) && BLOCK_UNRUNNABLE_RE.test(t);
 }
-const POLICY_TEST_RE = /\b(?:issue[- ]numbered|issue[- ]number|numbered)\b[^.]{0,80}\b(?:test|path|file|name)s?\b|\btest[- ](?:file[- ])?(?:naming|names?)\b[^.]{0,60}\b(?:polic|rule|ban|reject|forbid)|\b(?:lane[- ]checks?|test[- ]policy)\b[^.]{0,80}\b(?:reject|ban|forbid|conflict|disallow)/i;
 /** #6926: a blocked result's text that says the frozen test paths conflict with the repo's own test-naming (lane-checks) policy: an internal conflict the builder resolves by mapping to compliant paths, never a product decision. */
-export function describesTestPolicyConflict(text) {
-  return POLICY_TEST_RE.test(String(text ?? ""));
-}
+export const describesTestPolicyConflict = isTestPolicyConflict;
 // #4761: a runner rejecting its own flags is a defect of the frozen command, not of the change
 const CLI_USAGE_RE = /\bUnknown option\b|Unrecognized CLI Parameter|error: unrecognized arguments|unknown (?:shorthand )?flag\b|bad option:/i;
 const VITEST_QUIET_RE = /\bvitest\b[^&|;]*\s(?:-q|--quiet)(?=\s|$)/;
