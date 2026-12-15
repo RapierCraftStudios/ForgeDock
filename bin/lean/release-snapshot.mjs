@@ -115,10 +115,18 @@ async function closedAmong({ io, repo, issues }) {
   } catch { /* fall through to the per-issue view */ }
   for (const n of issues) {
     if (out.has(n)) continue;
-    try { if (String(json(await io.gh(["issue", "view", String(n), "--repo", repo, "--json", "state"]))?.state ?? "").toUpperCase() === "CLOSED") out.add(n); } catch { /* unknown state: stays a blocker */ }
+    try {
+      const raw = String(await io.gh(["issue", "view", String(n), "--repo", repo, "--json", "state,closed,closedAt"]) ?? "");
+      let v; try { v = JSON.parse(raw); } catch { v = raw; }
+      const closed = typeof v === "string" ? /\bclosed\b/i.test(v) : Boolean(v) && (String(v.state ?? "").toUpperCase() === "CLOSED" || v.closed === true || Boolean(v.closedAt));
+      if (closed) out.add(n);
+    } catch { /* unknown state: stays a blocker */ }
   }
   return out;
 }
+
+/** Whether the PR's title or body mentions `#n` (no closing keyword needed, #6905). */
+const mentions = (p, n) => new RegExp(`(?<![\\w/])#${n}(?!\\d)`).test(`${p.title ?? ""}\n${p.body ?? ""}`);
 
 /** Merged staging PRs that fix a blocker: labelled `release-blocker`, or closing one of `issues` or an issue labelled so. */
 async function blockerPrs({ io, repo, staging, issues }) {
@@ -126,7 +134,7 @@ async function blockerPrs({ io, repo, staging, issues }) {
   for (const n of issues) labelled.add(n);
   const prs = json(await io.gh(["pr", "list", "--repo", repo, "--base", staging, "--state", "merged", "--limit", "200", "--json", "number,title,body,headRefName,mergeCommit,mergedAt,labels,closingIssuesReferences"])) ?? [];
   return prs
-    .filter((p) => p.mergeCommit?.oid && ((p.labels ?? []).some((l) => l.name === BLOCKER_LABEL) || [...fixedIssues(p)].some((n) => labelled.has(n))))
+    .filter((p) => p.mergeCommit?.oid && ((p.labels ?? []).some((l) => l.name === BLOCKER_LABEL) || [...fixedIssues(p)].some((n) => labelled.has(n)) || [...labelled].some((n) => mentions(p, n))))
     .sort((a, b) => String(a.mergedAt).localeCompare(String(b.mergedAt)));
 }
 
@@ -169,8 +177,7 @@ export async function pickFixes(ctx, { issues = [], prs = null } = {}) {
   ctx.closedIssues = new Set(list.flatMap((p) => [...fixedIssues(p)])); // issues with a merged fix PR (#6877)
   const open = [...new Set([...(state.blockersSeen ?? []), ...(state.reviewBlocked?.blockers ?? []), ...issues])].filter((n) => !ctx.closedIssues.has(n));
   for (const p of list) { // #6905: a merged blocker PR that mentions a still-pending blocker (`#N`, no closing keyword) resolves it
-    const text = `${p.title ?? ""}\n${p.body ?? ""}`;
-    for (const n of open) if (new RegExp(`(?<![\\w/])#${n}(?!\\d)`).test(text)) ctx.closedIssues.add(n);
+    for (const n of open) if (mentions(p, n)) ctx.closedIssues.add(n);
   }
   for (const n of await closedAmong({ io, repo, issues: open })) ctx.closedIssues.add(n); // #6905: closed (e.g. a false positive) counts as resolved
   for (const p of list) {
