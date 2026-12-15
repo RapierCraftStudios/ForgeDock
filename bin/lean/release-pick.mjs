@@ -63,7 +63,18 @@ export async function autoPick(ctx, blockers = []) {
   if (!ctx.state?.release || !blockers.length) return null;
   const out = await pickWithRange(ctx, { issues: blockers });
   if (out.err) return { blocked: true, reason: out.err };
-  if (!out.picked.length) return null;
+  if (!out.picked.length) {
+    // #6905: nothing new to pick, but blockers whose fix is already on the branch (or that are closed) are resolved: stop tracking them
+    if (ctx.closedIssues && ctx.state.blockersSeen?.length) {
+      const left = ctx.state.blockersSeen.filter((n) => !ctx.closedIssues.has(n));
+      if (left.length !== ctx.state.blockersSeen.length) {
+        if (left.length) ctx.state.blockersSeen = left; else delete ctx.state.blockersSeen;
+        if (ctx.state.reviewBlocked?.blockers) ctx.state.reviewBlocked = { ...ctx.state.reviewBlocked, blockers: ctx.state.reviewBlocked.blockers.filter((n) => !ctx.closedIssues.has(n)) };
+        ctx.save?.();
+      }
+    }
+    return null;
+  }
   const pick = rewindAfterPick(ctx, { to: out.to, prs: out.picked });
   return { rewound: true, picked: out.picked, pick };
 }

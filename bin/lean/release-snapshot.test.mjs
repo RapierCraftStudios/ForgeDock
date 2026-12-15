@@ -33,6 +33,7 @@ function fakeGh({ prs = [], issues = [], released = [] } = {}) {
     if (j.startsWith("pr list") && j.includes("closingIssuesReferences")) return JSON.stringify(w.prs);
     if (j.startsWith("issue list")) return JSON.stringify(w.issues.map((number) => ({ number })));
     if (j.startsWith("pr view") && j.includes("--json body")) return JSON.stringify({ body: w.body });
+    if (j.startsWith("issue view")) return JSON.stringify({ state: (w.closed ?? []).includes(Number(a[2])) ? "CLOSED" : "OPEN" });
     if (j.startsWith("pr edit")) { w.body = a[a.indexOf("--body") + 1]; w.edits++; return ""; }
     if (a[0] === "api") return JSON.stringify([{ number: 9, body: w.body }]);
     throw new Error(`unexpected gh ${j}`);
@@ -101,6 +102,18 @@ describe("cherry-picks and the verifier (#5276)", () => {
     s.w.prs[0].title = "fix: blocker";
     await pickFixes(s.ctx);
     assert.deepEqual([...s.ctx.closedIssues], [31], "a bare Refs mention is not a closing keyword");
+  });
+
+  it("pickFixes resolves blockers by the FORGE:ISSUE_PR marker, the lane branch, or a closed issue (#6905)", async () => {
+    const { s } = await blockerWorld();
+    s.w.prs[0].body = "<!-- FORGE:ISSUE_PR issue=31 -->";
+    s.w.closed = [33];
+    s.ctx.state.blockersSeen = [31, 33, 34];
+    await pickFixes(s.ctx);
+    assert.deepEqual([...s.ctx.closedIssues].sort(), [31, 33]);
+    s.w.prs[0].body = ""; s.w.prs[0].headRefName = "feat/issue-31-lean";
+    await pickFixes(s.ctx);
+    assert.ok(s.ctx.closedIssues.has(31));
   });
 
   it("R2: a merged release-blocker fix is cherry-picked onto the branch and recorded in FORGE:RELEASE (state and PR body)", async () => {
