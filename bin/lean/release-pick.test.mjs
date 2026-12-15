@@ -197,6 +197,50 @@ describe("blocker fix by cherry-pick (#6830)", () => {
     assert.deepEqual(state.blockersSeen, [102]);
   });
 
+  it("autoPick prunes blockers already on the branch: the PR only mentions #N and closingIssuesReferences is empty (#6905)", async () => {
+    const s = world();
+    const { state } = await cut(s);
+    const fix = s.commit("f7.txt", "7\n", "fix: 101");
+    s.merged(70, fix, []);
+    s.w.prs[70].body = "Fix for #101, targets staging";
+    await releaseFix({ id: ID, pr: 70, state, save() {}, io: s.io, repo: "o/r", staging: "staging", def: "main" });
+    state.blockersSeen = [101, 102];
+    state.reviewBlocked = { head: state.release.snapshot, blockers: [101, 102], reason: "x" };
+    const c = ctxOf(s, state);
+    assert.equal(await autoPick(c, [101, 102]), null, "nothing new to pick");
+    assert.deepEqual(state.blockersSeen, [102]);
+    assert.deepEqual(state.reviewBlocked.blockers, [102]);
+  });
+
+  it("autoPick drops every tracked blocker once the last resolved one is pruned (#6905)", async () => {
+    const s = world();
+    const { state } = await cut(s);
+    const fix = s.commit("f6.txt", "6\n", "fix: 103");
+    s.merged(71, fix, []);
+    s.w.prs[71].body = "<!-- FORGE:ISSUE_PR issue=103 -->";
+    await releaseFix({ id: ID, pr: 71, state, save() {}, io: s.io, repo: "o/r", staging: "staging", def: "main" });
+    state.blockersSeen = [103];
+    assert.equal(await autoPick(ctxOf(s, state), [103]), null);
+    assert.equal(state.blockersSeen, undefined);
+  });
+
+  it("releaseFix of an already-picked PR resolves its blocker and resumes instead of exiting (#6905)", async () => {
+    const s = world();
+    const { state } = await cut(s);
+    const fix = s.commit("f5.txt", "5\n", "fix: 101");
+    s.merged(72, fix, []);
+    s.w.prs[72].body = "Refs #101";
+    const args = { id: ID, pr: 72, state, save() {}, io: s.io, repo: "o/r", staging: "staging", def: "main" };
+    await releaseFix(args);
+    state.blockersSeen = [101];
+    const out = await releaseFix(args);
+    assert.ok(out.resume, "resumes the release");
+    assert.equal(state.blockersSeen, undefined);
+    state.blockersSeen = [105];
+    assert.equal((await releaseFix(args)).exit, 0, "an unrelated blocker stays tracked and nothing resumes");
+    assert.deepEqual(state.blockersSeen, [105]);
+  });
+
   it("refuses a PR that is not merged into staging, a non-snapshot release, an unknown release and a closed release PR", async () => {
     const s = world();
     const { state } = await cut(s);

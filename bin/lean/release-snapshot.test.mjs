@@ -116,6 +116,14 @@ describe("cherry-picks and the verifier (#5276)", () => {
     assert.ok(s.ctx.closedIssues.has(31));
   });
 
+  it("pickFixes resolves a pending blocker the PR only mentions as #N, and not a longer number or a bare other issue (#6905)", async () => {
+    const { s } = await blockerWorld();
+    s.w.prs[0].body = "Follow-up to #31, see also #310";
+    s.ctx.state.blockersSeen = [31, 3, 34];
+    await pickFixes(s.ctx);
+    assert.deepEqual([...s.ctx.closedIssues].sort((a, b) => a - b), [31]);
+  });
+
   it("R2: a merged release-blocker fix is cherry-picked onto the branch and recorded in FORGE:RELEASE (state and PR body)", async () => {
     const { s, c, fix } = await blockerWorld();
     const out = await pickFixes(s.ctx);

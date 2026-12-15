@@ -55,6 +55,19 @@ export function rewindAfterPick(ctx, { to, prs }) {
   return state.pick;
 }
 
+/** #6905: stop tracking blockers `ctx.closedIssues` resolves (fix already on the branch, or issue closed). @returns {boolean} whether any was dropped */
+export function pruneResolved(ctx) {
+  const seen = ctx.state.blockersSeen;
+  if (!ctx.closedIssues || !seen?.length) return false;
+  const left = seen.filter((n) => !ctx.closedIssues.has(n));
+  if (left.length === seen.length) return false;
+  if (left.length) ctx.state.blockersSeen = left; else delete ctx.state.blockersSeen;
+  const rb = ctx.state.reviewBlocked;
+  if (rb?.blockers) ctx.state.reviewBlocked = { ...rb, blockers: rb.blockers.filter((n) => !ctx.closedIssues.has(n)) };
+  ctx.save?.();
+  return true;
+}
+
 /**
  * At the fixes step of a snapshot release: pick the merged fixes of the review's blockers, if any, and rewind. null: nothing to pick;
  * `{rewound, picked}`: head moved, the job re-runs ci-green and the delta review; `{blocked, reason}`: the pick failed (conflict or refused).
@@ -64,15 +77,7 @@ export async function autoPick(ctx, blockers = []) {
   const out = await pickWithRange(ctx, { issues: blockers });
   if (out.err) return { blocked: true, reason: out.err };
   if (!out.picked.length) {
-    // #6905: nothing new to pick, but blockers whose fix is already on the branch (or that are closed) are resolved: stop tracking them
-    if (ctx.closedIssues && ctx.state.blockersSeen?.length) {
-      const left = ctx.state.blockersSeen.filter((n) => !ctx.closedIssues.has(n));
-      if (left.length !== ctx.state.blockersSeen.length) {
-        if (left.length) ctx.state.blockersSeen = left; else delete ctx.state.blockersSeen;
-        if (ctx.state.reviewBlocked?.blockers) ctx.state.reviewBlocked = { ...ctx.state.reviewBlocked, blockers: ctx.state.reviewBlocked.blockers.filter((n) => !ctx.closedIssues.has(n)) };
-        ctx.save?.();
-      }
-    }
+    pruneResolved(ctx); // #6905: nothing new to pick, but a blocker whose fix is already on the branch (or that is closed) is resolved
     return null;
   }
   const pick = rewindAfterPick(ctx, { to: out.to, prs: out.picked });
@@ -97,7 +102,10 @@ export async function releaseFix({ id, pr, state, save, io, repo, staging, def }
   const ctx = { io, git: io.git, repo, staging, def, state, save };
   const out = await pickWithRange(ctx, { prs: [pr] });
   if (out.err) { say(`release fix: ${out.err}`); return { exit: 1 }; }
-  if (!out.picked.length) { say(`release fix: #${pr} is already on ${state.release.branch}; nothing to pick`); return { exit: 0 }; }
+  if (!out.picked.length) {
+    if (pruneResolved(ctx)) { say(`release fix: #${pr} is already on ${state.release.branch}; the blockers it resolves are no longer tracked; resuming`); return { resume: ["--resume", id, "--repo", repo] }; } // #6905
+    say(`release fix: #${pr} is already on ${state.release.branch}; nothing to pick`); return { exit: 0 };
+  }
   const p = rewindAfterPick(ctx, { to: out.to, prs: out.picked });
   say(`release fix: picked #${out.picked.join(", #")} onto ${state.release.branch} (${out.from ? String(out.from).slice(0, 8) : "?"}..${String(p.to).slice(0, 8)}); resuming: ${p.from ? "delta review of the pick only" : "full review (no reviewed head to delta from)"}, CI on the new head, gate`);
   return { resume: ["--resume", id, "--repo", repo] };
