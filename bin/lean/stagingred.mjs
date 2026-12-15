@@ -67,7 +67,11 @@ export async function stagingRedPass({ gh, repo, staging, state = {}, cap = DEFA
     const commits = parse(await gh(["api", `repos/${repo}/commits?sha=${staging}&per_page=${window}`, "--jq", ".[] | {sha, subject: (.commit.message | split(\"\\n\")[0])}"]));
     const seen = [];
     for (const c of commits) {
-      const checks = parse(await gh(["api", "--paginate", `repos/${repo}/commits/${c.sha}/check-runs?per_page=100`, "--jq", ".check_runs[] | {name, status, conclusion}"]));
+      // Only the staging push's checks count: a release PR cut at this sha attaches its own suite (head_branch = the release branch) and `forge/*` gate contexts to the same commit.
+      const suites = parse(await gh(["api", "--paginate", `repos/${repo}/commits/${c.sha}/check-suites?per_page=100`, "--jq", ".check_suites[] | {id, head_branch}"]));
+      const pushSuites = new Set(suites.filter((x) => x.head_branch === staging).map((x) => x.id));
+      const checks = parse(await gh(["api", "--paginate", `repos/${repo}/commits/${c.sha}/check-runs?per_page=100`, "--jq", ".check_runs[] | {name, status, conclusion, suite: .check_suite.id}"]))
+        .filter((k) => !String(k.name).startsWith("forge/") && (!pushSuites.size || pushSuites.has(k.suite)));
       seen.push({ ...c, ...commitState(checks) });
       if (seen[seen.length - 1].state === "green") break; // the last green bounds the look-back
     }
