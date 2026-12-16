@@ -206,3 +206,18 @@ test("pooled disk seed admits the 12th lane (#6531)", async () => {
   for (let i = 1; i <= 12; i++) if ((await bare.launch({ spec: spec(`b${i}`), cpus: 0.5, mem_gb: 0.5 })).status === 201) ok++;
   assert.equal(ok, 8);
 });
+
+test("sandbox_disk_mb counts the DinD /var/lib/docker volume, not just the worktree (#6954)", async () => {
+  const { agent, docker } = agentFixture(() => null);
+  const asked = [];
+  docker.dindDiskMb = async (n) => { asked.push(n); return 9000; };
+  const r = await agent.launch({ spec: { ...spec("d1"), docker: true }, cpus: 2, mem_gb: 3 });
+  assert.equal(r.status, 201);
+  agent.capacity(); // first sample starts the async DinD probe
+  await new Promise((res) => setImmediate(res));
+  const id = Object.keys(agent.store.data.sandboxes)[0];
+  assert.equal(asked.length, 1);
+  assert.match(asked[0], /-dind$/);
+  assert.ok(agent.capacity().sandbox_disk_mb[id] >= 9000);
+  assert.ok(agent.store.data.sandboxes[id].diskPeakMb >= 9000);
+});
