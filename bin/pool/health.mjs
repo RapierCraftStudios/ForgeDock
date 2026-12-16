@@ -64,11 +64,14 @@ export function hostDiskFree({ path = null, osrelease = readRelease, statfs = st
   try {
     if (!/microsoft/i.test(String(osrelease() ?? ""))) {
       // #6954: bare metal has no vhdx; gate on the filesystem holding host_disk_path, else the docker data root (where DinD volumes land)
-      const dir = path ?? dockerRoot();
-      let f; // a data root that does not exist yet (no docker, fresh host): measure the nearest existing ancestor
-      for (let d = dir; ; d = dirname(d)) { try { f = statfs(d); break; } catch (e) { if (e?.code !== "ENOENT" || d === dirname(d)) throw e; } }
+      let dir = path; if (!dir) { try { dir = dockerRoot(); } catch { dir = "/var/lib/docker"; } }
+      let f = null, at = dir; // an unreadable or not-yet-created data root: measure the nearest readable ancestor, up to /
+      for (let d = dir; f === null; d = dirname(d)) {
+        try { const r = statfs(d); if (r && Number.isFinite(Number(r.bavail) * Number(r.bsize))) { f = r; at = d; } } catch { /* try the parent */ }
+        if (f === null && d === dirname(d)) return null;
+      }
       const gb = Math.round((Number(f.bavail) * Number(f.bsize)) / 107374182.4) / 10;
-      return Number.isFinite(gb) ? { gb, path: dir } : null;
+      return Number.isFinite(gb) ? { gb, path: at } : null;
     }
     let drive = path;
     if (!drive) { try { drive = distroDrive(run("/mnt/c/Windows/System32/reg.exe", ["query", LXSS_KEY, "/s"], env), env.WSL_DISTRO_NAME); } catch { drive = null; } }
