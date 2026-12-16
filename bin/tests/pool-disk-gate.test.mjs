@@ -55,6 +55,8 @@ test("hostDiskFree on non-WSL reads the docker data root or host_disk_path, neve
   assert.deepEqual(hostDiskFree({ path: "/srv", osrelease: NATIVE, statfs, run, env: {}, dockerRoot: () => "/data/docker" }), { gb: 13, path: "/srv" });
   assert.deepEqual(seen, ["/data/docker", "/srv"]);
   assert.equal(ran, false);
+  const enoent = (p) => { if (p !== "/") throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); return { bavail: 5 * 1024, bsize: 1024 * 1024 }; };
+  assert.equal(hostDiskFree({ osrelease: NATIVE, statfs: enoent, dockerRoot: () => "/var/lib/docker" }).gb, 5); // missing data root: nearest ancestor
 });
 
 function fakeDocker() {

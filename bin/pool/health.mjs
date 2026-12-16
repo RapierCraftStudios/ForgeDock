@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync, statfsSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const sh = (cmd, args) => { const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 5000 }); return r.status === 0 ? r.stdout : null; };
 
@@ -65,7 +65,8 @@ export function hostDiskFree({ path = null, osrelease = readRelease, statfs = st
     if (!/microsoft/i.test(String(osrelease() ?? ""))) {
       // #6954: bare metal has no vhdx; gate on the filesystem holding host_disk_path, else the docker data root (where DinD volumes land)
       const dir = path ?? dockerRoot();
-      const f = statfs(dir);
+      let f; // a data root that does not exist yet (no docker, fresh host): measure the nearest existing ancestor
+      for (let d = dir; ; d = dirname(d)) { try { f = statfs(d); break; } catch (e) { if (e?.code !== "ENOENT" || d === dirname(d)) throw e; } }
       const gb = Math.round((Number(f.bavail) * Number(f.bsize)) / 107374182.4) / 10;
       return Number.isFinite(gb) ? { gb, path: dir } : null;
     }
