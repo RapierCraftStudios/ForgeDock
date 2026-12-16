@@ -50,14 +50,25 @@ function distroDrive(regOut, distro) {
   }
   return null;
 }
+/** #6954: docker data root from `docker info`, default /var/lib/docker (the dir must exist for statfs). */
+function dockerRootDir() {
+  const out = (sh("docker", ["info", "-f", "{{.DockerRootDir}}"]) ?? "").trim();
+  return out.startsWith("/") ? out : "/var/lib/docker";
+}
 /**
  * #5733: free space of the Windows drive that backs this WSL distro's vhdx (lanes grow it; the in-VM statfs only sees
  * the vhdx's virtual size). `{ gb, path }`, or null off WSL or when unreadable (absent means unknown: no gate).
  * Drive: explicit `path` (agent cfg host_disk_path), else the distro's Lxss BasePath, else /mnt/c. All I/O is injectable.
  */
-export function hostDiskFree({ path = null, osrelease = readRelease, statfs = statfsSync, run = winRun, env = process.env } = {}) {
+export function hostDiskFree({ path = null, osrelease = readRelease, statfs = statfsSync, run = winRun, env = process.env, dockerRoot = dockerRootDir } = {}) {
   try {
-    if (!/microsoft/i.test(String(osrelease() ?? ""))) return null;
+    if (!/microsoft/i.test(String(osrelease() ?? ""))) {
+      // #6954: bare metal has no vhdx; gate on the filesystem holding host_disk_path, else the docker data root (where DinD volumes land)
+      const dir = path ?? dockerRoot();
+      const f = statfs(dir);
+      const gb = Math.round((Number(f.bavail) * Number(f.bsize)) / 107374182.4) / 10;
+      return Number.isFinite(gb) ? { gb, path: dir } : null;
+    }
     let drive = path;
     if (!drive) { try { drive = distroDrive(run("/mnt/c/Windows/System32/reg.exe", ["query", LXSS_KEY, "/s"], env), env.WSL_DISTRO_NAME); } catch { drive = null; } }
     drive ??= "/mnt/c";
