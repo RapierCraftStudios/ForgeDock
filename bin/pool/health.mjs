@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, readdirSync, statfsSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -33,10 +33,13 @@ export function restartCheck({ unit, run = sh } = {}) {
 
 const LXSS_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss";
 const readRelease = () => readFileSync("/proc/sys/kernel/osrelease", "utf8");
-/** reg.exe through the WSL interop socket: systemd services lack WSL_INTEROP (same handling as the agent's resize). */
-function winRun(cmd, args, env = process.env) {
+/** Env for a Windows program over the WSL interop socket: systemd services lack WSL_INTEROP (same handling as the agent's resize). */
+function interopEnv(env) {
   const sock = env.WSL_INTEROP ? null : (() => { try { return readdirSync("/run/WSL").filter((f) => f.endsWith("_interop")).map((f) => join("/run/WSL", f)).sort().pop() ?? null; } catch { return null; } })();
-  const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 5000, windowsHide: true, env: { ...env, ...(sock ? { WSL_INTEROP: sock } : {}) } });
+  return { ...env, ...(sock ? { WSL_INTEROP: sock } : {}) };
+}
+function winRun(cmd, args, env = process.env) {
+  const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 5000, windowsHide: true, env: interopEnv(env) });
   return r.status === 0 ? r.stdout : null;
 }
 /** The /mnt/<letter> drive holding the distro's vhdx: its Lxss BasePath matched by DistributionName, or null. */
@@ -59,8 +62,9 @@ function dockerRootDir(run = sh, env = process.env) {
  * #5733: free space of the Windows drive that backs this WSL distro's vhdx (lanes grow it; the in-VM statfs only sees
  * the vhdx's virtual size). `{ gb, path }`, or null off WSL or when unreadable (absent means unknown: no gate).
  * Drive: explicit `path` (agent cfg host_disk_path), else the distro's Lxss BasePath, else /mnt/c. All I/O is injectable.
+ * `memo` (an object the caller keeps) remembers a resolved drive: a running distro's vhdx cannot move, so reg.exe runs once, not per reading.
  */
-export function hostDiskFree({ path = null, osrelease = readRelease, statfs = statfsSync, run = winRun, env = process.env, dockerRoot = () => dockerRootDir(run, env) } = {}) {
+export function hostDiskFree({ path = null, osrelease = readRelease, statfs = statfsSync, run = winRun, env = process.env, dockerRoot = () => dockerRootDir(run, env), memo = {} } = {}) {
   try {
     if (!/microsoft/i.test(String(osrelease() ?? ""))) {
       // #6954: bare metal has no vhdx; gate on the filesystem holding host_disk_path, else the docker data root (where DinD volumes land)
@@ -73,8 +77,8 @@ export function hostDiskFree({ path = null, osrelease = readRelease, statfs = st
       const gb = Math.round((Number(f.bavail) * Number(f.bsize)) / 107374182.4) / 10;
       return Number.isFinite(gb) ? { gb, path: at } : null;
     }
-    let drive = path;
-    if (!drive) { try { drive = distroDrive(run("/mnt/c/Windows/System32/reg.exe", ["query", LXSS_KEY, "/s"], env), env.WSL_DISTRO_NAME); } catch { drive = null; } }
+    let drive = path ?? memo.drive;
+    if (!drive) { try { drive = memo.drive = distroDrive(run("/mnt/c/Windows/System32/reg.exe", ["query", LXSS_KEY, "/s"], env), env.WSL_DISTRO_NAME); } catch { drive = null; } }
     drive ??= "/mnt/c";
     const f = statfs(drive);
     const gb = Math.round((Number(f.bavail) * Number(f.bsize)) / 107374182.4) / 10;
@@ -82,11 +86,6 @@ export function hostDiskFree({ path = null, osrelease = readRelease, statfs = st
   } catch { return null; }
 }
 
-/**
- * #5967: Windows host free physical memory and the vmmem working sets (other WSL/Hyper-V VMs), via powershell.exe over the interop
- * socket. `{ free_gb, vmmem: [{name, gb}] }` (1 decimal), or null off WSL or on any error (absent means unknown: no gate). All I/O injectable.
- */
-const PS_MEM = "$f=(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory; $v=@(Get-Process vmmem* -ErrorAction SilentlyContinue | ForEach-Object { @{ name=$_.ProcessName; bytes=$_.WorkingSet64 } }); @{ free_kb=$f; vmmem=$v } | ConvertTo-Json -Compress -Depth 3";
 /**
  * #6270: on WSL the guest's page cache holds Windows RAM, so Windows `FreePhysicalMemory` reads 1-2 GB while the guest has 13+ GB
  * reclaimable. `guestReclaimableKb` = MemAvailable - MemFree from /proc/meminfo text (0 when unreadable or inconsistent).
@@ -97,10 +96,14 @@ export function guestReclaimableKb(text) {
   return avail !== null && free !== null && avail > free ? avail - free : 0;
 }
 const readMeminfo = () => { try { return readFileSync("/proc/meminfo", "utf8"); } catch { return ""; } };
-export function hostMemFree({ osrelease = readRelease, run = winRun, env = process.env, meminfo = readMeminfo } = {}) {
+/**
+ * #5967: Windows host free physical memory and the vmmem working sets (other WSL/Hyper-V VMs) from the probe's `mem` JSON (`run()` returns
+ * it). `{ free_gb, vmmem: [{name, gb}] }` (1 decimal), or null off WSL or on any error (absent means unknown: no gate). All I/O injectable.
+ */
+export function hostMemFree({ osrelease = readRelease, run = () => null, meminfo = readMeminfo } = {}) {
   try {
     if (!/microsoft/i.test(String(osrelease() ?? ""))) return null;
-    const out = run("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", PS_MEM], env);
+    const out = run();
     if (!out) return null;
     const j = JSON.parse(String(out).trim());
     const kb = Number(j?.free_kb);
@@ -114,10 +117,9 @@ export function hostMemFree({ osrelease = readRelease, run = winRun, env = proce
 
 /**
  * #6518: host power state. `{ on_battery, percent, source }`, or null when unknown or no battery (absent means unknown: no gate).
- * WSL: Win32_Battery over powershell.exe (BatteryStatus 1/4/5 = discharging), falling back to the /sys passthrough; Linux: /sys/class/power_supply
+ * WSL: Win32_Battery from the probe's `power` JSON, returned by `run()` (BatteryStatus 1/4/5 = discharging), falling back to the /sys passthrough; Linux: /sys/class/power_supply
  * (a Mains `online` of 1 means AC; a Battery `status` of Discharging means on battery). `readSys(path)` returns file text, or newline-joined names for a directory.
  */
-const PS_POWER = "$b=Get-CimInstance Win32_Battery | Select-Object -First 1; if ($b) { @{ status=$b.BatteryStatus; pct=$b.EstimatedChargeRemaining } | ConvertTo-Json -Compress }";
 const PS_DISCHARGING = new Set([1, 4, 5]);
 const SYS_POWER = "/sys/class/power_supply";
 const readSysDefault = (p) => { try { return readdirSync(p).join("\n"); } catch { return readFileSync(p, "utf8"); } };
@@ -133,11 +135,11 @@ function sysPower(readSys) {
   if (!bat) return null;
   return { on_battery: !ac && /^discharging$/i.test(bat.status), percent: Number.isFinite(bat.pct) ? bat.pct : null, source: "sys" };
 }
-export function hostPower({ osrelease = readRelease, run = winRun, env = process.env, readSys = readSysDefault } = {}) {
+export function hostPower({ osrelease = readRelease, run = () => null, readSys = readSysDefault } = {}) {
   try {
     if (/microsoft/i.test(String(osrelease() ?? ""))) {
       try {
-        const out = run("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", PS_POWER], env);
+        const out = run();
         const j = out ? JSON.parse(String(out).trim()) : null;
         const st = Number(j?.status);
         if (j && Number.isFinite(st)) { const pct = Number(j.pct); return { on_battery: PS_DISCHARGING.has(st), percent: Number.isFinite(pct) ? pct : null, source: "win32_battery" }; }
@@ -145,6 +147,61 @@ export function hostPower({ osrelease = readRelease, run = winRun, env = process
     }
     return sysPower(readSys);
   } catch { return null; }
+}
+
+const POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+/** One query, one line: `-Command -` runs each stdin line as it arrives. Replies `{id, mem, power}`; a part Windows cannot read is null. */
+const psQuery = (id) => "$m=$null; $p=$null; $o=Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue; "
+  + "if ($o) { $m=@{ free_kb=$o.FreePhysicalMemory; vmmem=@(Get-Process vmmem* -ErrorAction SilentlyContinue | ForEach-Object { @{ name=$_.ProcessName; bytes=$_.WorkingSet64 } }) } }; "
+  + "$b=Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1; if ($b) { $p=@{ status=$b.BatteryStatus; pct=$b.EstimatedChargeRemaining } }; "
+  + `[Console]::Out.WriteLine((@{ id=${id}; mem=$m; power=$p } | ConvertTo-Json -Compress -Depth 4)); [Console]::Out.Flush()\n`;
+
+/**
+ * Host memory and battery readings from one resident PowerShell. A process per reading cost the Windows host 8 starts a minute (PowerShell
+ * plus conhost, twice per 30 s pass). Started on the first `refresh()`, asked over stdin, restarted only after it exits or misses
+ * `timeoutMs`; it exits by itself when the agent dies (stdin closes). Off WSL nothing is spawned.
+ * `last()` is `{ at, mem, power }`; a failed query reads as null (unknown: no gate), never as the previous value.
+ */
+export function createHostProbe({ osrelease = readRelease, env = process.env, meminfo = readMeminfo, readSys = readSysDefault, spawnFn = spawn, now = () => Date.now(), timeoutMs = 10000 } = {}) {
+  let child = null, ask = null, seq = 0, inflight = null, last = { at: -Infinity, mem: null, power: null };
+  function drop(c, kill = false) {
+    if (child === c) child = null;
+    try { c.stdin.end(); } catch { /* gone */ }
+    if (kill) try { c.kill("SIGKILL"); } catch { /* gone */ }
+    if (ask?.child === c) ask.done(null);
+  }
+  function start() {
+    const c = spawnFn(POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-InputFormat", "Text", "-Command", "-"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true, env: interopEnv(env) });
+    let buf = "";
+    c.on("error", () => drop(c)); c.on("exit", () => drop(c)); c.stdin.on("error", () => drop(c));
+    c.stdout.setEncoding("utf8");
+    c.stdout.on("data", (d) => {
+      const lines = (buf + d).split("\n"); buf = lines.pop();
+      for (const l of lines) { let j; try { j = JSON.parse(l); } catch { continue; } if (ask?.child === c && j?.id === ask.id) ask.done(j); }
+    });
+    for (const h of [c, c.stdin, c.stdout]) h.unref?.(); // never keeps the agent process alive
+    return c;
+  }
+  const query = () => new Promise((resolve) => {
+    try { child ??= start(); } catch { return resolve(null); }
+    const c = child, id = ++seq;
+    const timer = setTimeout(() => drop(c, true), timeoutMs);
+    ask = { child: c, id, done: (j) => { clearTimeout(timer); ask = null; resolve(j); } };
+    try { c.stdin.write(psQuery(id)); } catch { drop(c); }
+  });
+  async function read() {
+    let wsl = false; try { wsl = /microsoft/i.test(String(osrelease() ?? "")); } catch { /* unknown */ }
+    const j = wsl ? await query() : null, part = (v) => () => (v ? JSON.stringify(v) : null);
+    last = { at: now(), mem: hostMemFree({ osrelease, run: part(j?.mem), meminfo }), power: hostPower({ osrelease, run: part(j?.power), readSys }) };
+    return last;
+  }
+  return {
+    last: () => last,
+    /** A reading at most `maxAgeMs` old; concurrent callers share one query. */
+    refresh: (maxAgeMs = 0) => (inflight ?? (now() - last.at < maxAgeMs ? Promise.resolve(last) : (inflight = read().finally(() => { inflight = null; })))),
+    /** Ends the resident process and forgets the reading; the next refresh() starts a new one. */
+    stop: () => { if (child) drop(child); last = { at: -Infinity, mem: null, power: null }; },
+  };
 }
 
 /** #5923: WSL mirrored networking gives the guest a narrow source-port slice; docker MASQUERADE must stay inside it or replies drop. */
