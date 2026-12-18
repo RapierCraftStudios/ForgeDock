@@ -177,8 +177,13 @@ export async function pickFixes(ctx, { issues = [], prs = null } = {}) {
   if (rec.picks.length) { try { push(rec.picks.at(-1).sha); } catch { /* already there, or the objects are gone: the checks below decide */ } }
   fetchRef(git, staging);
   const stagingTip = tipOf(git, staging);
-  const from = rec.picks.at(-1)?.sha ?? rec.snapshot;
-  let head = from;
+  const recorded = rec.picks.at(-1)?.sha ?? rec.snapshot;
+  // The live origin head, not the record: the branch may have moved outside the tool (a hand main-sync merge). Picks go onto it, and
+  // a branch that no longer contains the recorded head is refused rather than reported as having the fix.
+  try { fetchRef(git, rec.branch); } catch (e) { return { err: `cannot read origin/${rec.branch}: ${String(e?.stderr ?? e?.message ?? e).trim()}` }; }
+  const live = tipOf(git, rec.branch);
+  if (!isAncestor(git, recorded, live)) return { err: `origin/${rec.branch} (${live}) does not contain the recorded release head ${recorded}: the branch was rewritten outside the tool, nothing was picked` };
+  let head = live;
   const had = rec.picks.length;
   const picked = [];
   for (const p of list) {
@@ -197,7 +202,7 @@ export async function pickFixes(ctx, { issues = [], prs = null } = {}) {
   }
   if (!picked.length) return { picked };
   ctx.save();
-  push(head);
+  try { push(head); } catch (e) { return { err: `push of ${head} to ${rec.branch} was refused (the branch moved again?): ${String(e?.stderr ?? e?.message ?? e).trim()}` }; }
   await writeRecord(ctx);
   return { picked };
 }
