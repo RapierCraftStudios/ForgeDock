@@ -15,8 +15,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseForgeYaml } from "./forge-utils.mjs";
 
-/** The metrics a declaration may name (and a target may bound). #6770: the outcome rates the thin-path A/B is judged on. */
-export const EXPERIMENT_METRICS = ["usd_median", "wall_p50_ms", "first_pass_rate", "needs_human_rate", "merge_rate", "zero_rework_rate", "escape_rate", "no_oracle_rate", "thin_stuck_rate", "dispute_rate"];
+/**
+ * The metrics a declaration may name (and a target may bound). #6770: the outcome rates the thin-path A/B is judged on.
+ * #6936: first_run_merge_rate counts an issue's first run in the experiment, so a merge finished by a later recovery run is not credited to the arm.
+ */
+export const EXPERIMENT_METRICS = ["usd_median", "wall_p50_ms", "first_pass_rate", "needs_human_rate", "merge_rate", "zero_rework_rate", "escape_rate", "no_oracle_rate", "thin_stuck_rate", "dispute_rate", "first_run_merge_rate"];
 /** What an experiment reports when it declares no `metrics:` (unchanged by #6770). */
 export const DEFAULT_EXPERIMENT_METRICS = EXPERIMENT_METRICS.slice(0, 4);
 export const BENCH_SCHEMA = "forge.bench.v1";

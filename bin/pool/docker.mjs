@@ -51,6 +51,10 @@ export const dockerCli = {
   /** #6234: names of every running container on the daemon (any owner); the DNS repair restarts dockerd only when this is empty. */
   async listRunning() { const out = await docker(["ps", "--format", "{{.Names}}"], { timeoutMs: 20000 }); return out ? out.split("\n").filter(Boolean) : []; },
   async removeVolume(name) { try { await docker(["volume", "rm", "-f", name], { timeoutMs: 120000 }); } catch (e) { if (!/no such volume/i.test(e.stderr ?? "")) throw e; } },
+  /** #6954: size in MB of a DinD container's /var/lib/docker (the image pulls of its lane); null when unreadable. */
+  async dindDiskMb(name) {
+    try { const m = /^(\d+)/.exec(await docker(["exec", name, "du", "-sm", "/var/lib/docker"], { timeoutMs: 20000 })); return m ? Number(m[1]) : null; } catch { return null; }
+  },
   /** #5881: `label` (one or a list) restricts the list to volumes carrying it, e.g. this agent's. */
   async listVolumes(prefix, label = []) {
     const out = await docker(["volume", "ls", "-q", "--filter", `name=${prefix}`, ...[].concat(label).flatMap((l) => ["--filter", `label=${l}`])], { timeoutMs: 20000 });

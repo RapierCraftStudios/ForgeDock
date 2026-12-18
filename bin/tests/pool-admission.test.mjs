@@ -26,7 +26,7 @@ function fixture({ vm = { cpus: 16, mem_gb: 11.7, swap_gb: 0 }, cfg = {}, histor
   if (history.length) { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "usage-history.jsonl"), history.map((r) => JSON.stringify(r)).join("\n") + "\n"); }
   const warns = [], docker = fakeDocker(others);
   const log = { info() {}, warn: (m) => warns.push(m), error() {} };
-  const agent = createAgent({ name: "a1", listen: { host: "127.0.0.1", port: 7711 }, router_url: "http://router:7710", state_dir: dir, allow_cpus: 16, allow_mem_gb: 28, lease_ttl_s: 600, token: "t", elastic_lanes: false, ...cfg }, { docker, now: () => 1_000_000, log, live: () => ({ ok: true }), vm: () => vm });
+  const agent = createAgent({ name: "a1", listen: { host: "127.0.0.1", port: 7711 }, router_url: "http://router:7710", state_dir: dir, allow_cpus: 16, allow_mem_gb: 28, lease_ttl_s: 600, token: "t", elastic_lanes: false, ...cfg }, { docker, now: () => 1_000_000, log, hostDisk: () => null, live: () => ({ ok: true }), vm: () => vm });
   return { agent, docker, warns };
 }
 async function admitted(agent, n, slice = { cpus: 1, mem_gb: 0.4 }) {
@@ -125,7 +125,7 @@ test("the load refusal carries code pool.host_load and the agent view exposes lo
   const dir = tmpDir("cs-adm-");
   const log = { info() {}, warn() {}, error() {} };
   const live = () => ({ ok: false, reason: "load 2.4/core (> 2)", load_per_core: 2.4, mem_available_gb: 9 });
-  const agent = createAgent({ name: "a1", listen: { host: "127.0.0.1", port: 7711 }, router_url: "http://router:7710", state_dir: dir, allow_cpus: 16, allow_mem_gb: 28, lease_ttl_s: 600, token: "t" }, { docker: fakeDocker({}), now: () => 1_000_000, log, live, vm: () => ({ cpus: 16, mem_gb: 11.7, swap_gb: 0 }) });
+  const agent = createAgent({ name: "a1", listen: { host: "127.0.0.1", port: 7711 }, router_url: "http://router:7710", state_dir: dir, allow_cpus: 16, allow_mem_gb: 28, lease_ttl_s: 600, token: "t" }, { docker: fakeDocker({}), now: () => 1_000_000, log, live, hostDisk: () => null, vm: () => ({ cpus: 16, mem_gb: 11.7, swap_gb: 0 }) });
   const r = await agent.launch({ spec: spec("l0"), cpus: 1, mem_gb: 0.4 });
   assert.equal(r.status, 503);
   assert.equal(r.body.code, "pool.host_load");
@@ -170,7 +170,7 @@ test("#6244: the docker-dns idle probe is not reached while a launch is in fligh
   const gate = new Promise((r) => { release = r; });
   const docker = { ...fakeDocker(), async imageLabel() { await gate; return "1.72.0"; }, async hasImage() { return false; }, async pull() { throw new Error("lookup registry-1.docker.io on 127.0.0.53:53: server misbehaving"); },
     async listRunning() { listed++; return ["other-container"]; } }; // never idle: the repair cannot restart the host's docker
-  const agent = createAgent({ name: "a1", listen: { host: "127.0.0.1", port: 7711 }, router_url: "http://router:7710", state_dir: tmpDir("cs-dns-"), allow_cpus: 16, allow_mem_gb: 28, lease_ttl_s: 600, token: "t" }, { docker, now: () => 1_000_000, log: { info() {}, warn() {}, error() {} } });
+  const agent = createAgent({ name: "a1", listen: { host: "127.0.0.1", port: 7711 }, router_url: "http://router:7710", state_dir: tmpDir("cs-dns-"), allow_cpus: 16, allow_mem_gb: 28, lease_ttl_s: 600, token: "t" }, { docker, hostDisk: () => null, now: () => 1_000_000, log: { info() {}, warn() {}, error() {} } });
   const launching = agent.launch({ spec: spec("l0"), cpus: 1, mem_gb: 0.4 });
   await new Promise((r) => setImmediate(r));
   await agent.prepullImages().catch(() => {}); // the pull fails on DNS and asks for the daemon repair

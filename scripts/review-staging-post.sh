@@ -264,6 +264,8 @@ case "$TEST_GATE_VERDICT" in
 **Timestamp**: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 <!-- FORGE:GATE_PASS:TYPE=test-gate|BUNDLE=$(echo $ALL_PR_NUMBERS | tr '\n' ' ' | xargs) -->" 2>/dev/null || true
+      # A passing full review is the re-review review-degraded asks for: clear the stale label.
+      gh pr edit "$PR_NUMBER" ${GH_FLAG} --remove-label "review-degraded" 2>/dev/null || true # allowlist:check-command-side-effects
     fi
     ;;
 

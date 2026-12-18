@@ -153,3 +153,25 @@ describe("release.merge_blackout stops a train before anything is cut", () => {
     assert.deepEqual(calls, []);
   });
 });
+
+describe("release.merge_blackout re-checked right before the landing merge", () => {
+  it("stops resumably when a window opens mid-train, then the next run lands the kept branch", async () => {
+    const { mergeBlackoutKeys } = await import("./release-blackout.mjs");
+    const w = world(); let t = Date.parse("2026-12-10T06:00:00Z"); // window 07:00-09:00 UTC
+    const m = mkctx(w, { config: { deploy: { live_release_command: "live", pipelines: { service: { workflow: "svc.yml", inputs: {} } } }, ...mergeBlackoutKeys({ merge_blackout: "07:00-09:00 UTC" }) } });
+    m.ctx.io.now = () => t;
+    const origGit = m.ctx.io.git;
+    m.ctx.io.git = (a) => { if (a[0] === "push") t = Date.parse("2026-12-10T07:30:00Z"); return origGit(a); }; // the window opens while the train is built
+    const r1 = await runReleaseTrain(m.ctx, wave);
+    assert.equal(r1.status, "stopped"); assert.match(r1.reason, /blacked out/);
+    assert.equal(m.state.train.state, "HELD"); assert.deepEqual(m.state.train.merged, [11]);
+    assert.ok(!w.calls.gh.some((a) => a[1] === "create" || (a[1] === "merge" && a.includes("--body"))));
+    const pushes = w.calls.git.filter((a) => a[0] === "push").length;
+    const waveMerges = () => w.calls.gh.filter((a) => a[1] === "merge" && !a.includes("--body")).length;
+    t = Date.parse("2026-12-10T09:30:00Z");
+    const r2 = await runReleaseTrain(m.ctx, wave);
+    assert.equal(r2.status, "live");
+    assert.equal(w.calls.git.filter((a) => a[0] === "push").length, pushes); assert.equal(waveMerges(), 1);
+    assert.ok(w.calls.gh.some((a) => a[1] === "merge" && a.includes("--body")));
+  });
+});

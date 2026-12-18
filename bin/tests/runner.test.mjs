@@ -77,6 +77,7 @@ import {
   SKILL_FREE_PHASE_COMMANDS,
   ENGINE_PHASE_COMMANDS,
   sanitizeArgvForLog,
+  withoutCoreDumps,
   sanitizeOutputExcerptForLog,
   extractSessionLimitResetTime,
   parseSessionLimitResetEpochMs,
@@ -2160,6 +2161,13 @@ describe("runCliBackend spawnFn seam (issue #2033)", () => {
     assert.match(thrown.message, /--print/);
     assert.match(thrown.message, /--dangerously-skip-permissions/);
     assert.ok(thrown.message.includes(TMP), "cwd must remain visible in the diagnostic");
+  });
+
+  it("withoutCoreDumps wraps the spawn in ulimit -c 0 on posix only (#6924)", () => {
+    const sp = withoutCoreDumps("claude", ["-p"], "linux");
+    assert.equal(sp.bin, "sh");
+    assert.ok(sp.args[1].includes("ulimit -c 0"));
+    assert.deepEqual(withoutCoreDumps("claude", ["-p"], "win32"), { bin: "claude", args: ["-p"] });
   });
 
   it("sanitizeArgvForLog leaves short, plain argv elements unchanged", () => {

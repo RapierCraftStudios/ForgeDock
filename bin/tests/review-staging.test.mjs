@@ -5,7 +5,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { scopeSection, reviewStagingFromCli, parseArgs, renderBrief, buildManifest, stagingVerdict, classifyChecks, cancelOnlyChecks, requiredSet, readConfig, CI_EXCLUDED_CHECKS, ciState } from "../review-staging.mjs";
+import { scopeSection, reviewStagingFromCli, parseArgs, renderBrief, buildManifest, stagingVerdict, classifyChecks, cancelOnlyChecks, requiredSet, readConfig, CI_EXCLUDED_CHECKS, ciState, settleStuckChecks, ciNotGreen } from "../review-staging.mjs";
 
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const FROM = "fedcba9876543210fedcba9876543210fedcba98";
@@ -109,6 +109,7 @@ describe("review-staging flow", () => {
     assert.deepEqual(man.agents.map((x) => [x.domain, x.brief]), [["security", `${SD}/review-staging-42/brief-security.md`], ["infra", `${SD}/review-staging-42/brief-infra.md`]], "manifest names = brief file names");
     for (const x of man.agents) assert.ok(w.files[`${SD}/42_launched_review_agents`].split("\n").includes(x.domain) && w.files[x.brief].includes(`<!-- FORGE:REVIEW-AGENT:${x.domain} -->`) && x.brief.endsWith(`brief-${x.domain}.md`), x.domain);
     assert.equal(w.files[`${SD}/42_launched_review_agents.head`], `${HEAD}\n`);
+    assert.equal(w.files[`${SD}/42_launched_review_agents.${HEAD}`], "security\ninfra\n", "per-head launched list survives a later dispatch (#6923)");
     assert.deepEqual(w.scripts.map((s) => s.sub && s.script === "review-staging-pre.sh" ? s.sub : s.script), ["bundle", "gate", "scope", "review-prepare.sh"]);
     const prep = w.scripts.find((s) => s.script === "review-prepare.sh").args;
     for (const f of ["--no-delta", "--build-gate", "advisory", "--out", CTX]) assert.ok(prep.includes(f), f);
@@ -789,6 +790,13 @@ describe("review-staging --post-reviewer and delivery repair (#5317)", () => {
     assert.ok(body.startsWith(`<!-- FORGE:REVIEW-AGENT:security -->\nReviewed-SHA: ${HEAD}\n\nbody`), body);
     assert.ok(!body.includes("secuirty") && !body.includes("0123456\n"));
   });
+  it("refuses to post when the manifest head is not the PR head (stale Reviewed-SHA)", async () => {
+    const stale = JSON.stringify({ pr: 42, head: "b".repeat(40), agents: [{ domain: "security", brief: "x" }] });
+    const w = postWorld({ files: { [`${SD}/42_review_manifest.json`]: stale, [`${SD}/42_launched_review_agents`]: "security\n", "/body.md": "body" } });
+    assert.equal(await reviewStagingFromCli(["42", "--post-reviewer", "security", "--body-file", "/body.md"], w.io), 1);
+    assert.equal(comments(w).length, 0);
+    assert.match(w.err.join("\n"), /stale Reviewed-SHA/);
+  });
   it("accepts a launched spec-panel domain and refuses an unlaunched name", async () => {
     const w = pw();
     assert.equal(await reviewStagingFromCli(["42", "--post-reviewer", "regression-risk", "--body-file", "/body.md"], w.io), 0);
@@ -926,4 +934,39 @@ describe("review-staging bundle range is the PR head, not the lane branch", () =
       assert.equal(w.scripts.filter((x) => x.script === "review-staging-pre.sh").length, 0);
     });
   }
+});
+
+describe("settleStuckChecks (#6914)", () => {
+  const link = "https://github.com/o/r/actions/runs/9/job/77";
+  const stuck = [{ name: "Shell portability lint", bucket: "pending", link }, { name: "other", bucket: "pass", link: "" }];
+  it("counts a pending check as pass when its run completed and the job succeeded", async () => {
+    const out = await settleStuckChecks(stuck, async () => ({ status: "completed", jobs: [{ id: 77, name: "Shell portability lint", conclusion: "success" }] }));
+    assert.equal(out[0].bucket, "pass");
+  });
+  it("stays pending while the run is in progress, the job failed, or the run is unreadable", async () => {
+    for (const run of [{ status: "in_progress", jobs: [{ id: 77, name: "x", conclusion: "success" }] }, { status: "completed", jobs: [{ id: 77, name: "x", conclusion: "failure" }] }, null]) {
+      assert.equal((await settleStuckChecks(stuck, async () => run))[0].bucket, "pending");
+    }
+  });
+});
+
+describe("ciNotGreen settles a stuck check-run (#6914)", () => {
+  const link = "https://github.com/o/r/actions/runs/9/job/77";
+  const mk = (runStatus, conclusion) => ({
+    cwd: ".",
+    gh: async () => { throw new Error("404 not found"); },
+    run: async (_c, args) => {
+      const a = args.join(" ");
+      if (a.startsWith("pr checks")) return { code: 8, stdout: JSON.stringify([{ name: "Lint", bucket: "pending", link }]), stderr: "" };
+      if (a.includes("/jobs")) return { code: 0, stdout: JSON.stringify({ jobs: [{ id: 77, name: "Lint", conclusion }] }), stderr: "" };
+      return { code: 0, stdout: JSON.stringify({ status: runStatus }), stderr: "" };
+    },
+  });
+  const cfg = { ghRepo: "o/r", defaultBranch: "main", extraRequiredChecks: [] };
+  it("is green when the run completed and the job succeeded", async () => {
+    assert.equal(await ciNotGreen(mk("completed", "success"), cfg, 1, {}), null);
+  });
+  it("stays blocked while the run is in progress", async () => {
+    assert.deepEqual((await ciNotGreen(mk("in_progress", "success"), cfg, 1, {})).pending, ["Lint"]);
+  });
 });

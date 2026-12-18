@@ -40,12 +40,26 @@ test("hostDiskFree resolves the drive backing the distro (#5733)", () => {
   assert.deepEqual(hostDiskFree({ osrelease: WSL, statfs, run: () => null, env: {} }), { gb: 25.8, path: "/mnt/c" });
 });
 
-test("hostDiskFree is null on non-WSL hosts and when the drive cannot be read (#5733)", () => {
-  let ran = false;
-  assert.equal(hostDiskFree({ osrelease: NATIVE, statfs: () => { ran = true; return { bavail: 1, bsize: 1 }; }, run: () => { ran = true; return REG; }, env: {} }), null);
-  assert.equal(ran, false);
+test("hostDiskFree is null when the drive cannot be read (#5733)", () => {
   assert.equal(hostDiskFree({ osrelease: () => { throw new Error("no /proc"); } }), null);
   assert.equal(hostDiskFree({ osrelease: WSL, statfs: () => { throw new Error("EIO"); }, run: () => null, env: {} }), null);
+  assert.equal(hostDiskFree({ osrelease: NATIVE, statfs: () => { throw new Error("ENOENT"); }, dockerRoot: () => "/var/lib/docker" }), null);
+});
+
+test("hostDiskFree on non-WSL reads the docker data root or host_disk_path, never the registry (#6954)", () => {
+  let ran = false;
+  const seen = [];
+  const statfs = (p) => { seen.push(p); return { bavail: 13 * 1024, bsize: 1024 * 1024 }; };
+  const run = () => { ran = true; return REG; };
+  assert.deepEqual(hostDiskFree({ osrelease: NATIVE, statfs, run, env: {}, dockerRoot: () => "/data/docker" }), { gb: 13, path: "/data/docker" });
+  assert.deepEqual(hostDiskFree({ path: "/srv", osrelease: NATIVE, statfs, run, env: {}, dockerRoot: () => "/data/docker" }), { gb: 13, path: "/srv" });
+  assert.deepEqual(seen, ["/data/docker", "/srv"]);
+  assert.equal(ran, false);
+  const asked = [];
+  assert.deepEqual(hostDiskFree({ osrelease: NATIVE, statfs, run: (c, a) => { asked.push([c, ...a]); return "/mnt/docker\n"; }, env: {} }), { gb: 13, path: "/mnt/docker" }); // docker info through run
+  assert.deepEqual(asked, [["docker", "info", "-f", "{{.DockerRootDir}}"]]);
+  const enoent = (p) => { if (p !== "/") throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); return { bavail: 5 * 1024, bsize: 1024 * 1024 }; };
+  assert.equal(hostDiskFree({ osrelease: NATIVE, statfs: enoent, dockerRoot: () => "/var/lib/docker" }).gb, 5); // missing data root: nearest ancestor
 });
 
 function fakeDocker() {
@@ -81,14 +95,15 @@ test("agent /health carries host_disk_free_gb on WSL (#5733)", async () => {
   assert.equal(agent.capacity().host_disk_free_gb, 120.4);
 });
 
-test("non-WSL agent has no host disk field and no gate (#5733)", async () => {
-  const { agent, docker } = agentFixture(() => hostDiskFree({ osrelease: NATIVE }));
+test("non-WSL agent gates on the docker data root and 503s pool.disk_low under the floor (#6954)", async () => {
+  const { agent, docker } = agentFixture(() => hostDiskFree({ osrelease: NATIVE, statfs: () => ({ bavail: 13 * 1024, bsize: 1024 * 1024 }), dockerRoot: () => "/var/lib/docker" }));
   const h = await health(agent);
-  assert.equal("host_disk_free_gb" in h, false);
-  assert.equal("host_disk_low" in h, false);
+  assert.equal(h.host_disk_free_gb, 13);
+  assert.equal(h.host_disk_low, true);
   const r = await agent.launch({ spec: spec("n1"), cpus: 2, mem_gb: 3 });
-  assert.equal(r.status, 201);
-  assert.ok(docker.runs.length > 0);
+  assert.equal(r.status, 503);
+  assert.equal(r.body.code, "pool.disk_low");
+  assert.equal(docker.runs.length, 0);
 });
 
 test("agent refuses a launch with 503 pool.disk_low when host disk is under the floor and runs nothing (#5733)", async () => {
@@ -190,4 +205,19 @@ test("pooled disk seed admits the 12th lane (#6531)", async () => {
   let ok = 0;
   for (let i = 1; i <= 12; i++) if ((await bare.launch({ spec: spec(`b${i}`), cpus: 0.5, mem_gb: 0.5 })).status === 201) ok++;
   assert.equal(ok, 8);
+});
+
+test("sandbox_disk_mb counts the DinD /var/lib/docker volume, not just the worktree (#6954)", async () => {
+  const { agent, docker } = agentFixture(() => null);
+  const asked = [];
+  docker.dindDiskMb = async (n) => { asked.push(n); return 9000; };
+  const r = await agent.launch({ spec: { ...spec("d1"), docker: true }, cpus: 2, mem_gb: 3 });
+  assert.equal(r.status, 201);
+  agent.capacity(); // first sample starts the async DinD probe
+  await new Promise((res) => setImmediate(res));
+  const id = Object.keys(agent.store.data.sandboxes)[0];
+  assert.equal(asked.length, 1);
+  assert.match(asked[0], /-dind$/);
+  assert.ok(agent.capacity().sandbox_disk_mb[id] >= 9000);
+  assert.ok(agent.store.data.sandboxes[id].diskPeakMb >= 9000);
 });

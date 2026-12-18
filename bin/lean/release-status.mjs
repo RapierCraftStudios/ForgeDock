@@ -38,7 +38,7 @@ async function pickId({ io, repo, config, local }) {
     const active = await readActive({ io, repo, credential: "driver" });
     return active.lease?.release ?? active.release ?? null;
   }
-  return local.ids().sort().at(-1) ?? null;
+  return local.ids().sort().reverse().find((id) => { const r = local.load(id)?.repo; return !r || r === repo; }) ?? null; // #6897: the cache holds every repo's runs
 }
 
 async function ciSummary(io, repo, head) {
@@ -57,6 +57,7 @@ export async function collectStatus({ io, repo, id, config = {}, local, gateStat
   if (led?.rejected) return { schema: STATUS_SCHEMA, id, repo, source: "ledger", status: "rejected", reason: led.rejected, steps: [], next_actions: [`forgedock release explain ${id} --repo ${repo}`] };
   const state = led?.state ?? local.load(id);
   if (!state) return null;
+  repo = state.repo ?? repo; // #6897: label a run with its own repo, not the cwd repo
   const active = managed ? await readActive(ctx) : null;
   const steps = STEPS.map((step) => ({ step, done: !!state.steps?.[step]?.done, at: state.steps?.[step]?.at ?? null }));
   const stopped = Object.entries(state.steps ?? {}).find(([, v]) => v && v.done === false)?.[0];
@@ -305,7 +306,7 @@ export async function statusFromCli(argv, deps) {
     const s = await collectStatus({ ...base, id: arg });
     if (!s) { io.print(`no release ${arg}`); return 1; }
     resetSteps();
-    out = { schema: EXPLAIN_SCHEMA, kind: "release", id: s.id, repo, status: s.status, trace: s.steps.map((st) => item(st.step, "release.steps", st.done ? "pass" : "n/a", st.done ? `done ${st.at ?? ""}`.trim() : "not done")), would_change: s.next_step ? [`run step ${s.next_step}`] : [], next_actions: s.next_actions };
+    out = { schema: EXPLAIN_SCHEMA, kind: "release", id: s.id, repo: s.repo, status: s.status, trace: s.steps.map((st) => item(st.step, "release.steps", st.done ? "pass" : "n/a", st.done ? `done ${st.at ?? ""}`.trim() : "not done")), would_change: s.next_step ? [`run step ${s.next_step}`] : [], next_actions: s.next_actions };
   }
   io.print(asJson ? JSON.stringify(out) : renderExplain(out));
   return 0;

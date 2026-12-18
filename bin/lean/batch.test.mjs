@@ -684,6 +684,15 @@ describe("#4408: issues added to a running batch (forgedock orchestrate --add)",
     assert.ok(rows.length >= 1);
   });
 
+  it("#6929 a requeued issue re-resolves its lane instead of keeping the cached one", async () => {
+    let base = "staging", applied = false;
+    const lanesRun = [];
+    await orchestrate({ issues: [1], parallel: 1, readBody: async () => "", resolveLane: async () => ({ ok: true, lane: base }),
+      runOne: async (n, lane) => { lanesRun.push(lane); base = "develop"; return { terminalReason: "needs-human" }; },
+      getRequeued: () => (lanesRun.length && !applied ? (applied = true, [{ issue: 1, reason: "again", by: "operator", at: "t" }]) : []) });
+    assert.deepEqual(lanesRun, ["staging", "develop"]);
+  });
+
   it("#4791 a transient lane-resolution failure is retried with backoff, never capped, and not terminal", async () => {
     const { now, sleep } = fakeClock();
     const updates = [];

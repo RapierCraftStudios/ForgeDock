@@ -208,3 +208,34 @@ describe("generated artifacts are stripped before push (#6273)", () => {
     assert.equal(events.find((x) => x.event === "ARTIFACTS_STRIPPED").excludesFile, "/nonexistent/ignore");
   });
 });
+
+describe("oversize files (#6924)", () => {
+  const big = (n) => "x".repeat(n);
+  it("oversize file is unstaged and logged; small files stay", async () => {
+    const d = repo(); put(d, "web/core.123", big(5000)); put(d, "src/b.js");
+    sh(d, "add", "-A"); const evs = [];
+    await unstageToolState(gitIn(d), { ev: (e) => evs.push(e), maxBytes: 1000 });
+    const staged = sh(d, "diff", "--cached", "--name-only").split("\n").filter(Boolean);
+    assert.deepEqual(staged, ["src/b.js"]);
+    assert.ok(evs.some((e) => e.event === "OVERSIZE_STRIPPED" && e.sample.includes("web/core.123")));
+  });
+  it("a committed oversize blob is dropped from base..HEAD, other work kept", async () => {
+    const d = repo(); put(d, "web/core.9", big(5000)); put(d, "src/keep.js", "k\n");
+    sh(d, "add", "-A"); sh(d, "commit", "-q", "-m", "feat: work");
+    const evs = [];
+    const dropped = await untrackToolState({ git: gitIn(d), base: "main", ev: (e) => evs.push(e), maxBytes: 1000 });
+    assert.deepEqual(dropped, []);
+    assert.ok(evs.some((e) => e.event === "OVERSIZE_STRIPPED"));
+    assert.equal(sh(d, "ls-tree", "-r", "--name-only", "HEAD").includes("web/core.9"), false);
+    assert.ok(existsSync(join(d, "web/core.9")), "file stays on disk");
+    assert.ok(sh(d, "ls-tree", "-r", "--name-only", "HEAD").includes("src/keep.js"));
+    assert.equal(sh(d, "log", "--format=%s", "main..HEAD").trim(), "feat: work");
+    assert.equal(sh(d, "rev-list", "--count", "main..HEAD").trim(), "1");
+  });
+  it("nothing is rewritten when no blob exceeds the cap", async () => {
+    const d = repo(); put(d, "src/c.js"); sh(d, "add", "-A"); sh(d, "commit", "-q", "-m", "c");
+    const head = sh(d, "rev-parse", "HEAD");
+    await untrackToolState({ git: gitIn(d), base: "main", maxBytes: 1000 });
+    assert.equal(sh(d, "rev-parse", "HEAD"), head);
+  });
+});

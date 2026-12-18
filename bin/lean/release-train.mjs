@@ -67,13 +67,20 @@ export async function runReleaseTrain(ctx, wave) {
   if (!pipe?.workflow) return { status: "refused", reason: "deploy.pipelines.service is not configured" };
   const name = trainBranch(policy, ctx.date, ctx.n);
   if (!name) return { status: "refused", reason: "invalid train branch name" };
-  { // release.merge_blackout: checked before the train is cut or any wave PR merged into it, so a stop leaves no half-built train; it lands on a later run
-    if (ctx.config?.mergeBlackoutError) return { status: "stopped", branch: name, reason: ctx.config.mergeBlackoutError };
+  const blackout = () => { // release.merge_blackout: checked at the start and again right before the landing merge
+    if (ctx.config?.mergeBlackoutError) return ctx.config.mergeBlackoutError;
     const b = ctx.config?.mergeBlackout?.length ? inBlackout(ctx.config.mergeBlackout, io.now?.() ?? Date.now()) : null;
-    if (b) return { status: "stopped", branch: name, reason: `merges to ${ctx.def} are blacked out (${b.spec}) until ${new Date(b.untilMs).toISOString()}` };
-  }
+    return b ? `merges to ${ctx.def} are blacked out (${b.spec}) until ${new Date(b.untilMs).toISOString()}` : null;
+  };
+  const early = blackout();
+  if (early) return { status: "stopped", branch: name, reason: early };
+  // a train held at the landing merge (state HELD) keeps its cut branch and merged wave PRs; the next run lands them
+  const prior = state.train;
+  const resumed = prior?.branch === name && prior.state === "HELD" && prior.units?.length && Array.isArray(prior.issues);
   // CUT: recompute each issue from its PR's real files before anything is created (I3, I4)
-  const kept = [], ejected = [];
+  let kept = [], ejected = [], units, files = [];
+  const tr = (state.train ??= {});
+  if (resumed) { kept = prior.issues.map((issue) => ({ issue })); units = prior.units; files = prior.files ?? []; } else {
   for (const w of wave) {
     const files = (json(await io.gh(["pr", "view", String(w.pr), "--repo", ctx.repo, "--json", "files"]))?.files ?? []).map((f) => f.path);
     const r = recomputeAtCut(policy, w.record, files);
@@ -81,14 +88,13 @@ export async function runReleaseTrain(ctx, wave) {
     if (r.action === "eject") ejected.push({ issue: w.issue, reason: r.why }); else kept.push({ ...w, files });
   }
   if (!kept.length) return { status: "demoted", reason: "every issue was ejected at CUT", ejected };
-  const files = [...new Set(kept.flatMap((w) => w.files))].sort();
+  files = [...new Set(kept.flatMap((w) => w.files))].sort();
   const roll = rollSet(policy, files);
-  const units = dispatchOrder(roll);
+  units = dispatchOrder(roll);
   const g = await laneStartGuard({ ...ctx, deploy: d, release: state.id }, "train");
   if (g.refused) return { status: "refused", reason: g.refused };
   const live = await readTarget(io, d.live_release_command);
-  const tr = (state.train ??= {});
-  Object.assign(tr, { branch: name, live: g.live, units, order: roll.contract.order, previous: Object.fromEntries(units.map((u) => [u, live?.images?.[u] ?? null])), state: "CREATED" }); // frozen rollback inputs (#5560)
+  Object.assign(tr, { branch: name, live: g.live, units, order: roll.contract.order, previous: Object.fromEntries(units.map((u) => [u, live?.images?.[u] ?? null])), state: "CREATED", issues: kept.map((w) => w.issue), files }); // frozen rollback inputs (#5560)
   ctx.save();
   io.git(["push", "--quiet", "origin", `${g.live}:refs/heads/${name}`]);
   for (const w of kept) {
@@ -111,9 +117,12 @@ export async function runReleaseTrain(ctx, wave) {
     }
     if (String(io.git(["status", "--porcelain"]) ?? "").trim()) { io.git(["add", "-A"]); io.git(["commit", "-q", "-m", `chore(train): regenerate contract artefacts for ${name}`]); io.git(["push", "--quiet", "origin", name]); }
   }
+  }
   const lctx = io.api ? { io, repo: ctx.repo, credential: "driver" } : null;
   const dctx = { ...ctx, staging: ctx.def, git: io.git, config: { ...ctx.config, deployPipeline: "service", trainDispatch: { units } } };
   try { buildDispatchArgs({ workflow: pipe.workflow, repo: ctx.repo, ref: ctx.def, inputs: { ...(pipe.inputs ?? {}), merge_sha: "0".repeat(40), units: units.join(",") } }); } catch (e) { return { status: "refused", branch: name, reason: e.message }; }
+  const late = blackout(); // a train that started before a window opened stops here, before the fence and deploy claim are taken; resumable: branch and merged wave PRs are kept
+  if (late) { tr.state = "HELD"; ctx.save(); return { status: "stopped", branch: name, reason: late }; }
   if (io.api) {
     const fl = await L.takeFence(dctx, io.holder ?? `host-${process.pid}`);
     if (fl.refused) return { status: "refused", reason: fl.refused };
