@@ -305,7 +305,15 @@ export async function snapshotProbeDir({ fs, dir, keep = new Set() }) {
   return held;
 }
 
-/** #6796: put the held helper files back and remove every other entry from the probe directory; returns [{file, missing, extra}] for each repair. */
+/**
+ * #6935: entries a probe run itself leaves in its own directory (interpreter bytecode caches, test-runner caches, a dependency install).
+ * They are never the tester's state and never trusted as probe code, so the seal still removes them, but it does not report them:
+ * they are not tampering. Matched by name only; a held file of the same name is still restored and reported like any other.
+ */
+const GENERATED_DIRS = new Set(["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis", ".tox", ".nox", "node_modules", ".npm", ".yarn", ".pnpm-store", ".cache", ".eslintcache", ".turbo", ".gradle", ".coverage"]);
+export const isGeneratedProbeEntry = (name) => { const n = String(name ?? ""); return GENERATED_DIRS.has(n) || /\.py[co]$/.test(n) || /^\.coverage\./.test(n); };
+
+/** #6796: put the held helper files back and remove every other entry from the probe directory; returns [{file, missing, extra}] for each repair. Generated entries (#6935) are removed but not returned. */
 export async function sealProbeDir({ fs, dir, held, keep = new Set() }) {
   const fixed = [];
   let names = null; try { names = await fs.list?.(dir); } catch { names = null; }
@@ -313,7 +321,8 @@ export async function sealProbeDir({ fs, dir, held, keep = new Set() }) {
   const drop = async (path) => { try { await (fs.rmdir ?? fs.rm)?.(path); } catch { /* the write below still replaces a file */ } }; // a symlink or directory in the way is removed, never followed
   for (const name of names) {
     if (keep.has(name) || held.has(name)) continue;
-    await drop(`${dir}/${name}`); fixed.push({ file: name, missing: false, extra: true });
+    await drop(`${dir}/${name}`);
+    if (!isGeneratedProbeEntry(name)) fixed.push({ file: name, missing: false, extra: true });
   }
   for (const [name, want] of held) {
     const path = `${dir}/${name}`;

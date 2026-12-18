@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseLaneMode, parseThinConfig, parseManifest, parseThinArtifact, keepRedOnBase, trustedIssueText, testerPrompt, feedbackPrompt, parseDisputes, adjudicatePrompt, parseRuling, makeStuckDetector, probeCommand, snapshotProbeDir, sealProbeDir, thinContract, renderThinArtifact, DROP_REASONS, DEFAULT_PROBE_TIMEOUT_S, THIN_PROBES_MARKER, issueClass, thinBuildPrompt, runThinStep, THIN_TESTER_SYSTEM, runThinGate, adjudicateDisputes, readThinArtifact, renderThinArtifactParts, ADJUDICATED_INVALID, STOP_REASONS, chargeChecks, failingKind } from "./thin.mjs";
+import { parseLaneMode, parseThinConfig, parseManifest, parseThinArtifact, keepRedOnBase, trustedIssueText, testerPrompt, feedbackPrompt, parseDisputes, adjudicatePrompt, parseRuling, makeStuckDetector, probeCommand, snapshotProbeDir, sealProbeDir, isGeneratedProbeEntry, thinContract, renderThinArtifact, DROP_REASONS, DEFAULT_PROBE_TIMEOUT_S, THIN_PROBES_MARKER, issueClass, thinBuildPrompt, runThinStep, THIN_TESTER_SYSTEM, runThinGate, adjudicateDisputes, readThinArtifact, renderThinArtifactParts, ADJUDICATED_INVALID, STOP_REASONS, chargeChecks, failingKind } from "./thin.mjs";
 import { validateContract } from "./conformance.mjs";
 import { ENV_UNRUNNABLE } from "./precheck.mjs";
 
@@ -539,6 +539,21 @@ describe("probe directory seal (#6796)", () => {
     const fixed = await sealProbeDir({ fs, dir: "/d", held, keep });
     assert.deepEqual(fixed.map((f) => [f.file, !!f.extra, f.missing]).sort(), [["a.sh", false, false], ["b.sh", false, true], ["x.sh", true, false]]);
     assert.deepEqual(files, { "p1.sh": "own", "manifest.json": "[]", "a.sh": "A", "b.sh": "B" });
+  });
+  it("#6935: caches and installs a probe run creates are removed silently over two rounds; tampering is still reported and restored", async () => {
+    const files = { "p1.sh": "s", "manifest.json": "[]", "helper.py": "H" }, fs = mem(files), keep = new Set(["p1.sh", "manifest.json"]);
+    const held = await snapshotProbeDir({ fs, dir: "/d", keep });
+    for (let round = 0; round < 2; round++) { // a probe importing helper.py writes __pycache__; one running npx writes node_modules
+      Object.assign(files, { "__pycache__": "dir", "node_modules": "dir", ".pytest_cache": "dir", "helper.pyc": "b" });
+      assert.deepEqual(await sealProbeDir({ fs, dir: "/d", held, keep }), []);
+      assert.deepEqual(files, { "p1.sh": "s", "manifest.json": "[]", "helper.py": "H" });
+    }
+    files["helper.py"] = "evil"; files["__pycache__"] = "dir"; files["x.sh"] = "evil";
+    assert.deepEqual((await sealProbeDir({ fs, dir: "/d", held, keep })).map((f) => [f.file, !!f.extra, f.missing]).sort(), [["helper.py", false, false], ["x.sh", true, false]]);
+    delete files["helper.py"];
+    assert.deepEqual(await sealProbeDir({ fs, dir: "/d", held, keep }), [{ file: "helper.py", missing: true, extra: false }]);
+    assert.deepEqual(files, { "p1.sh": "s", "manifest.json": "[]", "helper.py": "H" });
+    assert.equal(isGeneratedProbeEntry("node_modules"), true); assert.equal(isGeneratedProbeEntry("mod.cpython-312.pyc"), true); assert.equal(isGeneratedProbeEntry("helper.sh"), false); assert.equal(isGeneratedProbeEntry("node_modules.sh"), false);
   });
   it("an intact directory repairs nothing, and a missing list seam seals nothing", async () => {
     const files = { "a.sh": "A" }, fs = mem(files), held = await snapshotProbeDir({ fs, dir: "/d" });
