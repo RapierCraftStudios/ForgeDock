@@ -11,7 +11,7 @@ import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { cpus, hostname } from "node:os";
 import { bearerOk, call, readJson, route, sameSecret, send } from "./http.mjs";
-import { repoRoot, versionOf, laneImageTag, laneBuildArgs, cmpVersion, upgradeGate } from "./version.mjs";
+import { repoRoot, versionOf, laneImageTag, laneBuildArgs, cmpVersion, upgradeGate, sameVersion } from "./version.mjs";
 import { provideLaneImage, pullVariantImage, withIpv4Fallback, fetchLaneDigest, sweepIpv4Pins } from "./lane-image.mjs";
 import { ensureDaemonDns } from "./docker-dns.mjs";
 import { jsonStore } from "./store.mjs";
@@ -1348,6 +1348,8 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     [route("POST", "/resume"), async () => setOwnerPause(false)],
     // #6290: the same safety check as the router's route, under this agent's own count: restarting kills the lanes' 7711 endpoint.
     [route("POST", "/admin/update"), async (_p, body) => {
+      // #6949: a request for the version this agent already runs changes nothing (no drain, no restart).
+      if (body?.force !== true && sameVersion(running, body?.target)) return { status: 200, body: { ok: true, from: running, current: true } };
       const g = upgradeGate({ active: capacity().active, force: body?.force === true, wait: body?.wait === true });
       if (g.action === "refuse") return { status: 409, body: { error: g.why, active: g.active } };
       if (g.action === "drain") { pendingUpgrade = { at: now() }; log.info?.(`upgrade pending: ${g.why}`); return { status: 202, body: { ok: true, from: running, pending: true, draining: g.active } }; }
@@ -1355,6 +1357,8 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
       selfUpdate();
       return { status: 202, body: { ok: true, from: running } };
     }],
+    // #6949: cancel a pending (draining) upgrade without a restart; running lanes are untouched and new lanes are admitted again.
+    [route("DELETE", "/admin/update"), async () => { const was = Boolean(pendingUpgrade); pendingUpgrade = null; if (was) log.info?.("pending upgrade cancelled"); return { status: 200, body: { ok: true, cancelled: was } }; }],
     [route("DELETE", "/sandboxes/:id"), async ({ id }) => ((await destroy(id, "requested")) ? { status: 200, body: { ok: true } } : { status: 404, body: { state: "gone" } })],
   ];
 

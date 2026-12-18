@@ -17,7 +17,7 @@ import { staleAgents, staleStatusLines } from "../lean/engine-skew.mjs";
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const loadJson = (p) => JSON.parse(readFileSync(p, "utf8"));
 
-const USAGE = "usage: forgedock pool router [install] | enroll [--cpus N --mem GB --agent-url URL | --outbound | --one-liner] | status [--json] [--account A] | link <user_code> [--account A] | policy <agent> [--cpus N --mem GB --idle-only --pause --resume-policy] | limit <agent> --lanes N|none | pause | resume | uninstall [--yes] | upgrade [agent] [--wait [--timeout S] | --now] | remove <agent>  [--config path]";
+const USAGE = "usage: forgedock pool router [install] | enroll [--cpus N --mem GB --agent-url URL | --outbound | --one-liner] | status [--json] [--account A] | link <user_code> [--account A] | policy <agent> [--cpus N --mem GB --idle-only --pause --resume-policy] | limit <agent> --lanes N|none | pause | resume | uninstall [--yes] | upgrade [agent] [--wait [--timeout S] | --now | --cancel] | remove <agent>  [--config path]";
 const HELP_FLAGS = ["--help", "-h"];
 // Flags each verb accepts: `value` flags consume the next token, `bool` flags stand alone. Anything else dash-prefixed is rejected (#5008).
 const VERB_FLAGS = {
@@ -300,6 +300,13 @@ export async function runPoolCli(argv, deps = {}) {
       const agentsNow = async () => (await call(base, "GET", "/agents", { token: cfg.forgedock_token })).data?.agents ?? [];
       const list = await agentsNow();
       const failures = [];
+      if (rest.includes("--cancel")) { // #6949: lift a pending --wait upgrade (drain) without restarting the agent or its lanes
+        for (const a of list.filter((x) => !only || x.name === only)) {
+          const r = await call(base, "DELETE", `/agents/${encodeURIComponent(a.name)}/upgrade`, { token: cfg.forgedock_token, timeoutMs: 30000 });
+          console.log(`${a.name}: ${r.status < 300 ? (r.data?.cancelled ? "pending upgrade cancelled; new lanes admitted again" : "no pending upgrade") : `HTTP ${r.status} ${JSON.stringify(r.data)}`}`);
+        }
+        break;
+      }
       for (const a of list.filter((x) => !only || x.name === only)) {
         // #6290: upgrading restarts the agent under live sandboxes. #6537: a busy agent is never skipped: it is told to drain (no new lanes, restart when idle)
         // and a 409 is retried, so it does not stay stale and the loop goes on to the next agent. --now forces; --wait also blocks until idle.
@@ -307,6 +314,7 @@ export async function runPoolCli(argv, deps = {}) {
         let r = await post();
         for (let i = 0; r.status === 409 && i < 3; i++) { await sleep(deps.retryMs ?? 5000); r = await post(); }
         if (r.status === 423) { console.log(`${a.name}: outside its upgrade_window, not restarted (${r.data?.error ?? "HTTP 423"})`); continue; }
+        if (r.status < 300 && r.data?.current === true) { console.log(`${a.name}: already on ${r.data?.target?.version ?? r.data?.from?.version ?? "the target"}; nothing to do`); continue; } // #6949
         if (r.status === 409) { failures.push(`${a.name}: ${r.data?.active ?? "some"} active sandbox(es); not upgraded after retries (HTTP 409); re-run pool upgrade`); continue; }
         console.log(`${a.name}: HTTP ${r.status} ${JSON.stringify(r.data)}`);
         if (r.data?.pending && !wait) console.log(`${a.name}: ${r.data.draining ?? "some"} active sandbox(es); draining, no new lanes admitted, upgrade starts when idle`);
