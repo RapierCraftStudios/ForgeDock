@@ -5,6 +5,10 @@ import assert from "node:assert/strict";
 import { baseMergeOnlyBlock, envGapBlockCode, toolGapFailures, packageDirsMissingDeps, failureOutsideDiff } from "./envgap.mjs";
 
 describe("#6926 test-naming policy conflict", () => {
+  it("6953 frozen *_<n>.py paths and issue-named wording are policy conflicts", () => {
+    assert.equal(envGapBlockCode("product-decision", "Frozen V1/D5 require *_44201.py test files, which the lane-checks issue-named-test policy rejects"), "contract.policy_conflict");
+    assert.equal(envGapBlockCode("product-decision", "frozen V/D/D require test_keyless_serp_runner_<n>.py"), "contract.policy_conflict");
+  });
   it("6926 policy-conflict product-decision block is contract.policy_conflict", () => {
     assert.equal(envGapBlockCode("product-decision", "lane-checks policy rejects new issue-numbered test files, frozen path test_x_6926.py conflicts"), "contract.policy_conflict");
     assert.equal(envGapBlockCode("product-decision", "the repo test naming policy bans issue-numbered test paths"), "contract.policy_conflict");

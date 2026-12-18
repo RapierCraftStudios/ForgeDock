@@ -19,7 +19,7 @@ const TOOL_GAP_BLOCK_RE = [
   /\b(?:not installed|command not found|no module named|ModuleNotFoundError)\b/i,
 ];
 
-export const POLICY_TEST_RE = /\b(?:issue[- ]numbered|issue[- ]number|numbered)\b[^.]{0,80}\b(?:test|path|file|name)s?\b|\btest[- ](?:file[- ])?(?:naming|names?)\b[^.]{0,60}\b(?:polic|rule|ban|reject|forbid)|\b(?:lane[- ]checks?|test[- ]policy)\b[^.]{0,80}\b(?:reject|ban|forbid|conflict|disallow)/i;
+export const POLICY_TEST_RE = /\bfrozen\b[^.\n]{0,80}\b(?:require|name|freeze)s?\b[^.\n]{0,80}(?:_<?(?:n|issue|\d+)>?\.(?:py|mjs|js|ts|sh)|\*_\d+\.\w+)|\b(?:issue[- ]numbered|issue[- ]named|issue[- ]number|numbered)\b[^.]{0,80}\b(?:test|path|file|name)s?\b|\btest[- ](?:file[- ])?(?:naming|names?)\b[^.]{0,60}\b(?:polic|rule|ban|reject|forbid)|\b(?:lane[- ]checks?|test[- ]policy)\b[^.]{0,80}\b(?:reject|ban|forbid|conflict|disallow)/i;
 /** #6926: text that says frozen test paths conflict with the repo's test-naming (lane-checks) policy. */
 export function isTestPolicyConflict(text) { return POLICY_TEST_RE.test(String(text ?? "")); }
 
