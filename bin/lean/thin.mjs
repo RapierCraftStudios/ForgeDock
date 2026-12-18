@@ -189,6 +189,7 @@ export function feedbackPrompt({ failing = [], maxOutputChars = null, truncateRe
     parts.push(`### probe ${p?.id}${p?.checks ? `: ${p.checks}` : ""}\n${fence(code)}bash\n${code}\n${fence(code)}\nExit ${p?.rc ?? "?"}. Output:\n${fence(out)}\n${out}\n${fence(out)}\n`);
   }
   parts.push("A probe may itself be wrong: it encodes a tester's reading of the issue. If you believe a probe is wrong, do not change code for it; reply with a line `DISPUTE <probe id>: <reason>` for it. Otherwise fix the code, run the relevant tests and commit.");
+  if ((Array.isArray(failing) ? failing : []).some((p) => p?.kind === "check")) parts.push("A declared check (id check<N>) may fail for a reason unrelated to your change (a flaky or environment failure, or a test of code your change does not touch). If you believe so, do not change code for it; reply with a line `DISPUTE check<N>: <reason>` naming the evidence in its output. A neutral adjudicator rules on it; a check it rules unrelated is no longer charged to this lane (CI still runs it).");
   return parts.join("\n");
 }
 
@@ -208,8 +209,9 @@ export function parseDisputes(text, ids = null) {
 }
 
 /** The fresh adjudicator's prompt: the issue, one disputed probe and the builder's reason. It rules valid or invalid. */
-export function adjudicatePrompt({ issueText, probe, code, output = "", reason = "" } = {}) {
+export function adjudicatePrompt({ issueText, probe, code, output = "", reason = "", kind = "probe", changed = [] } = {}) {
   const c = String(code ?? ""), o = String(output ?? "");
+  if (kind === "check") return checkAdjudicatePrompt({ issueText, probe, command: c, output: o, reason, changed });
   return `You are a neutral adjudicator. An independent tester wrote an acceptance probe from a GitHub issue; the builder disputes it as wrong. Decide whether the probe correctly encodes behaviour the issue asks for.
 
 A probe is invalid when it asserts behaviour the issue does not state or contradicts it, depends on an implementation detail a correct alternative need not share, or fails for a reason unrelated to the issue (setup, environment). It is valid when a correct implementation of the issue must pass it.
@@ -226,6 +228,30 @@ ${fence(o)}\n${o}\n${fence(o)}
 ${reason}
 
 Reply with exactly one line: \`RULING <valid|invalid>: <one-sentence reason>\``;
+}
+
+/** #6933: the adjudicator's prompt for a disputed declared check: is its failure caused by the change, or unrelated (flake, environment, untouched code)? */
+function checkAdjudicatePrompt({ issueText, probe, command, output, reason, changed }) {
+  const files = (Array.isArray(changed) ? changed : []).map(String).filter(Boolean);
+  return `You are a neutral adjudicator. A builder changed a repository to resolve a GitHub issue. One of the repository's declared checks (a test or lint command) fails on the builder's tree, and the builder says the failure is unrelated to the change. Decide whether the failure is caused by the change.
+
+Rule invalid (unrelated) only when the output shows the failure does not come from the change: an environment or setup error (missing service, network, tool, permission, timeout), a flaky or order-dependent test, or a failing test of code the change does not touch and does not affect. Rule valid when the failure is or plausibly may be caused by the change (a test of a changed file or of behaviour it alters, an import or type error in changed code, a lint error in a changed file), or when the output is not enough to tell.
+
+=== ISSUE ===
+${issueText}
+
+=== FILES THE CHANGE TOUCHES ===
+${files.length ? files.join("\n") : "(not available)"}
+
+=== CHECK ${probe?.id ?? ""} ===
+${fence(command)}bash\n${command}\n${fence(command)}
+Output on the builder's tree:
+${fence(output)}\n${output}\n${fence(output)}
+
+=== BUILDER'S DISPUTE ===
+${reason}
+
+Reply with exactly one line: \`RULING <valid|invalid>: <one-sentence reason>\` (valid = caused by the change, the builder must fix it; invalid = unrelated to the change)`;
 }
 
 /** The adjudicator's verdict: {ruling: "valid"|"invalid"|null, reason}. No parsable ruling is null (the lane ends needs-human). The last RULING line wins. */
@@ -408,10 +434,24 @@ const ids = (xs) => xs.map((x) => x.id);
  * probe from `kept` (recorded as adjudicated_invalid), `valid` leaves it kept and failing so it goes back to the builder, no ruling is `unruled`.
  * Without ctx.adjudicate nothing is adjudicated and every dispute stands (the slice-2 behaviour). -> {unruled, invalid, valid, standing}.
  */
-export async function adjudicateDisputes(ctx, st, fresh, outputs = {}) {
+export async function adjudicateDisputes(ctx, st, fresh, outputs = {}, checks = []) {
   const ev = typeof ctx?.ev === "function" ? ctx.ev : () => {};
   const out = { unruled: [], invalid: [], valid: [], standing: { ...fresh } };
+  const cs = checkState(st);
   for (const [id, reason] of Object.entries(fresh)) {
+    const chk = (Array.isArray(checks) ? checks : []).find((c) => c.id === id);
+    if (chk) { // #6933: a disputed declared check; `invalid` = unrelated to the change: no longer charged to this lane
+      cs.checkDisputeLog[id] = reason;
+      if (typeof ctx?.adjudicate !== "function") continue;
+      let a = null;
+      try { a = await ctx.adjudicate({ probe: { id, checks: "a check the repo declares" }, code: chk.command, output: String(chk.output ?? ""), reason, kind: "check" }); } catch (e) { if (isTypedBuilderError(e)) throw e; a = null; }
+      const ruling = a?.ruling === "valid" || a?.ruling === "invalid" ? a.ruling : null;
+      ev({ event: "THIN_ADJUDICATED", check: id, command: chk.command, ruling, reason: String(a?.reason ?? "").slice(0, 300) });
+      if (ruling === "invalid") { delete out.standing[id]; cs.checkRulings[chk.command] = "invalid"; cs.excusedChecks.add(chk.command); out.invalid.push(id); }
+      else if (ruling === "valid") { delete out.standing[id]; cs.checkRulings[chk.command] = "valid"; cs.checkRuledValid.add(chk.command); out.valid.push(id); }
+      else out.unruled.push(id);
+      continue;
+    }
     st.disputeLog[id] = reason;
     if (typeof ctx?.adjudicate !== "function") continue;
     const probe = st.kept.find((m) => m.id === id);
@@ -427,10 +467,36 @@ export async function adjudicateDisputes(ctx, st, fresh, outputs = {}) {
   return out;
 }
 
-const failFeedback = (open, checkFail, pr, ruledValid) => feedbackPrompt({ failing: [
+/**
+ * #6933: the lane's declared-check state on the probe state `st` (created on first use): stable ids by command (check1.. in first-seen
+ * order, so a dispute names the same check across rounds), the commands an adjudicator ruled unrelated (excused: never charged again
+ * in this lane; CI still runs them), the ones it ruled related (no further dispute), and the builder's reasons by id.
+ */
+export function checkState(st) {
+  st.checkIds ??= {}; st.excusedChecks ??= new Set(); st.checkRuledValid ??= new Set(); st.checkRulings ??= {}; st.checkDisputeLog ??= {};
+  return st;
+}
+/** #6933: raw failing declared checks [{command, rc, output}] -> the charged ones [{id, command, rc, output}]: stable ids, excused commands left out. */
+export function chargeChecks(st, failing = []) {
+  const cs = checkState(st);
+  const out = [];
+  for (const c of Array.isArray(failing) ? failing : []) {
+    const command = String(c?.command ?? "");
+    if (cs.excusedChecks.has(command)) continue;
+    cs.checkIds[command] ??= `check${Object.keys(cs.checkIds).length + 1}`;
+    out.push({ ...c, id: cs.checkIds[command], command });
+  }
+  return out;
+}
+/** #6933: what a stop's failing set is made of, for the run log (thin_stuck_rate by kind). */
+export const failingKind = (probeFail = [], checkFail = []) => (probeFail.length && checkFail.length ? "mixed" : probeFail.length ? "probe" : checkFail.length ? "check" : "none");
+
+const failFeedback = (open, checkFail, pr, ruledValid, st = {}) => { const cs = checkState(st); return feedbackPrompt({ failing: [
   ...open.map((m) => ({ id: m.id, checks: `${m.checks ?? ""}${ruledValid.has(m.id) ? " (a neutral adjudicator ruled this probe valid: fix the code)" : ""}`.trim(), code: m.code, rc: pr[m.id]?.rc, output: pr[m.id]?.output })),
-  ...checkFail.map((c) => ({ id: c.id, checks: "a check the repo declares", code: c.command, rc: c.rc, output: c.output })),
-] });
+  ...checkFail.map((c) => ({ id: c.id, kind: "check", checks: `a check the repo declares${cs.checkRuledValid.has(c.command) ? " (a neutral adjudicator ruled this failure caused by the change: fix it)" : ""}`, code: c.command, rc: c.rc, output: c.output })),
+] }); };
+/** #6933: the ids the builder may dispute this round: open probes and failing checks not already ruled valid. */
+const disputable = (open, checkFail, st) => { const cs = checkState(st); return [...ids(open).filter((id) => !st.ruledValid.has(id)), ...checkFail.filter((c) => !cs.checkRuledValid.has(c.command)).map((c) => c.id)]; };
 
 /**
  * One thin lane (#6766 slice 2): tester and builder in parallel, the keep filter on base, then the probe loop on the builder's
@@ -489,20 +555,20 @@ export async function runThinStep(ctx) {
       pr = await ctx.runProbes({ where: "head", entries: kept });
       probeFail = kept.filter((m) => pr[m.id]?.rc !== 0);
       const ck = await ctx.runChecks();
-      checkFail = (ck?.failing ?? []).map((c, i) => ({ id: `check${i + 1}`, command: c.command, rc: c.rc, output: c.output }));
+      checkFail = chargeChecks(st, (ck?.failing ?? []).map((c) => ({ command: c.command, rc: c.rc, output: c.output })));
       passed = kept.length - probeFail.length + Math.max(0, (Number(ck?.ran) || 0) - checkFail.length);
       const failing = [...ids(probeFail), ...ids(checkFail)];
       ev({ event: "THIN_ROUND", round, passed, failing, disputed: Object.keys(disputes) });
       const g = det.gate({ passed, failing, disputed: Object.keys(disputes) });
       if (g.stop) { stop = g.reason; break; }
-      const open = probeFail.filter((m) => !disputes[m.id]);
-      const prompt = failFeedback(open, checkFail, pr, st.ruledValid);
+      const open = probeFail.filter((m) => !disputes[m.id]), openChecks = checkFail.filter((c) => !disputes[c.id]);
+      const prompt = failFeedback(open, openChecks, pr, st.ruledValid, st);
       const before = await ctx.head();
       const rr = await ctx.resume(prompt);
       await ctx.checkpoint();
       const after = await ctx.head();
-      const fresh = parseDisputes(rr?.text, ids(open).filter((id) => !st.ruledValid.has(id)));
-      const adj = await adjudicateDisputes(ctx, st, fresh, pr);
+      const fresh = parseDisputes(rr?.text, disputable(open, openChecks, st));
+      const adj = await adjudicateDisputes(ctx, st, fresh, pr, openChecks);
       Object.assign(disputes, adj.standing);
       if (adj.invalid.length || adj.valid.length) await persist();
       ev({ event: "THIN_RESUME", round, committed: after !== before, new_disputes: Object.keys(fresh) });
@@ -510,7 +576,7 @@ export async function runThinStep(ctx) {
       const br = det.builderRound({ committed: after !== before, disputes: fresh });
       if (br.stop) { stop = br.reason; break; }
     }
-    ev({ event: "THIN_STOP", reason: stop, rounds: round, passed, failing: [...ids(probeFail), ...ids(checkFail)], disputed: Object.keys(disputes) });
+    ev({ event: "THIN_STOP", reason: stop, rounds: round, passed, failing: [...ids(probeFail), ...ids(checkFail)], failing_kind: failingKind(probeFail, checkFail), disputed: Object.keys(disputes) });
     await persist({ rounds: round, stop });
     return { fallback: null, stop, rounds: round, kept, probeFail, checkFail, disputes, probeResults: pr, tester: tv, unruled, probeState: st };
   } finally { try { await ctx.dispose?.(); } catch { /* the base tree is scratch */ } }
@@ -529,24 +595,25 @@ export async function runThinGate(ctx, st, det) {
   const ev = typeof ctx?.ev === "function" ? ctx.ev : () => {};
   const disputes = {};
   for (;;) {
-    const r = await ctx.recheck();
+    const r0 = await ctx.recheck();
+    const r = { ...r0, checkFail: chargeChecks(st, r0.checkFail ?? []) }; // #6933: a check ruled unrelated stays excused at the merge gate
     const failing = [...ids(r.probeFail), ...ids(r.checkFail)];
     if (!failing.length) return { status: "green" };
     const g = det.gate({ passed: r.passed, failing, disputed: Object.keys(disputes) });
-    if (g.stop) return { status: "red", stop: g.reason, failing, probeFail: r.probeFail, checkFail: r.checkFail };
-    const open = r.probeFail.filter((m) => !disputes[m.id]);
+    if (g.stop) return { status: "red", stop: g.reason, failing, failing_kind: failingKind(r.probeFail, r.checkFail), probeFail: r.probeFail, checkFail: r.checkFail };
+    const open = r.probeFail.filter((m) => !disputes[m.id]), openChecks = r.checkFail.filter((c) => !disputes[c.id]);
     const before = await ctx.head();
-    const rr = await ctx.resume(failFeedback(open, r.checkFail, r.results ?? {}, st.ruledValid));
+    const rr = await ctx.resume(failFeedback(open, openChecks, r.results ?? {}, st.ruledValid, st));
     await ctx.checkpoint();
     const after = await ctx.head();
-    const fresh = parseDisputes(rr?.text, ids(open).filter((id) => !st.ruledValid.has(id)));
-    const adj = await adjudicateDisputes(ctx, st, fresh, r.results ?? {});
+    const fresh = parseDisputes(rr?.text, disputable(open, openChecks, st));
+    const adj = await adjudicateDisputes(ctx, st, fresh, r.results ?? {}, openChecks);
     Object.assign(disputes, adj.standing);
     if (adj.invalid.length || adj.valid.length) { try { await ctx.persist?.(); } catch { /* best effort */ } }
     ev({ event: "THIN_GATE_RESUME", committed: after !== before, new_disputes: Object.keys(fresh), failing });
     if (adj.unruled.length) return { status: "no_ruling", unruled: adj.unruled };
     if (after !== before) return { status: "fixed", head: after };
     const br = det.builderRound({ committed: false, disputes: fresh });
-    if (br.stop) return { status: "red", stop: br.reason, failing, probeFail: r.probeFail, checkFail: r.checkFail };
+    if (br.stop) return { status: "red", stop: br.reason, failing, failing_kind: failingKind(r.probeFail, r.checkFail), probeFail: r.probeFail, checkFail: r.checkFail };
   }
 }

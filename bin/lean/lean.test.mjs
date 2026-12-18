@@ -11778,6 +11778,55 @@ describe("thin lane (#6766)", () => {
     assert.ok(term.tester_usd > 0.2, "the adjudicator's cost is on the independent-session total");
   });
 
+  /** #6933: a declared check `bash scripts/inv.sh` whose rc on the lane worktree is `rcs[n]` for its n-th run there (last repeats); 0 elsewhere (the base). */
+  const redCheck = (w, rcs) => {
+    const orig = w.io.runCommand; w.invRuns = [];
+    w.io.runCommand = async (a) => {
+      if (!/scripts\/inv\.sh/.test(a.command)) return orig(a);
+      const onWt = a.cwd === WT, rc = onWt ? rcs[Math.min(w.invRuns.filter((x) => x.wt).length, rcs.length - 1)] : 0;
+      w.invRuns.push({ wt: onWt, rc });
+      return { rc, output: rc ? "ConnectionError: redis at localhost:6379 refused (tests/test_cache.py)" : "" };
+    };
+  };
+  const INV = { verify: { invariants: ["bash scripts/inv.sh"] } };
+
+  it("#6933: a declared check red once and green on its re-run is a flake: not charged, no builder round, the lane merges", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [0] } } }), dir = tmpDir("thin-");
+    redCheck(w, [1, 0]);
+    const r = await run(w, { dir, ...THIN, ...INV });
+    assert.equal(r.terminalReason, "merged");
+    assert.deepEqual(events(dir, "THIN_CHECK_FLAKY").map((e) => e.commands), [["bash scripts/inv.sh"]]);
+    assert.equal(events(dir, "THIN_STOP")[0].reason, "all_pass");
+    assert.equal(builders(w).length, 1, "no feedback round for a flake");
+  });
+
+  it("#6933: a declared check that stays red is disputable: DISPUTE check1 goes to the adjudicator, an unrelated ruling stops charging it and the lane does not stall no_commit_no_dispute", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [0] } } }), dir = tmpDir("thin-");
+    redCheck(w, [1]);
+    disputing(w, ["check1"], () => "RULING invalid: a redis connection error in a cache test the change does not touch", NO_COMMIT);
+    const r = await run(w, { dir, ...THIN, ...INV });
+    assert.equal(r.terminalReason, "merged");
+    assert.match(builders(w)[1][4], /DISPUTE check<N>/, "the feedback offers the check dispute");
+    assert.equal(w.adjudicated.length, 1);
+    assert.match(w.adjudicated[0].prompt, /=== CHECK check1 ===[\s\S]*scripts\/inv\.sh[\s\S]*ConnectionError/);
+    assert.match(w.adjudicated[0].prompt, /FILES THE CHANGE TOUCHES/);
+    assert.deepEqual(events(dir, "THIN_ADJUDICATED").map((e) => [e.check, e.ruling]), [["check1", "invalid"]]);
+    assert.equal(events(dir, "THIN_STOP")[0].reason, "all_pass");
+    assert.ok(!w.comments.some((c) => c.includes("<!-- FORGE:NEEDS_HUMAN -->")));
+  });
+
+  it("#6933: a check the adjudicator rules caused by the change goes back to the builder; with no fix and no new dispute the lane still stops no_commit_no_dispute", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [0] } } }), dir = tmpDir("thin-");
+    redCheck(w, [1]);
+    let n = 0; disputing(w, ["check1"], () => "RULING valid: the failing test covers src/foo.js", NO_COMMIT);
+    const orig = w.io.runner;
+    w.io.runner = async (c) => { const x = await orig(c); return c.role === "builder" && c.resume && ++n > 1 ? { ...x, text: "nothing to change" } : x; };
+    const r = await run(w, { dir, ...THIN, ...INV });
+    assert.notEqual(r.terminalReason, "merged");
+    assert.deepEqual(events(dir, "THIN_STOP").map((e) => [e.reason, e.failing_kind]), [["no_commit_no_dispute", "check"]]);
+    assert.match(builders(w)[2][4], /ruled this failure caused by the change/);
+  });
+
   it("every kept probe ruled invalid: no oracle remains, so the lane runs today's gates (review) before merge and records no_oracle_after_disputes (#6784)", async () => {
     const w = tworld({ probes: { p1: { base: 1, head: [1] } } }), dir = tmpDir("thin-");
     disputing(w, ["p1"], () => "RULING invalid: the issue states no such behaviour");

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseLaneMode, parseThinConfig, parseManifest, parseThinArtifact, keepRedOnBase, trustedIssueText, testerPrompt, feedbackPrompt, parseDisputes, adjudicatePrompt, parseRuling, makeStuckDetector, probeCommand, snapshotProbeDir, sealProbeDir, isGeneratedProbeEntry, thinContract, renderThinArtifact, DROP_REASONS, DEFAULT_PROBE_TIMEOUT_S, THIN_PROBES_MARKER, issueClass, thinBuildPrompt, runThinStep, THIN_TESTER_SYSTEM, runThinGate, adjudicateDisputes, readThinArtifact, renderThinArtifactParts, ADJUDICATED_INVALID, STOP_REASONS } from "./thin.mjs";
+import { parseLaneMode, parseThinConfig, parseManifest, parseThinArtifact, keepRedOnBase, trustedIssueText, testerPrompt, feedbackPrompt, parseDisputes, adjudicatePrompt, parseRuling, makeStuckDetector, probeCommand, snapshotProbeDir, sealProbeDir, isGeneratedProbeEntry, thinContract, renderThinArtifact, DROP_REASONS, DEFAULT_PROBE_TIMEOUT_S, THIN_PROBES_MARKER, issueClass, thinBuildPrompt, runThinStep, THIN_TESTER_SYSTEM, runThinGate, adjudicateDisputes, readThinArtifact, renderThinArtifactParts, ADJUDICATED_INVALID, STOP_REASONS, chargeChecks, failingKind } from "./thin.mjs";
 import { validateContract } from "./conformance.mjs";
 import { ENV_UNRUNNABLE } from "./precheck.mjs";
 
@@ -286,6 +286,58 @@ describe("runThinStep: effects injected, stuck detector decides", () => {
     assert.equal(r.stop, "all_pass");
     const sent = calls.find((c) => Array.isArray(c))[1];
     assert.match(sent, /npm run lint/); assert.match(sent, /lint error/);
+  });
+});
+
+describe("declared-check disputes (#6933)", () => {
+  it("chargeChecks: stable ids by command across rounds, excused commands left out", () => {
+    const st = {};
+    assert.deepEqual(chargeChecks(st, [{ command: "a", rc: 1 }, { command: "b", rc: 1 }]).map((c) => c.id), ["check1", "check2"]);
+    assert.deepEqual(chargeChecks(st, [{ command: "b", rc: 1 }]).map((c) => c.id), ["check2"], "b keeps its id when a turns green");
+    st.excusedChecks.add("a");
+    assert.deepEqual(chargeChecks(st, [{ command: "a", rc: 1 }, { command: "c", rc: 1 }]).map((c) => [c.id, c.command]), [["check3", "c"]]);
+    assert.deepEqual([failingKind([1], []), failingKind([], [1]), failingKind([1], [1]), failingKind()], ["probe", "check", "mixed", "none"]);
+  });
+  it("runThinStep: a check-only red set disputed and ruled unrelated ends all_pass; the probe stays the oracle", async () => {
+    const evs = [], sent = [], ruled = [];
+    let head = 0;
+    const r = await runThinStep({
+      ev: (e) => evs.push(e), tester: async () => ({ manifest: [man("p1")], code: { p1: "exit 1" } }), build: async () => ({}), afterBuild: async () => ({ ok: true }),
+      runProbes: async ({ where }) => ({ p1: { rc: where === "base" ? 1 : 0, output: "" } }),
+      runChecks: async () => ({ ran: 2, failing: [{ command: "pytest -q tests/unrelated", rc: 1, output: "ConnectionError" }] }),
+      resume: async (p) => { sent.push(p); return { text: "DISPUTE check1: redis is not running in the sandbox" }; }, checkpoint: async () => {}, head: async () => String(head),
+      adjudicate: async (a) => { ruled.push(a); return { ruling: "invalid", reason: "environment" }; }, persist: async () => {},
+    });
+    assert.equal(r.stop, "all_pass");
+    assert.match(sent[0], /DISPUTE check<N>/);
+    assert.deepEqual(ruled.map((a) => [a.kind, a.probe.id, a.code, a.output]), [["check", "check1", "pytest -q tests/unrelated", "ConnectionError"]]);
+    assert.ok(r.probeState.excusedChecks.has("pytest -q tests/unrelated"));
+    assert.deepEqual(r.probeState.disputeLog, {}, "check disputes stay out of the probe artifact's dispute log");
+    assert.equal(r.probeState.checkDisputeLog.check1, "redis is not running in the sandbox");
+  });
+  it("runThinStep: a check-only red set with no commit and no dispute still stops no_commit_no_dispute, tagged failing_kind check", async () => {
+    const evs = [];
+    const r = await runThinStep({
+      ev: (e) => evs.push(e), tester: async () => ({ manifest: [man("p1")], code: { p1: "exit 1" } }), build: async () => ({}), afterBuild: async () => ({ ok: true }),
+      runProbes: async ({ where }) => ({ p1: { rc: where === "base" ? 1 : 0, output: "" } }),
+      runChecks: async () => ({ ran: 1, failing: [{ command: "lint", rc: 1, output: "x" }] }),
+      resume: async () => ({ text: "done" }), checkpoint: async () => {}, head: async () => "1", persist: async () => {},
+    });
+    assert.equal(r.stop, "no_commit_no_dispute");
+    assert.equal(evs.find((e) => e.event === "THIN_STOP").failing_kind, "check");
+  });
+  it("runThinGate: a red check ruled unrelated at the merge gate is excused and the gate goes green; no ruling is no_ruling", async () => {
+    const mk = (adjudicate) => ({ recheck: async () => ({ probeFail: [], checkFail: [{ id: "check1", command: "lint", rc: 1, output: "x" }], passed: 1, results: {} }),
+      resume: async () => ({ text: "DISPUTE check1: flaky" }), checkpoint: async () => {}, head: async () => "1", adjudicate, persist: async () => {} });
+    const st = { kept: [man("p1")], dropped: {}, rulings: {}, ruledValid: new Set(), disputeLog: {} };
+    assert.deepEqual(await runThinGate(mk(async () => ({ ruling: "invalid", reason: "r" })), st, makeStuckDetector()), { status: "green" });
+    const r = await runThinGate(mk(async () => null), { kept: [man("p1")], dropped: {}, rulings: {}, ruledValid: new Set(), disputeLog: {} }, makeStuckDetector());
+    assert.deepEqual([r.status, r.unruled], ["no_ruling", ["check1"]]);
+  });
+  it("adjudicatePrompt for a check names the command, its output, the changed files and the unrelated-vs-caused question", () => {
+    const p = adjudicatePrompt({ issueText: "ISSUE", probe: { id: "check2" }, code: "pytest -q", output: "boom", reason: "flaky", kind: "check", changed: ["src/a.py"] });
+    assert.match(p, /=== CHECK check2 ===/); assert.match(p, /pytest -q/); assert.match(p, /boom/); assert.match(p, /src\/a\.py/); assert.match(p, /unrelated to the change/);
+    assert.doesNotMatch(adjudicatePrompt({ issueText: "I", probe: { id: "p1" }, code: "c" }), /=== CHECK/, "a probe dispute keeps its own prompt");
   });
 });
 

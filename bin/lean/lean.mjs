@@ -170,7 +170,7 @@ import { makeGapAuditor, parseGapConfig } from "./lane-audit-gap.mjs"; // #6078
 import { parseForgeYaml } from "../forge-utils.mjs";
 import { planStale, stackedBaseBlock, validStackedOn, cascadeDecision, invalidatedChecks } from "./stacking.mjs";
 import { runLightStep, runLightTests, lightBuildPrompt, upgradeNote, renderLiteReceipt } from "./lightlane.mjs";
-import { parseThinConfig, runThinStep, thinBuildPrompt, thinContract, probeCommand, snapshotProbeDir, sealProbeDir, issueClass, testerPrompt, parseManifest, trustedIssueText, THIN_TESTER_SYSTEM, runThinGate, readThinArtifact, renderThinArtifactParts, adjudicatePrompt, parseRuling, makeStuckDetector } from "./thin.mjs"; // #6767: lean.lane_mode / thin_*; #6768: the thin lane step; #6769: merge gate, adjudicator, FORGE:THIN_PROBES
+import { parseThinConfig, runThinStep, thinBuildPrompt, thinContract, probeCommand, snapshotProbeDir, sealProbeDir, issueClass, testerPrompt, parseManifest, trustedIssueText, THIN_TESTER_SYSTEM, runThinGate, readThinArtifact, renderThinArtifactParts, adjudicatePrompt, parseRuling, makeStuckDetector, chargeChecks } from "./thin.mjs"; // #6767: lean.lane_mode / thin_*; #6768: the thin lane step; #6769: merge gate, adjudicator, FORGE:THIN_PROBES
 
 import { stampBody } from "./origin-stamp.mjs";
 import { bindOutcome, bindDeclared } from "./outcomestate.mjs"; // #6654
@@ -3017,6 +3017,12 @@ export async function runCore(o) {
           const runs = await runLightTests({ commands, parallelism: Number(verifyParallelism()) || 1, now, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, acquire: () => heavyAcquire("precheck"),
             run: ({ command, timeoutMs, workers }) => { const env = laneEnv(); return io.runCommand({ command, cwd: wt, timeoutMs, env: env.FORGE_HOST_PARALLELISM ? { ...env, FORGE_HOST_PARALLELISM: String(workers) } : env }); } });
           let failing = runs.filter((x) => x.rc !== 0);
+          if (failing.length) { // #6933: a red declared check runs once more on the same head before it is charged: one that passes now is a flake, not the change's
+            const again = await runLightTests({ commands: failing.map((f) => f.command), parallelism: Number(verifyParallelism()) || 1, now, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, acquire: () => heavyAcquire("precheck"),
+              run: ({ command, timeoutMs, workers }) => { const env = laneEnv(); return io.runCommand({ command, cwd: wt, timeoutMs, env: env.FORGE_HOST_PARALLELISM ? { ...env, FORGE_HOST_PARALLELISM: String(workers) } : env }); } });
+            const flaky = failing.filter((f) => again.some((a) => a.command === f.command && a.rc === 0));
+            if (flaky.length) { ev({ event: "THIN_CHECK_FLAKY", commands: flaky.map((f) => f.command) }); failing = failing.filter((f) => !flaky.includes(f)); }
+          }
           if (failing.length) {
             const pre = [];
             const g = await guardRed(failing.map((f) => ({ ...f, log: f.output })), { all: true, onPreexisting: (x) => pre.push(...x) });
@@ -3029,12 +3035,12 @@ export async function runCore(o) {
         const trustedC = (c) => c?.__mine === true || isTrustedIssueComment(c);
         const issueTrusted = trustedIssueText({ title: iss.title, body: iss.body ?? "", authorTrusted, comments: trustedComments, trusted: (c) => !/<!--\s*FORGE:/.test(String(c?.body ?? "")) });
         const adjDir = `${tmpRoot}/thin-adj-${issue}`;
-        thinAdjudicate = async ({ probe, code, output, reason }) => { // #6769: one fresh session per dispute; it sees the issue text, the probe and the builder's reason, no tools and no tree
+        thinAdjudicate = async ({ probe, code, output, reason, kind = "probe" }) => { // #6769: one fresh session per dispute; it sees the issue text, the probe and the builder's reason, no tools and no tree
           if (!issueTrusted.ok) return null; // #6756: no trusted issue text, no ruling
           const t0a = now();
           await io.fs.write(`${adjDir}/ADJUDICATOR_SCRATCH.txt`, "empty scratch folder: the adjudicator reads nothing from the repository\n");
           const rr = await callRunner({ role: "adjudicator", issue, cwd: adjDir, model: thinCfg.testerModel ?? reviewerModel, resume: null, noTools: true, system: "You are a neutral adjudicator of one acceptance probe. Reply in one line.", idleMs: Math.round(cliIdleMinutes * 60000), maxMs: Math.round(cliMaxMinutes * 60000),
-            prompt: adjudicatePrompt({ issueText: issueTrusted.text, probe, code, output, reason }) });
+            prompt: adjudicatePrompt({ issueText: issueTrusted.text, probe, code, output, reason, kind, changed: kind === "check" ? (await changedFiles().catch(() => [])).filter((f) => !f.startsWith(".forge-lean/")) : [] }) });
           await attempt("tester", ++attemptN, { ...rr, sessionId: null }, null, "thin_tester"); // the adjudicator is an independent session like the tester: same phase and trigger
           const usd = Number(rr?.costUsd); thinTesterUsd += Number.isFinite(usd) ? usd : 0; thinTesterMs += Number(rr?.durationMs) || (now() - t0a);
           return parseRuling(rr?.text);
@@ -3100,7 +3106,7 @@ export async function runCore(o) {
         thinDisputes = Object.keys(tr.probeState?.disputeLog ?? {}).length;
         let fallback = tr.fallback ?? null;
         if (!fallback && tr.stop === "no_ruling") { // #6769: a dispute the adjudicator gave no parseable ruling on is neither dropped nor sent back: a human decides
-          return await needsHuman(`The thin lane's builder disputed probe(s) ${tr.unruled.join(", ")} and the adjudicator gave no parseable ruling; nothing merged. The branch holds the builder's work:\n${tr.unruled.map((id) => `- probe ${id}: ${String(tr.probeState.disputeLog[id] ?? "").split("\n")[0].slice(0, 200)}`).join("\n")}`, OUTCOME_CODES.THIN_DISPUTED);
+          return await needsHuman(`The thin lane's builder disputed ${tr.unruled.join(", ")} and the adjudicator gave no parseable ruling; nothing merged. The branch holds the builder's work:\n${tr.unruled.map((id) => tr.probeState.checkDisputeLog?.[id] != null ? `- declared check ${id}: ${String(tr.probeState.checkDisputeLog[id]).split("\n")[0].slice(0, 200)}` : `- probe ${id}: ${String(tr.probeState.disputeLog[id] ?? "").split("\n")[0].slice(0, 200)}`).join("\n")}`, OUTCOME_CODES.THIN_DISPUTED);
         }
         if (!fallback && tr.stop !== "no_ruling" && (tr.kept?.length ?? 0) === 0) { // #6784: every kept probe was ruled invalid: no oracle remains, so the lane takes today's gates (conformance review) rather than merge on declared checks alone
           fallback = "no_oracle_after_disputes";
@@ -3142,7 +3148,7 @@ export async function runCore(o) {
             let results, ck;
             try { results = await probeRun({ where: "head", entries: tr.kept }); ck = await checkRun(); } catch (e) { if (e?.thinEnd) return { done: e.thinEnd }; throw e; }
             const probeFail = tr.kept.filter((m) => results[m.id]?.rc !== 0);
-            const checkFail = ck.failing.map((c, i) => ({ id: `check${i + 1}`, command: c.command, rc: c.rc, output: c.output }));
+            const checkFail = chargeChecks(thinState ?? tr.probeState, ck.failing.map((c) => ({ command: c.command, rc: c.rc, output: c.output }))); // #6933: stable ids; a check ruled unrelated is not charged
             thinProbedHead = await sessionHead();
             thinVerify = { probes: tr.kept.length, failing: [...probeFail.map((m) => m.id), ...checkFail.map((c) => c.id)] }; // the forgedock/verify check-run (reportVerify) carries the thin gate
             return { probeFail, checkFail, passed: tr.kept.length - probeFail.length + Math.max(0, (Number(ck.ran) || 0) - checkFail.length), results };
@@ -5224,7 +5230,7 @@ export async function runCore(o) {
         return { again: true };
       }
       await reportVerify();
-      if (g.status === "no_ruling") return await needsHuman(`The thin lane's builder disputed probe(s) ${g.unruled.join(", ")} at the merge gate and the adjudicator gave no parseable ruling; nothing merged.`, OUTCOME_CODES.THIN_DISPUTED);
+      if (g.status === "no_ruling") return await needsHuman(`The thin lane's builder disputed ${g.unruled.join(", ")} at the merge gate and the adjudicator gave no parseable ruling; nothing merged.`, OUTCOME_CODES.THIN_DISPUTED);
       const list = [...(g.probeFail ?? []).map((m) => `- probe ${m.id}${m.checks ? `: ${m.checks}` : ""}`), ...(g.checkFail ?? []).map((c) => `- declared check \`${c.command}\` (exit ${c.rc})`)].join("\n");
       return await needsHuman(`The thin lane's independent probes are still red at the merge head ${head.slice(0, 12)} after the base moved (stopped: ${g.stop}); nothing merged:\n${list}`, OUTCOME_CODES.THIN_PROBE_RED);
     };
