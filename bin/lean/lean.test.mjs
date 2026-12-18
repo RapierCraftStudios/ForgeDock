@@ -11861,16 +11861,28 @@ describe("thin lane (#6766)", () => {
     assert.match(builders(w)[2][4], /neutral adjudicator ruled this probe valid/);
   });
 
-  it("a disputed probe with no parseable ruling does not merge: needs-human thin.disputed", async () => {
+  it("a disputed probe with no readable ruling is asked once more, then falls back to valid: no merge, no thin.disputed (#6969)", async () => {
     const w = tworld({ probes: { p1: { base: 1, head: [1] } }, builder: BUILD_ONLY }), dir = tmpDir("thin-");
     disputing(w, ["p1"], () => "I am not sure, both readings are plausible");
     const r = await run(w, { dir, ...THIN });
-    assert.equal(r.terminalReason, "needs-human");
-    assert.equal(r.code, OUTCOME_CODES.THIN_DISPUTED);
-    assert.equal(r.code, "thin.disputed");
+    assert.notEqual(r.terminalReason, "merged");
+    assert.notEqual(r.code, OUTCOME_CODES.THIN_DISPUTED);
     assert.equal(w.merges.length, 0);
-    assert.equal(events(dir, "THIN_STOP")[0].reason, "no_ruling");
-    assert.match(w.comments.find((c) => c.includes("<!-- FORGE:NEEDS_HUMAN -->")), /no parseable ruling/);
+    assert.ok(w.adjudicated.length >= 2);
+    assert.doesNotMatch(w.adjudicated[0].prompt, /could not be read/);
+    assert.match(w.adjudicated[1].prompt, /could not be read/, "the second ask is the strict one");
+    const adj = events(dir, "THIN_ADJUDICATED")[0];
+    assert.deepEqual([adj.probe, adj.ruling, adj.fallback, adj.raw], ["p1", "valid", "unparsed", "I am not sure, both readings are plausible"]);
+    assert.ok(!events(dir, "THIN_STOP").some((e) => e.reason === "no_ruling"));
+  });
+
+  it("a markdown-decorated ruling on the strict retry is read: the probe is dropped and the lane merges (#6969)", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [1] } } }), dir = tmpDir("thin-");
+    let n = 0; disputing(w, ["p1"], () => (++n === 1 ? "Let me think about the cherry-pick case." : "**RULING invalid**: a cherry-pick makes a new commit, so the SHA is never an ancestor"));
+    const r = await run(w, { dir, ...THIN });
+    assert.equal(r.terminalReason, "merged");
+    const adj = events(dir, "THIN_ADJUDICATED")[0];
+    assert.deepEqual([adj.ruling, adj.retried, adj.fallback], ["invalid", true, undefined]);
   });
 
   describe("merge-time probe gate (#6769)", () => {

@@ -3039,12 +3039,12 @@ export async function runCore(o) {
         const trustedC = (c) => c?.__mine === true || isTrustedIssueComment(c);
         const issueTrusted = trustedIssueText({ title: iss.title, body: iss.body ?? "", authorTrusted, comments: trustedComments, trusted: (c) => !/<!--\s*FORGE:/.test(String(c?.body ?? "")) });
         const adjDir = `${tmpRoot}/thin-adj-${issue}`;
-        thinAdjudicate = async ({ probe, code, output, reason, kind = "probe" }) => { // #6769: one fresh session per dispute; it sees the issue text, the probe and the builder's reason, no tools and no tree
+        thinAdjudicate = async ({ probe, code, output, reason, kind = "probe", strict = false }) => { // #6769: one fresh session per dispute; it sees the issue text, the probe and the builder's reason, no tools and no tree
           if (!issueTrusted.ok) return null; // #6756: no trusted issue text, no ruling
           const t0a = now();
           await io.fs.write(`${adjDir}/ADJUDICATOR_SCRATCH.txt`, "empty scratch folder: the adjudicator reads nothing from the repository\n");
           const rr = await callRunner({ role: "adjudicator", issue, cwd: adjDir, model: thinCfg.testerModel ?? reviewerModel, resume: null, noTools: true, system: "You are a neutral adjudicator of one acceptance probe. Reply in one line.", idleMs: Math.round(cliIdleMinutes * 60000), maxMs: Math.round(cliMaxMinutes * 60000),
-            prompt: adjudicatePrompt({ issueText: issueTrusted.text, probe, code, output, reason, kind, changed: kind === "check" ? (await changedFiles().catch(() => [])).filter((f) => !f.startsWith(".forge-lean/")) : [] }) });
+            prompt: adjudicatePrompt({ issueText: issueTrusted.text, probe, code, output, reason, kind, strict, changed: kind === "check" ? (await changedFiles().catch(() => [])).filter((f) => !f.startsWith(".forge-lean/")) : [] }) });
           await attempt("tester", ++attemptN, { ...rr, sessionId: null }, null, "thin_tester"); // the adjudicator is an independent session like the tester: same phase and trigger
           const usd = Number(rr?.costUsd); thinTesterUsd += Number.isFinite(usd) ? usd : 0; thinTesterMs += Number(rr?.durationMs) || (now() - t0a);
           return parseRuling(rr?.text);

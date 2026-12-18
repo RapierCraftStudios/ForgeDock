@@ -104,7 +104,26 @@ describe("disputes and rulings", () => {
     for (const s of ["ISS", "probe", "exit 1", "WHY", "RULING <valid|invalid>"]) assert.ok(p.toLowerCase().includes(s.toLowerCase()), s);
     assert.deepEqual(parseRuling("RULING invalid: asserts an implementation detail"), { ruling: "invalid", reason: "asserts an implementation detail" });
     assert.equal(parseRuling("RULING invalid: a\nRULING valid: b").ruling, "valid");
-    assert.deepEqual(parseRuling("I think it is fine"), { ruling: null, reason: "" });
+    assert.deepEqual(parseRuling("I think it is fine"), { ruling: null, reason: "", raw: "I think it is fine" });
+  });
+  it("parseRuling reads a decorated or loosely separated RULING line, never an echoed template (#6969)", () => {
+    const cases = [
+      ["**RULING invalid**: a cherry-pick makes a new commit", "invalid", "a cherry-pick makes a new commit"],
+      ["`RULING invalid: keeps lane_mode intact`", "invalid", "keeps lane_mode intact"],
+      ["- RULING: valid - the issue asks for it", "valid", "the issue asks for it"],
+      ["> **RULING** \u2014 <invalid> wrong SHA", "invalid", "wrong SHA"],
+      ["Some context first.\n\n### RULING valid", "valid", ""],
+      ["1. Ruling: Invalid. because", "invalid", "because"],
+    ];
+    for (const [t, ruling, reason] of cases) assert.deepEqual(parseRuling(t), { ruling, reason }, t);
+    for (const t of ["RULING <valid|invalid>: template", "RULING invalidated", "the probe is invalid", "", null]) assert.equal(parseRuling(t).ruling, null, String(t));
+  });
+  it("adjudicatePrompt adds a strict reminder only on a retry", () => {
+    for (const kind of ["probe", "check"]) {
+      const a = { issueText: "ISS", probe: { id: "p1" }, code: "exit 1", reason: "WHY", kind };
+      assert.ok(!/could not be read/.test(adjudicatePrompt(a)), kind);
+      assert.match(adjudicatePrompt({ ...a, strict: true }), /could not be read[^]*single line only/, kind);
+    }
   });
 });
 
@@ -423,6 +442,26 @@ describe("adjudicateDisputes and runThinStep with an adjudicator (#6769)", () =>
     const none = await adjudicateDisputes({}, mk(["p1"]), { p1: "x" });
     assert.deepEqual([none.unruled, none.invalid, none.standing], [[], [], { p1: "x" }]);
   });
+  it("an unreadable reply is asked once more, strictly; still unreadable it falls back to valid (fail closed), never unruled (#6969)", async () => {
+    const replies = (list) => { const calls = []; return { calls, adjudicate: async (a) => { calls.push(a); return list[calls.length - 1]; } }; };
+    const recover = replies([parseRuling("The probe is wrong, so I rule it out."), parseRuling("RULING invalid: a cherry-pick has a new SHA")]);
+    const seen = [], st = mk(["p1"]);
+    const r = await adjudicateDisputes({ ev: (e) => seen.push(e), adjudicate: recover.adjudicate }, st, { p1: "x" });
+    assert.deepEqual(recover.calls.map((c) => c.strict === true), [false, true]);
+    assert.deepEqual([r.invalid, r.unruled, st.kept.length], [["p1"], [], 0]);
+    assert.deepEqual([seen[0].ruling, seen[0].retried, seen[0].fallback], ["invalid", true, undefined]);
+    const stuck = replies([parseRuling("hmm"), parseRuling("still thinking")]);
+    const seen2 = [], st2 = mk(["p1"]);
+    const r2 = await adjudicateDisputes({ ev: (e) => seen2.push(e), adjudicate: stuck.adjudicate }, st2, { p1: "x" });
+    assert.deepEqual([r2.valid, r2.unruled, r2.standing, st2.rulings, [...st2.ruledValid], st2.kept.map((m) => m.id)], [["p1"], [], {}, { p1: "valid" }, ["p1"], ["p1"]]);
+    assert.deepEqual([seen2[0].ruling, seen2[0].fallback, seen2[0].raw], ["valid", "unparsed", "still thinking"]);
+    const checks = [{ id: "check1", command: "npm test", output: "boom" }];
+    const st3 = mk([]), r3 = await adjudicateDisputes({ adjudicate: replies([{ ruling: null, raw: "?" }, { ruling: null, raw: "?" }]).adjudicate }, st3, { check1: "flake" }, {}, checks);
+    assert.deepEqual([r3.valid, r3.unruled], [["check1"], []], "a check falls back the same way: still charged to the lane");
+    const once = replies([null]);
+    assert.deepEqual((await adjudicateDisputes({ adjudicate: once.adjudicate }, mk(["p1"]), { p1: "x" })).unruled, ["p1"], "no reply at all is not retried");
+    assert.equal(once.calls.length, 1);
+  });
 
   const fx2 = (o = {}) => {
     const evs = [], persisted = [], rcs = o.rcs ?? { p1: [1], p2: [1, 0] }, n = {}; let head = 0;
@@ -448,10 +487,13 @@ describe("adjudicateDisputes and runThinStep with an adjudicator (#6769)", () =>
     assert.deepEqual([persisted.at(-1).stop, persisted.at(-1).rounds, persisted.at(-1).rulings], ["all_pass", 2, { p1: "invalid" }]);
     assert.equal(persisted[0].manifest.length, 2);
   });
-  it("no parseable ruling stops the loop no_ruling and names the disputed probe", async () => {
-    const { ctx } = fx2({ adjudicate: async () => ({ ruling: null, reason: "" }) });
+  it("no ruling at all (no reply) stops the loop no_ruling and names the disputed probe; an unreadable reply does not (#6969)", async () => {
+    const { ctx } = fx2({ adjudicate: async () => null });
     const r = await runThinStep(ctx);
     assert.deepEqual([r.stop, r.unruled], ["no_ruling", ["p1"]]);
+    const { ctx: c2, evs } = fx2({ adjudicate: async () => ({ ruling: null, reason: "", raw: "unsure" }) });
+    assert.notEqual((await runThinStep(c2)).stop, "no_ruling");
+    assert.equal(evs.find((e) => e.event === "THIN_ADJUDICATED").fallback, "unparsed");
   });
   it("a failing persist never fails the lane", async () => {
     const { ctx } = fx2({ adjudicate: async () => ({ ruling: "invalid" }) });

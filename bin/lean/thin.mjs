@@ -209,9 +209,10 @@ export function parseDisputes(text, ids = null) {
 }
 
 /** The fresh adjudicator's prompt: the issue, one disputed probe and the builder's reason. It rules valid or invalid. */
-export function adjudicatePrompt({ issueText, probe, code, output = "", reason = "", kind = "probe", changed = [] } = {}) {
+export function adjudicatePrompt({ issueText, probe, code, output = "", reason = "", kind = "probe", changed = [], strict = false } = {}) {
   const c = String(code ?? ""), o = String(output ?? "");
-  if (kind === "check") return checkAdjudicatePrompt({ issueText, probe, command: c, output: o, reason, changed });
+  const tail = strict ? `\n\nA previous reply to this question could not be read. Answer with that single line only: no markdown, no other text.` : "";
+  if (kind === "check") return checkAdjudicatePrompt({ issueText, probe, command: c, output: o, reason, changed }) + tail;
   return `You are a neutral adjudicator. An independent tester wrote an acceptance probe from a GitHub issue; the builder disputes it as wrong. Decide whether the probe correctly encodes behaviour the issue asks for.
 
 A probe is invalid when it asserts behaviour the issue does not state or contradicts it, depends on an implementation detail a correct alternative need not share, or fails for a reason unrelated to the issue (setup, environment). It is valid when a correct implementation of the issue must pass it.
@@ -227,7 +228,7 @@ ${fence(o)}\n${o}\n${fence(o)}
 === BUILDER'S DISPUTE ===
 ${reason}
 
-Reply with exactly one line: \`RULING <valid|invalid>: <one-sentence reason>\``;
+Reply with exactly one line: \`RULING <valid|invalid>: <one-sentence reason>\`${tail}`;
 }
 
 /** #6933: the adjudicator's prompt for a disputed declared check: is its failure caused by the change, or unrelated (flake, environment, untouched code)? */
@@ -254,11 +255,19 @@ ${reason}
 Reply with exactly one line: \`RULING <valid|invalid>: <one-sentence reason>\` (valid = caused by the change, the builder must fix it; invalid = unrelated to the change)`;
 }
 
-/** The adjudicator's verdict: {ruling: "valid"|"invalid"|null, reason}. No parsable ruling is null (the lane ends needs-human). The last RULING line wins. */
+/**
+ * The adjudicator's verdict: {ruling: "valid"|"invalid"|null, reason, raw}. The last RULING line wins. A line may carry markdown decoration
+ * (list marker, quote, heading, bold, backticks) and any separator (`RULING invalid:`, `RULING: invalid -`, `**RULING** — <invalid>`), the same
+ * tolerance parseDisputes has (#6969). No readable ruling is null, with `raw` (the reply's start) so the event shows what the adjudicator said.
+ */
 export function parseRuling(text) {
+  const src = String(text ?? "");
   let out = { ruling: null, reason: "" };
-  for (const m of String(text ?? "").matchAll(/^\s*RULING\s+(valid|invalid)\b\s*:?\s*(.*)$/gim)) out = { ruling: m[1].toLowerCase(), reason: m[2].trim() };
-  return out;
+  for (const line of src.split(/\r?\n/)) {
+    const m = /^\s*(?:(?:[-+>#]+|\d+[.)])\s*)*[*_`]*\s*RULING\b[*_`]*\s*[:=\-\u2013\u2014]?\s*[*_`<]*\s*(valid|invalid)(?![\w|/-])\s*[*_`>]*\s*[:.\-\u2013\u2014]?\s*(.*?)[*_`]*\s*$/i.exec(line);
+    if (m) out = { ruling: m[1].toLowerCase(), reason: m[2].trim() };
+  }
+  return out.ruling ? out : { ...out, raw: src.trim().slice(0, 300) };
 }
 
 /**
@@ -431,9 +440,24 @@ const ids = (xs) => xs.map((x) => x.id);
 /**
  * Adjudicate the builder's fresh disputes (#6769). `st` is the lane's probe state {kept (mutated in place), dropped, rulings, ruledValid (Set),
  * disputeLog}; `ctx.adjudicate({probe, code, output, reason}) -> {ruling, reason}|null` is one fresh session per dispute. `invalid` removes the
- * probe from `kept` (recorded as adjudicated_invalid), `valid` leaves it kept and failing so it goes back to the builder, no ruling is `unruled`.
+ * probe from `kept` (recorded as adjudicated_invalid), `valid` leaves it kept and failing so it goes back to the builder.
+ * #6969: a reply with no readable ruling is asked once more ({strict: true}); still unreadable, the dispute falls back to `valid` (fail closed:
+ * the probe or check stays charged, as if upheld; the event carries `fallback: "unparsed"` and the reply's start). Only no reply at all
+ * (adjudicate returned null or threw, e.g. no trusted issue text) is `unruled`.
  * Without ctx.adjudicate nothing is adjudicated and every dispute stands (the slice-2 behaviour). -> {unruled, invalid, valid, standing}.
  */
+async function adjudicateOne(ctx, args) {
+  const call = async (extra) => { try { return await ctx.adjudicate({ ...args, ...extra }); } catch (e) { if (isTypedBuilderError(e)) throw e; return null; } };
+  const ok = (a) => a?.ruling === "valid" || a?.ruling === "invalid";
+  let a = await call({});
+  if (!a || typeof a !== "object") return { ruling: null, reason: "" };
+  if (ok(a)) return { ruling: a.ruling, reason: String(a.reason ?? "") };
+  const first = a;
+  a = await call({ strict: true });
+  if (ok(a)) return { ruling: a.ruling, reason: String(a.reason ?? ""), retried: true };
+  return { ruling: "valid", reason: "", retried: true, fallback: "unparsed", raw: String((a && typeof a === "object" ? a.raw : null) ?? first.raw ?? "").slice(0, 300) };
+}
+const adjEvent = (r) => ({ ruling: r.ruling, reason: String(r.reason ?? "").slice(0, 300), ...(r.retried ? { retried: true } : {}), ...(r.fallback ? { fallback: r.fallback, raw: r.raw } : {}) });
 export async function adjudicateDisputes(ctx, st, fresh, outputs = {}, checks = []) {
   const ev = typeof ctx?.ev === "function" ? ctx.ev : () => {};
   const out = { unruled: [], invalid: [], valid: [], standing: { ...fresh } };
@@ -443,10 +467,9 @@ export async function adjudicateDisputes(ctx, st, fresh, outputs = {}, checks = 
     if (chk) { // #6933: a disputed declared check; `invalid` = unrelated to the change: no longer charged to this lane
       cs.checkDisputeLog[id] = reason;
       if (typeof ctx?.adjudicate !== "function") continue;
-      let a = null;
-      try { a = await ctx.adjudicate({ probe: { id, checks: "a check the repo declares" }, code: chk.command, output: String(chk.output ?? ""), reason, kind: "check" }); } catch (e) { if (isTypedBuilderError(e)) throw e; a = null; }
-      const ruling = a?.ruling === "valid" || a?.ruling === "invalid" ? a.ruling : null;
-      ev({ event: "THIN_ADJUDICATED", check: id, command: chk.command, ruling, reason: String(a?.reason ?? "").slice(0, 300) });
+      const r = await adjudicateOne(ctx, { probe: { id, checks: "a check the repo declares" }, code: chk.command, output: String(chk.output ?? ""), reason, kind: "check" });
+      const ruling = r.ruling;
+      ev({ event: "THIN_ADJUDICATED", check: id, command: chk.command, ...adjEvent(r) });
       if (ruling === "invalid") { delete out.standing[id]; cs.checkRulings[chk.command] = "invalid"; cs.excusedChecks.add(chk.command); out.invalid.push(id); }
       else if (ruling === "valid") { delete out.standing[id]; cs.checkRulings[chk.command] = "valid"; cs.checkRuledValid.add(chk.command); out.valid.push(id); }
       else out.unruled.push(id);
@@ -456,10 +479,9 @@ export async function adjudicateDisputes(ctx, st, fresh, outputs = {}, checks = 
     if (typeof ctx?.adjudicate !== "function") continue;
     const probe = st.kept.find((m) => m.id === id);
     if (!probe) continue;
-    let a = null;
-    try { a = await ctx.adjudicate({ probe, code: probe.code ?? "", output: String(outputs?.[id]?.output ?? ""), reason }); } catch (e) { if (isTypedBuilderError(e)) throw e; a = null; }
-    const ruling = a?.ruling === "valid" || a?.ruling === "invalid" ? a.ruling : null;
-    ev({ event: "THIN_ADJUDICATED", probe: id, ruling, reason: String(a?.reason ?? "").slice(0, 300) });
+    const r = await adjudicateOne(ctx, { probe, code: probe.code ?? "", output: String(outputs?.[id]?.output ?? ""), reason });
+    const ruling = r.ruling;
+    ev({ event: "THIN_ADJUDICATED", probe: id, ...adjEvent(r) });
     if (ruling === "invalid") { delete out.standing[id]; st.rulings[id] = "invalid"; st.dropped[id] = ADJUDICATED_INVALID; st.kept.splice(st.kept.findIndex((m) => m.id === id), 1); out.invalid.push(id); }
     else if (ruling === "valid") { delete out.standing[id]; st.rulings[id] = "valid"; st.ruledValid.add(id); out.valid.push(id); }
     else out.unruled.push(id);
