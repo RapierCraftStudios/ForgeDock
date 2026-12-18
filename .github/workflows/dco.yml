@@ -1,8 +1,18 @@
 name: DCO Check
 
+# pull_request, not pull_request_target: GitHub now restricts pull_request_target on public repos by default
+# ("GitHub restricts `pull_request_target` on public repositories by default. To allow the event trigger, configure an
+# Actions policy."), so every run since 2026-12-03 ended in startup_failure with no job and PRs merged unchecked.
+# This check needs no secret and no write scope (it only reads git history), so the plain pull_request event is enough
+# and works for fork PRs too. Job and workflow names are unchanged: the lane merge gate (bin/lean/lean.mjs, #4651) and
+# release CI-green (bin/lean/release-cigreen.mjs, BASE_RELATIVE_DEFAULT) find this check by the word "dco" in its name.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   dco:
@@ -166,7 +176,7 @@ jobs:
           # has_matching_signoff: literal (non-regex) trailer check.
           #
           # Commit author name/email/body are fully attacker-controlled strings
-          # (this workflow runs on pull_request_target). Two properties this
+          # (any contributor's PR can carry them). Two properties this
           # function relies on to stay safe against that:
           #   1. Each commit's SHA/name/email/body below are read via their OWN
           #      dedicated `git log --format='%X'` invocation (see the SHA loop),
