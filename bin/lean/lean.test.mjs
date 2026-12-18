@@ -1057,6 +1057,14 @@ describe("core work-on", () => {
     assert.equal(builders(w).filter((c) => c[2]).length, 1);
   });
 
+  it("#6953 an untyped block naming frozen test paths vs lane-checks recovers as contract.policy_conflict; other untyped blocks stay untyped", async () => {
+    const w = world({ result: { status: "blocked", summary: "frozen V/D/D require test_keyless_serp_runner_<n>.py, which the lane-checks issue-named-test policy rejects" } });
+    const r = await run(w, { builderRouting: { mode: "off" } });
+    assert.equal(r.code, "contract.policy_conflict");
+    const w2 = world({ result: { status: "blocked", summary: "need creds" } });
+    assert.equal((await run(w2, { builderRouting: { mode: "off" } })).code, "builder.block_untyped");
+  });
+
   it("worktree add retries a concurrent .git lock collision, then gives up after 5 tries", async () => {
     const w = world(); w.lockFails = 2;
     assert.equal((await run(w)).terminalReason, "merged");

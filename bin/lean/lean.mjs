@@ -76,7 +76,7 @@ import { parseVerifierConfig, pickVerifierModel, changedSymbols, callersOf, veri
 import { computeTrigger, riskPathHits, TRIGGER_MODES, pathDomains, parseEnforceDomains } from "./review-trigger.mjs";
 import { areasOf, areaPropsBlock } from "./areaprops.mjs";
 import { hostCapabilityBlock, contractHostNeeds } from "./execution.mjs";
-import { baseMergeOnlyBlock, envGapBlockCode, toolGapFailures, packageDirsMissingDeps, failureOutsideDiff } from "./envgap.mjs"; // #6106
+import { baseMergeOnlyBlock, envGapBlockCode, isTestPolicyConflict, toolGapFailures, packageDirsMissingDeps, failureOutsideDiff } from "./envgap.mjs"; // #6106
 
 const MISSING_TOOL_RE = /command not found|not found in PATH|no such file or directory.*\b(?:docker|promtool)\b|\b(?:docker|promtool)\b[^\n]{0,80}(?:not (?:installed|found|available)|no such file|cannot connect|daemon)|cannot connect to the docker daemon|no docker daemon|image[^\n]{0,30}present locally|unable to find image|valid docker environment|no module named|ModuleNotFoundError|\bENOENT\b[^\n]{0,60}spawn/i;
 /** #4685: true when a builder's block summary names a missing tool or module (environment), not a credential. */
@@ -1754,6 +1754,10 @@ export async function runCore(o) {
       return await finish("dependency-open", `design invalidated; waiting on amendment #${f.amendment}`, { code: OUTCOME_CODES.DESIGN_INVALIDATED, dependencies: [f.amendment], amendment: f.amendment, epic }, OUTCOME_CODES.DESIGN_INVALIDATED);
     }
     if (b.kind === "split") return await fileSplit(b, s, refs);
+    if (isTestPolicyConflict(`${b.problem ?? ""} ${s}`)) { // #6953: an untyped block that names a test-path/lane-checks clash is the same mechanical recovery
+      T.decisions.push(`Untyped builder block reclassified to ${OUTCOME_CODES.CONTRACT_POLICY_CONFLICT}: frozen test paths conflict with the repo test-naming policy`);
+      return await needsHuman(`Test-path policy conflict, not a human decision (Builder blocked without a valid typed reason): ${s}\n\nRename the test files to behaviour-named paths, keep the assertions.`, OUTCOME_CODES.CONTRACT_POLICY_CONFLICT);
+    }
     return await needsHuman(`Builder is blocked without a valid typed reason after one correction (${b.problem}): ${s}`, OUTCOME_CODES.BUILDER_BLOCK_UNTYPED);
   }
 
