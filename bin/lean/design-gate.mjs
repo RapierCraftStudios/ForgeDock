@@ -14,7 +14,7 @@
  */
 import { OUTCOME_CODES } from "../engine/outcome-codes.mjs";
 import { globToRegex } from "../../scripts/ci-local/lib.mjs";
-import { designSpecApproved, pageRouteOf, pageChange } from "./pagegate.mjs";
+import { designSpecApproved, pageRouteOf, pageChange, viewportsMissing } from "./pagegate.mjs";
 
 export const DEFAULT_VIEWPORTS = Object.freeze([390, 1440]);
 const PAGE_ENTRY_RE = /(?:^|\/)page\.[cm]?[jt]sx?$|\.(?:vue|svelte)$/i;
@@ -208,13 +208,26 @@ export function visualGate({ cfg = null, files = [], specs = false, sources = {}
   return { gate: cfg.gate, verdict, routes, rows, viewports: cfg.viewports };
 }
 
-/** Lane precheck rows (conformance.unimplemented) for the diff's user-visible routes; [] unless design.routes is set and gate is blocking. */
-export function designFailures({ cfg = null, files = [], specs = false, readFile = () => "", added = null, diff = "", covered = [], bugFix = false } = {}) {
-  if (!designOn(cfg) || cfg.gate !== "blocking") return [];
-  const sources = {}, changes = {};
+/**
+ * Lane precheck rows (conformance.unimplemented) for the diff's user-visible routes; [] unless design.routes is set.
+ * Spec and source-critique rows need gate: blocking. #6952: with require_visual_check and `shots` (an array of the lane's screenshot refs: result
+ * page_gate.screenshots plus the engine capture), each changed non-generated route needs an http(s) link or existing image path at every viewport,
+ * whatever design.gate is; text such as "not rendered: owed" never counts. `shots` null = the caller has no evidence to judge (staging review path).
+ */
+export function designFailures({ cfg = null, files = [], specs = false, readFile = () => "", added = null, diff = "", covered = [], bugFix = false, shots = null, exists = null } = {}) {
+  if (!designOn(cfg)) return [];
+  const sources = {}, changes = {}, code = OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED;
   for (const f of designFiles(files, cfg)) changes[f] = pageChange(f, { added, diff, readFile, bugFix }); // no added list: "new", fail closed
-  for (const f of designPages(files, cfg)) sources[f] = String(readFile(f) ?? "");
-  return visualGate({ cfg, files, specs, sources, changes }).rows.filter((r) => !(r.kind === "design_spec_missing" && covered.includes(r.file))).map((r) => ({ code: OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED, kind: r.kind, detail: r.detail })); // #5729: `covered`: files the page gate already reports page_design_missing for
+  const rows = [];
+  if (cfg.gate === "blocking") {
+    for (const f of designPages(files, cfg)) sources[f] = String(readFile(f) ?? "");
+    rows.push(...visualGate({ cfg, files, specs, sources, changes }).rows.filter((r) => !(r.kind === "design_spec_missing" && covered.includes(r.file))).map((r) => ({ code, kind: r.kind, detail: r.detail }))); // #5729: `covered`: files the page gate already reports page_design_missing for
+  }
+  if (cfg.requireVisual && Array.isArray(shots)) {
+    const missing = viewportsMissing(shots, cfg.viewports, exists);
+    if (missing.length) for (const f of designFiles(files, cfg).filter((x) => changes[x] !== "generated")) rows.push({ code, kind: "visual_screenshots_missing", detail: `${routeOf(f)}: design.require_visual_check needs a screenshot link or image path at ${missing.join(", ")}px (free text such as "not rendered" or "owed" does not count; capture on a render-capable host)` });
+  }
+  return rows;
 }
 
 /** Markdown for the FORGE:VISUAL_GATE comment (review-pr-staging). Rendered screenshots are listed by path. */
