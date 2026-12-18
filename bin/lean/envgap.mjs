@@ -19,6 +19,10 @@ const TOOL_GAP_BLOCK_RE = [
   /\b(?:not installed|command not found|no module named|ModuleNotFoundError)\b/i,
 ];
 
+export const POLICY_TEST_RE = /\b(?:issue[- ]numbered|issue[- ]number|numbered)\b[^.]{0,80}\b(?:test|path|file|name)s?\b|\btest[- ](?:file[- ])?(?:naming|names?)\b[^.]{0,60}\b(?:polic|rule|ban|reject|forbid)|\b(?:lane[- ]checks?|test[- ]policy)\b[^.]{0,80}\b(?:reject|ban|forbid|conflict|disallow)/i;
+/** #6926: text that says frozen test paths conflict with the repo's test-naming (lane-checks) policy. */
+export function isTestPolicyConflict(text) { return POLICY_TEST_RE.test(String(text ?? "")); }
+
 /**
  * The env code for a builder block whose declared reason is a human one, or null to keep it human.
  * @param {string} why     the block's typed reason ("product-decision", "credentials", ...)
@@ -28,7 +32,9 @@ const TOOL_GAP_BLOCK_RE = [
 export function envGapBlockCode(why, text) {
   if (!["product-decision", "credentials"].includes(String(why))) return null;
   const s = String(text ?? "");
-  if (!s || HUMAN_SIGNAL_RE.test(s)) return null;
+  if (!s) return null;
+  if (isTestPolicyConflict(s)) return OUTCOME_CODES.CONTRACT_POLICY_CONFLICT; // #6926: internal policy conflict, never a human decision
+  if (HUMAN_SIGNAL_RE.test(s)) return null;
   if (SANDBOX_CAP_RE.test(s)) return OUTCOME_CODES.ENV_CAPABILITY_REMOTE;
   if (TOOL_GAP_BLOCK_RE.some((re) => re.test(s))) return OUTCOME_CODES.ENV_TOOL_MISSING;
   return null;

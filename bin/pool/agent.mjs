@@ -279,13 +279,27 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   const cacheErr = new Map(), cacheInfo = new Map(), cacheUsed = new Map(), adoptedCache = new Set(); // adoptedCache: pre-label volumes this agent mounts (labels cannot be added to an existing volume)
   const sweepFail = (v, what, e) => { const m = `${what} ${v}: ${String(e.stderr || e.message).slice(0, 200)}`; cacheErr.set(`${what}:${v}`, m); log.warn?.(m); };
   const dirMb = (d) => { let n = 0, seen = 0; const walk = (x) => { if (seen++ > 200000) return; let st; try { st = lstatSync(x); } catch { return; } n += st.size; if (st.isDirectory()) { try { for (const e of readdirSync(x)) walk(join(x, e)); } catch { /* unreadable */ } } }; walk(d); return Math.round(n / 1048576); };
+  // #6954: a DinD lane's image pulls live in its anonymous /var/lib/docker volume, not the sandbox dir. Sampled async (diskView stays sync)
+  // and folded into the cached figure and the peak that feeds the p90 reservation.
+  const dindMb = new Map(), dindAt = new Map(), dindBusy = new Set();
+  function sampleDind(r) {
+    if (dindBusy.has(r.id) || !docker.dindDiskMb || Date.now() - (dindAt.get(r.id) ?? 0) < 60000) return;
+    dindBusy.add(r.id); dindAt.set(r.id, Date.now());
+    Promise.resolve(docker.dindDiskMb(dindName(r.name))).then((v) => {
+      if (!Number.isFinite(v)) return;
+      const delta = v - (dindMb.get(r.id) ?? 0);
+      dindMb.set(r.id, v);
+      diskCache.mb[r.id] = (diskCache.mb[r.id] ?? 0) + delta;
+      r.diskPeakMb = Math.max(r.diskPeakMb ?? 0, diskCache.mb[r.id] ?? v);
+    }).catch(() => {}).finally(() => dindBusy.delete(r.id));
+  }
   function diskView() {
     const out = {};
     try { const f = statfsSync(stateDir); out.disk_free_gb = Math.round((Number(f.bavail) * Number(f.bsize)) / 107374182.4) / 10; } catch { /* unknown */ }
     if (Date.now() - diskCache.at > 60000) {
       const mb = {};
       for (const r of Object.values(sb())) if (r.state !== "exited") {
-        mb[r.id] = dirMb(join(stateDir, "sandboxes", safeName(r.id)));
+        mb[r.id] = dirMb(join(stateDir, "sandboxes", safeName(r.id))) + (dindMb.get(r.id) ?? 0);
         // #5891: peak size (feeds the repo's p90 reservation) and growth rate (picks the sandbox to pause)
         r.diskPeakMb = Math.max(r.diskPeakMb ?? 0, mb[r.id]);
         if (r.diskPrev && now() > r.diskPrev.at) r.growthMbH = Math.round(((mb[r.id] - r.diskPrev.mb) / ((now() - r.diskPrev.at) / 3600000)));
@@ -293,6 +307,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
       }
       diskCache = { at: Date.now(), mb };
     }
+    for (const r of Object.values(sb())) if (r.docker && r.state !== "exited") sampleDind(r);
     out.sandbox_disk_mb = diskCache.mb;
     return out;
   }

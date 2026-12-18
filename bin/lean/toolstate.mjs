@@ -60,6 +60,53 @@ function artifactKind(path) {
   return i < 0 ? null : segs.slice(0, i + 1).join("/") + "/";
 }
 
+/** #6924: files over this never ride a lane branch: GitHub rejects a push holding a blob over 100 MB (GH001). `FORGE_MAX_FILE_BYTES` overrides. */
+export const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
+export function maxFileBytes(env = process.env) {
+  const n = Number(env?.FORGE_MAX_FILE_BYTES);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_MAX_FILE_BYTES;
+}
+
+/** The subset of `paths` whose staged (index) blob is at least `cap` bytes. Never throws. */
+async function oversizeStaged(git, paths, cap) {
+  const out = [];
+  for (const p of paths) {
+    try { if (Number(String(await git(["cat-file", "-s", `:${p}`])).trim()) >= cap) out.push(p); } catch { /* not in the index */ }
+  }
+  return out;
+}
+
+/** `{sha, path}` of the blobs in `ref..HEAD` of at least `cap` bytes (rev-list lists all, `blob:limit` omits the large ones). Never throws. */
+export async function oversizeBlobs(git, ref, cap) {
+  try {
+    const list = async (extra) => String(await git(["rev-list", "--objects", ...extra, `${ref}..HEAD`])).split("\n").filter((l) => /^[0-9a-f]{40,64} ./.test(l));
+    const small = new Set((await list([`--filter=blob:limit=${cap}`])).map((l) => l.slice(0, l.indexOf(" "))));
+    return (await list([])).map((l) => ({ sha: l.slice(0, l.indexOf(" ")), path: l.slice(l.indexOf(" ") + 1) })).filter((b) => !small.has(b.sha) && !b.path.endsWith("/"));
+  } catch { return []; }
+}
+
+/**
+ * #6924: drop oversize blobs from the unpushed commits `ref..HEAD`: the range is squashed into one commit (messages kept) without
+ * those paths, so no commit holds the blob. Returns the dropped paths ([] when none or on failure: the branch is left as it was).
+ */
+export async function dropOversize({ git, base: ref, cap = DEFAULT_MAX_FILE_BYTES, ev = () => {} }) {
+  const big = await oversizeBlobs(git, ref, cap);
+  if (!big.length) return [];
+  const paths = [...new Set(big.map((b) => b.path))];
+  try {
+    const mb = String(await git(["merge-base", ref, "HEAD"])).trim();
+    const msg = String(await git(["log", "--reverse", "--format=%s", `${mb}..HEAD`])).trim().split("\n").filter(Boolean);
+    const orig = String(await git(["rev-parse", "HEAD"])).trim();
+    try {
+      await git(["reset", "--soft", mb]);
+      await git(["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--", ...paths]);
+      await git(["commit", "--no-verify", "-m", msg[0] ?? "lane work", "-m", `${msg.slice(1).join("\n")}\n\nDropped oversize files (#6924): ${paths.join(", ")}`.trim()]);
+    } catch (e) { await git(["reset", "--soft", orig]).catch(() => {}); throw e; }
+  } catch (e) { ev({ event: "OVERSIZE_DROP_FAILED", error: String(e?.message ?? e).slice(0, 200) }); return []; }
+  ev({ event: "OVERSIZE_STRIPPED", count: paths.length, sample: paths.slice(0, 20), capBytes: cap, at: "push" });
+  return paths;
+}
+
 const CHECK_IGNORE_CHUNK = 200;
 /** The subset of `paths` the repo's ignore rules match (`--no-index`: tracked or staged copies count). Never throws. */
 async function ignoredPaths(git, paths) {
@@ -97,11 +144,13 @@ export async function strayArtifacts(git, ref, added, keep = []) {
 }
 
 /** After `git add -A`: unstage deny-listed paths and generated artifacts so a checkpoint never commits them. Returns true when something else is staged. */
-export async function unstageToolState(git, { keep = [], ev = () => {} } = {}) {
+export async function unstageToolState(git, { keep = [], ev = () => {}, maxBytes = DEFAULT_MAX_FILE_BYTES } = {}) {
   const staged = zlist(await git(["diff", "--cached", "--name-only", "-z"]));
   const added = zlist(await git(["diff", "--cached", "--diff-filter=A", "--name-only", "-z"]));
   const arts = await strayArtifacts(git, "HEAD", added, keep).catch(() => ({ denied: [], ignored: [] }));
-  const stray = [...new Set([...await strayPaths(git, staged), ...arts.denied, ...arts.ignored])];
+  const big = await oversizeStaged(git, zlist(await git(["diff", "--cached", "--diff-filter=AM", "--name-only", "-z"])), maxBytes); // #6924
+  if (big.length) ev({ event: "OVERSIZE_STRIPPED", count: big.length, sample: big.slice(0, 20), capBytes: maxBytes, at: "checkpoint" });
+  const stray = [...new Set([...await strayPaths(git, staged), ...arts.denied, ...arts.ignored, ...big])];
   if (stray.length) await git(["reset", "-q", "--", ...stray]);
   const n = arts.denied.length + arts.ignored.length;
   if (n) ev({ event: "ARTIFACTS_STRIPPED", count: n, denied: arts.denied.length, ignored: arts.ignored.length, sample: [...arts.denied, ...arts.ignored].slice(0, 20), at: "checkpoint" });
@@ -128,7 +177,8 @@ export async function strayGenerated(git, ref, added, keep = []) {
  * when the branch is clean). `keep`: contract deliverable paths, never removed as generated files. Never throws: a failure
  * leaves the branch as it was and the push proceeds.
  */
-export async function untrackToolState({ git, base: ref, ev = () => {}, keep = [] }) {
+export async function untrackToolState({ git, base: ref, ev = () => {}, keep = [], maxBytes = DEFAULT_MAX_FILE_BYTES }) {
+  await dropOversize({ git, base: ref, cap: maxBytes, ev }); // #6924: before anything else moves HEAD
   try {
     const added = zlist(await git(["diff", "--diff-filter=A", "--name-only", "-z", `${ref}...HEAD`]));
     const tool = [...await strayPaths(git, added), ...await strayGenerated(git, ref, added, keep)];

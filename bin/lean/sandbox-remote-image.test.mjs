@@ -54,3 +54,21 @@ describe("#6523 repo-defined lane tool recipes in the launch spec", () => {
     assert.equal("lane_tool_recipes" in specs[1], false);
   });
 });
+
+describe("#6929 a lane refusal inside the sandbox", () => {
+  it("#6929 lane-refused result passes through; a gone sandbox whose tail shows the refusal is lane-refused, not agent_restart", async () => {
+    const t1 = httpTransport({ endpoint: "http://pool.test", fetchFn: reply({ "POST /sandboxes": { id: "r1" }, "GET /sandboxes/r1/result": { terminalReason: "lane-refused", code: "lane.mismatch", detail: "d" } }) });
+    await t1.launch({ id: "r1", command: ["x"] });
+    assert.equal((await t1.result("r1")).terminalReason, "lane-refused");
+    const t2 = httpTransport({ endpoint: "http://pool.test", fetchFn: reply({ "POST /sandboxes": { id: "r2" }, "GET /sandboxes/r2": undefined, "GET /sandboxes/r2/runlog": { run_log: "", tail: "issue #1 → lane-refused lane.mismatch (--lane staging does not match #1's lane develop)" } }) });
+    await t2.launch({ id: "r2", command: ["x"] });
+    assert.equal(await t2.status("r2"), "gone");
+    const r = await t2.result("r2");
+    assert.equal(r.terminalReason, "lane-refused");
+    assert.equal(r.code, "lane.mismatch");
+    const t3 = httpTransport({ endpoint: "http://pool.test", fetchFn: reply({ "POST /sandboxes": { id: "r3" }, "GET /sandboxes/r3/runlog": { tail: "boom" } }) });
+    await t3.launch({ id: "r3", command: ["x"] });
+    await t3.status("r3");
+    assert.equal((await t3.result("r3")).code, "sandbox.agent_restart");
+  });
+});

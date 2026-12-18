@@ -385,6 +385,8 @@ async function main(argv, io) {
   // One source of names: the launch manifest. The launched file is generated from it; --post-reviewer reads it for the marker and SHA.
   io.writeFile(manifestFile, `${JSON.stringify({ pr, head, agents: briefs.map((b) => ({ domain: b.domain, brief: b.path })) })}\n`);
   io.writeFile(launchedFile, briefs.map((b) => `${b.domain}\n`).join(""));
+  // Per-head copy: a later dispatch at another head rewrites the shared list, but --delta-from still needs the panel launched at this head (forge#4573).
+  io.writeFile(`${launchedFile}.${head}`, briefs.map((b) => `${b.domain}\n`).join(""));
 
   let bundle = [];
   try { bundle = io.readFile(prsFile).split(/\s+/).filter((n) => /^\d+$/.test(n)); } catch { /* reported empty */ }
@@ -427,9 +429,10 @@ function testGateResult(io, sd, pr) {
 
 /** --post-reviewer: post one reviewer's comment with the marker and full Reviewed-SHA written from the launch manifest, never from the agent's text. */
 async function postReviewer(a, io) {
-  const { c, sd, pr } = await postContext(a, io);
+  const { c, sd, pr, head } = await postContext(a, io);
   const man = readJson(io, join(sd, `${pr}_review_manifest.json`));
   if (!man || !SHA_RE.test(man.head ?? "")) throw new Stop(1, [`review-staging: no launch manifest for PR #${pr} (run the pre-dispatch first)`]);
+  if (man.head !== head) throw new Stop(1, [`review-staging: the launch manifest is for ${man.head} but PR #${pr} head is now ${head}; a comment posted now would carry a stale Reviewed-SHA. Re-run the pre-dispatch (full review) at the current head, then dispatch the reviewers again`]);
   const launched = (readText(io, join(sd, `${pr}_launched_review_agents`)) ?? "").split("\n").filter((l) => /^[a-z0-9-]+$/.test(l));
   const known = [...new Set([...(man.agents ?? []).map((x) => x.domain), ...launched])];
   if (!known.includes(a.domain)) throw new Stop(1, [`review-staging: ${a.domain} is not a launched reviewer of PR #${pr} (launched: ${known.join(" ")}); the marker name must come from the launch manifest`]);
@@ -623,6 +626,26 @@ export function pendingCheckNames(checks) {
   return [...new Set(checks.filter((k) => k?.bucket === "pending" && !CI_EXCLUDED_CHECKS.includes(String(k.name)) && !checks.some((o) => o.name === k.name && o.bucket === "pass")).map((k) => String(k.name)))];
 }
 
+/**
+ * #6914: GitHub sometimes leaves a check-run `in_progress` after its workflow run completed. A pending row whose run
+ * (from its Actions link) is completed and whose matching job concluded success counts as `pass`; it stays pending
+ * while the run itself is still running. `readRun(runId)` returns `{status, jobs: [{id, name, conclusion}]}` or null.
+ */
+export async function settleStuckChecks(checks, readRun) {
+  const cache = new Map();
+  const out = [];
+  for (const k of checks) {
+    const m = k?.bucket === "pending" ? /\/actions\/runs\/(\d+)(?:\/jobs?\/(\d+))?/.exec(String(k.link ?? "")) : null;
+    if (!m) { out.push(k); continue; }
+    if (!cache.has(m[1])) { try { cache.set(m[1], await readRun(m[1])); } catch { cache.set(m[1], null); } }
+    const run = cache.get(m[1]);
+    const jobs = run?.jobs ?? [];
+    const job = (m[2] && jobs.find((j) => String(j.id) === m[2])) || jobs.find((j) => j.name === k.name);
+    out.push(run?.status === "completed" && job && ["success", "neutral", "skipped"].includes(job.conclusion) ? { ...k, bucket: "pass" } : k);
+  }
+  return out;
+}
+
 /** Pre-dispatch CI read: `null` when green (or no checks are required), else `{pending, failing}`. An unreadable read fails closed. */
 export async function ciNotGreen(io, c, pr, env) {
   const r = await io.run("gh", ["pr", "checks", String(pr), "-R", c.ghRepo, "--json", "name,bucket,link"], { env, cwd: io.cwd });
@@ -632,6 +655,12 @@ export async function ciNotGreen(io, c, pr, env) {
   if (!checks) {
     return { pending: [], failing: ["checks unreadable"] };
   }
+  checks = await settleStuckChecks(checks, async (id) => {
+    const rr = await io.run("gh", ["api", `repos/${c.ghRepo}/actions/runs/${id}`], { env, cwd: io.cwd });
+    const jr = await io.run("gh", ["api", `repos/${c.ghRepo}/actions/runs/${id}/jobs?per_page=100`], { env, cwd: io.cwd });
+    if (rr.code !== 0 || jr.code !== 0) return null;
+    try { return { status: JSON.parse(rr.stdout)?.status, jobs: JSON.parse(jr.stdout)?.jobs ?? [] }; } catch { return null; }
+  });
   const read = await requiredChecksRead({ gh: io.gh, repo: c.ghRepo, lane: c.defaultBranch });
   const st = ciState(checks, requiredSet(read, c.extraRequiredChecks));
   const pend = pendingCheckNames(checks);
@@ -778,6 +807,8 @@ async function summary(a, io) {
   ].join("\n");
   try {
     await io.gh(["pr", "comment", String(pr), "-R", c.ghRepo, "--body", body]);
+    // A passing full review is the re-review a review-degraded label asks for.
+    if (pass) { try { await io.gh(["pr", "edit", String(pr), "-R", c.ghRepo, "--remove-label", "review-degraded"]); } catch { /* label absent or edit refused: the verdict is already posted */ } }
   } catch (e) {
     throw new Stop(1, [`REVIEW_RESULT: status: BLOCKED, blocker: could not post the Phase 8 summary and gate marker (${e.message})`, BLOCK_DEPLOY]);
   }

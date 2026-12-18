@@ -12,6 +12,7 @@ const fake = (log, { existing = [] } = {}) => {
     calls.push(a.join(" "));
     const p = a[1] ?? "";
     if (a[0] === "api" && /\/commits\?sha=/.test(p)) return log.map((c) => JSON.stringify({ sha: c.sha, subject: c.subject })).join("\n");
+    if (a[0] === "api" && /\/check-suites/.test(a.join(" "))) { const c = log.find((x) => a.join(" ").includes(x.sha)); return (c?.suites ?? []).map((k) => JSON.stringify(k)).join("\n"); }
     if (a[0] === "api" && /\/check-runs/.test(a.join(" "))) { const c = log.find((x) => a.join(" ").includes(x.sha)); return (c?.checks ?? []).map((k) => JSON.stringify(k)).join("\n"); }
     if (a[0] === "api" && /\/pulls/.test(p)) return "";
     if (a[0] === "issue" && a[1] === "list") return JSON.stringify(existing);
@@ -102,4 +103,14 @@ test("green staging files nothing; the per-batch cap holds; an unreadable stagin
   assert.equal(capped.created.length, 0);
   const bad = await stagingRedPass({ gh: async () => { throw new Error("boom"); }, repo: "o/r", staging: "staging" });
   assert.equal(bad.red, false);
+});
+
+test("release-PR checks on the staging sha (forge/release-gate, PR suite) are not staging red", async () => {
+  const log = [{ sha: "e1".padEnd(40, "1"), subject: "feat: x (#5)", suites: [{ id: 1, head_branch: "staging" }, { id: 2, head_branch: "release/2026-12-10" }],
+    checks: [{ ...run("Unit tests", "success"), suite: 1 }, { ...run("forge/release-gate", "failure"), suite: 2 }, { ...run("release-only", "failure"), suite: 2 }] }];
+  const { gh, created } = fake(log);
+  assert.equal((await stagingRedPass({ gh, repo: "o/r", staging: "staging" })).red, false);
+  assert.equal(created.length, 0);
+  const noSuites = [{ sha: "e2".padEnd(40, "2"), subject: "feat: y (#6)", checks: [run("forge/release-gate", "failure")] }];
+  assert.equal((await stagingRedPass({ gh: fake(noSuites).gh, repo: "o/r", staging: "staging" })).red, false);
 });

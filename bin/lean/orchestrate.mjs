@@ -1610,7 +1610,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       results.set(n, row); save(); update(row);
       return;
     }
-    const lane = ln?.lane;
+    let lane = ln?.lane;
+    const redispatch = firstAdmit.has(n); // #6929: a re-dispatch re-resolves its lane below
     if (relabelled.delete(n)) save(); // #4315: the recovery lane launches after all; it removes needs-human itself
     // #5746: every running entry records where it runs; a lane admitted without a recorded placement (a requeue path) is derived, never left blank
     const pl = placed.get(n) ?? (remote ? (remoteRun.has(n) ? { where: "remote", reason: "mode remote" } : (placeOf(n) ?? undefined)) : undefined);
@@ -1622,6 +1623,11 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     if (!firstAdmit.has(n)) firstAdmit.set(n, rec.startedAt); // #5834: chain wall time starts at the first admission, plan lane included
     runRecs.set(n, rec); keptBoxes.delete(n); notBefore.delete(n); capReasons.delete(n); capQuiet.delete(n); save();
     track(n, (async () => {
+      // #6929: any later dispatch (deferral, requeue) takes the lane from the current config/milestone, not the cached row; a failed lookup keeps the cached lane
+      if (redispatch && resolveLane) {
+        let l = null; try { l = await resolveLane(n); } catch { l = null; }
+        if (l?.ok && l.lane && l.lane !== lane) { lane = l.lane; rec.lane = lane; lanes.set(n, l); save(); }
+      }
       // Pre-filter once per issue (a requeued issue is not re-checked); fail-open: an error means a normal lane.
       // #6529: a remote lane runs the pre-filter in its own first stage (lean.mjs), so the dispatcher spawns no gh for it
       if (prefilter && !checked.has(n) && !(sandboxPrefilter && remoteRun.has(n))) { let pf = null; try { pf = await prefilter(n, lane); } catch { pf = null; } checked.set(n, pf); save(); }
@@ -1925,6 +1931,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       // (a decomposed dependency resolves to its sub-issues); an unreadable body keeps the edges it had.
       const edited = [];
       for (const m of moved) {
+        // #6929: a requeued issue re-resolves its lane from the current forge.yaml/milestone; the cached row may name a branch that has since changed
+        if (resolveLane) { let l; try { l = await resolveLane(m); } catch (err) { l = { ok: false, code: "lane.unresolved", detail: err?.message ?? String(err), transient: true }; } lanes.set(m, l); }
         const d = await reread(m);
         if (!d) continue;
         const before = deps.get(m) ?? [], after = throughDecomposed(d);
@@ -2297,6 +2305,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       const b = blockerOf(n);
       readmitted.add(`${n}:${b}`);
       results.delete(n);
+      if (resolveLane) { let l; try { l = await resolveLane(n); } catch (err) { l = { ok: false, code: "lane.unresolved", detail: err?.message ?? String(err), transient: true }; } lanes.set(n, l); } // #6929
       pending.push(n);
       update({ issue: n, outcome: "readmitted", detail: `dependency #${b} merged or closed`, trigger: b }); // #4687
       decided({ issue: n, what: `re-admitted: dependency #${b} merged or closed after this issue was skipped`, why: "the blocker was finished outside this batch lane",

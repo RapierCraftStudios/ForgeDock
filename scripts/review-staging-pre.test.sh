@@ -93,6 +93,13 @@ grep -qx '<!-- FORGE:OPEN_FINDING_PASS:TYPE=open-review-finding -->' "$FIX/poste
 newfix degraded; : > "$FIX/degraded-5"
 run gate --repo o/r --pr 9 --prs-file "$TMP/prs" >/dev/null 2>&1; RC=$?
 [ "$RC" -eq 1 ] && grep -q 'FORGE:GATE_FAILURE:TYPE=review-panel-integrity' "$FIX/posted" && ok || bad "degraded panel must block with review-panel-integrity (rc $RC)"
+printf '9\n5\n' > "$TMP/prs2"
+newfix selfdeg; : > "$FIX/degraded-9"
+run gate --repo o/r --pr 9 --prs-file "$TMP/prs2" >/dev/null 2>&1; RC=$?
+[ "$RC" -eq 0 ] && ok || bad "a review-degraded PR under review must not block its own full pre-dispatch (rc $RC)"
+newfix otherdeg; : > "$FIX/degraded-5"
+run gate --repo o/r --pr 9 --prs-file "$TMP/prs2" >/dev/null 2>&1; RC=$?
+[ "$RC" -eq 1 ] && ok || bad "a degraded other bundle PR must still block (rc $RC)"
 newfix finding; jq -n '[{number:41,title:"bug (PR #5)",body:"x"}]' > "$FIX/findings-5.json"
 OUT=$(run gate --repo o/r --pr 9 --prs-file "$TMP/prs" 2>&1); RC=$?
 [ "$RC" -eq 1 ] && ok || bad "an open finding must block (rc $RC)"

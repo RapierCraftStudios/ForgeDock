@@ -70,7 +70,7 @@ import { deriveCiPrecheck, ciPrecheckOutcome, parseCiPrecheckConfig } from "./ci
 import { attestConfigSync, attestationDecision, attestStale, postAttestations } from "./ci-budget.mjs";
 import { runChecks, runWithTimeoutRetry, splitPrecheckResults, isUnrunnableCheck, checkFailureSignature, ENV_UNRUNNABLE, timedOutDetail, planPrecheck, worktreeFingerprint, selfCheckState, quietFailure, checkFailureTail, CHECK_PLAN_FILE, SELF_CHECK_FILE, CHECK_LOG_DIR } from "./precheck.mjs";
 import { makeGhMeter, ghCallsEvent } from "./gh-budget.mjs";
-import { retrying, ghCacheRetry, refreshAuthOnce, runRefreshScript, GH_AUTH_RE, GH_AUTH_RETRY_SECONDS, PUSH_TRANSIENT_RE, PUSH_PERMANENT_RE, GH_TRANSIENT_RE, MERGE_TRANSIENT_RE, MERGE_CONFLICT_RE } from "./retry.mjs";
+import { retrying, ghCacheRetry, refreshAuthOnce, runRefreshScript, GH_AUTH_RE, GH_AUTH_RETRY_SECONDS, PUSH_TRANSIENT_RE, PUSH_PERMANENT_RE, GH001_RE, GH_TRANSIENT_RE, MERGE_TRANSIENT_RE, MERGE_CONFLICT_RE } from "./retry.mjs";
 import { renderInvestigation, renderImplementation, renderReview, renderPrBody, renderTrajectory, renderContract, renderAmendments, renderShadowReview, parseContractComment, parseAmendmentsComment, contractJson, capComment, sanitizeMd, MAX_COMMENT_CHARS, recoveryEvidence } from "./render.mjs";
 import { parseVerifierConfig, pickVerifierModel, changedSymbols, callersOf, verifierBudget, verifierPrompt, parseVerifierFindings, findingsToFailures, renderVerifierNote, VERIFIER_SYSTEM } from "./verifier.mjs";
 import { computeTrigger, riskPathHits, TRIGGER_MODES, pathDomains, parseEnforceDomains } from "./review-trigger.mjs";
@@ -155,7 +155,7 @@ import { buildResumeDigest } from "./resume.mjs";
 import { parsePredicate, evalPredicate, premiseAnnotation, registerAsk, registryPkgVersion, closedEdgeNote, onlyAsk, fileRemainder } from "./needs-human-premise.mjs";
 import { lightEligibility } from "./light.mjs";
 import { investigationPlanPrompt, fastForwardSource, parseTriage, fastForwardEligibility, fastForwardEvent, skippedStages, skippedLine, investigationOnlyPrompt, contractStepPrompt, TRIAGE_FILE, FF_BUILD_LEAD } from "./fastforward.mjs"; // #5426
-import { untrackToolState, unstageToolState, isToolState, clearLaneScratch } from "./toolstate.mjs";
+import { untrackToolState, unstageToolState, isToolState, clearLaneScratch, dropOversize, maxFileBytes } from "./toolstate.mjs";
 import { pickSalvage } from "./salvage-resume.mjs";
 import { makePostRun } from "./postrun.mjs";
 import { ensureSignedOff, salvageBranch, dropSalvageTracking } from "./signoff.mjs";
@@ -188,6 +188,7 @@ export const RECOVER_HOW = Object.freeze({
   [OUTCOME_CODES.CONTRACT_INVALID]: "the issue was edited while the earlier run planned, or its requirement quotes did not match the issue text. Plan against the current issue text and quote each requirement verbatim from it",
   [OUTCOME_CODES.BUDGET_EXCEEDED]: "an earlier run spent the implement turn budget for this issue's size; its digest is in the earlier run's detail and the branch holds its checkpointed work. Continue from the checkpoint against the frozen contract without starting over; if the remaining work cannot fit the budget, stop with a typed split-required block naming the sub-issues instead of grinding",
   [OUTCOME_CODES.CONTRACT_INVALID_COMMAND]: "a frozen validate command was rejected by its runner's CLI (vitest 3 rejects -q). The change may already be correct: rerun the validate with the runner's own flags (vitest: --reporter=dot) and amend the command, do not rewrite the deliverables",
+  [OUTCOME_CODES.CONTRACT_POLICY_CONFLICT]: "frozen test paths conflict with the repo test-naming (lane-checks) policy. Map each requirement id to a behaviour-named compliant path, record the mapping in the review table and continue; this is not a product-decision",
   [OUTCOME_CODES.ENV_TOOL_MISSING]: "a validate command could not run because the host lacks the tool or module named in the earlier run's detail; the change may already be correct. Do not edit the deliverables for it and never install anything globally: run the same check through the repo's own toolchain (its virtualenv, lockfile-pinned runner or package scripts), record that exit under the same validate id and name the command you used in your summary",
   [ENV_VALIDATE_PLACEMENT]: "an earlier run in a remote sandbox saw a frozen validate command fail; this host is a different environment (Docker, browsers, network, repo-local services). Rerun the frozen command unchanged here and record its real exit under the same validate id; change the deliverables only if it fails here too, and never substitute or narrow it for an environment gap",
   [ENV_VALIDATE_TIMEOUT]: "a validate command timed out (exit 124) on the engine's rerun, even after one longer retry: host load, not a failed check; the change may already be correct. Do not edit the deliverables for it: run the same command narrowed to the changed files (or through the repo's own cached toolchain) with a longer timeout, record that exit under the same validate id and name the command in your summary",
@@ -1252,7 +1253,7 @@ export async function runCore(o) {
       const bad = probesEdited({ hash: probesState.hash, current: cur, changed });
       if (bad.length) { ev({ event: "PROBES_EDITED", problems: bad, enforced: parseProbesMode(o.verify?.probes) === "enforce" }); if (parseProbesMode(o.verify?.probes) === "enforce") throw Object.assign(new Error(`The lane edited its read-only acceptance probes: ${bad.join("; ")}`), { engineCode: OUTCOME_CODES.ENGINE_ERROR }); }
     }
-    if (!args.includes("--delete")) { await untrackToolState({ git, base, ev, keep: await keepPaths() });
+    if (!args.includes("--delete")) { await untrackToolState({ git, base, ev, keep: await keepPaths(), maxBytes: maxFileBytes(io.env ?? process.env) });
       await reconcileLaneBranch();
       try { await signOffUnpushed(); }
       catch (e) { // #4905: a failed rewrite must not cost the lane's finished commits: push them as-is before reporting; #5047: to a salvage ref, never the lane branch (the sign-off range excludes origin/<branch>)
@@ -1262,6 +1263,10 @@ export async function runCore(o) {
     } // #4590: never push .forge-lean/ or tool caches this branch added
     try { return await retrying(() => git(args), { transient: PUSH_TRANSIENT_RE, permanent: PUSH_PERMANENT_RE, attempts: 4, sleep: sleepFn, random }); }
     catch (e) {
+      if (!args.includes("--delete") && GH001_RE.test(`${e?.stderr ?? ""}\n${e?.message ?? ""}`)) { // #6924: an oversize blob is in the unpushed commits: drop it, push once more
+        const dropped = await dropOversize({ git, base, cap: maxFileBytes(io.env ?? process.env), ev });
+        if (dropped.length) { try { await signOffUnpushed(); return await git(args); } catch (e2) { e = e2; } }
+      }
       if (e?.transientExhausted) { e.deferCode = OUTCOME_CODES.PUSH_TRANSIENT; e.deferDetail = `git push kept failing transiently after 4 attempts: ${String(e?.stderr ?? e?.message ?? e).slice(0, 300)}`; }
       else if (e?.permanent) e.pushRejected = true;
       throw e;
@@ -1286,7 +1291,7 @@ export async function runCore(o) {
           ev({ event: "CHECKPOINT_DELETIONS_REFUSED", reason, deleted: dg.deleted.length, foreign: dg.foreign.length, sample: dg.foreign.slice(0, 20), restored: Boolean(dg.restored), ...(dg.error ? { error: dg.error } : {}) });
           T.anomalies.push(deletionRefusal);
         }
-        if (await unstageToolState(git, { keep, ev })) await git(["commit", "--no-verify", "-m", `wip(forge): checkpoint after ${reason}`]); // #4590: tool state is never staged
+        if (await unstageToolState(git, { keep, ev, maxBytes: maxFileBytes(io.env ?? process.env) })) await git(["commit", "--no-verify", "-m", `wip(forge): checkpoint after ${reason}`]); // #4590: tool state is never staged
         if (deletionRefusal) { ev({ event: "CHECKPOINT", reason, dirty: true, pushed: false, refused: true }); return false; } // committed locally, never pushed; the worktree is kept
       }
       const ahead = String(await git(["diff", "--name-only", `${base}...HEAD`])).trim();
@@ -4281,7 +4286,7 @@ export async function runCore(o) {
     async function ciVerify(trigger) {
       let fixes = 0;
       for (;;) {
-        await untrackToolState({ git, base, ev, keep: await keepPaths() }); // #4621: gitPush's untrack commit would move HEAD after `head` was read; do it first so head is the pushed tip
+        await untrackToolState({ git, base, ev, keep: await keepPaths(), maxBytes: maxFileBytes(io.env ?? process.env) }); // #4621: gitPush's untrack commit would move HEAD after `head` was read; do it first so head is the pushed tip
         await reconcileLaneBranch(); // #5202: likewise the checkpoint reconcile merge
         await signOffUnpushed(); // #4651: likewise the sign-off rewrite
         const head = String(await git(["rev-parse", "HEAD"])).trim();
@@ -5910,6 +5915,7 @@ export async function runCore(o) {
       // #5202: the lane's own history diverged from origin/<branch> (not reconcilable checkpoints): mechanical, never needs-human
       return finish("engine-error", `git push was rejected (non-fast-forward) and no other lane owns ${branch}: ${String(e?.stderr ?? e?.message ?? e).slice(0, 400)}`, { code: OUTCOME_CODES.ENGINE_PUSH_DIVERGED, branch }, OUTCOME_CODES.ENGINE_PUSH_DIVERGED);
     }
+    if (e?.pushRejected && GH001_RE.test(String(e?.stderr ?? e?.message ?? e))) return finish("engine-error", `git push was rejected for an oversize file (GH001) and dropping it did not clear the push: ${String(e?.stderr ?? e?.message ?? e).slice(0, 400)}`, { code: OUTCOME_CODES.ENGINE_ERROR }, OUTCOME_CODES.ENGINE_ERROR); // #6924: mechanical, never needs-human
     if (e?.pushRejected) return await needsHuman(`git push was rejected (no retry): ${String(e?.stderr ?? e?.message ?? e).slice(0, 400)}`);
     if (e?.engineCode) return finish("engine-error", e?.message ?? String(e), { code: e.engineCode }, e.engineCode); // #4997
     return finish("engine-error", e?.message ?? String(e));

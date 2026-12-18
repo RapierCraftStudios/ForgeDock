@@ -21,7 +21,7 @@ export function classifyUntypedBlock({ problem = "", summary = "", failures = []
   if (TIMEOUT_RE.test(text)) return { kind: "env", code: ENV_VALIDATE_TIMEOUT, reason: "a command timed out" };
   if (PLACEMENT_RE.test(text)) return { kind: "env", code: ENV_VALIDATE_PLACEMENT, reason: "validate placement" };
   const gap = envGapBlockCode("product-decision", text);
-  if (gap) return { kind: "env", code: gap, reason: gap === OUTCOME_CODES.ENV_CAPABILITY_REMOTE ? "sandbox capability missing" : "tool or interpreter missing" };
+  if (gap) return { kind: "env", code: gap, reason: gap === OUTCOME_CODES.ENV_CAPABILITY_REMOTE ? "sandbox capability missing" : gap === OUTCOME_CODES.CONTRACT_POLICY_CONFLICT ? "frozen test paths conflict with the repo test-naming policy" : "tool or interpreter missing" };
   if (INVALID_COMMAND_RE.test(text)) return { kind: "contract", code: OUTCOME_CODES.CONTRACT_INVALID_COMMAND, reason: "a validate command is invalid" };
   if ((failures ?? []).some((f) => CHECK_TOOL_GAP_RE.test(String(f?.output ?? f ?? "")))) return { kind: "env", code: OUTCOME_CODES.ENV_TOOL_MISSING, reason: "a recent command failed on a missing tool" };
   return { kind: "capability", code: null, reason: "no environment or contract signal" };

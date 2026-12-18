@@ -100,16 +100,41 @@ export async function writeRecord(ctx) {
 export function fixedIssues(p) {
   const out = new Set((p.closingIssuesReferences ?? []).map((i) => Number(i.number)));
   for (const m of `${p.title ?? ""}\n${p.body ?? ""}`.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[ \t:]+(?:[\w.-]+\/[\w.-]+)?#(\d+)(?!\d)/gi)) out.add(Number(m[1]));
+  const mk = /FORGE:ISSUE_PR issue=(\d+)/.exec(String(p.body ?? "")) ?? /^(?:feat|fix)\/issue-(\d+)(?:-|$)/.exec(String(p.headRefName ?? ""));
+  if (mk) out.add(Number(mk[1]));
   return out;
 }
+
+/** The numbers of `issues` that are closed on GitHub (a blocker closed as a false positive has no fix PR). */
+async function closedAmong({ io, repo, issues }) {
+  const out = new Set();
+  const want = new Set(issues);
+  if (!want.size) return out;
+  try { // one listing covers every blocker; the per-issue view below covers what it misses
+    for (const i of json(await io.gh(["issue", "list", "--repo", repo, "--state", "closed", "--limit", "500", "--json", "number,state"])) ?? []) if (want.has(Number(i.number)) && (i.state === undefined || String(i.state).toUpperCase() === "CLOSED")) out.add(Number(i.number));
+  } catch { /* fall through to the per-issue view */ }
+  for (const n of issues) {
+    if (out.has(n)) continue;
+    try {
+      const raw = String(await io.gh(["issue", "view", String(n), "--repo", repo, "--json", "state,closed,closedAt"]) ?? "");
+      let v; try { v = JSON.parse(raw); } catch { v = raw; }
+      const closed = typeof v === "string" ? /\bclosed\b/i.test(v) : Boolean(v) && (String(v.state ?? "").toUpperCase() === "CLOSED" || v.closed === true || Boolean(v.closedAt));
+      if (closed) out.add(n);
+    } catch { /* unknown state: stays a blocker */ }
+  }
+  return out;
+}
+
+/** Whether the PR's title or body mentions `#n` (no closing keyword needed, #6905). */
+const mentions = (p, n) => new RegExp(`(?<![\\w/])#${n}(?!\\d)`).test(`${p.title ?? ""}\n${p.body ?? ""}`);
 
 /** Merged staging PRs that fix a blocker: labelled `release-blocker`, or closing one of `issues` or an issue labelled so. */
 async function blockerPrs({ io, repo, staging, issues }) {
   const labelled = new Set((json(await io.gh(["issue", "list", "--repo", repo, "--label", BLOCKER_LABEL, "--state", "all", "--limit", "200", "--json", "number"])) ?? []).map((i) => i.number));
   for (const n of issues) labelled.add(n);
-  const prs = json(await io.gh(["pr", "list", "--repo", repo, "--base", staging, "--state", "merged", "--limit", "200", "--json", "number,title,body,mergeCommit,mergedAt,labels,closingIssuesReferences"])) ?? [];
+  const prs = json(await io.gh(["pr", "list", "--repo", repo, "--base", staging, "--state", "merged", "--limit", "200", "--json", "number,title,body,headRefName,mergeCommit,mergedAt,labels,closingIssuesReferences"])) ?? [];
   return prs
-    .filter((p) => p.mergeCommit?.oid && ((p.labels ?? []).some((l) => l.name === BLOCKER_LABEL) || [...fixedIssues(p)].some((n) => labelled.has(n))))
+    .filter((p) => p.mergeCommit?.oid && ((p.labels ?? []).some((l) => l.name === BLOCKER_LABEL) || [...fixedIssues(p)].some((n) => labelled.has(n)) || [...labelled].some((n) => mentions(p, n))))
     .sort((a, b) => String(a.mergedAt).localeCompare(String(b.mergedAt)));
 }
 
@@ -117,7 +142,7 @@ async function blockerPrs({ io, repo, staging, issues }) {
 async function namedPrs({ io, repo, staging, nums }) {
   const out = [];
   for (const n of nums) {
-    const v = json(await io.gh(["pr", "view", String(n), "--repo", repo, "--json", "number,title,body,state,baseRefName,mergeCommit,mergedAt,closingIssuesReferences"]));
+    const v = json(await io.gh(["pr", "view", String(n), "--repo", repo, "--json", "number,title,body,headRefName,state,baseRefName,mergeCommit,mergedAt,closingIssuesReferences"]));
     if (!v) throw new Error(`PR #${n} not found`);
     if (v.state !== "MERGED" || !v.mergeCommit?.oid) throw new Error(`PR #${n} is ${String(v.state ?? "unknown").toLowerCase()}, not merged: merge the fix into ${staging} first`);
     if (v.baseRefName !== staging) throw new Error(`PR #${n} was merged into ${v.baseRefName}, not ${staging}`);
@@ -135,6 +160,16 @@ async function namedPrs({ io, repo, staging, nums }) {
  */
 export async function pickFixes(ctx, { issues = [], prs = null } = {}) {
   const { io, git, repo, staging, state } = ctx;
+  let list = [], listErr = null;
+  if (prs) { try { list = await namedPrs({ io, repo, staging, nums: prs }); } catch (e) { listErr = String(e?.message ?? e); } }
+  else list = await blockerPrs({ io, repo, staging, issues });
+  ctx.closedIssues = new Set(list.flatMap((p) => [...fixedIssues(p)])); // issues with a merged fix PR (#6877)
+  const open = [...new Set([...(state?.blockersSeen ?? []), ...(state?.reviewBlocked?.blockers ?? []), ...issues])].filter((n) => !ctx.closedIssues.has(n));
+  for (const p of list) { // #6905: a merged blocker PR that mentions a still-pending blocker (`#N`, no closing keyword) resolves it
+    for (const n of open) if (mentions(p, n)) ctx.closedIssues.add(n);
+  }
+  for (const n of await closedAmong({ io, repo, issues: open })) ctx.closedIssues.add(n); // #6905: closed (e.g. a false positive) counts as resolved
+  if (listErr) return { err: listErr };
   const rec = state.release;
   if (!rec) return { err: "no FORGE:RELEASE record in the release state" };
   const noPush = pushRefusal(ctx.fence?.lctx?.credential ?? ctx.credential, rec.branch, true); if (noPush) return { err: noPush };
@@ -146,10 +181,6 @@ export async function pickFixes(ctx, { issues = [], prs = null } = {}) {
   let head = from;
   const had = rec.picks.length;
   const picked = [];
-  let list;
-  if (prs) { try { list = await namedPrs({ io, repo, staging, nums: prs }); } catch (e) { return { err: String(e?.message ?? e) }; } }
-  else list = await blockerPrs({ io, repo, staging, issues });
-  ctx.closedIssues = new Set(list.flatMap((p) => [...fixedIssues(p)])); // issues with a merged fix PR (#6877)
   for (const p of list) {
     const orig = p.mergeCommit.oid;
     if (rec.picks.some((k) => k.orig === orig) || isAncestor(git, orig, head)) continue;

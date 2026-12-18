@@ -2148,6 +2148,15 @@ const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 /** #5346: the ceiling is a hard stop at this multiple even when an edit is still pending (loop guard). */
 const CONTEXT_HARD_CAP = 1.25;
 /**
+ * #6924: a crashed lane process must not leave a multi-GB core file the builder then stages (GH001 at push). On POSIX the CLI
+ * starts under `ulimit -c 0` (`sh -c` makes `bin` argv[0] of the exec, so quoting and PATH lookup are unchanged); win32 has no rlimit.
+ */
+export function withoutCoreDumps(bin, args, platform = process.platform) {
+  if (platform === "win32") return { bin, args };
+  return { bin: "sh", args: ["-c", 'ulimit -c 0 2>/dev/null; exec "$0" "$@"', bin, ...args] };
+}
+
+/**
  * Async twin of runCliBackend (core work-on live comments): the CLI runs under child_process.spawn so the caller's event
  * loop keeps turning while the session runs. It returns the SAME envelope (and throws the same errors) because the
  * argv/env building and the envelope parsing are the sync function itself: pass 1 captures the spawn arguments, the
@@ -2219,7 +2228,7 @@ export async function runCliBackendAsync(opts) {
       const finish = (r) => { if (settled) return; settled = true; clearInterval(timer); resolveP(r); };
       let child;
       const input = typeof o.input === "string" ? o.input : null; // forge#4129: large prompt over stdin
-      try { child = spawn(bin, args, { cwd: o.cwd, env: o.env, stdio: [input === null ? "ignore" : "pipe", "pipe", "pipe"], detached: true, windowsHide: true }); }
+      try { const sp = withoutCoreDumps(bin, args); child = spawn(sp.bin, sp.args, { cwd: o.cwd, env: o.env, stdio: [input === null ? "ignore" : "pipe", "pipe", "pipe"], detached: true, windowsHide: true }); }
       catch (error) { return finish({ status: null, signal: null, pid: 0, error, stdout: "", stderr: "" }); }
       if (input !== null) { child.stdin.on("error", () => { /* child exited before reading: surfaced by close */ }); child.stdin.end(input); }
       const signalGroup = (sig) => { try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch { /* gone */ } } };

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
-import { parsePolicy, validatePolicy, readPolicy, INIT_PROFILE, checkConfigFromCli, dockerfileCoverage, dockerfileSources, initFromCli, POLICY_PATH } from "./release-config.mjs";
+import { parsePolicy, validatePolicy, readPolicy, migrateLegacy, INIT_PROFILE, checkConfigFromCli, dockerfileCoverage, dockerfileSources, initFromCli, POLICY_PATH } from "./release-config.mjs";
 import { releaseFromCli } from "./release.mjs";
 import { DEFAULT_RISK_RULES } from "./release-classify.mjs";
 
@@ -216,5 +216,74 @@ describe("ci.on_request schema (#6519)", () => {
     assert.ok(validatePolicy(parsePolicy(withOn("{enabled: true, trigger: sometimes}")).policy).some((f) => /trigger/.test(f)));
     assert.ok(validatePolicy(parsePolicy(withOn('{enabled: true, label: ""}')).policy).some((f) => /on_request\.label/.test(f)));
     assert.ok(validatePolicy(parsePolicy(withOn('{enabled: true, not_requested_marker: " "}')).policy).some((f) => /not_requested_marker/.test(f)));
+  });
+});
+
+describe("legacy keys (#6925)", () => {
+  const LEGACY = OK.replace("deploy:\n", "deploy:\n  host_purge: ./purge.sh\n");
+  const ALTERLAB = `schema: 1
+ci:
+  fix: {local_checks: ["npm run lint"]}
+deploy:
+  host_purge: ./purge.sh
+  pipelines:
+    service: deploy.yml
+`;
+  it("legacy keys: the three AlterLab shapes are valid, normalised and warned about", () => {
+    const p = parsePolicy(ALTERLAB).policy;
+    assert.deepEqual(validatePolicy(p), []);
+    const m = migrateLegacy(p);
+    assert.equal(m.warnings.length, 3);
+    assert.deepEqual(m.policy.preflight.commands, ["npm run lint"]);
+    assert.deepEqual(m.policy.deploy.pipelines.service, { workflow: "deploy.yml" });
+    assert.equal("host_purge" in m.policy.deploy, false);
+    assert.equal("local_checks" in p.ci.fix, true, "the input is not mutated");
+  });
+  it("local_checks does not override an existing preflight.commands, and a non-list stays an unknown key", () => {
+    const m = migrateLegacy({ schema: 1, preflight: { commands: ["a"] }, ci: { fix: { local_checks: ["b"] } } });
+    assert.deepEqual(m.policy.preflight.commands, ["a"]);
+    assert.match(check("schema: 1\nci:\n  fix: {local_checks: nope}\n").join(), /local_checks: unknown key/);
+  });
+  it("string pipeline that is not a string is still rejected; unknown keys still fail", () => {
+    assert.match(check(OK.replace("full: {workflow: deploy.yml, trigger: push, wait: true}", "full: 3")).join(), /expected a mapping/);
+    assert.match(check(LEGACY.replace("deploy:\n", "deploy:\n  bogus: 1\n")).join(), /deploy.bogus: unknown key/);
+  });
+  it("host_purge is accepted and ignored", () => {
+    assert.deepEqual(check(LEGACY), []);
+    assert.equal(readPolicy({ io: ioFor({ [`origin/main:${POLICY_PATH}`]: LEGACY }), defaultBranch: "main" }).policy.deploy.host_purge, undefined);
+  });
+  it("deprecation warning names the replacement and the refusing version; check-config exits 0", () => {
+    const io = ioFor({ [`origin/main:${POLICY_PATH}`]: ALTERLAB });
+    const cwd = tmpDir("relcfg-");
+    assert.equal(checkConfigFromCli([], { io, cwd }), 0);
+    const out = io.printed.join("\n");
+    assert.match(out, /WARN ci\.fix\.local_checks: deprecated, moved to preflight\.commands; refused from 1\.88\.0/);
+    assert.match(out, /WARN deploy\.pipelines\.service: deprecated, rewritten to \{workflow: deploy\.yml\}/);
+    assert.match(out, /ok \(sha256/);
+    const r = readPolicy({ io, defaultBranch: "main", cwd });
+    assert.equal(r.warnings.length, 3); assert.equal(r.policy.deploy.pipelines.service.workflow, "deploy.yml");
+  });
+  it("check-config --fix rewrites the worktree file, revalidates clean, is idempotent and leaves the ref alone", () => {
+    const cwd = tmpDir("relcfg-");
+    mkdirSync(join(cwd, ".forge"), { recursive: true });
+    writeFileSync(join(cwd, POLICY_PATH), ALTERLAB);
+    const io = ioFor({}); 
+    assert.equal(checkConfigFromCli(["--fix"], { io, cwd }), 0);
+    const fixed = readFileSync(join(cwd, POLICY_PATH), "utf8");
+    const p = parsePolicy(fixed).policy;
+    assert.deepEqual(validatePolicy(p), []);
+    assert.equal(migrateLegacy(p).warnings.length, 0);
+    assert.deepEqual(p.preflight.commands, ["npm run lint"]);
+    assert.equal(io.calls?.length ?? 0, 0, "no git read: the ref is never touched");
+    const io2 = ioFor({});
+    assert.equal(checkConfigFromCli(["--fix"], { io: io2, cwd }), 0);
+    assert.equal(readFileSync(join(cwd, POLICY_PATH), "utf8"), fixed);
+    assert.match(io2.printed.join(), /nothing to rewrite/);
+  });
+  it("check-config --fix fails on a finding it cannot fix", () => {
+    const cwd = tmpDir("relcfg-");
+    mkdirSync(join(cwd, ".forge"), { recursive: true });
+    writeFileSync(join(cwd, POLICY_PATH), "schema: 1\nbogus: 1\n");
+    assert.equal(checkConfigFromCli(["--fix"], { io: ioFor({}), cwd }), 1);
   });
 });

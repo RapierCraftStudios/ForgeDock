@@ -1013,7 +1013,7 @@ release:
 
 Nested release policy (`schema: 1`) lives in a committed `.forge/release.yaml`, not in the host-local forge.yaml. It is read from the default branch with `git show origin/<default>:.forge/release.yaml`, never from the PR head or the worktree, so a PR cannot weaken its own gates. The flat `release.*` keys above stay the fallback when the file is absent there. Sections: `branches`, `trust`, `state`, `units`, `couplings`, `contracts`, `forces`, `classify`, `risk`, `plan`, `lanes`, `merge`, `ci`, `preflight`, `deploy`, `verify`, `rollback`, `controls`.
 
-- `forgedock release check-config [--ref <git ref>]` parses it with the vendored, pinned YAML parser and fails (exit 1) on unknown keys, wrong types, duplicate keys, unreachable lanes (unknown pipeline, `base: integration` with no `branches.integration`, `ci_tier` not in `ci.tiers`) and keys deferred to a later phase (`plan.auto_if`, `retention_days`, `ci.forbid_per_issue_steps`, `couplings[].refine`, `ci.provider: command`, `risk.weights`).
+- `forgedock release check-config [--ref <git ref>] [--fix]` parses it with the vendored, pinned YAML parser and fails (exit 1) on unknown keys, wrong types, duplicate keys, unreachable lanes (unknown pipeline, `base: integration` with no `branches.integration`, `ci_tier` not in `ci.tiers`) and keys deferred to a later phase (`plan.auto_if`, `retention_days`, `ci.forbid_per_issue_steps`, `couplings[].refine`, `ci.provider: command`, `risk.weights`).
 - `forgedock release init` writes the zero-config profile (`schema: 1`, `branches.default: main`, `plan.approval: wait`, `lanes.release.pipeline: existing`, `merge.approval: confirm`) to `.forge/release.yaml` and nothing else; it never overwrites.
 
 The forge.yaml reader handles two levels, so the rehearsal block is written as the flat keys `rehearsal_command`, `rehearsal_timeout` and `rehearsal_blocking`.
@@ -1295,6 +1295,16 @@ lanes: {release: {pipeline: existing}}
 merge: {approval: confirm}
 ```
 
+#### Deprecated shapes (#6925)
+
+Three shapes written by live repos are accepted with a `WARN` (exit stays 0) and normalised on read; they are refused from 1.88.0:
+
+- `ci.fix.local_checks: [cmd, ...]` becomes `preflight.commands` (dropped when `preflight.commands` is already set).
+- `deploy.host_purge` is ignored (nothing reads it) and dropped.
+- `deploy.pipelines.<name>: <workflow>` (a string) becomes `{workflow: <workflow>}`.
+
+`forgedock release check-config --fix` rewrites these in the worktree `.forge/release.yaml` (never the default-branch ref, which you then commit), prints each change, is idempotent and exits 1 only on findings it cannot fix. YAML comments are not preserved. `forgedock release adopt <PR>` (#6899) takes over a hand-cut release PR.
+
 #### Deferred keys
 
 These keys are rejected by `release check-config` until their phase ships:
@@ -1323,7 +1333,7 @@ These keys are rejected by `release check-config` until their phase ships:
 | `forgedock release go` | Advance a started release (`--plan`, `--merge`, `--activate <key>`). |
 | `forgedock release status` | Read-only state of a release (`--watch`, `--json`). |
 | `forgedock release explain` | Rule trace for an id, issue or PR. |
-| `forgedock release check-config` | Validate the policy file (`--ref`, `--coverage`). |
+| `forgedock release check-config` | Validate the policy file (`--ref`, `--coverage`, `--fix` rewrites deprecated shapes in the worktree file). |
 | `forgedock release init` | Write the zero-config profile. |
 | `forgedock release control` | Audited controls: `hold`, `resume`, `cancel`, `lane`, `exempt`, `freeze`, `unfreeze`, `allow`; each also runs as `forgedock release <verb>` and needs `--reason`. `demote`, `promote`, `rollback` and `regate` are control verbs too. |
 | `forgedock release gates` | Gate telemetry (`check`, `demote`, `record`). |
@@ -1655,6 +1665,8 @@ experiment:
 `until:` (an ISO date such as `2027-01-31`) and `exit_metric:` (the target that ends the calibration) are optional experiment keys (#6767, NORTHSTAR rule 4: a mode flag needs an end date and an exit metric). An `until` that is not a date voids the declaration with a warning.
 
 `exit_metric` has exactly the form of a `targets:` entry: `<arm>.<metric><=|>=<number>[x<arm>]`, for example `thin.merge_rate>=0.9xcurrent` (the thin arm's merge rate is at least 0.9 times the current arm's) or `thin.escape_rate<=0.1`. The arms must be declared and the metric one of the experiment metrics. Anything else (free text such as `merge rate holds`) voids the declaration at config load with a warning that names the expected form, because `stats --experiment --require-met` can only evaluate that form (#6778). `stats --experiment` states how many lane PRs the escape rate could not check (unreadable reopen events, or a merged-PR list cut at 1000); those PRs are left out of the rate, not counted as no escape. Matured PRs are cached in `~/.forge/stats-cache/escapes-<owner>__<repo>.json`, so repeat calls do not re-read them.
+
+`first_run_merge_rate` (#6936) is the share of an arm's issues whose first finished run in the experiment ended merged. `merge_rate` reads each issue's latest run, so a merge finished by a later recovery or rerun counts for the arm even when the arm's own run failed (a stuck thin lane recovered on the current path, for example). `first_run_merge_rate` does not count those. Runs of the issue from before the experiment are ignored. Use it as the exit metric when recovery runs can rescue one arm, for example `exit_metric: thin.first_run_merge_rate>=0.9xcurrent`. Engines older than the release that added it reject the metric name, and they then ignore the whole `experiment:` declaration (no arm is assigned). Upgrade every host that runs lanes before you declare it.
 
 Any other dotted key, a key for an undeclared arm, or an invalid value makes the whole `experiment:` declaration invalid. The experiment is then ignored, with the reason printed to stderr, and no override is ever partly applied. The lane applies its arm's overrides before it reads any of these settings. `RUN_TERMINAL` (and `phase_attempt` telemetry) records `arm_overrides`: the applied overrides as a sorted `key=value` list, or `none`. `forgedock stats --experiment <id>` adds an `applied` column per arm: the runs whose recorded overrides match the arm's. A count below `n` means the toggle did not apply on some runs.
 

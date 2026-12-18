@@ -4,6 +4,18 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { baseMergeOnlyBlock, envGapBlockCode, toolGapFailures, packageDirsMissingDeps, failureOutsideDiff } from "./envgap.mjs";
 
+describe("#6926 test-naming policy conflict", () => {
+  it("6926 policy-conflict product-decision block is contract.policy_conflict", () => {
+    assert.equal(envGapBlockCode("product-decision", "lane-checks policy rejects new issue-numbered test files, frozen path test_x_6926.py conflicts"), "contract.policy_conflict");
+    assert.equal(envGapBlockCode("product-decision", "the repo test naming policy bans issue-numbered test paths"), "contract.policy_conflict");
+  });
+  it("6926 negative examples stay human or unclassified", () => {
+    assert.equal(envGapBlockCode("product-decision", "needs a pricing decision from the product owner"), null);
+    assert.equal(envGapBlockCode("product-decision", "which option should the product take?"), null);
+    assert.equal(envGapBlockCode("approval", "lane-checks policy rejects issue-numbered test files"), null);
+  });
+});
+
 describe("#6106 env gap classification", () => {
   it("a check that fails on a PATH pass-through wrapper with no real binary is a tool gap", () => {
     const out = "forgedock heavy: eslint at /w/web/node_modules/.bin/eslint is a PATH pass-through wrapper with no real binary behind it";

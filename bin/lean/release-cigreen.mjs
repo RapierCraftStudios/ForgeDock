@@ -12,7 +12,7 @@
  * a CI fix in the release PR), then CI is awaited again. Timings (`ci_green_min`, `review_min`, `fix_rounds`, `review_passes`) go to `state.timing`,
  * which release status prints and the ledger mirrors. There is no switch to turn the step off.
  */
-import { ciState, pendingCheckNames, requiredSet, reviewStagingJson, reviewStagingIo } from "../review-staging.mjs";
+import { ciState, pendingCheckNames, requiredSet, settleStuckChecks, reviewStagingJson, reviewStagingIo } from "../review-staging.mjs";
 import { requiredChecksRead } from "./effects.mjs";
 import { attemptGuard, classifyFailure } from "./release-flakes.mjs";
 
@@ -94,10 +94,15 @@ export function realCiSeam(ctx) {
       const runs = ndjson(await gh(["api", "--paginate", `repos/${repo}/commits/${head}/check-runs?per_page=100`, "--jq", ".check_runs[] | {name, status, conclusion, link: .details_url}"]));
       let statuses = [];
       try { statuses = ndjson(await gh(["api", "--paginate", `repos/${repo}/commits/${head}/status?per_page=100`, "--jq", ".statuses[] | {name: .context, state, link: .target_url}"])); } catch { /* check runs alone */ }
-      return [
+      const stuck = await settleStuckChecks([
         ...runs.map((k) => ({ name: k.name, bucket: bucketOf(k.status, k.conclusion), link: k.link })),
         ...statuses.map((k) => ({ name: k.name, bucket: k.state === "success" ? "pass" : k.state === "pending" ? "pending" : "fail", link: k.link })),
-      ];
+      ], async (id) => { // #6914: a check-run stuck in_progress under a completed+success run is a pass
+        const run = json(await gh(["api", `repos/${repo}/actions/runs/${id}`, "--jq", "{status}"]));
+        const jobs = ndjson(await gh(["api", "--paginate", `repos/${repo}/actions/runs/${id}/jobs?per_page=100`, "--jq", ".jobs[] | {id, name, conclusion}"]));
+        return { status: run?.status, jobs };
+      });
+      return stuck;
     },
     required: async () => {
       const read = await requiredChecksRead({ gh, repo, lane: ctx.def });
