@@ -9,6 +9,10 @@ Opt-in per repo through forge.yaml `design.routes` (see [`docs/CONFIG.md`](../CO
 3. Render and critique. Render each route at every viewport with the Playwright MCP (read-only; `design.directions_param` selects a variant), save screenshots as `$RUNTMP/visual/<route>-<width>.png`, and run the `design-render-critique-loop` skill against the route's spec, one iteration, for the verdict `PASS`, `ITERATE` or `BUDGET-EXHAUSTED`. Write `{"<route>": {"screenshots": [...], "verdict": "..."}}` to `$EVIDENCE`. With no browser, record that and leave the route out: with `design.require_visual_check: true` the missing evidence is a finding. A review reports, it never edits the page.
 4. Judge. `node "$FORGE_ROOT/scripts/visual-gate.mjs" --files-file "$FILES" --root . --specs-json "$SPECS" --evidence "$EVIDENCE" --comment` prints the `FORGE:VISUAL_GATE` comment (route, file, screenshot paths, critique verdict, findings); post it on the staging PR. Exit codes: `0` PASS, ADVISORY or SKIP; `1` FAIL.
 
+## Lane merge (#6952)
+
+With `design.require_visual_check: true` the lane precheck (`designFailures`) also refuses to hand off while a changed, non-generated route has no screenshot at every `design.viewports` width. Evidence is `result.page_gate.screenshots` plus the engine capture (`pages.capture`); an entry must be an http(s) link or an existing image path (`isShotRef`), so a `## Visual check` of "not rendered" or "screenshots owed" never counts. The row is `visual_screenshots_missing` under `conformance.unimplemented`, whatever `design.gate` is, and a remote lane with no capture gets no exemption (unlike the page gate, #5729): capture on a render-capable host (`pages.capture`) or the lane stops before merge.
+
 ## Findings
 
 | Kind | Meaning |

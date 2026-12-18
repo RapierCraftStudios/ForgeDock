@@ -151,6 +151,7 @@ describe("visual gate (#5330 R12, R14; shared with #5369)", () => {
     const g = visualGate({ cfg: a, files: [P], specs: false, sources: { [P]: HANDS_BAD } });
     assert.equal(g.verdict, "ADVISORY"); assert.ok(g.rows.length >= 2);
     assert.deepEqual(designFailures({ cfg: a, files: [P], readFile: () => HANDS_BAD }), []);
+    assert.deepEqual(designFailures({ cfg: a, files: [P], readFile: () => HANDS_BAD, shots: ["a-390.png", "a-1440.png"], exists: () => true }), []);
   });
   it("per-route specs: only the route without a spec is flagged", () => {
     const Q = "web/src/app/(site)/pricing/page.tsx";
@@ -165,6 +166,28 @@ describe("visual gate (#5330 R12, R14; shared with #5369)", () => {
     const g = visualGate({ cfg, files: [P], specs: true, sources: { [P]: HANDS_GOOD }, evidence: shots, rendered: true });
     const c = visualGateComment(g, shots);
     assert.match(c, /FORGE:VISUAL_GATE/); assert.match(c, /Visual gate: PASS/); assert.match(c, /hands-390\.png/);
+  });
+});
+
+describe("lane precheck screenshot evidence (#6952)", () => {
+  const P = "web/src/app/(site)/dashboard/track/page.tsx", run = (o) => designFailures({ cfg, files: [P], specs: true, added: [], diff: "", readFile: () => HANDS_GOOD, ...o });
+  it("lane precheck refuses text-only visual check (#6952)", () => {
+    const rows = run({ shots: ["not rendered: no Chromium on this host. Screenshots at 1440/390 are owed"] });
+    assert.deepEqual(rows.map((r) => [r.code, r.kind]), [["conformance.unimplemented", "visual_screenshots_missing"]]);
+    assert.match(rows[0].detail, /390, 1440px/);
+    assert.equal(run({ shots: [] }).length, 1);
+  });
+  it("image links or existing paths at every viewport pass; one viewport missing is refused", () => {
+    assert.deepEqual(run({ shots: ["https://x/track-390.png", "https://x/track-1440.png"] }), []);
+    assert.match(run({ shots: ["https://x/track-1440.png"] })[0].detail, /390px/);
+    assert.equal(run({ shots: ["a-390.png", "a-1440.png"], exists: () => false }).length, 1);
+  });
+  it("advisory gate still refuses; require_visual_check false, generated routes and a caller without evidence do not", () => {
+    assert.equal(designFailures({ cfg: { ...cfg, gate: "advisory" }, files: [P], shots: [] }).length, 1);
+    assert.deepEqual(run({ cfg: { ...cfg, requireVisual: false }, shots: [] }), []);
+    assert.deepEqual(designFailures({ cfg, files: [P], specs: true, readFile: () => HANDS_GOOD }), []);
+    assert.deepEqual(designFailures({ cfg, files: ["services/api/x.py"], shots: [] }), []);
+    assert.deepEqual(designFailures({ cfg: { ...cfg, routes: [] }, files: [P], shots: [] }), []);
   });
 });
 
