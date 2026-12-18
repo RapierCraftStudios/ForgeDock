@@ -576,8 +576,8 @@ describe("fixStep in snapshot mode (#5276)", () => {
     const io = {
       git: (a) => {
         git.push(a);
-        if (a[0] === "rev-parse") return `${TIP}\n`;
-        if (a[0] === "merge-base") { if (a[3] === SNAP) throw new Error("not an ancestor"); return ""; }
+        if (a[0] === "rev-parse") return a[1] === "refs/remotes/origin/release/x" ? `${SNAP}\n` : `${TIP}\n`; // the live release branch is still at the cut
+        if (a[0] === "merge-base") { if (a[2] === ORIG && a[3] === SNAP) throw new Error("not an ancestor"); return ""; }
         if (a[0] === "rev-list") return `${ORIG} ${"5".repeat(40)}\n`;
         if (a[0] === "merge-tree") { if (conflict) throw new Error("CONFLICT"); return "tree\n"; }
         if (a[0] === "log") return a.includes("--format=%B") ? "fix: blocker\n" : "An\nae@x\n2026-01-01T00:00:00Z\n";
