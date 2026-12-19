@@ -606,11 +606,17 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       ...(engineSigs.size ? { engineSigs: toObj(engineSigs) } : {}), ...(skewPins.size ? { skewPins: toObj(skewPins), skewReadmits: toObj(skewReadmits) } : {}), ...(staleNow.length ? { staleAgents: staleNow, agentsTotal } : {}), ...(heldSigs.size ? { heldSigs: toObj(heldSigs) } : {}), ...(deterministic.size ? { deterministicSigs: [...deterministic] } : {}), ...(toolReadmits.size ? { toolReadmits: [...toolReadmits] } : {}), ...(select ? { select } : {}), ...(readmit.size ? { readmit: toObj(readmit) } : {}), ...(envSigs.size ? { envSigs: toObj(envSigs) } : {}), ...(ledgers.size ? { attempts: toObj(ledgers) } : {}), ...(selMatched.size ? { selMatched: [...selMatched] } : {}), ...(engineAdmitted.size ? { engineAdmitted: [...engineAdmitted] } : {}) });
   };
   const update = (row) => { row = withParked(row); /* #6205: typed parked{reason, auto_clear} */ store?.log?.(row); onUpdate(row); };
-  // #5978 R11: a merge into a staging lane branch does not fire `Closes`: the seam closes the issue and folds its post-deploy checks into the release rollup.
+  // #5978 R11: a merge into a staging lane branch does not fire `Closes`: the seam folds its post-deploy checks into the release rollup.
+  // #6973: the seam no longer closes the issue (a lane merge is not live): it ensures workflow:merged; the live reconcile closes it once live and verified.
   // 2026-11-28: a rate-limited close left the issue open for good. A failed close is retried on later passes with backoff (30s doubling to 10 min, 6 tries), never blocking dispatch.
   const closeRetries = new Map(), CLOSE_BACKOFF_MS = (k) => Math.min(30_000 * 2 ** (k - 1), 600_000), CLOSE_MAX_TRIES = 6;
   const closeOnce = async (n, lane, row, k) => {
-    try { await reconcile.closeIssue(n, { lane, row }); closeRetries.delete(n); update({ issue: n, outcome: "closed", detail: `closed on merge into ${lane}${k > 1 ? ` (attempt ${k})` : ""}` }); return; } catch (err) {
+    try {
+      const r = await reconcile.closeIssue(n, { lane, row }); closeRetries.delete(n);
+      // #6973: the seam leaves a lane-merged issue open ({closed: false}): it closes once live and verified (live reconcile)
+      update(r?.closed === false ? { issue: n, outcome: "awaiting-release", detail: `merged into ${lane}; left open with workflow:merged until live and verified${k > 1 ? ` (attempt ${k})` : ""}` } : { issue: n, outcome: "closed", detail: `closed on merge into ${lane}${k > 1 ? ` (attempt ${k})` : ""}` });
+      return;
+    } catch (err) {
       const why = String(err?.message ?? err).slice(0, 160);
       if (k >= CLOSE_MAX_TRIES) { closeRetries.delete(n); update({ issue: n, outcome: "close-failed", detail: `${why} (gave up after ${k} attempts; close it by hand)` }); return; }
       closeRetries.set(n, { lane, row, k, due: now() + CLOSE_BACKOFF_MS(k) });
@@ -1786,11 +1792,11 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     try { open = await reconcile.list(); } catch { open = null; } // a failed read never makes anything leave
     const labels = new Map((open ?? []).map((o) => [o.number, o.labels ?? []]));
     const ex = open?.excluded; // #6682: surface what the selector dropped; release holds past their FORGE:HOLD expiry (needs reconcile.gh)
-    if (ex && (ex.held || ex.waitingDependency || ex.invalid)) {
+    if (ex && (ex.held || ex.waitingDependency || ex.invalid || ex.merged)) {
       const rel = ex.heldNumbers?.length && typeof reconcile.gh === "function" ? releaseExpired(ex.heldNumbers, reconcile.gh, { now: now(), repo: reconcile.repo }) : [];
       if (ex.heldNumbers?.length && typeof reconcile.gh === "function") { const ownerless = (await holdReport(ex.heldNumbers.filter((n) => !rel.includes(n)), reconcile.gh, { now: now(), repo: reconcile.repo })).filter((h) => h.ownerless && !h.expired); const k = ownerless.map((h) => h.number).join(","); if (k !== lastOwnerless) { lastOwnerless = k; for (const l of holdReportLines(ownerless)) decided({ what: l, why: "an ownerless hold never expires: escalated to the operator" }); } }
-      const sig = `${ex.held - rel.length}/${ex.waitingDependency}/${ex.invalid}/${rel.join(",")}`;
-      if (sig !== lastExcluded) { lastExcluded = sig; decided({ what: `selector excludes ${ex.held - rel.length} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid${rel.length ? `; released expired holds ${rel.map((n) => `#${n}`).join(", ")}` : ""}`, why: "standing selectors must not silently drain" }); }
+      const sig = `${ex.held - rel.length}/${ex.waitingDependency}/${ex.invalid}/${ex.merged ?? 0}/${rel.join(",")}`;
+      if (sig !== lastExcluded) { lastExcluded = sig; decided({ what: `selector excludes ${ex.held - rel.length} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid${ex.merged ? `, ${ex.merged} merged awaiting release (workflow:merged)` : ""}${rel.length ? `; released expired holds ${rel.map((n) => `#${n}`).join(", ")}` : ""}`, why: "standing selectors must not silently drain" }); }
     }
     if (open) {
       const { join, leave } = diffSelection({ open, members: [...set], pending, running, results, matched: selMatched });

@@ -1586,7 +1586,7 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   const c = batchMod.coverage({ state: st, open });
   const n = (k) => c[k].length;
   if (open.excluded?.heldNumbers?.length) { const { holdReport, holdReportLines } = await import("./lean/hold.mjs"); for (const l of holdReportLines(await holdReport(open.excluded.heldNumbers, (a) => io.gh(a[0] === "api" ? a : [...a, "-R", plan.repo]), { repo: plan.repo }))) print(l); } // #6682: expired / ownerless holds
-  const ex = open.excluded; if (ex && (ex.held || ex.waitingDependency || ex.invalid)) print(`excluded by the selector: ${ex.held} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid`); // #6682
+  const ex = open.excluded; if (ex && (ex.held || ex.waitingDependency || ex.invalid || ex.merged)) print(`excluded by the selector: ${ex.held} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid${ex.merged ? `, ${ex.merged} merged awaiting release (workflow:merged)` : ""}`); // #6682, #6973
   print(`batch ${id} selector '${select}': ${open.length} matching open = ${n("running")} running + ${n("claimed")} claimed + ${n("queued")} queued + ${n("backingOff")} backing-off + ${n("waitingDeps")} waiting on deps + ${n("humanBlocked")} human-blocked + ${n("unscheduled")} unscheduled`);
   if (c.humanBlocked.length) print(`human-blocked: ${c.humanBlocked.map((x) => `#${x} (${c.reasons?.[x] ?? "needs a human"})`).join(", ")}; \`--requeue\` or \`--release\` lifts it`);
   for (const x of c.claimed) print(`  #${x}: ${c.reasons[x]}`); // #6799
@@ -1610,7 +1610,7 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   }
   return { ok: true, batch: id, coverage: c, unscheduled: c.unscheduled, kept, drained, eligibility: elig };
 }
-/** #5978: the runner's reconcile seam for a `--select` batch: the gh search, the agent/lane-image version, the base sha, close-on-lane-merge. */
+/** #5978: the runner's reconcile seam for a `--select` batch: the gh search, the agent/lane-image version, the base sha, the lane-merge step (#6973: labels workflow:merged, never closes). */
 export async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
   const { selectArgs, parseSelected, RECONCILE_MS } = await import("./lean/reconcile.mjs");
   const rollup = Number.parseInt(process.env.FORGE_POSTDEPLOY_ROLLUP ?? "", 10) > 0 ? Number.parseInt(process.env.FORGE_POSTDEPLOY_ROLLUP, 10) : null;
@@ -1643,8 +1643,11 @@ export async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) 
           return;
         }
       }
-      await leanIo.gh(["issue", "close", String(n), "-R", repo, "--comment", `Merged into \`${l}\`; closed by the batch (\`Closes\` does not fire on a lane branch).`]);
+      // #6973: a lane is never the default branch, so a lane merge is not live: the issue is not closed here. It keeps workflow:merged
+      // (ensured, in case the lane ended before labelling) and the live reconcile closes it once the fix is in the live SHA and verified.
+      await leanIo.gh(["issue", "edit", String(n), "-R", repo, "--add-label", "workflow:merged"]);
       if (rollup) await leanIo.gh(["issue", "comment", String(rollup), "-R", repo, "--body", `#${n} merged into \`${l}\`: its post-deploy checks are folded into this release checklist.`]);
+      return { closed: false, awaitingRelease: l };
     },
   };
 }
@@ -3112,6 +3115,15 @@ async function scheddDue() {
   await sweepParkedFollowups({ repo, io: leanIo }); // #4689: re-queue parked post-deploy follow-ups on the same pass
   await sweepOrphanPrFollowups({ repo, io: leanIo }); // #5505: close open PRs whose issue is closed
   try { const rr = await import("./lean/rollup-runner.mjs"); await rr.sweepRollups({ repo, cwd: process.cwd(), io: leanIo, minIntervalMs: rr.DAILY_MS }); } catch { /* best effort (#6716): daily rollup measurement */ }
+  // #6973: a reopened issue sheds its stale workflow:merged first (selectors skip merged issues; the reconcile skips reopened ones), then
+  // merged issues close once live and verified, at most DEFAULT_MAX_CLOSE per pass; the summary and any capped issues go to the daemon log
+  try { const { repairReopenedTerminal } = await import("./lean/merged-park.mjs"); for (const r of await repairReopenedTerminal({ gh: (a) => leanIo.gh(a), repo })) console.log(`schedd due: #${r.issue} reopened after its merge: removed ${r.removed.join(", ")}`); } catch { /* best effort (#6681) */ }
+  try {
+    const { reconcileLive, formatReconcileSummary } = await import("./lean/live-reconcile.mjs");
+    const res = await reconcileLive({ repo, io: leanIo, cwd: process.cwd() });
+    if (res.live && res.rows.some((r) => r.outcome !== "awaiting-promotion" && r.outcome !== "tracked")) console.log(`schedd due: ${formatReconcileSummary(res)}`);
+    for (const r of res.rows) if (r.outcome === "verified" || r.outcome === "capped" || r.outcome === "error") console.log(`schedd due: live reconcile #${r.issue} → ${r.outcome}${r.detail ? ` (${r.detail})` : ""}`);
+  } catch { /* best effort: an unknown live SHA is a no-op */ }
   try { const prem = await import("./lean/needs-human-premise.mjs"); await prem.sweepPremises({ repo, io: { gh: (a) => leanIo.gh(a), pkgVersion: prem.registryPkgVersion } }); } catch { /* best effort (#4725) */ } // clear needs-human whose recorded premise now holds
   try { // #4894: opt-in nightly live selftest (forge.yaml selftest.nightly_interval_hours); best effort
     const { nightlyDue, launchNightly } = await import("./lean/selftest-nightly.mjs");

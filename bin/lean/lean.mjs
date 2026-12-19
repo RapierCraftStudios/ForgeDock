@@ -177,6 +177,7 @@ import { bindOutcome, bindDeclared } from "./outcomestate.mjs"; // #6654
 import { issueAssociation } from "./gh-assoc.mjs"; // #6756
 import { parseOutcomeSection, darkMerge, diagnosticsOnly } from "./outcomecheck.mjs"; // #6739
 import { keptMarkerSatisfied, mergeLiveMarker } from "./suspend-marker.mjs"; // #6400
+import { mergeCloses, awaitingReleaseNote, AWAITING_RELEASE_MARKER } from "./merge-close.mjs"; // #6973
 /**
  * #4267: what a recovery lane does per code. Codebase-agnostic: the repo's own checks and logs only. Keys stay in step
  * with RECOVERABLE_CODES (bin/engine/outcome-codes.mjs); recovery.test.mjs checks it (#4298).
@@ -403,11 +404,16 @@ const defaultCredExec = (args) => {
  *                                   posts FORGE:DECISION and resumes the open PR on the rerun path with a recovery note. `final`
  *                                   (default true) is false when the runner may launch another attempt: the lane then never relabels (#4302)
  */
-/** #5836: the post-merge steps shared by the lane and the merge train: close the issue as completed, then (label) `workflow:merged` and (branch) delete the lane branch on origin. All best effort. */
-export async function closeMergedIssue({ gh, repo, issue, label = true, branch = null, outcome = null }) {
-  const acc = await closeGuard({ io: { gh }, repo, issue }); // #6493: an epic of a gated milestone stays open until its journeys pass
-  if (!acc.ok) return { closed: false, reasons: acc.reasons };
-  try { await gh(["issue", "close", String(issue), "-R", repo, "--reason", "completed"]); } catch { /* the issue stays open for the sweep */ }
+/**
+ * #5836: the post-merge steps shared by the lane and the merge train: close the issue as completed, then (label) `workflow:merged` and (branch) delete the lane branch on origin. All best effort.
+ * #6973: `close: false` (a merge into a non-default branch, merge-close.mjs) skips the close and keeps the rest: the issue stays open with `workflow:merged` until the live reconcile closes it.
+ */
+export async function closeMergedIssue({ gh, repo, issue, label = true, branch = null, outcome = null, close = true }) {
+  if (close) {
+    const acc = await closeGuard({ io: { gh }, repo, issue }); // #6493: an epic of a gated milestone stays open until its journeys pass
+    if (!acc.ok) return { closed: false, reasons: acc.reasons };
+    try { await gh(["issue", "close", String(issue), "-R", repo, "--reason", "completed"]); } catch { /* the issue stays open for the sweep */ }
+  }
   if (label) {
     await clearPipelineLabels({ gh, repo, issue });
     try { await gh(["issue", "edit", String(issue), "-R", repo, "--add-label", "workflow:merged"]); } catch { /* best effort */ }
@@ -918,7 +924,7 @@ export async function runCore(o) {
     if (recover) { try { await ghc(["issue", "edit", String(issue), "-R", repo, "--remove-label", "workflow:recovering"]); } catch { /* best effort (#5647): the batch re-marks a requeued attempt */ } }
     if (["merged", "invalid", "needs-human", "budget-exceeded"].includes(reason)) {
       if (reason === "budget-exceeded") T.close = ["left open", "recoverable budget.exceeded"]; // #4505: not a human escalation
-      else if (reason === "merged") T.close = [extra.keptOpen ? "left open (follow-up pending)" : extra.close === "partial" ? "issue closed (partial)" : "issue closed (completed)", "label workflow:merged"]; // #5159
+      else if (reason === "merged") T.close = [extra.awaitingRelease ? `left open (merged into ${extra.awaitingRelease}; closes once live and verified)` : extra.keptOpen ? "left open (follow-up pending)" : extra.close === "partial" ? "issue closed (partial)" : "issue closed (completed)", "label workflow:merged"]; // #5159
       else if (reason === "invalid" && extra.close === "already-fixed") T.close = ["issue closed (completed)", "already fixed on the base"]; // #5080
       else if (reason === "invalid") T.close = ["issue closed (not planned)", "label workflow:invalid"];
       else { T.close = ["left open", "label needs-human"]; T.anomalies.push(`needs-human: ${String(detail).split("\n")[0].slice(0, 300)}`); }
@@ -5551,8 +5557,10 @@ export async function runCore(o) {
       if (closing.checklist) notes.push({ marker: "FORGE:TRACKED", body: `## Left open: partial\nMerged by PR #${pr}, but these acceptance criteria are not met by it:\n${(closing.unticked ?? []).map((u) => `- [ ] ${u}`).join("\n")}${closing.tracked?.length ? `\n\nTracked in ${closing.tracked.join(", ")}.` : ""}` });
       if (closing.transferred) notes.push({ marker: "FORGE:TRACKED", body: `## Left open: transferred, not met\nMerged by PR #${pr}, but these end-to-end/manual requirements were not run in the lane:\n${(closing.transfer ?? closing.open ?? []).map((r) => `- ${r.id}`).join("\n")}` });
       if (closing.liveBlocked) notes.push({ marker: "FORGE:TRACKED", body: `## Left open: live acceptance deferred on a default-on change\nMerged by PR #${pr}, but these requirements still need live verification:\n${(closing.blocks ?? []).map((b) => `- ${b.id} (flag ${b.flag})`).join("\n")}` });
-      if (!keepOpen && closing.tracked?.length) notes.push({ marker: "FORGE:TRACKED", body: `## Remaining work tracked\nClosed as completed by PR #${pr}. The contracted deferred and post-deploy requirements are tracked in ${closing.tracked.join(", ")}.` });
-      return { keepOpen, notes, ...(outcomeWait ? { outcome: { decl: outcomeDecl, pr, authorTrusted: declAuthorTrusted } } : {}), ...(pend.length ? { pendingFollowups: pend } : {}), ...(seqLease ? { sequence: true } : {}) };
+      const target = String(resumed?.base ?? lane ?? ""), closes = mergeCloses(target, defaults); // #6973: only a merge into a default branch closes
+      if (!keepOpen && !closes) notes.push({ marker: AWAITING_RELEASE_MARKER, body: awaitingReleaseNote({ pr, target, head: localHead, tracked: closing.tracked ?? [], partial: closing.reason === "partial" }) });
+      else if (!keepOpen && closing.tracked?.length) notes.push({ marker: "FORGE:TRACKED", body: `## Remaining work tracked\nClosed as completed by PR #${pr}. The contracted deferred and post-deploy requirements are tracked in ${closing.tracked.join(", ")}.` });
+      return { keepOpen, notes, mergeCloses: closes, ...(!keepOpen && !closes ? { awaitingRelease: target } : {}), ...(outcomeWait ? { outcome: { decl: outcomeDecl, pr, authorTrusted: declAuthorTrusted } } : {}), ...(pend.length ? { pendingFollowups: pend } : {}), ...(seqLease ? { sequence: true } : {}) };
     }
     async function trainHandover(why, conflicting = false) {
       if (!conflicting && e2eHead !== localHead) { const g = await e2eGate(); if (g?.done) return g.done; if (g?.again) return { again: true }; } // the e2e gate runs at the head in the lane; its merge-time record is replayed by the train
@@ -5859,8 +5867,12 @@ export async function runCore(o) {
     if (closing.liveBlocked) { // #5285: post what blocks the close
       try { await post("FORGE:TRACKED", `## Left open: live acceptance deferred on a default-on change\nMerged by PR #${pr}, but the rollout is live and these requirements still need live verification:\n${closing.blocks.map((b) => `- ${b.id} (flag ${b.flag})`).join("\n")}\n\nKeep the flag default-off until they are verified, or verify them and close.${closing.tracked.length ? ` Tracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the trajectory decision records it too */ }
     }
+    // #6973: a merge into a non-default branch (staging, develop, milestone/*) is not live: the issue stays open with workflow:merged; the live reconcile closes it
+    const mergeTarget = String(resumed?.base ?? lane ?? "");
+    const awaitingRelease = !keepOpen && !mergeCloses(mergeTarget, defaults);
+    if (awaitingRelease) T.decisions.push(`Merged into ${mergeTarget} (not a default branch): issue left open with workflow:merged until the fix is live and verified (#6973)`);
     // #5152: a merged change is `completed` even when partial: the remainder is tracked (FORGE:TRACKED), not dropped
-    if (!keepOpen && !(await closeBlockers("completed", pr)).length) await closeMergedIssue({ gh: ghw, repo, issue, label: false, outcome: { git: io.git, def: lane, cwd } }); // #5505: not while another own PR is open
+    if (!keepOpen && !(await closeBlockers("completed", pr)).length) await closeMergedIssue({ gh: ghw, repo, issue, label: false, close: !awaitingRelease, outcome: { git: io.git, def: lane, cwd } }); // #5505: not while another own PR is open
     if (outcomeWait && !(await closeBlockers("completed", pr)).length) await bindDeclared({ gh: ghw, repo, issue, decl: outcomeDecl, pr, authorTrusted: declAuthorTrusted }); // #6739: workflow:awaiting-outcome; sweepDue evaluates it
     if (closing.transferred) { // #5339: record what is transferred, not met
       try { await post("FORGE:TRACKED", `## Left open: transferred, not met\nMerged by PR #${pr}, but these end-to-end/manual requirements were not run in the lane:\n${(closing.transfer ?? closing.open).map((r) => `- ${r.id}: ${r.transferred ? `transferred to epic #${r.transferred} (post-deploy journey)` : "no epic to take it"}`).join("\n")}${closing.tracked.length ? `\n\nTracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the PR body carries them too */ }
@@ -5870,6 +5882,8 @@ export async function runCore(o) {
       try { await post("FORGE:TRACKED", `## Left open: partial\nMerged by PR #${pr}, but the issue stays open: ${closing.held === "would-block" ? "the conformance gate would have blocked this change" : closing.held === "dark-merge" ? "the merge is dark (flag off or under 100% rollout, or diagnostics only); recorded partial, the declared outcome is not claimed" : "more than a third of its binding requirements are deferred"}.\n${closing.open.map((r) => `- ${r.id}: ${String(r.quote ?? "").slice(0, 160)}`).join("\n")}${closing.tracked.length ? `\n\nTracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the PR body and FORGE:STATE carry them */ }
     } else if (keepOpen) { // #5159: the issue is not closed while a follow-up is pending, so the note must not say it is
       if (partial || closing.tracked.length) try { await post("FORGE:TRACKED", `## Left open: follow-up pending\nMerged by PR #${pr}; the issue stays open until the pending follow-up is filed (FORGE:FOLLOWUP_PENDING).${partial ? " The investigation's stated question is not answered in this change." : ""}${closing.tracked.length ? ` Already tracked in ${closing.tracked.join(", ")}.` : ""}`); } catch { /* the PR body links them too */ }
+    } else if (awaitingRelease) { // #6973: never "Closed as completed": the note says where it merged and what closes it
+      try { await post(AWAITING_RELEASE_MARKER, awaitingReleaseNote({ pr, target: mergeTarget, head: localHead, tracked: closing.tracked, partial })); } catch { /* the label and FORGE:STATE carry it */ }
     } else if (partial) {
       try { await post("FORGE:TRACKED", `## Closed as partial\nClosed as completed by PR #${pr}; the investigation's stated question is not answered in this change and is carried forward in ${closing.tracked.join(", ")}.`); } catch { /* the PR body links them too */ }
     } else if (closing.tracked.length) {
@@ -5901,7 +5915,7 @@ export async function runCore(o) {
     await gatePassed("merge_ci", "ci_red"); // #4375: merged means the required checks are green after a CI fix round
     let mergedTo = null; // #4711: FORGE:STATE records the lane and merge commit, so a dependent's check needs no PR search
     if (lane) try { const sha = JSON.parse(String(await ghc(["pr", "view", String(pr), "-R", repo, "--json", "mergeCommit"])) || "{}").mergeCommit?.oid; if (typeof sha === "string" && sha) mergedTo = { lane, pr, sha }; } catch { /* the PR-ancestry rule still applies */ }
-    return await finish("merged", `PR #${pr}`, { pr, ...(mergedTo ? { mergedTo } : {}), ...(partial ? { close: "partial" } : {}), ...(keepOpen ? { keptOpen: true } : {}), structure: T.structure ?? null, ...(milestone ? { milestone } : {}), ...(lane ? { lane } : {}) });
+    return await finish("merged", `PR #${pr}`, { pr, ...(mergedTo ? { mergedTo } : {}), ...(partial ? { close: "partial" } : {}), ...(keepOpen ? { keptOpen: true } : {}), ...(awaitingRelease ? { awaitingRelease: mergeTarget } : {}), structure: T.structure ?? null, ...(milestone ? { milestone } : {}), ...(lane ? { lane } : {}) });
   } catch (e) {
     if (e?.deferUsageLimit) {
       const when = e.resetAt || (Number.isFinite(e.resetAtEpochMs) ? new Date(e.resetAtEpochMs).toISOString() : "unknown");
