@@ -1610,7 +1610,7 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   }
   return { ok: true, batch: id, coverage: c, unscheduled: c.unscheduled, kept, drained, eligibility: elig };
 }
-/** #5978: the runner's reconcile seam for a `--select` batch: the gh search, the agent/lane-image version, the base sha, close-on-lane-merge. */
+/** #5978: the runner's reconcile seam for a `--select` batch: the gh search, the agent/lane-image version, the base sha, the lane-merge step (#6973: labels workflow:merged, never closes). */
 export async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
   const { selectArgs, parseSelected, RECONCILE_MS } = await import("./lean/reconcile.mjs");
   const rollup = Number.parseInt(process.env.FORGE_POSTDEPLOY_ROLLUP ?? "", 10) > 0 ? Number.parseInt(process.env.FORGE_POSTDEPLOY_ROLLUP, 10) : null;
@@ -1643,8 +1643,11 @@ export async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) 
           return;
         }
       }
-      await leanIo.gh(["issue", "close", String(n), "-R", repo, "--comment", `Merged into \`${l}\`; closed by the batch (\`Closes\` does not fire on a lane branch).`]);
+      // #6973: a lane is never the default branch, so a lane merge is not live: the issue is not closed here. It keeps workflow:merged
+      // (ensured, in case the lane ended before labelling) and the live reconcile closes it once the fix is in the live SHA and verified.
+      await leanIo.gh(["issue", "edit", String(n), "-R", repo, "--add-label", "workflow:merged"]);
       if (rollup) await leanIo.gh(["issue", "comment", String(rollup), "-R", repo, "--body", `#${n} merged into \`${l}\`: its post-deploy checks are folded into this release checklist.`]);
+      return { closed: false, awaitingRelease: l };
     },
   };
 }
@@ -3112,6 +3115,7 @@ async function scheddDue() {
   await sweepParkedFollowups({ repo, io: leanIo }); // #4689: re-queue parked post-deploy follow-ups on the same pass
   await sweepOrphanPrFollowups({ repo, io: leanIo }); // #5505: close open PRs whose issue is closed
   try { const rr = await import("./lean/rollup-runner.mjs"); await rr.sweepRollups({ repo, cwd: process.cwd(), io: leanIo, minIntervalMs: rr.DAILY_MS }); } catch { /* best effort (#6716): daily rollup measurement */ }
+  try { const { reconcileLive } = await import("./lean/live-reconcile.mjs"); await reconcileLive({ repo, io: leanIo, cwd: process.cwd() }); } catch { /* best effort (#6973): merged issues close once live and verified; an unknown live SHA is a no-op */ }
   try { const prem = await import("./lean/needs-human-premise.mjs"); await prem.sweepPremises({ repo, io: { gh: (a) => leanIo.gh(a), pkgVersion: prem.registryPkgVersion } }); } catch { /* best effort (#4725) */ } // clear needs-human whose recorded premise now holds
   try { // #4894: opt-in nightly live selftest (forge.yaml selftest.nightly_interval_hours); best effort
     const { nightlyDue, launchNightly } = await import("./lean/selftest-nightly.mjs");

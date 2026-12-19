@@ -34,8 +34,12 @@ const short = (s) => String(s ?? "").slice(0, 12);
 const labelsOf = (iss) => (iss?.labels ?? []).map((l) => String(l?.name ?? l));
 const fenced = (s) => { const f = "`".repeat(Math.max(3, ...[...String(s).matchAll(/`+/g)].map((m) => m[0].length + 1))); return `${f}\n${String(s).trim() || "(no output)"}\n${f}`; };
 
-/** A FORGE:TRACKED hand-off that defers the issue (the remediation merge's own note is not one: it waits for this reconcile). */
-export const hasHandOff = (comments) => (comments ?? []).some((c) => { const b = String(c?.body ?? ""); return /FORGE:TRACKED/.test(b) && !b.includes(REMEDIATION_TRACKED_MARKER); });
+/**
+ * A FORGE:TRACKED hand-off that defers the issue (the remediation merge's own note is not one: it waits for this reconcile).
+ * #6973: nor are the lane's "Remaining work tracked" / "Closed as partial" notes: the lane judged the issue done and tracked the rest elsewhere.
+ */
+const DONE_NOTE_RE = /^##\s*(?:Remaining work tracked|Closed as partial)\b/m;
+export const hasHandOff = (comments) => (comments ?? []).some((c) => { const b = String(c?.body ?? ""); return /FORGE:TRACKED/.test(b) && !b.includes(REMEDIATION_TRACKED_MARKER) && !DONE_NOTE_RE.test(b); });
 
 /** The `[check:<id>]` ids an issue body names, in order, distinct. */
 export const checkIdsOf = (body) => [...new Set([...String(body ?? "").matchAll(CHECK_RE)].map((m) => m[1]))];

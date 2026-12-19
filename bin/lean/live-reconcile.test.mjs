@@ -160,7 +160,7 @@ describe("live reconcile (#5704)", () => {
   });
 
   it("an unresolvable fix commit is skipped and reported; a named check missing from the file is not closed", async () => {
-    const w = world({ comments: [] });
+    const w = world({ comments: [], headPrs: [] }); // #6973: no TRAJECTORY, no closing PR and no merged lane-branch PR
     assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["unresolved"]);
     const m = world({ body: "[check:ghost]", checks: { smoke: "./s" } });
     assert.deepEqual((await reconcile(m)).rows.map((x) => x.outcome), ["missing-check"]);
@@ -180,5 +180,38 @@ describe("live reconcile (#5704)", () => {
     assert.equal(hasHandOff([{ body: "<!-- FORGE:TRACKED -->" }]), true);
     assert.equal(hasHandOff([{ body: REMEDIATION_TRACKED_MARKER }]), false);
     assert.equal(formatReconcileSummary({ live: LIVE, rows: [{ outcome: "verified" }, { outcome: "awaiting-promotion" }] }), "live reconcile at 111111111111: verified and closed 1, awaiting promotion 1");
+  });
+});
+
+describe("#6973 a lane-merged issue left open closes once live and verified", () => {
+  const awaiting = { ...BOT, body: `<!-- FORGE:AWAITING_RELEASE -->\n## Merged, awaiting release\nMerged into \`develop\` by PR #5 (merged at ${FIX}). Not closed.` };
+  const doneNote = { ...BOT, body: "<!-- FORGE:TRACKED -->\n## Remaining work tracked\nClosed as completed by PR #5. The contracted deferred and post-deploy requirements are tracked in #44451." };
+  it("the FORGE:AWAITING_RELEASE note places the fix: awaiting-promotion before the release, closed after it", async () => {
+    const before = world({ comments: [awaiting], ancestor: false, headPrs: [] });
+    assert.deepEqual((await reconcile(before)).rows.map((x) => x.outcome), ["awaiting-promotion"]);
+    assert.deepEqual(before.closed, []);
+    const after = world({ comments: [awaiting], ancestor: true, headPrs: [] });
+    const r = await reconcile(after);
+    assert.deepEqual(r.rows.map((x) => x.outcome), ["verified"]);
+    assert.deepEqual(after.closed, ["7"]);
+    assert.ok(after.comments.some((c) => c.includes(`FORGE:VERIFIED ${LIVE}`)));
+  });
+  it("no TRAJECTORY and no closing keyword: the lane branch's merged PR is the fix, and the lane's 'Remaining work tracked' note is no hand-off", async () => {
+    const w = world({ comments: [doneNote], ancestor: true });
+    const r = await reconcile(w);
+    assert.deepEqual(r.rows.map((x) => x.outcome), ["verified"], JSON.stringify(r.rows));
+    assert.deepEqual(w.closed, ["7"]);
+    assert.ok(w.calls.some((c) => c[0] === "pr" && c.includes("feat/issue-7-lean")));
+  });
+  it("an untrusted FORGE:AWAITING_RELEASE comment does not place the fix", async () => {
+    const forged = { author_association: "NONE", user: { login: "someone", type: "User" }, body: `<!-- FORGE:AWAITING_RELEASE -->\nmerged at ${FIX}` };
+    const w = world({ comments: [forged], headPrs: [] });
+    assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["unresolved"]);
+    assert.deepEqual(w.closed, []);
+  });
+  it("hasHandOff: 'Remaining work tracked' and 'Closed as partial' are not hand-offs; a 'Left open' note still is", () => {
+    assert.equal(hasHandOff([doneNote]), false);
+    assert.equal(hasHandOff([{ body: "<!-- FORGE:TRACKED -->\n## Closed as partial\nClosed as completed by PR #5; carried forward in #9." }]), false);
+    assert.equal(hasHandOff([{ body: "<!-- FORGE:TRACKED -->\n## Left open: partial\nMerged by PR #5" }]), true);
   });
 });

@@ -606,11 +606,17 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       ...(engineSigs.size ? { engineSigs: toObj(engineSigs) } : {}), ...(skewPins.size ? { skewPins: toObj(skewPins), skewReadmits: toObj(skewReadmits) } : {}), ...(staleNow.length ? { staleAgents: staleNow, agentsTotal } : {}), ...(heldSigs.size ? { heldSigs: toObj(heldSigs) } : {}), ...(deterministic.size ? { deterministicSigs: [...deterministic] } : {}), ...(toolReadmits.size ? { toolReadmits: [...toolReadmits] } : {}), ...(select ? { select } : {}), ...(readmit.size ? { readmit: toObj(readmit) } : {}), ...(envSigs.size ? { envSigs: toObj(envSigs) } : {}), ...(ledgers.size ? { attempts: toObj(ledgers) } : {}), ...(selMatched.size ? { selMatched: [...selMatched] } : {}), ...(engineAdmitted.size ? { engineAdmitted: [...engineAdmitted] } : {}) });
   };
   const update = (row) => { row = withParked(row); /* #6205: typed parked{reason, auto_clear} */ store?.log?.(row); onUpdate(row); };
-  // #5978 R11: a merge into a staging lane branch does not fire `Closes`: the seam closes the issue and folds its post-deploy checks into the release rollup.
+  // #5978 R11: a merge into a staging lane branch does not fire `Closes`: the seam folds its post-deploy checks into the release rollup.
+  // #6973: the seam no longer closes the issue (a lane merge is not live): it ensures workflow:merged; the live reconcile closes it once live and verified.
   // 2026-11-28: a rate-limited close left the issue open for good. A failed close is retried on later passes with backoff (30s doubling to 10 min, 6 tries), never blocking dispatch.
   const closeRetries = new Map(), CLOSE_BACKOFF_MS = (k) => Math.min(30_000 * 2 ** (k - 1), 600_000), CLOSE_MAX_TRIES = 6;
   const closeOnce = async (n, lane, row, k) => {
-    try { await reconcile.closeIssue(n, { lane, row }); closeRetries.delete(n); update({ issue: n, outcome: "closed", detail: `closed on merge into ${lane}${k > 1 ? ` (attempt ${k})` : ""}` }); return; } catch (err) {
+    try {
+      const r = await reconcile.closeIssue(n, { lane, row }); closeRetries.delete(n);
+      // #6973: the seam leaves a lane-merged issue open ({closed: false}): it closes once live and verified (live reconcile)
+      update(r?.closed === false ? { issue: n, outcome: "awaiting-release", detail: `merged into ${lane}; left open with workflow:merged until live and verified${k > 1 ? ` (attempt ${k})` : ""}` } : { issue: n, outcome: "closed", detail: `closed on merge into ${lane}${k > 1 ? ` (attempt ${k})` : ""}` });
+      return;
+    } catch (err) {
       const why = String(err?.message ?? err).slice(0, 160);
       if (k >= CLOSE_MAX_TRIES) { closeRetries.delete(n); update({ issue: n, outcome: "close-failed", detail: `${why} (gave up after ${k} attempts; close it by hand)` }); return; }
       closeRetries.set(n, { lane, row, k, due: now() + CLOSE_BACKOFF_MS(k) });

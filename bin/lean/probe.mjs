@@ -26,6 +26,7 @@ import { join } from "node:path";
 import { parseForgeYaml } from "../forge-utils.mjs";
 import { isTrustedComment } from "../engine/phases.mjs";
 import { noComments } from "./render.mjs";
+import { AWAITING_RELEASE_MARKER } from "./merge-close.mjs"; // #6973
 
 export const PROBE_MARKER = "FORGE:PROBE";
 export const DEFAULT_TIMEOUT_S = 120;
@@ -150,18 +151,25 @@ export function probeResultOf(body) {
 const sameSha = (a, b) => !!a && !!b && (a.startsWith(b) || b.startsWith(a));
 export const closesRe = (n) => new RegExp(`\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\b:?\\s+(?:[\\w.-]+/[\\w.-]+)?#${n}(?!\\d)`, "i");
 
-/** The fix commit: latest trusted FORGE:TRAJECTORY `merged at <sha>`, else the latest merged PR closing #N's merge commit. */
+/**
+ * The fix commit: latest trusted FORGE:TRAJECTORY or FORGE:AWAITING_RELEASE (#6973) `merged at <sha>`, else the latest merged PR closing #N's
+ * merge commit, else (#6973: a lane PR opened with `Refs #N` carries no closing keyword) the latest merged PR of the lane branch `feat/issue-<N>-lean`.
+ */
 export async function fixSha(iss, io, repo) {
   for (const c of [...(iss?.comments ?? [])].reverse()) {
-    if (!String(c?.body ?? "").includes("FORGE:TRAJECTORY") || !isTrustedComment(c)) continue;
-    const m = /merged at ([0-9a-f]{7,40})\b/.exec(c.body);
+    const b = String(c?.body ?? "");
+    if (!(b.includes("FORGE:TRAJECTORY") || b.includes(AWAITING_RELEASE_MARKER)) || !isTrustedComment(c)) continue;
+    const m = /merged at ([0-9a-f]{7,40})\b/.exec(b);
     if (m) return m[1];
   }
+  const newest = (prs, keep) => (Array.isArray(prs) ? prs : []).filter((p) => p?.mergeCommit?.oid && keep(p)).sort((a, b) => String(b.mergedAt ?? "").localeCompare(String(a.mergedAt ?? "")))[0]?.mergeCommit?.oid ?? null;
   try {
     const prs = JSON.parse(String(await io.gh(["pr", "list", "-R", repo, "--state", "merged", "--search", `#${iss.number}`, "--json", "number,title,body,mergeCommit,mergedAt", "--limit", "20"])));
-    const hit = (Array.isArray(prs) ? prs : []).filter((p) => p?.mergeCommit?.oid && closesRe(iss.number).test(`${p.title ?? ""}\n${p.body ?? ""}`))
-      .sort((a, b) => String(b.mergedAt ?? "").localeCompare(String(a.mergedAt ?? "")))[0];
-    return hit?.mergeCommit?.oid ?? null;
+    const hit = newest(prs, (p) => closesRe(iss.number).test(`${p.title ?? ""}\n${p.body ?? ""}`));
+    if (hit) return hit;
+  } catch { /* the lane branch below */ }
+  try {
+    return newest(JSON.parse(String(await io.gh(["pr", "list", "-R", repo, "--state", "merged", "--head", `feat/issue-${iss.number}-lean`, "--json", "number,mergeCommit,mergedAt", "--limit", "20"]))), () => true);
   } catch { return null; }
 }
 
