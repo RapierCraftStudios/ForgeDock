@@ -22,6 +22,16 @@ export const BREAKER_COOLDOWN_MS = 15 * 60 * 1000;
 /** gh args listing the open issues `select` matches (a GitHub search query: `no:milestone`, `milestone:X`, `label:Y`). */
 export const selectArgs = (repo, select) => ["issue", "list", "-R", repo, "--state", "open", "--search", String(select), "--limit", "500", "--json", "number,labels,milestone,title,body,state"];
 
+const labelNames = (x) => (x?.labels ?? []).map((l) => String(typeof l === "string" ? l : l?.name ?? "").toLowerCase());
+
+/**
+ * #6973: an open issue whose fix merged and waits for the release (`workflow:merged`, or the FORGE:AWAITING_RELEASE marker in its body)
+ * is never selector work, whatever branch the fix merged from: the live reconcile closes it. The lane posts the marker as a comment
+ * together with the label, so the label is what a selector row shows. A reopen strips the stale label (schedd's due timer,
+ * merged-park.mjs repairReopenedTerminal), and the issue is selectable again.
+ */
+export const isMergedOpen = (x) => labelNames(x).includes("workflow:merged") || String(x?.body ?? "").includes(AWAITING_RELEASE_MARKER);
+
 /** Open issue numbers (and labels) from the `gh issue list --json` output; null when it cannot be read (nobody leaves on a failed read). */
 export function parseSelected(text, { skipLabels } = {}) {
   let v;
@@ -33,16 +43,6 @@ export function parseSelected(text, { skipLabels } = {}) {
   Object.defineProperty(out, "excluded", { value: excludedCounts(live), enumerable: false }); // #6682: what the selector dropped, so standing batches are not silently drained
   return out;
 }
-
-const labelNames = (x) => (x?.labels ?? []).map((l) => String(typeof l === "string" ? l : l?.name ?? "").toLowerCase());
-
-/**
- * #6973: an open issue whose fix merged and waits for the release (`workflow:merged`, or the FORGE:AWAITING_RELEASE marker in its body)
- * is never selector work, whatever branch the fix merged from: the live reconcile closes it. The lane posts the marker as a comment
- * together with the label, so the label is what a selector row shows. A reopen strips the stale label (schedd's due timer,
- * merged-park.mjs repairReopenedTerminal), and the issue is selectable again.
- */
-export const isMergedOpen = (x) => labelNames(x).includes("workflow:merged") || String(x?.body ?? "").includes(AWAITING_RELEASE_MARKER);
 
 /** #6682: counts (and held numbers) of the selector rows dropped as held, waiting-dependency or invalid; #6973: and merged awaiting release. */
 export function excludedCounts(rows) {
