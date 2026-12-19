@@ -392,7 +392,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
     return validCeiling(c) ? c : null;
   }
   /** A 0-lane agent is told so: it has nothing to admit, so it stops probing its host's memory and battery. */
-  const capacityPath = (name) => (configuredCeiling(name) === 0 ? "/capacity?max_lanes=0" : "/capacity");
+  function capacityPath(name) { return configuredCeiling(name) === 0 ? "/capacity?max_lanes=0" : "/capacity"; }
   // #6061: the lower of the configured ceiling and the agent's own lane_target (from its last /capacity).
   function ceilingOf(name) {
     if (upgradeHold.has(name)) return 0;
