@@ -1,8 +1,9 @@
 name: CI
 
 # Runs the repo's unit-test suite (`npm test` = `node --test "bin/tests/**/*.test.mjs"`)
-# and every scripts/*.test.sh shell suite (`npm run test:sh`) on every PR and on
-# push to staging.
+# and every scripts/*.test.sh shell suite (`npm run test:sh`) on every PR into
+# staging or main and on push to staging. PRs into staging were unchecked before
+# merge until 2026-12-18 (lane and fix PRs merged without CI); they now run here too.
 #
 # Closes the visibility gap identified in forge#1581: before this workflow,
 # no CI job ran the suite at all, so failing tests (including CLI-breaking
@@ -18,13 +19,14 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]  # PR CI only on release PRs; staging is checked on push (owner, 2026-11-27)
+    branches: [staging, main]
   push:
     branches:
       - staging
 
+# One group per PR (a new push cancels the PR's superseded run) and one per pushed branch.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:

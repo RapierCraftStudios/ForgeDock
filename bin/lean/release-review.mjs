@@ -686,7 +686,7 @@ export function realSeam({ repo, def, env = process.env, laneStrip = [], cwd = p
         if (hit) return hit.number;
       } catch { /* no lookup: file a new one */ }
       const refs = blocking.length ? `\n\nBlocking findings filed separately: ${blocking.map((n) => `#${n}`).join(", ")}.` : "";
-      return this.fileIssue({ item: { title, severity: "HIGH", body: `${brief}${refs}\n\nFix them on the staging branch.` }, pr });
+      return this.fileIssue({ item: { title, severity: "HIGH", body: `${brief}${refs}\n\nFix them on the staging branch.\n\n<!-- FORGE:RELEASE_FIX pr=${pr} head=${head} -->` }, pr });
     },
     fileIssue: async ({ item, pr }) => {
       const dir = mkdtempSync(join(tmpdir(), "release-finding-"));

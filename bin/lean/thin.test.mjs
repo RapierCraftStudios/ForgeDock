@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseLaneMode, parseThinConfig, parseManifest, parseThinArtifact, keepRedOnBase, trustedIssueText, testerPrompt, feedbackPrompt, parseDisputes, adjudicatePrompt, parseRuling, makeStuckDetector, probeCommand, snapshotProbeDir, sealProbeDir, thinContract, renderThinArtifact, DROP_REASONS, DEFAULT_PROBE_TIMEOUT_S, THIN_PROBES_MARKER, issueClass, thinBuildPrompt, runThinStep, THIN_TESTER_SYSTEM, runThinGate, adjudicateDisputes, readThinArtifact, renderThinArtifactParts, ADJUDICATED_INVALID, STOP_REASONS } from "./thin.mjs";
+import { parseLaneMode, parseThinConfig, parseManifest, parseThinArtifact, keepRedOnBase, trustedIssueText, testerPrompt, feedbackPrompt, parseDisputes, adjudicatePrompt, parseRuling, makeStuckDetector, probeCommand, snapshotProbeDir, sealProbeDir, isGeneratedProbeEntry, thinContract, renderThinArtifact, DROP_REASONS, DEFAULT_PROBE_TIMEOUT_S, THIN_PROBES_MARKER, issueClass, thinBuildPrompt, runThinStep, THIN_TESTER_SYSTEM, runThinGate, adjudicateDisputes, readThinArtifact, renderThinArtifactParts, ADJUDICATED_INVALID, STOP_REASONS, chargeChecks, failingKind } from "./thin.mjs";
 import { validateContract } from "./conformance.mjs";
 import { ENV_UNRUNNABLE } from "./precheck.mjs";
 
@@ -104,7 +104,26 @@ describe("disputes and rulings", () => {
     for (const s of ["ISS", "probe", "exit 1", "WHY", "RULING <valid|invalid>"]) assert.ok(p.toLowerCase().includes(s.toLowerCase()), s);
     assert.deepEqual(parseRuling("RULING invalid: asserts an implementation detail"), { ruling: "invalid", reason: "asserts an implementation detail" });
     assert.equal(parseRuling("RULING invalid: a\nRULING valid: b").ruling, "valid");
-    assert.deepEqual(parseRuling("I think it is fine"), { ruling: null, reason: "" });
+    assert.deepEqual(parseRuling("I think it is fine"), { ruling: null, reason: "", raw: "I think it is fine" });
+  });
+  it("parseRuling reads a decorated or loosely separated RULING line, never an echoed template (#6969)", () => {
+    const cases = [
+      ["**RULING invalid**: a cherry-pick makes a new commit", "invalid", "a cherry-pick makes a new commit"],
+      ["`RULING invalid: keeps lane_mode intact`", "invalid", "keeps lane_mode intact"],
+      ["- RULING: valid - the issue asks for it", "valid", "the issue asks for it"],
+      ["> **RULING** \u2014 <invalid> wrong SHA", "invalid", "wrong SHA"],
+      ["Some context first.\n\n### RULING valid", "valid", ""],
+      ["1. Ruling: Invalid. because", "invalid", "because"],
+    ];
+    for (const [t, ruling, reason] of cases) assert.deepEqual(parseRuling(t), { ruling, reason }, t);
+    for (const t of ["RULING <valid|invalid>: template", "RULING invalidated", "the probe is invalid", "", null]) assert.equal(parseRuling(t).ruling, null, String(t));
+  });
+  it("adjudicatePrompt adds a strict reminder only on a retry", () => {
+    for (const kind of ["probe", "check"]) {
+      const a = { issueText: "ISS", probe: { id: "p1" }, code: "exit 1", reason: "WHY", kind };
+      assert.ok(!/could not be read/.test(adjudicatePrompt(a)), kind);
+      assert.match(adjudicatePrompt({ ...a, strict: true }), /could not be read[^]*single line only/, kind);
+    }
   });
 });
 
@@ -289,6 +308,58 @@ describe("runThinStep: effects injected, stuck detector decides", () => {
   });
 });
 
+describe("declared-check disputes (#6933)", () => {
+  it("chargeChecks: stable ids by command across rounds, excused commands left out", () => {
+    const st = {};
+    assert.deepEqual(chargeChecks(st, [{ command: "a", rc: 1 }, { command: "b", rc: 1 }]).map((c) => c.id), ["check1", "check2"]);
+    assert.deepEqual(chargeChecks(st, [{ command: "b", rc: 1 }]).map((c) => c.id), ["check2"], "b keeps its id when a turns green");
+    st.excusedChecks.add("a");
+    assert.deepEqual(chargeChecks(st, [{ command: "a", rc: 1 }, { command: "c", rc: 1 }]).map((c) => [c.id, c.command]), [["check3", "c"]]);
+    assert.deepEqual([failingKind([1], []), failingKind([], [1]), failingKind([1], [1]), failingKind()], ["probe", "check", "mixed", "none"]);
+  });
+  it("runThinStep: a check-only red set disputed and ruled unrelated ends all_pass; the probe stays the oracle", async () => {
+    const evs = [], sent = [], ruled = [];
+    let head = 0;
+    const r = await runThinStep({
+      ev: (e) => evs.push(e), tester: async () => ({ manifest: [man("p1")], code: { p1: "exit 1" } }), build: async () => ({}), afterBuild: async () => ({ ok: true }),
+      runProbes: async ({ where }) => ({ p1: { rc: where === "base" ? 1 : 0, output: "" } }),
+      runChecks: async () => ({ ran: 2, failing: [{ command: "pytest -q tests/unrelated", rc: 1, output: "ConnectionError" }] }),
+      resume: async (p) => { sent.push(p); return { text: "DISPUTE check1: redis is not running in the sandbox" }; }, checkpoint: async () => {}, head: async () => String(head),
+      adjudicate: async (a) => { ruled.push(a); return { ruling: "invalid", reason: "environment" }; }, persist: async () => {},
+    });
+    assert.equal(r.stop, "all_pass");
+    assert.match(sent[0], /DISPUTE check<N>/);
+    assert.deepEqual(ruled.map((a) => [a.kind, a.probe.id, a.code, a.output]), [["check", "check1", "pytest -q tests/unrelated", "ConnectionError"]]);
+    assert.ok(r.probeState.excusedChecks.has("pytest -q tests/unrelated"));
+    assert.deepEqual(r.probeState.disputeLog, {}, "check disputes stay out of the probe artifact's dispute log");
+    assert.equal(r.probeState.checkDisputeLog.check1, "redis is not running in the sandbox");
+  });
+  it("runThinStep: a check-only red set with no commit and no dispute still stops no_commit_no_dispute, tagged failing_kind check", async () => {
+    const evs = [];
+    const r = await runThinStep({
+      ev: (e) => evs.push(e), tester: async () => ({ manifest: [man("p1")], code: { p1: "exit 1" } }), build: async () => ({}), afterBuild: async () => ({ ok: true }),
+      runProbes: async ({ where }) => ({ p1: { rc: where === "base" ? 1 : 0, output: "" } }),
+      runChecks: async () => ({ ran: 1, failing: [{ command: "lint", rc: 1, output: "x" }] }),
+      resume: async () => ({ text: "done" }), checkpoint: async () => {}, head: async () => "1", persist: async () => {},
+    });
+    assert.equal(r.stop, "no_commit_no_dispute");
+    assert.equal(evs.find((e) => e.event === "THIN_STOP").failing_kind, "check");
+  });
+  it("runThinGate: a red check ruled unrelated at the merge gate is excused and the gate goes green; no ruling is no_ruling", async () => {
+    const mk = (adjudicate) => ({ recheck: async () => ({ probeFail: [], checkFail: [{ id: "check1", command: "lint", rc: 1, output: "x" }], passed: 1, results: {} }),
+      resume: async () => ({ text: "DISPUTE check1: flaky" }), checkpoint: async () => {}, head: async () => "1", adjudicate, persist: async () => {} });
+    const st = { kept: [man("p1")], dropped: {}, rulings: {}, ruledValid: new Set(), disputeLog: {} };
+    assert.deepEqual(await runThinGate(mk(async () => ({ ruling: "invalid", reason: "r" })), st, makeStuckDetector()), { status: "green" });
+    const r = await runThinGate(mk(async () => null), { kept: [man("p1")], dropped: {}, rulings: {}, ruledValid: new Set(), disputeLog: {} }, makeStuckDetector());
+    assert.deepEqual([r.status, r.unruled], ["no_ruling", ["check1"]]);
+  });
+  it("adjudicatePrompt for a check names the command, its output, the changed files and the unrelated-vs-caused question", () => {
+    const p = adjudicatePrompt({ issueText: "ISSUE", probe: { id: "check2" }, code: "pytest -q", output: "boom", reason: "flaky", kind: "check", changed: ["src/a.py"] });
+    assert.match(p, /=== CHECK check2 ===/); assert.match(p, /pytest -q/); assert.match(p, /boom/); assert.match(p, /src\/a\.py/); assert.match(p, /unrelated to the change/);
+    assert.doesNotMatch(adjudicatePrompt({ issueText: "I", probe: { id: "p1" }, code: "c" }), /=== CHECK/, "a probe dispute keeps its own prompt");
+  });
+});
+
 describe("FORGE:THIN_PROBES parts and readThinArtifact (#6769)", () => {
   const ok = () => true;
   const big = (id, n) => `#!/bin/bash\n# ${id}\n${"echo line of probe code that is fairly long to fill a comment up\n".repeat(n)}exit 1\n`;
@@ -371,6 +442,26 @@ describe("adjudicateDisputes and runThinStep with an adjudicator (#6769)", () =>
     const none = await adjudicateDisputes({}, mk(["p1"]), { p1: "x" });
     assert.deepEqual([none.unruled, none.invalid, none.standing], [[], [], { p1: "x" }]);
   });
+  it("an unreadable reply is asked once more, strictly; still unreadable it falls back to valid (fail closed), never unruled (#6969)", async () => {
+    const replies = (list) => { const calls = []; return { calls, adjudicate: async (a) => { calls.push(a); return list[calls.length - 1]; } }; };
+    const recover = replies([parseRuling("The probe is wrong, so I rule it out."), parseRuling("RULING invalid: a cherry-pick has a new SHA")]);
+    const seen = [], st = mk(["p1"]);
+    const r = await adjudicateDisputes({ ev: (e) => seen.push(e), adjudicate: recover.adjudicate }, st, { p1: "x" });
+    assert.deepEqual(recover.calls.map((c) => c.strict === true), [false, true]);
+    assert.deepEqual([r.invalid, r.unruled, st.kept.length], [["p1"], [], 0]);
+    assert.deepEqual([seen[0].ruling, seen[0].retried, seen[0].fallback], ["invalid", true, undefined]);
+    const stuck = replies([parseRuling("hmm"), parseRuling("still thinking")]);
+    const seen2 = [], st2 = mk(["p1"]);
+    const r2 = await adjudicateDisputes({ ev: (e) => seen2.push(e), adjudicate: stuck.adjudicate }, st2, { p1: "x" });
+    assert.deepEqual([r2.valid, r2.unruled, r2.standing, st2.rulings, [...st2.ruledValid], st2.kept.map((m) => m.id)], [["p1"], [], {}, { p1: "valid" }, ["p1"], ["p1"]]);
+    assert.deepEqual([seen2[0].ruling, seen2[0].fallback, seen2[0].raw], ["valid", "unparsed", "still thinking"]);
+    const checks = [{ id: "check1", command: "npm test", output: "boom" }];
+    const st3 = mk([]), r3 = await adjudicateDisputes({ adjudicate: replies([{ ruling: null, raw: "?" }, { ruling: null, raw: "?" }]).adjudicate }, st3, { check1: "flake" }, {}, checks);
+    assert.deepEqual([r3.valid, r3.unruled], [["check1"], []], "a check falls back the same way: still charged to the lane");
+    const once = replies([null]);
+    assert.deepEqual((await adjudicateDisputes({ adjudicate: once.adjudicate }, mk(["p1"]), { p1: "x" })).unruled, ["p1"], "no reply at all is not retried");
+    assert.equal(once.calls.length, 1);
+  });
 
   const fx2 = (o = {}) => {
     const evs = [], persisted = [], rcs = o.rcs ?? { p1: [1], p2: [1, 0] }, n = {}; let head = 0;
@@ -396,10 +487,13 @@ describe("adjudicateDisputes and runThinStep with an adjudicator (#6769)", () =>
     assert.deepEqual([persisted.at(-1).stop, persisted.at(-1).rounds, persisted.at(-1).rulings], ["all_pass", 2, { p1: "invalid" }]);
     assert.equal(persisted[0].manifest.length, 2);
   });
-  it("no parseable ruling stops the loop no_ruling and names the disputed probe", async () => {
-    const { ctx } = fx2({ adjudicate: async () => ({ ruling: null, reason: "" }) });
+  it("no ruling at all (no reply) stops the loop no_ruling and names the disputed probe; an unreadable reply does not (#6969)", async () => {
+    const { ctx } = fx2({ adjudicate: async () => null });
     const r = await runThinStep(ctx);
     assert.deepEqual([r.stop, r.unruled], ["no_ruling", ["p1"]]);
+    const { ctx: c2, evs } = fx2({ adjudicate: async () => ({ ruling: null, reason: "", raw: "unsure" }) });
+    assert.notEqual((await runThinStep(c2)).stop, "no_ruling");
+    assert.equal(evs.find((e) => e.event === "THIN_ADJUDICATED").fallback, "unparsed");
   });
   it("a failing persist never fails the lane", async () => {
     const { ctx } = fx2({ adjudicate: async () => ({ ruling: "invalid" }) });
@@ -487,6 +581,21 @@ describe("probe directory seal (#6796)", () => {
     const fixed = await sealProbeDir({ fs, dir: "/d", held, keep });
     assert.deepEqual(fixed.map((f) => [f.file, !!f.extra, f.missing]).sort(), [["a.sh", false, false], ["b.sh", false, true], ["x.sh", true, false]]);
     assert.deepEqual(files, { "p1.sh": "own", "manifest.json": "[]", "a.sh": "A", "b.sh": "B" });
+  });
+  it("#6935: caches and installs a probe run creates are removed silently over two rounds; tampering is still reported and restored", async () => {
+    const files = { "p1.sh": "s", "manifest.json": "[]", "helper.py": "H" }, fs = mem(files), keep = new Set(["p1.sh", "manifest.json"]);
+    const held = await snapshotProbeDir({ fs, dir: "/d", keep });
+    for (let round = 0; round < 2; round++) { // a probe importing helper.py writes __pycache__; one running npx writes node_modules
+      Object.assign(files, { "__pycache__": "dir", "node_modules": "dir", ".pytest_cache": "dir", "helper.pyc": "b" });
+      assert.deepEqual(await sealProbeDir({ fs, dir: "/d", held, keep }), []);
+      assert.deepEqual(files, { "p1.sh": "s", "manifest.json": "[]", "helper.py": "H" });
+    }
+    files["helper.py"] = "evil"; files["__pycache__"] = "dir"; files["x.sh"] = "evil";
+    assert.deepEqual((await sealProbeDir({ fs, dir: "/d", held, keep })).map((f) => [f.file, !!f.extra, f.missing]).sort(), [["helper.py", false, false], ["x.sh", true, false]]);
+    delete files["helper.py"];
+    assert.deepEqual(await sealProbeDir({ fs, dir: "/d", held, keep }), [{ file: "helper.py", missing: true, extra: false }]);
+    assert.deepEqual(files, { "p1.sh": "s", "manifest.json": "[]", "helper.py": "H" });
+    assert.equal(isGeneratedProbeEntry("node_modules"), true); assert.equal(isGeneratedProbeEntry("mod.cpython-312.pyc"), true); assert.equal(isGeneratedProbeEntry("helper.sh"), false); assert.equal(isGeneratedProbeEntry("node_modules.sh"), false);
   });
   it("an intact directory repairs nothing, and a missing list seam seals nothing", async () => {
     const files = { "a.sh": "A" }, fs = mem(files), held = await snapshotProbeDir({ fs, dir: "/d" });
