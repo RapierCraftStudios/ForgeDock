@@ -1792,11 +1792,11 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     try { open = await reconcile.list(); } catch { open = null; } // a failed read never makes anything leave
     const labels = new Map((open ?? []).map((o) => [o.number, o.labels ?? []]));
     const ex = open?.excluded; // #6682: surface what the selector dropped; release holds past their FORGE:HOLD expiry (needs reconcile.gh)
-    if (ex && (ex.held || ex.waitingDependency || ex.invalid)) {
+    if (ex && (ex.held || ex.waitingDependency || ex.invalid || ex.merged)) {
       const rel = ex.heldNumbers?.length && typeof reconcile.gh === "function" ? releaseExpired(ex.heldNumbers, reconcile.gh, { now: now(), repo: reconcile.repo }) : [];
       if (ex.heldNumbers?.length && typeof reconcile.gh === "function") { const ownerless = (await holdReport(ex.heldNumbers.filter((n) => !rel.includes(n)), reconcile.gh, { now: now(), repo: reconcile.repo })).filter((h) => h.ownerless && !h.expired); const k = ownerless.map((h) => h.number).join(","); if (k !== lastOwnerless) { lastOwnerless = k; for (const l of holdReportLines(ownerless)) decided({ what: l, why: "an ownerless hold never expires: escalated to the operator" }); } }
-      const sig = `${ex.held - rel.length}/${ex.waitingDependency}/${ex.invalid}/${rel.join(",")}`;
-      if (sig !== lastExcluded) { lastExcluded = sig; decided({ what: `selector excludes ${ex.held - rel.length} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid${rel.length ? `; released expired holds ${rel.map((n) => `#${n}`).join(", ")}` : ""}`, why: "standing selectors must not silently drain" }); }
+      const sig = `${ex.held - rel.length}/${ex.waitingDependency}/${ex.invalid}/${ex.merged ?? 0}/${rel.join(",")}`;
+      if (sig !== lastExcluded) { lastExcluded = sig; decided({ what: `selector excludes ${ex.held - rel.length} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid${ex.merged ? `, ${ex.merged} merged awaiting release (workflow:merged)` : ""}${rel.length ? `; released expired holds ${rel.map((n) => `#${n}`).join(", ")}` : ""}`, why: "standing selectors must not silently drain" }); }
     }
     if (open) {
       const { join, leave } = diffSelection({ open, members: [...set], pending, running, results, matched: selMatched });

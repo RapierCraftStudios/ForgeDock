@@ -27,8 +27,11 @@ import { fixSha, readProbeConfig, resolveDefaultBranch, spawnProbe, clearAwaitin
 import { REMEDIATION_TRACKED_MARKER } from "./issuewatch-reconcile.mjs";
 import { AWAITING_PROMOTION_LABEL } from "./prefilter.mjs";
 import { evaluateHold, WAITING_DEPENDENCY_LABEL } from "./promotion-evidence.mjs";
+import { mergedEvidence } from "./merged-park.mjs";
 
 export const MERGED_LABELS = ["workflow:merged", "workflow:merged-unverified"];
+/** #6973: the most issues one pass may close; the rest are reported `capped` and close on a later pass (schedd runs every 15 min). */
+export const DEFAULT_MAX_CLOSE = 10;
 const CHECK_RE = /\[check:\s*([a-z0-9][a-z0-9._-]{0,63})\s*\]/g;
 const short = (s) => String(s ?? "").slice(0, 12);
 const labelsOf = (iss) => (iss?.labels ?? []).map((l) => String(l?.name ?? l));
@@ -70,6 +73,15 @@ async function readIssue(n, repo, io) {
   return { ...iss, number: n, comments: raw.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l)) };
 }
 
+/** The issue as mergedEvidence reads it; `workflow:merged-unverified` counts as the merged label. Null (unreadable) lets mergedEvidence read it. */
+async function mergedView(n, repo, io) {
+  try {
+    const v = JSON.parse(String(await io.gh(["issue", "view", String(n), "-R", repo, "--json", "state,body,labels,closedByPullRequestsReferences"])));
+    const names = labelsOf(v);
+    return names.includes("workflow:merged-unverified") && !names.includes("workflow:merged") ? { ...v, labels: [...(v.labels ?? []), { name: "workflow:merged" }] } : v;
+  } catch { return null; }
+}
+
 async function openMerged(repo, io, limit) {
   const seen = new Set();
   for (const label of MERGED_LABELS) {
@@ -106,7 +118,7 @@ async function tickRollup({ io, repo, iss, ids }) {
  * Reconcile the open merged issues against the live SHA. @returns {Promise<{live: ?string, reason?: string, rows: Array<{issue, outcome, detail}>}>}
  * Outcomes: unresolved | awaiting-promotion | monitoring | failed | failed-earlier | missing-check | tracked | verified | error.
  */
-export async function reconcileLive({ repo, io, cwd = process.cwd(), dryRun = false, config = readProbeConfig(cwd), env = process.env, spawn, defaultBranch, limit = 200 }) {
+export async function reconcileLive({ repo, io, cwd = process.cwd(), dryRun = false, config = readProbeConfig(cwd), env = process.env, spawn, defaultBranch, limit = 200, maxClose = DEFAULT_MAX_CLOSE }) {
   const def = defaultBranch ?? await resolveDefaultBranch({ repo, io, cwd });
   if (!def) return { live: null, reason: "default branch unknown", rows: [] };
   const cmd = await liveReleaseCommand({ io, cwd, defaultBranch: def });
@@ -117,15 +129,18 @@ export async function reconcileLive({ repo, io, cwd = process.cwd(), dryRun = fa
   if (!(await hasCommit(io, live, cwd))) return { live, reason: `live SHA ${short(live)} is not in this clone (fetch first): nothing reconciled`, rows: [] };
   const checks = await checksAt((a, o) => io.git(a, o), [`origin/${def}`], cwd);
   const rows = [];
+  const budget = { left: Math.max(0, Number.isFinite(Number(maxClose)) ? Math.floor(Number(maxClose)) : DEFAULT_MAX_CLOSE), max: maxClose };
   for (const n of await openMerged(repo, io, limit)) {
-    try { rows.push(await reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, live, checks, def })); }
+    try { rows.push(await reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, live, checks, def, budget })); }
     catch (e) { rows.push({ issue: n, outcome: "error", detail: String(e?.message ?? e).split("\n")[0].slice(0, 200) }); }
   }
   return { live, rows };
 }
 
-async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, live, checks, def }) {
+async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, live, checks, def, budget }) {
   const row = (outcome, detail = "") => ({ issue: n, outcome, detail });
+  // #6973: an issue reopened after its merge is new work: its `workflow:merged` is stale, so nothing here touches it (unreadable: skipped too)
+  if (!(await mergedEvidence({ gh: io.gh, repo, issue: n, view: await mergedView(n, repo, io) }))) return row("reopened", "reopened after its merge (or its merge history is unreadable): new work, not reconciled");
   const iss = await readIssue(n, repo, io);
   const labels = labelsOf(iss);
   const fix = await fixSha(iss, io, repo);
@@ -147,6 +162,8 @@ async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, li
   const ids = verified ? [] : checkIdsOf(iss.body);
   const missing = ids.filter((id) => !checks[id]);
   if (missing.length) return row("missing-check", `names ${missing.map((m) => `[check:${m}]`).join(", ")} but ${CHECKS_FILE} on ${def} has no such entry`);
+  if (!verified && !ids.length && hasHandOff(iss.comments)) return row("tracked", "no checks and a FORGE:TRACKED hand-off: left open");
+  if (budget && budget.left <= 0) return row("capped", `close cap (${budget.max} per run) reached: left for the next run`);
   const windowed = ids.filter((id) => checks[id].forMs), now = ids.filter((id) => !checks[id].forMs);
   const results = now.length ? await runNamedChecks({ ids: now, checks, cwd, config, env, spawn }) : [];
   const failed = results.filter((r) => r.result !== "pass");
@@ -162,7 +179,7 @@ async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, li
     if (!dryRun) await addMonitoringLabel({ io, repo, issue: n });
     return row("monitoring", `windowed ${windowed.join(", ")}: left open under monitoring`);
   }
-  if (!verified && !ids.length && hasHandOff(iss.comments)) return row("tracked", "no checks and a FORGE:TRACKED hand-off: left open");
+  if (budget) budget.left -= 1;
   if (dryRun) return row("verified", `live ${short(live)}${ids.length ? `, ${ids.length} check(s) passed` : ", no checks"} (dry run: not closed)`);
   const note = ids.length ? `${ids.map((i) => `\`${i}\``).join(", ")} passed against the live release.` : "No post-deploy checks and no hand-off: closed once the fix is live.";
   if (!verified) await io.gh(["issue", "comment", String(n), "-R", repo, "--body", `${verifiedMarker(live)}\n## Live and verified\nThe fix \`${short(fix)}\` is in the live release \`${short(live)}\`. ${note}`]);
@@ -171,7 +188,7 @@ async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, li
   return row("verified", `closed at live ${short(live)}${verified ? " (already verified)" : ""}`);
 }
 
-const GROUPS = [["verified", "verified and closed"], ["failed", "failed (post-deploy-failed)"], ["awaiting-promotion", "awaiting promotion"], ["monitoring", "monitoring"], ["tracked", "tracked hand-off"], ["missing-check", "missing check"], ["failed-earlier", "failed earlier"], ["unresolved", "unresolved fix"], ["error", "error"]];
+const GROUPS = [["verified", "verified and closed"], ["failed", "failed (post-deploy-failed)"], ["awaiting-promotion", "awaiting promotion"], ["monitoring", "monitoring"], ["tracked", "tracked hand-off"], ["missing-check", "missing check"], ["failed-earlier", "failed earlier"], ["unresolved", "unresolved fix"], ["reopened", "reopened after merge (skipped)"], ["capped", "over the close cap (next run)"], ["error", "error"]];
 
 /** One line: `live <sha>: verified 2, awaiting promotion 1`, the no-op reason, or "" when nothing was open. */
 export function formatReconcileSummary({ live, reason, rows = [] } = {}) {

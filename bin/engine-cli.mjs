@@ -1586,7 +1586,7 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   const c = batchMod.coverage({ state: st, open });
   const n = (k) => c[k].length;
   if (open.excluded?.heldNumbers?.length) { const { holdReport, holdReportLines } = await import("./lean/hold.mjs"); for (const l of holdReportLines(await holdReport(open.excluded.heldNumbers, (a) => io.gh(a[0] === "api" ? a : [...a, "-R", plan.repo]), { repo: plan.repo }))) print(l); } // #6682: expired / ownerless holds
-  const ex = open.excluded; if (ex && (ex.held || ex.waitingDependency || ex.invalid)) print(`excluded by the selector: ${ex.held} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid`); // #6682
+  const ex = open.excluded; if (ex && (ex.held || ex.waitingDependency || ex.invalid || ex.merged)) print(`excluded by the selector: ${ex.held} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid${ex.merged ? `, ${ex.merged} merged awaiting release (workflow:merged)` : ""}`); // #6682, #6973
   print(`batch ${id} selector '${select}': ${open.length} matching open = ${n("running")} running + ${n("claimed")} claimed + ${n("queued")} queued + ${n("backingOff")} backing-off + ${n("waitingDeps")} waiting on deps + ${n("humanBlocked")} human-blocked + ${n("unscheduled")} unscheduled`);
   if (c.humanBlocked.length) print(`human-blocked: ${c.humanBlocked.map((x) => `#${x} (${c.reasons?.[x] ?? "needs a human"})`).join(", ")}; \`--requeue\` or \`--release\` lifts it`);
   for (const x of c.claimed) print(`  #${x}: ${c.reasons[x]}`); // #6799
@@ -3115,7 +3115,15 @@ async function scheddDue() {
   await sweepParkedFollowups({ repo, io: leanIo }); // #4689: re-queue parked post-deploy follow-ups on the same pass
   await sweepOrphanPrFollowups({ repo, io: leanIo }); // #5505: close open PRs whose issue is closed
   try { const rr = await import("./lean/rollup-runner.mjs"); await rr.sweepRollups({ repo, cwd: process.cwd(), io: leanIo, minIntervalMs: rr.DAILY_MS }); } catch { /* best effort (#6716): daily rollup measurement */ }
-  try { const { reconcileLive } = await import("./lean/live-reconcile.mjs"); await reconcileLive({ repo, io: leanIo, cwd: process.cwd() }); } catch { /* best effort (#6973): merged issues close once live and verified; an unknown live SHA is a no-op */ }
+  // #6973: a reopened issue sheds its stale workflow:merged first (selectors skip merged issues; the reconcile skips reopened ones), then
+  // merged issues close once live and verified, at most DEFAULT_MAX_CLOSE per pass; the summary and any capped issues go to the daemon log
+  try { const { repairReopenedTerminal } = await import("./lean/merged-park.mjs"); for (const r of await repairReopenedTerminal({ gh: (a) => leanIo.gh(a), repo })) console.log(`schedd due: #${r.issue} reopened after its merge: removed ${r.removed.join(", ")}`); } catch { /* best effort (#6681) */ }
+  try {
+    const { reconcileLive, formatReconcileSummary } = await import("./lean/live-reconcile.mjs");
+    const res = await reconcileLive({ repo, io: leanIo, cwd: process.cwd() });
+    if (res.live && res.rows.some((r) => r.outcome !== "awaiting-promotion" && r.outcome !== "tracked")) console.log(`schedd due: ${formatReconcileSummary(res)}`);
+    for (const r of res.rows) if (r.outcome === "verified" || r.outcome === "capped" || r.outcome === "error") console.log(`schedd due: live reconcile #${r.issue} → ${r.outcome}${r.detail ? ` (${r.detail})` : ""}`);
+  } catch { /* best effort: an unknown live SHA is a no-op */ }
   try { const prem = await import("./lean/needs-human-premise.mjs"); await prem.sweepPremises({ repo, io: { gh: (a) => leanIo.gh(a), pkgVersion: prem.registryPkgVersion } }); } catch { /* best effort (#4725) */ } // clear needs-human whose recorded premise now holds
   try { // #4894: opt-in nightly live selftest (forge.yaml selftest.nightly_interval_hours); best effort
     const { nightlyDue, launchNightly } = await import("./lean/selftest-nightly.mjs");

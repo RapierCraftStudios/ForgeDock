@@ -152,25 +152,29 @@ const sameSha = (a, b) => !!a && !!b && (a.startsWith(b) || b.startsWith(a));
 export const closesRe = (n) => new RegExp(`\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\b:?\\s+(?:[\\w.-]+/[\\w.-]+)?#${n}(?!\\d)`, "i");
 
 /**
- * The fix commit: latest trusted FORGE:TRAJECTORY or FORGE:AWAITING_RELEASE (#6973) `merged at <sha>`, else the latest merged PR closing #N's
- * merge commit, else (#6973: a lane PR opened with `Refs #N` carries no closing keyword) the latest merged PR of the lane branch `feat/issue-<N>-lean`.
+ * The fix commit: the NEWEST merge among the trusted FORGE:TRAJECTORY / FORGE:AWAITING_RELEASE (#6973) `merged at <sha>` comments, the
+ * merged PRs closing #N, and (#6973: a lane PR opened with `Refs #N` carries no closing keyword) the merged PRs of the lane branch
+ * `feat/issue-<N>-lean`. Newest by time (comment `created_at`, PR `mergedAt`), so a later fix after a reopen wins over the first
+ * one; equal or missing times keep that order of preference.
  */
 export async function fixSha(iss, io, repo) {
+  const cands = [];
+  const at = (t) => { const ms = Date.parse(t ?? ""); return Number.isFinite(ms) ? ms : 0; };
   for (const c of [...(iss?.comments ?? [])].reverse()) {
     const b = String(c?.body ?? "");
     if (!(b.includes("FORGE:TRAJECTORY") || b.includes(AWAITING_RELEASE_MARKER)) || !isTrustedComment(c)) continue;
     const m = /merged at ([0-9a-f]{7,40})\b/.exec(b);
-    if (m) return m[1];
+    if (m) { cands.push({ sha: m[1], at: at(c.created_at), rank: 0 }); break; }
   }
-  const newest = (prs, keep) => (Array.isArray(prs) ? prs : []).filter((p) => p?.mergeCommit?.oid && keep(p)).sort((a, b) => String(b.mergedAt ?? "").localeCompare(String(a.mergedAt ?? "")))[0]?.mergeCommit?.oid ?? null;
+  const prs = (list, keep, rank) => { for (const p of Array.isArray(list) ? list : []) if (p?.mergeCommit?.oid && keep(p)) cands.push({ sha: p.mergeCommit.oid, at: at(p.mergedAt), rank }); };
   try {
-    const prs = JSON.parse(String(await io.gh(["pr", "list", "-R", repo, "--state", "merged", "--search", `#${iss.number}`, "--json", "number,title,body,mergeCommit,mergedAt", "--limit", "20"])));
-    const hit = newest(prs, (p) => closesRe(iss.number).test(`${p.title ?? ""}\n${p.body ?? ""}`));
-    if (hit) return hit;
-  } catch { /* the lane branch below */ }
+    prs(JSON.parse(String(await io.gh(["pr", "list", "-R", repo, "--state", "merged", "--search", `#${iss.number}`, "--json", "number,title,body,mergeCommit,mergedAt", "--limit", "20"]))), (p) => closesRe(iss.number).test(`${p.title ?? ""}\n${p.body ?? ""}`), 1);
+  } catch { /* the other sources */ }
   try {
-    return newest(JSON.parse(String(await io.gh(["pr", "list", "-R", repo, "--state", "merged", "--head", `feat/issue-${iss.number}-lean`, "--json", "number,mergeCommit,mergedAt", "--limit", "20"]))), () => true);
-  } catch { return null; }
+    prs(JSON.parse(String(await io.gh(["pr", "list", "-R", repo, "--state", "merged", "--head", `feat/issue-${iss.number}-lean`, "--json", "number,mergeCommit,mergedAt", "--limit", "20"]))), () => true, 2);
+  } catch { /* the other sources */ }
+  cands.sort((a, b) => b.at - a.at || a.rank - b.rank);
+  return cands[0]?.sha ?? null;
 }
 
 /** True when `sha` is an ancestor of origin/<defaultBranch>; any git failure (unknown object) is false. */

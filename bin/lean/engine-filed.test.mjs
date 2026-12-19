@@ -173,8 +173,8 @@ describe("#6682 selector excluded counts", () => {
     ];
     const out = parseSelected(JSON.stringify(rows));
     assert.deepEqual(out.map((x) => x.number), [1, 3, 4]);
-    assert.deepEqual(out.excluded, { held: 1, heldNumbers: [2], waitingDependency: 1, invalid: 1 });
-    assert.deepEqual(excludedCounts([{ number: 9, labels: lbl("bug") }]), { held: 0, heldNumbers: [], waitingDependency: 0, invalid: 0 });
+    assert.deepEqual(out.excluded, { held: 1, heldNumbers: [2], waitingDependency: 1, invalid: 1, merged: 0 });
+    assert.deepEqual(excludedCounts([{ number: 9, labels: lbl("bug") }]), { held: 0, heldNumbers: [], waitingDependency: 0, invalid: 0, merged: 0 });
   });
 });
 
