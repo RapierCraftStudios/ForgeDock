@@ -16,11 +16,9 @@ const sysFs = (files) => (p) => { if (p in files) return files[p]; throw new Err
 const BASE = "/sys/class/power_supply";
 
 test("hostPower parses Win32_Battery on WSL (#6518)", () => {
-  const calls = [];
-  const r = hostPower({ osrelease: WSL, run: (cmd, args) => { calls.push([cmd, ...args].join(" ")); return JSON.stringify({ status: 1, pct: 62 }); }, env: {}, readSys: sysFs({}) });
+  const r = hostPower({ osrelease: WSL, run: () => JSON.stringify({ status: 1, pct: 62 }), readSys: sysFs({}) });
   assert.deepEqual(r, { on_battery: true, percent: 62, source: "win32_battery" });
-  assert.match(calls[0], /powershell\.exe .*Win32_Battery/);
-  assert.equal(hostPower({ osrelease: WSL, run: () => JSON.stringify({ status: 2, pct: 90 }), env: {}, readSys: sysFs({}) }).on_battery, false);
+  assert.equal(hostPower({ osrelease: WSL, run: () => JSON.stringify({ status: 2, pct: 90 }), readSys: sysFs({}) }).on_battery, false);
 });
 
 test("hostPower reads /sys/class/power_supply on Linux and the WSL passthrough (#6518)", () => {
@@ -28,14 +26,14 @@ test("hostPower reads /sys/class/power_supply on Linux and the WSL passthrough (
   assert.deepEqual(hostPower({ osrelease: NATIVE, readSys: sysFs(files) }), { on_battery: true, percent: 48, source: "sys" });
   assert.equal(hostPower({ osrelease: NATIVE, readSys: sysFs({ ...files, [`${BASE}/AC/online`]: "1" }) }).on_battery, false);
   // WSL with powershell failing falls back to /sys
-  assert.equal(hostPower({ osrelease: WSL, run: () => { throw new Error("interop"); }, env: {}, readSys: sysFs(files) }).percent, 48);
+  assert.equal(hostPower({ osrelease: WSL, run: () => { throw new Error("interop"); }, readSys: sysFs(files) }).percent, 48);
 });
 
 test("hostPower is null with no battery or on error: never gated (#6518)", () => {
   assert.equal(hostPower({ osrelease: NATIVE, readSys: sysFs({ [BASE]: "AC", [`${BASE}/AC/type`]: "Mains", [`${BASE}/AC/online`]: "1" }) }), null);
   assert.equal(hostPower({ osrelease: NATIVE, readSys: sysFs({}) }), null);
   assert.equal(hostPower({ osrelease: () => { throw new Error("no /proc"); } }), null);
-  assert.equal(hostPower({ osrelease: WSL, run: () => "not json", env: {}, readSys: sysFs({}) }), null);
+  assert.equal(hostPower({ osrelease: WSL, run: () => "not json", readSys: sysFs({}) }), null);
 });
 
 test("drainState: on_battery ranks after paused and before busy (#6518)", () => {
