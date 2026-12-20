@@ -9,7 +9,7 @@
  *    for an open issue gets the same record a lane merge leaves: `workflow:merged` plus one FORGE:AWAITING_RELEASE note
  *    (`merged at <sha>`), so the live reconcile closes it once that commit is live. GitHub ignores closing keywords on a
  *    non-default base; `Refs #N` is never tracked (a reference is not a claim to fix). Lane PRs (`feat/issue-N-lean`) are skipped:
- *    the lane posts its own note. `trackIssue` (`forgedock close track <issue> --pr <n>`) does it for one named PR.
+ *    the lane posts its own note; an issue under an operator hold (`forge:hold`) is skipped. `trackIssue` (`forgedock close track <issue> --pr <n>`) does it for one named PR.
  * 3. The live reconcile (live-reconcile.mjs `reconcileLive`, capped closes).
  *
  * schedd runs the pass only when the live SHA changed since its last pass or `DUE_EVERY_MS` elapsed (`dueGate`): a full pass reads
@@ -20,6 +20,7 @@ import { repairReopenedTerminal } from "./merged-park.mjs";
 import { reconcileLive, readLiveSha } from "./live-reconcile.mjs";
 import { resolveDefaultBranch } from "./probe.mjs";
 import { isTrustedComment } from "../engine/phases.mjs";
+import { isHeld } from "./hold.mjs";
 
 export const DUE_EVERY_MS = 6 * 60 * 60 * 1000;
 export const TRACK_DAYS = 14;
@@ -82,7 +83,8 @@ export async function trackClosingMerges({ repo, io, def, days = TRACK_DAYS, dry
     .sort((a, b) => ms(a.mergedAt) - ms(b.mergedAt)); // oldest first, so a newer merge's note is the newer one
   const rows = [];
   if (!hand.length) return rows;
-  const open = new Set(JSON.parse(String(await gh(["issue", "list", "-R", repo, "--state", "open", "--limit", "5000", "--json", "number"])) || "[]").map((i) => Number(i.number)));
+  // an operator hold (forge:hold) owns the issue: never recorded here
+  const open = new Set(JSON.parse(String(await gh(["issue", "list", "-R", repo, "--state", "open", "--limit", "5000", "--json", "number,labels"])) || "[]").filter((i) => !isHeld(i)).map((i) => Number(i.number)));
   for (const p of hand) {
     for (const n of p.refs) {
       if (!open.has(n)) continue;

@@ -9,14 +9,14 @@ const SHA = "abcdef1234567890abcdef1234567890abcdef12";
 const NOW = Date.parse("2026-12-20T12:00:00Z");
 
 /** A fake GitHub: `prs` (merged PR list rows), `open` issue numbers, `notes`/`reopens` per issue; records comments and edits. */
-function world({ prs = [], open = [7], notes = {}, reopens = {}, prView = {}, states = {} } = {}) {
+function world({ prs = [], open = [7], notes = {}, reopens = {}, prView = {}, states = {}, held = [] } = {}) {
   const w = { calls: [], comments: [], edits: [] };
   w.gh = async (a) => {
     w.calls.push(a);
     if (a[0] === "repo" && a[1] === "view") return "main\n";
     if (a[0] === "pr" && a[1] === "list") return JSON.stringify(prs);
     if (a[0] === "pr" && a[1] === "view") return JSON.stringify(prView[a[2]] ?? {});
-    if (a[0] === "issue" && a[1] === "list") return JSON.stringify(open.map((number) => ({ number })));
+    if (a[0] === "issue" && a[1] === "list") return JSON.stringify(open.map((number) => ({ number, labels: held.includes(number) ? [{ name: "forge:hold" }] : [{ name: "bug" }] })));
     if (a[0] === "issue" && a[1] === "view") return JSON.stringify({ state: states[a[2]] ?? "OPEN" });
     if (a[0] === "api" && /\/comments$/.test(a[1])) { const n = Number(a[1].match(/issues\/(\d+)/)[1]); return (notes[n] ?? []).map((c) => JSON.stringify(c)).join("\n"); }
     if (a[0] === "api" && /\/events$/.test(a[1])) { const n = Number(a[1].match(/issues\/(\d+)/)[1]); return (reopens[n] ?? []).join("\n"); }
@@ -49,8 +49,8 @@ describe("#6975 trackClosingMerges: a hand merge into a non-default branch is re
     const q = w.calls.find((c) => c[0] === "pr" && c[1] === "list");
     assert.equal(q[q.indexOf("--search") + 1], "merged:>=2026-12-06 -base:main");
   });
-  it("skips lane PRs, PRs into the default branch, Refs-only PRs and closed issues", async () => {
-    const w = world({ prs: [hand({ number: 1, headRefName: "feat/issue-7-lean" }), hand({ number: 2, baseRefName: "main" }), hand({ number: 3, body: "Refs #7" }), hand({ number: 4, body: "Closes #99" })], open: [7] });
+  it("skips lane PRs, PRs into the default branch, Refs-only PRs, closed issues and issues under forge:hold", async () => {
+    const w = world({ prs: [hand({ number: 1, headRefName: "feat/issue-7-lean" }), hand({ number: 2, baseRefName: "main" }), hand({ number: 3, body: "Refs #7" }), hand({ number: 4, body: "Closes #99" }), hand({ number: 5, body: "Closes #8" })], open: [7, 8], held: [8] });
     assert.deepEqual(await track(w), []);
     assert.deepEqual([w.comments, w.edits], [[], []]);
   });
