@@ -2942,7 +2942,13 @@ export function makeDispatchCheck({ gh, reader = null, repo, owner: batchOwner =
     if (pr !== null && state === "OPEN") {
       const mergedAt = Date.parse(prs[0]?.mergedAt ?? "");
       const reopened = await lastReopen(n);
-      if (reopened === null || !Number.isFinite(mergedAt) || reopened > mergedAt) return null;
+      if (reopened === null || !Number.isFinite(mergedAt)) return null;
+      if (reopened > mergedAt) {
+        // #6973: a trusted FORGE:AWAITING_RELEASE note newer than the reopen: still merged, awaiting release (the reopen undid a premature close)
+        const { awaitingNoteAt } = await import("./lean/merged-park.mjs");
+        const note = await awaitingNoteAt({ gh, repo, issue: n }).catch(() => null);
+        if (!(note > reopened)) return null;
+      }
     }
     // #5592: a merged or closed issue keeps no needs-human / parked:* / remediation-queue (a verify reopen returned null above)
     if (pr !== null || state === "CLOSED") { const { clearPipelineLabels } = await import("./lean/statuscomment.mjs"); await clearPipelineLabels({ gh, repo, issue: n, labels: iss?.labels }); }
@@ -3104,6 +3110,9 @@ export function formatReclaimed(r) {
   return `reclaimed: ${r.items} item(s), ${size} (preflight ${r.preflight}, admissions ${r.admissions})`;
 }
 
+/** #6975: schedd's live-SHA gate for the close-once-live pass (one per daemon process). */
+let scheddDueGate = null;
+
 /** #4627: the daemon's timer callback: re-run the due windowed post-deploy checks of the cwd repo. No repo, no work. */
 async function scheddDue() {
   const io = makeIo();
@@ -3115,14 +3124,21 @@ async function scheddDue() {
   await sweepParkedFollowups({ repo, io: leanIo }); // #4689: re-queue parked post-deploy follow-ups on the same pass
   await sweepOrphanPrFollowups({ repo, io: leanIo }); // #5505: close open PRs whose issue is closed
   try { const rr = await import("./lean/rollup-runner.mjs"); await rr.sweepRollups({ repo, cwd: process.cwd(), io: leanIo, minIntervalMs: rr.DAILY_MS }); } catch { /* best effort (#6716): daily rollup measurement */ }
-  // #6973: a reopened issue sheds its stale workflow:merged first (selectors skip merged issues; the reconcile skips reopened ones), then
-  // merged issues close once live and verified, at most DEFAULT_MAX_CLOSE per pass; the summary and any capped issues go to the daemon log
-  try { const { repairReopenedTerminal } = await import("./lean/merged-park.mjs"); for (const r of await repairReopenedTerminal({ gh: (a) => leanIo.gh(a), repo })) console.log(`schedd due: #${r.issue} reopened after its merge: removed ${r.removed.join(", ")}`); } catch { /* best effort (#6681) */ }
+  // #6973/#6975: the close-once-live pass (live-due.mjs: reopen repair, closing-keyword sweep of hand merges, capped live reconcile),
+  // only when the live SHA moved or every DUE_EVERY_MS; the summary and every verified/capped/error row go to the daemon log
   try {
-    const { reconcileLive, formatReconcileSummary } = await import("./lean/live-reconcile.mjs");
-    const res = await reconcileLive({ repo, io: leanIo, cwd: process.cwd() });
-    if (res.live && res.rows.some((r) => r.outcome !== "awaiting-promotion" && r.outcome !== "tracked")) console.log(`schedd due: ${formatReconcileSummary(res)}`);
-    for (const r of res.rows) if (r.outcome === "verified" || r.outcome === "capped" || r.outcome === "error") console.log(`schedd due: live reconcile #${r.issue} → ${r.outcome}${r.detail ? ` (${r.detail})` : ""}`);
+    const due = await import("./lean/live-due.mjs");
+    scheddDueGate ??= due.makeDueGate();
+    const g = await scheddDueGate.due({ repo, io: leanIo, cwd: process.cwd() });
+    if (g.go) {
+      const log = (m) => console.log(`schedd due: ${m}`);
+      const res = await due.dueReconcile({ repo, io: leanIo, cwd: process.cwd(), log });
+      g.mark();
+      const { formatReconcileSummary } = await import("./lean/live-reconcile.mjs");
+      const rec = res.reconcile;
+      if (rec.live && rec.rows.some((r) => r.outcome !== "awaiting-promotion" && r.outcome !== "tracked")) log(formatReconcileSummary(rec));
+      for (const r of rec.rows) if (r.outcome === "verified" || r.outcome === "capped" || r.outcome === "error") log(`live reconcile #${r.issue} → ${r.outcome}${r.detail ? ` (${r.detail})` : ""}`);
+    }
   } catch { /* best effort: an unknown live SHA is a no-op */ }
   try { const prem = await import("./lean/needs-human-premise.mjs"); await prem.sweepPremises({ repo, io: { gh: (a) => leanIo.gh(a), pkgVersion: prem.registryPkgVersion } }); } catch { /* best effort (#4725) */ } // clear needs-human whose recorded premise now holds
   try { // #4894: opt-in nightly live selftest (forge.yaml selftest.nightly_interval_hours); best effort
@@ -3825,24 +3841,37 @@ export function readIntegration(cwd = process.cwd()) {
   return import("./lean/integration.mjs").then((m) => m.parseIntegration(ci));
 }
 
-/** #5704: run the live reconcile and print its rows and summary. */
-async function runLiveReconcile({ repo, io, dryRun, spawn }) {
-  const { reconcileLive, formatReconcileSummary } = await import("./lean/live-reconcile.mjs");
-  const res = await reconcileLive({ repo, io, cwd: process.cwd(), dryRun, ...(spawn ? { spawn } : {}) });
-  for (const r of res.rows) console.log(`#${r.issue} → ${r.outcome}${r.detail ? ` (${r.detail})` : ""}`);
-  console.log(formatReconcileSummary(res) || "live reconcile: no merged issues open");
+/** #5704/#6975: run the close-once-live pass (reopen repair, closing-keyword sweep, live reconcile) and print its rows and summary. */
+async function runLiveReconcile({ repo, io, dryRun, spawn, print = (m) => console.log(m) }) {
+  const { dueReconcile } = await import("./lean/live-due.mjs");
+  const { formatReconcileSummary } = await import("./lean/live-reconcile.mjs");
+  const out = await dueReconcile({ repo, io, cwd: process.cwd(), dryRun, log: print, ...(spawn ? { spawn } : {}) });
+  const res = out.reconcile;
+  for (const r of res.rows) print(`#${r.issue} → ${r.outcome}${r.detail ? ` (${r.detail})` : ""}`);
+  print(formatReconcileSummary(res) || "live reconcile: no merged issues open");
   return res;
 }
 
 /** #5704: `forgedock close reconcile [--repo R] [--dry-run]`: reconcile merged issues against the live SHA (fail closed when unknown). */
 export async function closeReconcileFromCli(argv, deps = {}) {
-  const [sub] = argv.filter((a, i) => !a.startsWith("--") && argv[i - 1] !== "--repo");
-  if (sub !== "reconcile") throw new Error("usage: forgedock close reconcile [--repo owner/name] [--dry-run]");
+  const [sub, arg] = argv.filter((a, i) => !a.startsWith("--") && argv[i - 1] !== "--repo" && argv[i - 1] !== "--pr");
+  const usage = "usage: forgedock close reconcile [--repo owner/name] [--dry-run] | forgedock close track <issue> --pr <n> [--repo owner/name] [--dry-run]";
+  if (sub !== "reconcile" && sub !== "track") throw new Error(usage);
   const io = deps.io ?? makeIo();
   const repo = flag(argv, "--repo") ?? (await resolveDefaultRepo(io));
-  if (!repo) throw new Error("close reconcile needs the repo: pass --repo or run inside a checkout with a GitHub remote");
+  if (!repo) throw new Error(`close ${sub} needs the repo: pass --repo or run inside a checkout with a GitHub remote`);
   const leanIo = deps.leanIo ?? (await import("./lean/effects.mjs")).makeLeanIo({ repo });
-  return runLiveReconcile({ repo, io: leanIo, dryRun: argv.includes("--dry-run"), spawn: deps.spawn });
+  if (sub === "track") { // #6975: record a hand-merged PR (e.g. one that said `Refs #N`) as the issue's fix, awaiting release
+    const issue = Number(String(arg ?? "").replace(/^#/, "")), pr = Number(String(flag(argv, "--pr") ?? "").replace(/^#/, ""));
+    if (!Number.isSafeInteger(issue) || issue <= 0 || !Number.isSafeInteger(pr) || pr <= 0) throw new Error(usage);
+    const { trackIssue } = await import("./lean/live-due.mjs");
+    const { resolveDefaultBranch } = await import("./lean/probe.mjs");
+    const def = await resolveDefaultBranch({ repo, io: leanIo, cwd: process.cwd() });
+    const r = await trackIssue({ repo, io: leanIo, issue, pr, def, dryRun: argv.includes("--dry-run") });
+    (deps.print ?? ((m) => console.log(m)))(`#${r.issue} ${r.action}: ${r.detail}`);
+    return r;
+  }
+  return runLiveReconcile({ repo, io: leanIo, dryRun: argv.includes("--dry-run"), spawn: deps.spawn, ...(deps.print ? { print: deps.print } : {}) });
 }
 
 export async function probeFromCli(argv, deps = {}) {
