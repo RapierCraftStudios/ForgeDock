@@ -4609,7 +4609,7 @@ switch (command) {
     }
     break;
   }
-  case "close": { // #5704: `forgedock close reconcile [--repo R] [--dry-run]`
+  case "close": { // #5704: `forgedock close reconcile [--repo R] [--dry-run]`; #6975: `forgedock close track <issue> --pr <n>`
     const { closeReconcileFromCli } = await import("./engine-cli.mjs");
     try {
       await closeReconcileFromCli(restArgs);

@@ -8,8 +8,8 @@
 export const ENV_ISSUE_LABEL = "forge:env";
 /** Labels that mark an engine-filed or host/external issue; part of issuewatch-parity's DEFAULT_SKIP_LABELS. */
 export const ENGINE_FILED_LABELS = ["host-task", "followup:host", "followup:external", "external-prerequisite", ENV_ISSUE_LABEL];
-/** Hidden body markers of engine-filed issues (env issue signature, waiter list). */
-export const ENGINE_FILED_MARKERS = ["FORGE:ENVSIG", "FORGE:WAITERS", "FORGE:POSTDEPLOY_ROLLUP"];
+/** Hidden body markers of engine-filed issues (env issue signature, waiter list, the release's own fix issue #6955). */
+export const ENGINE_FILED_MARKERS = ["FORGE:ENVSIG", "FORGE:WAITERS", "FORGE:POSTDEPLOY_ROLLUP", "FORGE:RELEASE_FIX"];
 /** The title shape of an env issue filed before it carried a label: `fix(env): env.capability_remote (...)`. */
 const ENV_TITLE = /^fix\(env\):\s*env\./i;
 /** Default per-batch cap on engine-filed issues admitted (`orchestration.max_engine_filed`). */

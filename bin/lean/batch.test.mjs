@@ -1033,6 +1033,20 @@ describe("#4481: a closed issue or a merged lane PR is skipped at dispatch", () 
     assert.equal(await mk('{"body":"","labels":[]}', '{"body":""}')(9), null, "a stub without state or a list: run");
     assert.equal(await mk(new Error("x"), new Error("y"))(9), null);
   });
+  it("#6975 makeDispatchCheck: reopened after the lane merge but a trusted FORGE:AWAITING_RELEASE note postdates the reopen: merged, no lane", async () => {
+    const BOT = { author_association: "NONE", user: { login: "forgedock[bot]", type: "Bot" } };
+    const mk = (notes) => makeDispatchCheck({ repo: "o/r", gh: async (a) => {
+      if (a[0] === "issue") return '{"state":"OPEN"}';
+      if (a[0] === "api" && a[1].endsWith("/events")) return "2026-12-19T17:07:51Z\n";
+      if (a[0] === "api" && a[1].endsWith("/comments")) return notes.map((c) => JSON.stringify(c)).join("\n");
+      if (a[0] === "pr" && a.includes("merged")) return '[{"number":45026,"mergedAt":"2026-12-19T12:51:49Z"}]';
+      return "[]";
+    } });
+    const note = (at, who = BOT) => ({ ...who, created_at: at, body: "<!-- FORGE:AWAITING_RELEASE -->\n## Merged, awaiting release" });
+    assert.deepEqual(await mk([note("2026-12-20T09:00:00Z")])(9), { outcome: "merged", pr: 45026, detail: "PR #45026 already merged" });
+    assert.equal(await mk([note("2026-12-19T12:52:00Z")])(9), null, "a note older than the reopen: new work, the lane runs");
+    assert.equal(await mk([note("2026-12-20T09:00:00Z", { author_association: "NONE", user: { login: "someone", type: "User" } })])(9), null, "an untrusted note does not count");
+  });
   it("#5152 makeDispatchCheck: a merged investigation closed as partial (NOT_PLANNED + workflow:merged) satisfies its dependents", async () => {
     // the blocker's lane PR is not on feat/issue-9-lean (legacy or renamed branch): only its labels say it was delivered
     let closed = false;

@@ -187,16 +187,19 @@ const blocked = (o, code) => {
 };
 const merged = (o) => {
   assert.equal(o.ret.terminalReason, "merged"); assert.equal(o.pr.state, "MERGED"); assert.equal(o.pr.base, "staging");
-  assert.equal(o.issue.state, "CLOSED"); assert.equal(o.issue.reason, "completed"); assert.deepEqual([...o.issue.labels], ["workflow:merged"]);
+  // #6973: a merge into staging is not live: the issue stays open with workflow:merged and one FORGE:AWAITING_RELEASE note
+  assert.equal(o.issue.state, "OPEN"); assert.deepEqual([...o.issue.labels], ["workflow:merged"]);
+  assert.ok(o.issue.comments.some((c) => c.includes("<!-- FORGE:AWAITING_RELEASE -->") && c.includes("Merged into `staging`")));
+  assert.equal(o.ret.awaitingRelease, "staging");
   assert.match(o.pr.body, /Closes #101$/);
 };
 
 describe("conformance gate end-to-end (real git, disposable repo)", { skip: !HAVE_GIT && "git not available" }, () => {
-  it("1 complete: conforms, merges into staging, closes completed", async () => {
+  it("1 complete: conforms, merges into staging, stays open awaiting release (#6973)", async () => {
     const o = await runCase({ contract: FULL, impl: (t) => fix(t, ["scrape", "search", "export"]) });
     merged(o); assert.ok(o.staging.search && o.staging.export && !o.staging.billingChanged);
     assert.deepEqual([o.counts.builder, o.counts.reviewer], [2, 1]);
-    assert.deepEqual(o.markers, ["FORGE:STATUS", "FORGE:INVESTIGATION", "FORGE:CONTRACT", "FORGE:IMPLEMENTATION", "FORGE:REVIEW", "FORGE:FACTS"]); // #5592: STARTED and TRAJECTORY are sections of the one status comment
+    assert.deepEqual(o.markers, ["FORGE:STATUS", "FORGE:INVESTIGATION", "FORGE:CONTRACT", "FORGE:IMPLEMENTATION", "FORGE:REVIEW", "FORGE:AWAITING_RELEASE", "FORGE:FACTS"]); // #5592: STARTED and TRAJECTORY are sections of the one status comment
   });
   it("2 omission: the contract silently drops requirement 3; review catches it; issue stays open, nothing merged", async () => {
     const o = await runCase({ contract: OMIT, impl: (t) => fix(t, ["scrape", "search"]) });
@@ -223,14 +226,14 @@ describe("conformance gate end-to-end (real git, disposable repo)", { skip: !HAV
     const o = await runCaseEnf({ contract: FULL, impl: (t) => fix(t, ["scrape", "search"]), claims: (k) => claimAll(k).map((r) => (r.id === "R3" ? { id: "R3", status: "deferred" } : r)),
       resume: (t, res) => { res.amendments = [{ kind: "defer", requirement: "R3", why: "export ships on its own release train" }]; } });
     merged(o); assert.equal(o.followups.length, 1); assert.equal(o.followups[0].state, "OPEN");
-    assert.match(o.pr.body, new RegExp(`Remaining work tracked\\n- #${o.followups[0].number}`)); assert.ok(o.markers.includes("FORGE:TRACKED"));
+    assert.match(o.pr.body, new RegExp(`Remaining work tracked\\n- #${o.followups[0].number}`)); assert.ok(o.markers.includes("FORGE:AWAITING_RELEASE"));
   });
   it("5 a contracted deferral is filed once the reviewer accepts it, and the issue closes with the link", async () => {
     const o = await runCase({ contract: DEFER, impl: (t) => fix(t, ["scrape", "search"]) });
     merged(o); assert.equal(o.followups.length, 1); assert.deepEqual(o.followups[0].items, [`R3: ${Q.R3}`]);
     assert.match(o.issue.comments.find((c) => c.includes("FORGE:CONTRACT")), /defer \(filed after review accepts it\)/);
     assert.match(o.pr.body, new RegExp(`Remaining work tracked\\n- #${o.followups[0].number}`));
-    assert.ok(o.issue.comments.some((c) => c.includes("FORGE:TRACKED") && c.includes(`#${o.followups[0].number}`)));
+    assert.ok(o.issue.comments.some((c) => c.includes("FORGE:AWAITING_RELEASE") && c.includes(`#${o.followups[0].number}`)));
   });
   it("shadow (default): an omission merges as today, and the posted review says the gate would block it", async () => {
     const o = await runCase({ contract: OMIT, impl: (t) => fix(t, ["scrape", "search"]) }, "shadow");

@@ -2,15 +2,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mergedEvidence, repairMergedParked, repairReopenedTerminal, isClassSync } from "./merged-park.mjs";
+import { mergedEvidence, repairMergedParked, repairReopenedTerminal, isClassSync, awaitingNoteAt } from "./merged-park.mjs";
 
 /** gh over a scripted issue: view, pr view, events, edit (records removals). */
-const ghFor = ({ view = {}, prs = {}, events = "", failRemove = [] } = {}) => {
+const ghFor = ({ view = {}, prs = {}, events = "", comments = [], failRemove = [] } = {}) => {
   const calls = [];
   const gh = async (a) => {
     calls.push(a.join(" "));
     if (a[0] === "issue" && a[1] === "view") return JSON.stringify(view);
     if (a[0] === "pr" && a[1] === "view") return JSON.stringify(prs[a[2]] ?? {});
+    if (a[0] === "api" && /\/comments$/.test(a[1])) return comments.map((c) => JSON.stringify(c)).join("\n"); // #6973: the --jq output, one JSON object per line
     if (a[0] === "api") return events;
     if (a[0] === "issue" && a[1] === "edit") { if (failRemove.includes(a[a.indexOf("--remove-label") + 1])) throw new Error("no such label"); return ""; }
     return "";
@@ -115,5 +116,40 @@ describe("repairReopenedTerminal (#6681)", () => {
     assert.equal(isClassSync({ labels: ["bug", "source:class-sync"] }), true);
     assert.equal(isClassSync({ labels: [{ name: "bug" }, { name: "class-sync" }] }), false);
     assert.equal(isClassSync({}), false);
+  });
+});
+
+describe("#6973 a trusted FORGE:AWAITING_RELEASE note newer than the reopen is merge evidence", () => {
+  const BOT = { author_association: "NONE", user: { login: "forgedock[bot]", type: "Bot" } };
+  const note = (at, who = BOT) => ({ ...who, created_at: T(at), body: "<!-- FORGE:AWAITING_RELEASE -->\n## Merged, awaiting release" });
+  const ev = (rows) => rows.map(([e, at, n = ""]) => `${e}\t${T(at)}\t${n}`).join("\n");
+  const prs = { 41: { state: "MERGED", mergedAt: T("2026-12-19T12:51:49Z") } };
+  const view = { state: "OPEN", body: STATE(41), labels: [{ name: "workflow:merged" }] };
+  const reopened = ev([["labeled", "2026-12-19T12:51:52Z", "workflow:merged"], ["reopened", "2026-12-19T17:07:51Z"]]);
+  it("awaitingNoteAt: the latest trusted note's time; untrusted notes and other comments do not count; unreadable is null", async () => {
+    const someone = { author_association: "NONE", user: { login: "someone", type: "User" } };
+    const h = ghFor({ comments: [note("2026-12-19T10:00:00Z"), note("2026-12-20T09:00:00Z", someone), { ...BOT, created_at: T("2026-12-20T10:00:00Z"), body: "hello" }] });
+    assert.equal(await awaitingNoteAt({ gh: h.gh, repo: "o/r", issue: 7 }), Date.parse("2026-12-19T10:00:00Z"));
+    assert.equal(await awaitingNoteAt({ gh: ghFor().gh, repo: "o/r", issue: 7 }), 0);
+    assert.equal(await awaitingNoteAt({ gh: async () => { throw new Error("x"); }, repo: "o/r", issue: 7 }), null);
+  });
+  it("reopen after the merge, then a note: evidence (a reopen that undid a premature close); a note older than the reopen is not", async () => {
+    const undo = ghFor({ view, prs, events: reopened, comments: [note("2026-12-20T09:00:00Z")] });
+    assert.equal((await mergedEvidence({ gh: undo.gh, repo: "o/r", issue: 7 }))?.source, "awaiting-note");
+    const stale = ghFor({ view, prs, events: reopened, comments: [note("2026-12-19T12:52:00Z")] });
+    assert.equal(await mergedEvidence({ gh: stale.gh, repo: "o/r", issue: 7 }), null);
+  });
+  it("the workflow:merged label applied after the reopen is evidence even when the FORGE:STATE PR is older", async () => {
+    const h = ghFor({ view, prs, events: ev([["reopened", "2026-12-19T13:00:00Z"], ["labeled", "2026-12-19T14:00:00Z", "workflow:merged"]]) });
+    assert.equal((await mergedEvidence({ gh: h.gh, repo: "o/r", issue: 7 }))?.pr, 41);
+  });
+  it("repairReopenedTerminal keeps workflow:merged when a note postdates the reopen, or the notes are unreadable; strips it otherwise", async () => {
+    const keep = ghFor({ events: reopened, comments: [note("2026-12-20T09:00:00Z")] });
+    assert.deepEqual(await repairReopenedTerminal({ gh: keep.gh, repo: "o/r", issues: [{ number: 7, labels: ["workflow:merged"] }] }), []);
+    assert.ok(!keep.calls.some((c) => c.includes("issue edit")));
+    const strip = ghFor({ events: reopened, comments: [note("2026-12-19T12:52:00Z")] });
+    assert.deepEqual(await repairReopenedTerminal({ gh: strip.gh, repo: "o/r", issues: [{ number: 7, labels: ["workflow:merged"] }] }), [{ issue: 7, removed: ["workflow:merged"] }]);
+    const unreadable = async (a) => { if (a[0] === "api" && /\/comments$/.test(a[1])) throw new Error("x"); return a[0] === "api" ? reopened : ""; };
+    assert.deepEqual(await repairReopenedTerminal({ gh: unreadable, repo: "o/r", issues: [{ number: 7, labels: ["workflow:merged"] }] }), []);
   });
 });

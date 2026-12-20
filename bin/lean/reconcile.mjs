@@ -7,6 +7,7 @@
 
 import { isEngineFiled } from "./engine-filed.mjs";
 import { isHeld } from "./hold.mjs";
+import { AWAITING_RELEASE_MARKER } from "./merge-close.mjs";
 
 /** How often the runner re-reads the selector ("every few minutes"). */
 export const RECONCILE_MS = 3 * 60 * 1000;
@@ -21,6 +22,16 @@ export const BREAKER_COOLDOWN_MS = 15 * 60 * 1000;
 /** gh args listing the open issues `select` matches (a GitHub search query: `no:milestone`, `milestone:X`, `label:Y`). */
 export const selectArgs = (repo, select) => ["issue", "list", "-R", repo, "--state", "open", "--search", String(select), "--limit", "500", "--json", "number,labels,milestone,title,body,state"];
 
+const labelNames = (x) => (x?.labels ?? []).map((l) => String(typeof l === "string" ? l : l?.name ?? "").toLowerCase());
+
+/**
+ * #6973: an open issue whose fix merged and waits for the release (`workflow:merged`, or the FORGE:AWAITING_RELEASE marker in its body)
+ * is never selector work, whatever branch the fix merged from: the live reconcile closes it. The lane posts the marker as a comment
+ * together with the label, so the label is what a selector row shows. A reopen strips the stale label (schedd's due timer,
+ * merged-park.mjs repairReopenedTerminal), and the issue is selectable again.
+ */
+export const isMergedOpen = (x) => labelNames(x).includes("workflow:merged") || String(x?.body ?? "").includes(AWAITING_RELEASE_MARKER);
+
 /** Open issue numbers (and labels) from the `gh issue list --json` output; null when it cannot be read (nobody leaves on a failed read). */
 export function parseSelected(text, { skipLabels } = {}) {
   let v;
@@ -28,17 +39,16 @@ export function parseSelected(text, { skipLabels } = {}) {
   if (!Array.isArray(v)) return null;
   // #6299 / #6278: a selector never matches an engine-filed issue (env issue, host-task tracker, external prerequisite): by label, FORGE:ENVSIG / FORGE:WAITERS marker or env title.
   const live = v.filter((x) => Number.isSafeInteger(x?.number) && x.number > 0 && !/^closed$/i.test(String(x.state ?? "")) && !isEngineFiled(x, skipLabels));
-  const out = live.filter((x) => !isHeld(x)).map((x) => ({ number: x.number, labels: (x.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean) }));
+  const out = live.filter((x) => !isHeld(x) && !isMergedOpen(x)).map((x) => ({ number: x.number, labels: (x.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean) }));
   Object.defineProperty(out, "excluded", { value: excludedCounts(live), enumerable: false }); // #6682: what the selector dropped, so standing batches are not silently drained
   return out;
 }
 
-/** #6682: counts (and held numbers) of the selector rows dropped as held, waiting-dependency or invalid. */
+/** #6682: counts (and held numbers) of the selector rows dropped as held, waiting-dependency or invalid; #6973: and merged awaiting release. */
 export function excludedCounts(rows) {
-  const names = (x) => (x?.labels ?? []).map((l) => String(typeof l === "string" ? l : l?.name ?? "").toLowerCase());
   const held = (rows ?? []).filter(isHeld).map((x) => x.number);
-  const n = (l) => (rows ?? []).filter((x) => names(x).includes(l)).length;
-  return { held: held.length, heldNumbers: held, waitingDependency: n("workflow:waiting-dependency"), invalid: n("workflow:invalid") };
+  const n = (l) => (rows ?? []).filter((x) => labelNames(x).includes(l)).length;
+  return { held: held.length, heldNumbers: held, waitingDependency: n("workflow:waiting-dependency"), invalid: n("workflow:invalid"), merged: (rows ?? []).filter((x) => !isHeld(x) && isMergedOpen(x)).length };
 }
 
 /**

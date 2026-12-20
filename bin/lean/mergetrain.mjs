@@ -84,13 +84,14 @@ export function createMergeTrain({ gh, repo, now = () => Date.now(), saved = nul
     return { kind: "merged", issue: e.issue, pr: e.pr, detail, entry: e };
   };
 
-  /** #5839: replays the lane's persisted post-merge record (notes, then close unless the record keeps the issue open). */
+  /** #5839: replays the lane's persisted post-merge record (notes, then close unless the record keeps the issue open). #6973: closes only when `mergeCloses` is true. */
   const postMerge = async (e) => {
     const rec = e.postMerge;
     for (const n of rec?.notes ?? []) { try { await gh(["issue", "comment", String(e.issue), "-R", repo, "--body", `<!-- ${n.marker} -->\n${n.body}`]); } catch { /* the lane result carries it too */ } }
     if (rec?.outcome?.decl) await bindDeclared({ gh, repo, issue: e.issue, decl: rec.outcome.decl, pr: rec.outcome.pr ?? e.pr, authorTrusted: rec.outcome.authorTrusted === true }); // #6739: awaiting-outcome, not closed
     if (rec?.keepOpen) { if (e.branch) { try { await gh(["api", "-X", "DELETE", `repos/${repo}/git/refs/heads/${e.branch}`]); } catch { /* already gone */ } } return; }
-    await closeMergedIssue({ gh, repo, issue: e.issue, branch: e.branch }); // the lane's shared post-merge helper
+    // #6973: only a record that says its merge target is a default branch closes; a non-default merge (and an older record without the field) keeps the issue open with workflow:merged for the live reconcile
+    await closeMergedIssue({ gh, repo, issue: e.issue, branch: e.branch, close: rec?.mergeCloses === true }); // the lane's shared post-merge helper
   };
 
   const ref = (b) => `repos/${repo}/git/refs/heads/${b}`;
