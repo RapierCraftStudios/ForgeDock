@@ -18,7 +18,7 @@ import { jsonStore } from "./store.mjs";
 import { makeWarm } from "./warm.mjs";
 import { resolveLaneImage, laneImageNow, laneToolsTag, isLaneToolsTagOf } from "./lane-tools.mjs";
 import { projectLayerTag, projectLayerImageNow, isProjectLayerTagOf } from "./project-layer.mjs";
-import { hostDiskFree, hostMemFree, hostPower as probeHostPower, ensureNatPin, netState, bridgeGateways, isLoopbackHost, probeSandboxReach } from "./health.mjs";
+import { hostDiskFree, createHostProbe, ensureNatPin, netState, bridgeGateways, isLoopbackHost, probeSandboxReach } from "./health.mjs";
 import { laneDiskUsedGb, planDiskCap, fstrimDue, runFstrim } from "./disk.mjs";
 import { step as laneStep, drainState, pressured } from "./lane-target.mjs";
 import { makeMirrorSeed, dockerRunner } from "./mirror-seed.mjs";
@@ -173,7 +173,7 @@ export function readLaneFile(path) {
   if (fd === null) return "";
   try { return readFileSync(fd, "utf8"); } catch { return ""; } finally { try { closeSync(fd); } catch { /* closed */ } }
 }
-export function createAgent(cfg, { docker, now = () => Date.now(), log = console, live = liveHeadroom, hostDisk = null, hostMem = null, hostPower = null, net = netState, vm = vmSize, trim = runFstrim, mirrorRunner = null, fetchDigest = fetchLaneDigest, reach = undefined } = {}) {
+export function createAgent(cfg, { docker, now = () => Date.now(), log = console, live = liveHeadroom, hostDisk = null, hostMem = null, hostPower = null, hostProbe = createHostProbe({ now }), net = netState, vm = vmSize, trim = runFstrim, mirrorRunner = null, fetchDigest = fetchLaneDigest, reach = undefined } = {}) {
   // #6530: sandboxes reach this agent via the docker bridge gateway; probed from the host (cached) and a failing host takes no lanes. Off with an injected docker unless `reach` is given.
   const reachProbe = reach ?? (docker ? null : () => probeSandboxReach({ gateways: bridgeGateways(), port: cfg.listen.port, get: call }));
   let reachState = null, reachAt = 0;
@@ -313,8 +313,9 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   }
   // #5733: free space on the Windows drive behind a WSL distro's vhdx (null off WSL or unreadable: no field, no gate).
   let hostDiskCache = { at: -Infinity, v: null };
+  const hostDrive = {}; // the resolved drive: reg.exe runs once per agent start
   const readHostDisk = hostDisk ?? (() => {
-    if (now() - hostDiskCache.at > 60000) hostDiskCache = { at: now(), v: hostDiskFree({ path: cfg.host_disk_path ?? null }) };
+    if (now() - hostDiskCache.at > 60000) hostDiskCache = { at: now(), v: hostDiskFree({ path: cfg.host_disk_path ?? null, memo: hostDrive }) };
     return hostDiskCache.v;
   });
   // #5891: disk is a reserved resource. A lane reserves the p90 of its repo's measured peak sandbox_disk_mb (fallback sandbox_disk_growth_gb);
@@ -343,10 +344,23 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     const a = hostSamples[0], b = hostSamples[hostSamples.length - 1];
     return a && b && b.t - a.t >= 60000 ? Math.round(((a.gb - b.gb) / ((b.t - a.t) / 3600000)) * 10) / 10 : null;
   }
+  // Host memory and battery come from one resident probe (health.mjs). Gates read its last reading synchronously, so every admission path
+  // (launch, heavy acquire, /capacity) and each reap with sandboxes awaits freshHost() first. An injected hostMem/hostPower is read directly.
+  // A host limited to 0 lanes with nothing running or launching has nothing to protect: no probe, no resident process, no fields.
+  let routerLimit = null; // the router's max_lanes for this agent, as told by its last /capacity (only 0 is sent)
+  const noLanes = () => (routerLimit ?? cfg.max_lanes) === 0 && launching === 0 && activeRecs().length === 0;
+  async function freshHost(maxAgeMs, waitMs = null) {
+    if (noLanes() || (hostMem && hostPower)) return;
+    const p = hostProbe.refresh(maxAgeMs);
+    if (waitMs === null) { await p; return; }
+    let t; await Promise.race([p, new Promise((r) => { t = setTimeout(r, waitMs); })]); clearTimeout(t); // callers with a 5-10 s deadline take the last reading over a slow host
+  }
   // #5967: free physical memory of the Windows host (neighbour WSL VMs squeeze the lane VM invisibly); null off WSL or unreadable: no field, no gate.
   let hostMemCache = { at: -Infinity, v: null };
   const readHostMem = () => {
-    if (now() - hostMemCache.at >= 30000) hostMemCache = { at: now(), v: (hostMem ?? hostMemFree)() };
+    if (noLanes()) return null;
+    if (!hostMem) return hostProbe.last().mem;
+    if (now() - hostMemCache.at >= 30000) hostMemCache = { at: now(), v: hostMem() };
     return hostMemCache.v;
   };
   const memFloorGb = () => cfg.host_mem_floor_gb ?? 4;
@@ -359,7 +373,9 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   // #6518: host power (null off a battery host or unreadable: no field, no gate). On battery new launches are refused (drain reason on_battery); below cfg.battery_floor_pct (50) reap drains running lanes.
   let hostPowerCache = { at: -Infinity, v: null };
   const readHostPower = () => {
-    if (now() - hostPowerCache.at >= 30000) hostPowerCache = { at: now(), v: (hostPower ?? probeHostPower)() };
+    if (noLanes()) return null;
+    if (!hostPower) return hostProbe.last().power;
+    if (now() - hostPowerCache.at >= 30000) hostPowerCache = { at: now(), v: hostPower() };
     return hostPowerCache.v;
   };
   const powerNow = () => { try { const p = readHostPower(); return p && typeof p.on_battery === "boolean" ? p : null; } catch { return null; } };
@@ -648,7 +664,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
 
   async function launch(req) {
     launching++;
-    try { return await launchOne(req); } finally { launching--; }
+    try { await freshHost(30000); return await launchOne(req); } finally { launching--; }
   }
   async function launchOne({ spec, cpus, mem_gb, limit = null, max_lanes = null }) {
     if (typeof spec?.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(spec.id) || !Array.isArray(spec.command) || !spec.command.length) throw Object.assign(new Error("spec.id ([A-Za-z0-9._-], max 128) and spec.command are required"), { status: 400 });
@@ -1107,6 +1123,8 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
       if (why) await destroy(r.id, why);
     }
     await hostDiskPressure(t); // #5891
+    if (activeRecs().length) await freshHost(0); // both passes below act on running sandboxes only: an idle host is not probed here
+    else if (noLanes()) hostProbe.stop();
     await hostMemPressure(t); // #5967
     await hostPowerPressure(); // #6518
     const known = new Set(Object.values(sb()).flatMap((r) => [r.name, dindName(r.name)]));
@@ -1304,10 +1322,10 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
   }
 
   const routes = [
-    [route("GET", "/health"), async () => ({ status: 200, body: { ok: true, ...capacity() } })],
+    [route("GET", "/health"), async () => { await freshHost(30000, 4000); return { status: 200, body: { ok: true, ...capacity() } }; }],
     [route("GET", "/mirrors"), async (_p, _b, url) => ({ status: 200, body: await mirrors.tips({ slug: url.searchParams.get("slug"), cache_key: url.searchParams.get("cache_key"), upload: url.searchParams.get("upload"), uploader: url.searchParams.get("uploader") }).catch(seedFail) })], // #5949
     [route("POST", "/mirrors/seed"), async (_p, body) => { try { return { status: 200, body: body?.finish ? await mirrors.finish(body) : mirrors.chunk(body) }; } catch (e) { return { status: e.status ?? 500, body: { error: e.message, ...(e.extra ?? {}) } }; } }],
-    [route("GET", "/capacity"), async () => ({ status: 200, body: capacity() })],
+    [route("GET", "/capacity"), async (_p, _b, url) => { routerLimit = url.searchParams.get("max_lanes") === "0" ? 0 : null; await freshHost(30000, 4000); return { status: 200, body: capacity() }; }],
     [route("POST", "/sandboxes"), async (_p, body) => { const r = await launch(body ?? {}); if (Number.isInteger(body?.spec?.warm)) warm.replenish().catch((e) => log.warn?.(`warm replenish: ${e.message}`)); return r; }],
     [route("POST", "/runners"), async (_p, body) => startRunner(body ?? {})], // #5695
     [route("DELETE", "/runners/:name"), async ({ name }) => ((await stopRunner(name)) ? { status: 200, body: { ok: true } } : { status: 404, body: { state: "gone" } })],
@@ -1369,7 +1387,9 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
       if (heavy) {
         const id = decodeURIComponent(heavy[1]);
         if (!sandboxAuthed(id, req)) return send(res, SANDBOX_UNAUTHORIZED.status, SANDBOX_UNAUTHORIZED.body);
-        const body = await readJson(req, 4096), r0 = own(id), r = heavy[2] === "acquire" ? heavyAcquire(r0) : heavyTouch(r0, heavy[2], body?.token);
+        const body = await readJson(req, 4096), r0 = own(id);
+        if (heavy[2] === "acquire") await freshHost(30000, 4000);
+        const r = heavy[2] === "acquire" ? heavyAcquire(r0) : heavyTouch(r0, heavy[2], body?.token);
         return send(res, r.status, r.body);
       }
       const relay = (req.method === "POST" && /^\/sandboxes\/([^/]+)\/relay$/.exec(url.pathname)) || (req.method === "GET" && /^\/sandboxes\/([^/]+)\/relay\/([^/]+)$/.exec(url.pathname));
@@ -1399,7 +1419,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     await pruneLaneImages();
   }
 
-  return { handle, launch, warm, reap, destroy, capacity, refresh, store, prepullImages, ensureImage, imageInfo, evidence, graveLog: (id, cursor) => { const g = grave(id); return g ? graveLog(g, cursor) : null; } };
+  return { handle, launch, warm, reap, destroy, capacity, refresh, store, prepullImages, ensureImage, imageInfo, stopProbe: () => hostProbe.stop(), evidence, graveLog: (id, cursor) => { const g = grave(id); return g ? graveLog(g, cursor) : null; } };
 }
 
 /**
@@ -1478,5 +1498,5 @@ export function startAgent(cfg, deps) {
     .finally(() => agent.prepullImages());
   // #5882: outbound mode keeps the local listener for the lanes' credential calls (bind it to the docker bridge, not a public interface).
   const poll = cfg.outbound ? startPoll(cfg, { log: deps?.log }) : null;
-  return { agent, server, close: () => { clearInterval(timer); poll?.stop(); server.close(); for (const s of extra) s.close(); }, extra };
+  return { agent, server, close: () => { clearInterval(timer); agent.stopProbe(); poll?.stop(); server.close(); for (const s of extra) s.close(); }, extra };
 }

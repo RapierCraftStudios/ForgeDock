@@ -11,6 +11,8 @@
  *     origin/<default> run (the probe runner, `expect` included); a windowed entry (`for`) leaves it open under the monitoring label;
  *   - any fail -> `post-deploy-failed` plus a comment with the output; never closed;
  *   - all pass, or no checks and no FORGE:TRACKED hand-off (the orphan path) -> `FORGE:VERIFIED <live sha>`, close, tick the rollup.
+ *   - #6977: under an operator hold (`forge:hold`, hold.mjs `isHeld`, the same test the batch selector uses) -> `held`: no label,
+ *     comment or close; the operator who holds it owns the close (e.g. a manual production check).
  * Helper-level reuse of the #5562 engine (verifiedMarker, hasVerified, readTarget) and of the #4626 check runner, so managed and
  * unmanaged modes share one marker and one check implementation; `closeIssues`/`verifyStep` are not called (they need the managed
  * release ctx and fence). Idempotent: a FORGE:VERIFIED for the live SHA is never re-posted, a `post-deploy-failed` issue is not re-run.
@@ -22,25 +24,38 @@ import { readTarget } from "./release-deploy.mjs";
 import { verifiedMarker, hasVerified } from "./release-verify.mjs";
 import { parsePolicy, POLICY_PATH } from "./release-config.mjs";
 import { readEngine } from "./deploy-stages.mjs";
+import { load, JSON_SCHEMA } from "../vendor/js-yaml/js-yaml.mjs";
 import { checksAt, runNamedChecks, tickItems, addMonitoringLabel, CHECKS_FILE } from "./postdeploy-check.mjs";
 import { fixSha, readProbeConfig, resolveDefaultBranch, spawnProbe, clearAwaitingPromotion, markPostDeployFailed, POST_DEPLOY_FAILED_LABEL, OUTPUT_TAIL } from "./probe.mjs";
 import { REMEDIATION_TRACKED_MARKER } from "./issuewatch-reconcile.mjs";
 import { AWAITING_PROMOTION_LABEL } from "./prefilter.mjs";
 import { evaluateHold, WAITING_DEPENDENCY_LABEL } from "./promotion-evidence.mjs";
+import { mergedEvidence } from "./merged-park.mjs";
+import { isHeld, HOLD_LABEL } from "./hold.mjs";
 
 export const MERGED_LABELS = ["workflow:merged", "workflow:merged-unverified"];
+/** #6973: the most issues one pass may close; the rest are reported `capped` and close on a later pass (schedd runs every 15 min). */
+export const DEFAULT_MAX_CLOSE = 10;
 const CHECK_RE = /\[check:\s*([a-z0-9][a-z0-9._-]{0,63})\s*\]/g;
 const short = (s) => String(s ?? "").slice(0, 12);
 const labelsOf = (iss) => (iss?.labels ?? []).map((l) => String(l?.name ?? l));
 const fenced = (s) => { const f = "`".repeat(Math.max(3, ...[...String(s).matchAll(/`+/g)].map((m) => m[0].length + 1))); return `${f}\n${String(s).trim() || "(no output)"}\n${f}`; };
 
-/** A FORGE:TRACKED hand-off that defers the issue (the remediation merge's own note is not one: it waits for this reconcile). */
-export const hasHandOff = (comments) => (comments ?? []).some((c) => { const b = String(c?.body ?? ""); return /FORGE:TRACKED/.test(b) && !b.includes(REMEDIATION_TRACKED_MARKER); });
+/**
+ * A FORGE:TRACKED hand-off that defers the issue (the remediation merge's own note is not one: it waits for this reconcile).
+ * #6973: nor are the lane's "Remaining work tracked" / "Closed as partial" notes: the lane judged the issue done and tracked the rest elsewhere.
+ */
+const DONE_NOTE_RE = /^##\s*(?:Remaining work tracked|Closed as partial)\b/m;
+export const hasHandOff = (comments) => (comments ?? []).some((c) => { const b = String(c?.body ?? ""); return /FORGE:TRACKED/.test(b) && !b.includes(REMEDIATION_TRACKED_MARKER) && !DONE_NOTE_RE.test(b); });
 
 /** The `[check:<id>]` ids an issue body names, in order, distinct. */
 export const checkIdsOf = (body) => [...new Set([...String(body ?? "").matchAll(CHECK_RE)].map((m) => m[1]))];
 
-/** `deploy.live_release_command`: `.forge/release.yaml` on origin/<default>, else forge.yaml `deploy.engine` (default branch's copy wins). */
+/**
+ * `deploy.live_release_command`: `.forge/release.yaml` on origin/<default>, else forge.yaml `deploy.engine` (default branch's copy wins),
+ * else (#6975) forge.yaml `deploy.live_release_command` with no deploy engine: a repo that only needs the live SHA for this reconcile
+ * (e.g. a package whose live release is its latest published version) sets that one key.
+ */
 export async function liveReleaseCommand({ io, cwd, defaultBranch }) {
   let text = null;
   try { text = String(await io.git(["show", `origin/${defaultBranch}:${POLICY_PATH}`], { cwd })); } catch { text = null; }
@@ -51,8 +66,12 @@ export async function liveReleaseCommand({ io, cwd, defaultBranch }) {
   let raw = null;
   try { raw = String(await io.git(["show", `origin/${defaultBranch}:forge.yaml`], { cwd })); } catch { try { raw = readFileSync(join(cwd, "forge.yaml"), "utf8"); } catch { raw = null; } }
   const cmd = readEngine({ raw, io: null, def: null })?.live_release_command;
-  return typeof cmd === "string" && cmd.trim() ? cmd.trim() : null;
+  if (typeof cmd === "string" && cmd.trim()) return cmd.trim();
+  let plain = null;
+  try { plain = load(String(raw ?? ""), { schema: JSON_SCHEMA })?.deploy?.live_release_command; } catch { plain = null; }
+  return typeof plain === "string" && plain.trim() ? plain.trim() : null;
 }
+
 
 /** `io.rehearse` when the io has one (release io), else the probe runner with the caller's env. */
 const rehearseOf = (io, cwd, env, spawn) => io.rehearse ? io.rehearse.bind(io) : async (cmd, { timeout = 120_000 } = {}) => {
@@ -60,10 +79,28 @@ const rehearseOf = (io, cwd, env, spawn) => io.rehearse ? io.rehearse.bind(io) :
   return { ok: !r.timedOut && r.code === 0, code: r.code, output: String(r.stdout ?? "") };
 };
 
+/** #6975: the live SHA alone (null when unknown), for callers that gate a reconcile pass on it changing. */
+export async function readLiveSha({ repo, io, cwd = process.cwd(), env = process.env, spawn, defaultBranch }) {
+  const def = defaultBranch ?? await resolveDefaultBranch({ repo, io, cwd });
+  if (!def) return null;
+  const cmd = await liveReleaseCommand({ io, cwd, defaultBranch: def });
+  if (!cmd) return null;
+  return (await readTarget({ rehearse: rehearseOf(io, cwd, env, spawn) }, cmd))?.sha ?? null;
+}
+
 async function readIssue(n, repo, io) {
   const iss = JSON.parse(String(await io.gh(["api", `repos/${repo}/issues/${n}`])));
   const raw = String(await io.gh(["api", `repos/${repo}/issues/${n}/comments`, "--paginate", "--jq", ".[]"]));
   return { ...iss, number: n, comments: raw.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l)) };
+}
+
+/** The issue as mergedEvidence reads it; `workflow:merged-unverified` counts as the merged label. Null (unreadable) lets mergedEvidence read it. */
+async function mergedView(n, repo, io) {
+  try {
+    const v = JSON.parse(String(await io.gh(["issue", "view", String(n), "-R", repo, "--json", "state,body,labels,closedByPullRequestsReferences"])));
+    const names = labelsOf(v);
+    return names.includes("workflow:merged-unverified") && !names.includes("workflow:merged") ? { ...v, labels: [...(v.labels ?? []), { name: "workflow:merged" }] } : v;
+  } catch { return null; }
 }
 
 async function openMerged(repo, io, limit) {
@@ -100,9 +137,9 @@ async function tickRollup({ io, repo, iss, ids }) {
 
 /**
  * Reconcile the open merged issues against the live SHA. @returns {Promise<{live: ?string, reason?: string, rows: Array<{issue, outcome, detail}>}>}
- * Outcomes: unresolved | awaiting-promotion | monitoring | failed | failed-earlier | missing-check | tracked | verified | error.
+ * Outcomes: held | unresolved | awaiting-promotion | monitoring | failed | failed-earlier | missing-check | tracked | verified | error.
  */
-export async function reconcileLive({ repo, io, cwd = process.cwd(), dryRun = false, config = readProbeConfig(cwd), env = process.env, spawn, defaultBranch, limit = 200 }) {
+export async function reconcileLive({ repo, io, cwd = process.cwd(), dryRun = false, config = readProbeConfig(cwd), env = process.env, spawn, defaultBranch, limit = 200, maxClose = DEFAULT_MAX_CLOSE }) {
   const def = defaultBranch ?? await resolveDefaultBranch({ repo, io, cwd });
   if (!def) return { live: null, reason: "default branch unknown", rows: [] };
   const cmd = await liveReleaseCommand({ io, cwd, defaultBranch: def });
@@ -113,16 +150,24 @@ export async function reconcileLive({ repo, io, cwd = process.cwd(), dryRun = fa
   if (!(await hasCommit(io, live, cwd))) return { live, reason: `live SHA ${short(live)} is not in this clone (fetch first): nothing reconciled`, rows: [] };
   const checks = await checksAt((a, o) => io.git(a, o), [`origin/${def}`], cwd);
   const rows = [];
+  const budget = { left: Math.max(0, Number.isFinite(Number(maxClose)) ? Math.floor(Number(maxClose)) : DEFAULT_MAX_CLOSE), max: maxClose };
   for (const n of await openMerged(repo, io, limit)) {
-    try { rows.push(await reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, live, checks, def })); }
+    try { rows.push(await reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, live, checks, def, budget })); }
     catch (e) { rows.push({ issue: n, outcome: "error", detail: String(e?.message ?? e).split("\n")[0].slice(0, 200) }); }
   }
   return { live, rows };
 }
 
-async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, live, checks, def }) {
+async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, live, checks, def, budget }) {
   const row = (outcome, detail = "") => ({ issue: n, outcome, detail });
+  const held = row("held", `${HOLD_LABEL}: an operator owns the close, not reconciled`);
+  const view = await mergedView(n, repo, io);
+  // #6977: an operator hold (the batch selector's own isHeld) wins over everything here: no label, comment or close
+  if (view && isHeld(view)) return held;
+  // #6973: an issue reopened after its merge is new work: its `workflow:merged` is stale, so nothing here touches it (unreadable: skipped too)
+  if (!(await mergedEvidence({ gh: io.gh, repo, issue: n, view }))) return row("reopened", "reopened after its merge (or its merge history is unreadable): new work, not reconciled");
   const iss = await readIssue(n, repo, io);
+  if (isHeld(iss)) return held; // #6977: re-checked on the fresh read, before the first write
   const labels = labelsOf(iss);
   const fix = await fixSha(iss, io, repo);
   if (!fix || !(await hasCommit(io, fix, cwd))) return row("unresolved", fix ? `fix ${short(fix)} is not in this clone` : "no fix commit found (FORGE:TRAJECTORY or a merged closing PR)");
@@ -143,6 +188,8 @@ async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, li
   const ids = verified ? [] : checkIdsOf(iss.body);
   const missing = ids.filter((id) => !checks[id]);
   if (missing.length) return row("missing-check", `names ${missing.map((m) => `[check:${m}]`).join(", ")} but ${CHECKS_FILE} on ${def} has no such entry`);
+  if (!verified && !ids.length && hasHandOff(iss.comments)) return row("tracked", "no checks and a FORGE:TRACKED hand-off: left open");
+  if (budget && budget.left <= 0) return row("capped", `close cap (${budget.max} per run) reached: left for the next run`);
   const windowed = ids.filter((id) => checks[id].forMs), now = ids.filter((id) => !checks[id].forMs);
   const results = now.length ? await runNamedChecks({ ids: now, checks, cwd, config, env, spawn }) : [];
   const failed = results.filter((r) => r.result !== "pass");
@@ -158,7 +205,7 @@ async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, li
     if (!dryRun) await addMonitoringLabel({ io, repo, issue: n });
     return row("monitoring", `windowed ${windowed.join(", ")}: left open under monitoring`);
   }
-  if (!verified && !ids.length && hasHandOff(iss.comments)) return row("tracked", "no checks and a FORGE:TRACKED hand-off: left open");
+  if (budget) budget.left -= 1;
   if (dryRun) return row("verified", `live ${short(live)}${ids.length ? `, ${ids.length} check(s) passed` : ", no checks"} (dry run: not closed)`);
   const note = ids.length ? `${ids.map((i) => `\`${i}\``).join(", ")} passed against the live release.` : "No post-deploy checks and no hand-off: closed once the fix is live.";
   if (!verified) await io.gh(["issue", "comment", String(n), "-R", repo, "--body", `${verifiedMarker(live)}\n## Live and verified\nThe fix \`${short(fix)}\` is in the live release \`${short(live)}\`. ${note}`]);
@@ -167,7 +214,7 @@ async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, li
   return row("verified", `closed at live ${short(live)}${verified ? " (already verified)" : ""}`);
 }
 
-const GROUPS = [["verified", "verified and closed"], ["failed", "failed (post-deploy-failed)"], ["awaiting-promotion", "awaiting promotion"], ["monitoring", "monitoring"], ["tracked", "tracked hand-off"], ["missing-check", "missing check"], ["failed-earlier", "failed earlier"], ["unresolved", "unresolved fix"], ["error", "error"]];
+const GROUPS = [["verified", "verified and closed"], ["failed", "failed (post-deploy-failed)"], ["awaiting-promotion", "awaiting promotion"], ["monitoring", "monitoring"], ["tracked", "tracked hand-off"], ["missing-check", "missing check"], ["failed-earlier", "failed earlier"], ["unresolved", "unresolved fix"], ["reopened", "reopened after merge (skipped)"], ["held", "held (forge:hold, skipped)"], ["capped", "over the close cap (next run)"], ["error", "error"]];
 
 /** One line: `live <sha>: verified 2, awaiting promotion 1`, the no-op reason, or "" when nothing was open. */
 export function formatReconcileSummary({ live, reason, rows = [] } = {}) {

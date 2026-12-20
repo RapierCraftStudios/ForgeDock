@@ -9,6 +9,7 @@ import { orchestrate } from "./orchestrate.mjs";
 import { engineFiledReason, isEngineFiled, ENGINE_FILED_LABELS, ENV_ISSUE_LABEL, DEFAULT_ENGINE_FILED_CAP } from "./engine-filed.mjs";
 import { DEFAULT_SKIP_LABELS } from "./issuewatch-parity.mjs";
 import { parseSelected, selectArgs, excludedCounts } from "./reconcile.mjs";
+import { realSeam } from "./release-review.mjs";
 import { makeEnvIssue, readOrchestration } from "../engine-cli.mjs";
 
 const lbl = (...n) => n.map((name) => ({ name }));
@@ -172,7 +173,19 @@ describe("#6682 selector excluded counts", () => {
     ];
     const out = parseSelected(JSON.stringify(rows));
     assert.deepEqual(out.map((x) => x.number), [1, 3, 4]);
-    assert.deepEqual(out.excluded, { held: 1, heldNumbers: [2], waitingDependency: 1, invalid: 1 });
-    assert.deepEqual(excludedCounts([{ number: 9, labels: lbl("bug") }]), { held: 0, heldNumbers: [], waitingDependency: 0, invalid: 0 });
+    assert.deepEqual(out.excluded, { held: 1, heldNumbers: [2], waitingDependency: 1, invalid: 1, merged: 0 });
+    assert.deepEqual(excludedCounts([{ number: 9, labels: lbl("bug") }]), { held: 0, heldNumbers: [], waitingDependency: 0, invalid: 0, merged: 0 });
+  });
+});
+
+describe("#6955: the release's own fix issue is never selector work", () => {
+  it("release fix marker is engine-filed and dropped by parseSelected", async () => {
+    const seam = realSeam({ repo: "o/r", def: "main", env: {}, cwd: "/tmp", gh: () => { throw new Error("no lookup"); } });
+    let item = null;
+    seam.fileIssue = async (a) => { item = a.item; return 9; };
+    assert.equal(await seam.fileFixIssue({ pr: 7, head: "b48bae6628432906aa96f509eddfe6d49608e725", brief: "b" }), 9);
+    assert.match(engineFiledReason({ labels: lbl("review-finding"), body: item.body }), /FORGE:RELEASE_FIX/);
+    const rows = [{ number: 1, state: "OPEN", labels: [], body: "plain" }, { number: 2, state: "OPEN", labels: lbl("review-finding"), body: item.body }];
+    assert.deepEqual(parseSelected(JSON.stringify(rows)).map((o) => o.number), [1]);
   });
 });

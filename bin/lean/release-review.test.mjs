@@ -352,6 +352,14 @@ describe("fixStep", () => {
     assert.equal(calls.length, 1);
   });
 
+  it("6955 realSeam.fileFixIssue files a body carrying the FORGE:RELEASE_FIX marker", async () => {
+    const seam = realSeam({ repo: "o/r", def: "main", env: {}, cwd: "/tmp", gh: () => { throw new Error("no lookup"); } });
+    let item = null;
+    seam.fileIssue = async (x) => { item = x.item; return 9; };
+    assert.equal(await seam.fileFixIssue({ pr: 7, head: "b48bae6", brief: "b" }), 9);
+    assert.match(item.body, /<!-- FORGE:RELEASE_FIX pr=7 head=b48bae6 -->/);
+  });
+
   // #5779: a stale run stuck in_progress on the release head sha made failedJobs sleep 60x60s silently after BLOCK DEPLOY
   const stuckGh = (calls = []) => (args) => {
     calls.push(args);

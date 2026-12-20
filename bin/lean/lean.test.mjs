@@ -270,7 +270,7 @@ describe("core work-on", () => {
     const r = await run(w, { dir });
     assert.equal(r.terminalReason, "merged");
     assert.equal(r.pr, 77);
-    assert.deepEqual(w.comments.map(markerOf), ["FORGE:STARTED", "FORGE:INVESTIGATION", "FORGE:CONTRACT", "FORGE:IMPLEMENTATION", "FORGE:REVIEW", "FORGE:FACTS", "FORGE:TRAJECTORY"]);
+    assert.deepEqual(w.comments.map(markerOf), ["FORGE:STARTED", "FORGE:INVESTIGATION", "FORGE:CONTRACT", "FORGE:IMPLEMENTATION", "FORGE:REVIEW", "FORGE:AWAITING_RELEASE", "FORGE:FACTS", "FORGE:TRAJECTORY"]);
     assert.match(w.statusSections["FORGE:STAGE"] ?? "", /^\*\*stage:\*\* \w+ - started \S+, last activity \S+$/, "#6245: the status comment carries the lane stage line");
     assert.match(w.comments[1], /<!-- FORGE:VALIDATE -->/, "VALIDATE stays as an alias marker");
     assert.match(w.comments[1], /^<!-- FORGE:INVESTIGATION -->\n<!-- FORGE:VALIDATE -->\n## Investigation Report\n\*\*Verdict\*\*: CONFIRMED/);
@@ -283,7 +283,7 @@ describe("core work-on", () => {
     const t = traj(w);
     assert.equal(t.length, 1);
     assert.match(t[0], /<!-- FORGE:TRAJECTORY -->\n<!-- FORGE:WORK-ON -->\n## Pipeline Trajectory — #7/);
-    for (const needle of ["| Validate | CONFIRMED |", "| Plan | contract ", "| Implement |", "| Review | CONFORMS |", "| PR | #77 |", "| Merge |", "| Close | issue closed (completed) |", "**Decisions**", "Contract frozen", "**Anomalies**", "cost $0.2500", "tokens 24 in / 12 out / 200 cache", "wall"]) {
+    for (const needle of ["| Validate | CONFIRMED |", "| Plan | contract ", "| Implement |", "| Review | CONFORMS |", "| PR | #77 |", "| Merge |", "| Close | left open (merged into staging; closes once live and verified) |", "**Decisions**", "Contract frozen", "**Anomalies**", "cost $0.2500", "tokens 24 in / 12 out / 200 cache", "wall"]) {
       assert.ok(t[0].includes(needle), `trajectory lacks ${needle}:\n${t[0]}`);
     }
     const body = w.prs[0][w.prs[0].indexOf("--body") + 1];
@@ -293,7 +293,10 @@ describe("core work-on", () => {
     assert.match(body, /## Verification\n- node --test/);
     assert.match(body, /Closes #7$/);
     assert.deepEqual(w.merges[0].slice(-2), ["--match-head-commit", w.head]);
-    assert.equal(w.closed.length, 1);
+    assert.equal(w.closed.length, 0, "#6973: a merge into staging never closes the issue");
+    assert.equal(r.awaitingRelease, "staging");
+    assert.match(w.comments.find((c) => markerOf(c) === "FORGE:AWAITING_RELEASE"), new RegExp(`Merged into \`staging\` by PR #77 \\(merged at ${w.head}\\)`));
+    assert.ok(w.labels.includes("merged"), "labelled workflow:merged");
     const b = builders(w);
     assert.equal(b.length, 2, "plan call, then the implement call");
     assert.match(b[0][4], /PLANNING ONLY/); assert.equal(b[0][2], null);
@@ -1057,6 +1060,14 @@ describe("core work-on", () => {
     assert.equal(builders(w).filter((c) => c[2]).length, 1);
   });
 
+  it("#6953 an untyped block naming frozen test paths vs lane-checks recovers as contract.policy_conflict; other untyped blocks stay untyped", async () => {
+    const w = world({ result: { status: "blocked", summary: "frozen V/D/D require test_keyless_serp_runner_<n>.py, which the lane-checks issue-named-test policy rejects" } });
+    const r = await run(w, { builderRouting: { mode: "off" } });
+    assert.equal(r.code, "contract.policy_conflict");
+    const w2 = world({ result: { status: "blocked", summary: "need creds" } });
+    assert.equal((await run(w2, { builderRouting: { mode: "off" } })).code, "builder.block_untyped");
+  });
+
   it("worktree add retries a concurrent .git lock collision, then gives up after 5 tries", async () => {
     const w = world(); w.lockFails = 2;
     assert.equal((await run(w)).terminalReason, "merged");
@@ -1501,7 +1512,7 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     assert.match(am, /\| add-requirement \| R2 \| reviewer: the issue also requires callers to keep working \|/);
     assert.match(am, /\| add-deliverable \| src\/bar.js \|/);
     assert.ok(w.comments.indexOf(am) < w.comments.findIndex((c) => c.includes("FORGE:REVIEW")), "amendments are visible before the review verdict");
-    assert.equal(w.closed[0].at(-1), "completed");
+    assert.equal(w.closed.length, 0, "#6973: left open until live");
   });
 
   it("scope creep is advisory (unclog): recorded as an ADVISORY event, no builder resume, the review runs and it merges", async () => {
@@ -1552,10 +1563,10 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     assert.deepEqual(r.followups, [{ issue: 900, class: "post-deploy", count: 1 }]); // #5078: the batch report's follow-ups line
     const body = w.prs[0][w.prs[0].indexOf("--body") + 1];
     assert.match(body, /## Remaining work tracked\n- #900\n\nCloses #7$/);
-    assert.ok(w.comments.some((c) => c.includes("<!-- FORGE:TRACKED -->") && c.includes("#900")));
+    assert.ok(w.comments.some((c) => c.includes("<!-- FORGE:AWAITING_RELEASE -->") && c.includes("tracked in #900")), "#6973: the tracked remainder rides the awaiting-release note");
     assert.match(w.comments.find((c) => c.includes("FORGE:AMENDMENT")), /\| defer \| R2 \| callers live in another module/);
-    assert.ok(w.comments.findIndex((c) => c.includes("FORGE:REVIEW")) < w.comments.findIndex((c) => c.includes("FORGE:TRACKED")));
-    assert.equal(w.closed[0].at(-1), "completed");
+    assert.ok(w.comments.findIndex((c) => c.includes("FORGE:REVIEW")) < w.comments.findIndex((c) => c.includes("FORGE:AWAITING_RELEASE")));
+    assert.equal(w.closed.length, 0, "#6973: left open until live");
   });
 
   it("#5468 prod-only e2e_unverified is the only finding: the engine converts it to a post-deploy check and the lane merges", async () => {
@@ -1582,7 +1593,7 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
       assert.match(w.comments[ci], new RegExp(`\\| R2 \\| Existing callers of foo keep working\\. \\| ${d} \\(filed after review accepts it\\)`));
       assert.ok(reviewers(w).length === 1 && w.followups.length === 1, "filed after the conforming review, before the PR");
       assert.match(w.prs[0][w.prs[0].indexOf("--body") + 1], /Remaining work tracked\n- #900/);
-      assert.ok(w.comments.some((c) => c.includes("FORGE:TRACKED")));
+      assert.ok(w.comments.some((c) => c.includes("FORGE:AWAITING_RELEASE") && c.includes("#900")));
     });
   }
 
@@ -1610,7 +1621,7 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     const w = world({ contract: k, claims: [{ id: "R1", status: "implemented" }], reviews: [conf({}, k)], followupMissingTimes: 3 });
     const r = await run(w);
     assert.equal(r.terminalReason, "merged"); assert.equal(w.followups.length, 4); assert.equal(r.pendingFollowups, undefined);
-    assert.ok(w.comments.some((c) => c.includes("FORGE:TRACKED") && c.includes("#900")));
+    assert.ok(w.comments.some((c) => c.includes("FORGE:AWAITING_RELEASE") && c.includes("#900")));
     assert.ok(!w.comments.some((c) => c.includes("FORGE:FOLLOWUP_PENDING")));
     assert.match(traj(w).join("\n"), /Tracked R2 \(defer\) in #900 \(accepted by the conformance review; filed after the merge/);
   });
@@ -1673,12 +1684,12 @@ describe("conformance gate (frozen contract, precheck, structured review)", () =
     assert.match(traj(w).join("\n"), /left open \(follow-up pending\)/);
   });
 
-  it("#5240 an unticked acceptance box whose requirement the review marks implemented still closes as completed, with no partial note", async () => {
+  it("#5240 an unticked acceptance box whose requirement the review marks implemented is not held partial (#6973: open only until live), with no partial note", async () => {
     const body = "foo crashes on null input.\n\n- [ ] foo must handle a null argument without throwing.\n- Existing callers of foo keep working.";
     const w = world({ contract: CONTRACT, body, claims: [{ id: "R1", status: "implemented" }], reviews: [conf()] });
     const r = await run(w);
     assert.equal(r.terminalReason, "merged");
-    assert.equal(w.closed.length, 1);
+    assert.equal(w.closed.length, 0); assert.equal(r.awaitingRelease, "staging"); assert.equal(r.keptOpen, undefined);
     assert.ok(!w.comments.some((c) => /Left open: partial/.test(c)));
     assert.doesNotMatch(traj(w).join("\n"), /left open as partial/);
   });
@@ -2686,9 +2697,10 @@ describe("conformance shadow mode (the default)", () => {
     const w = world({ title: "investigate(stealth): which signal is rejected", contract: k, claims: [{ id: "R1", status: "implemented" }], reviews: [conf({}, k)] });
     const r = await runShadow(w);
     assert.equal(r.terminalReason, "merged"); assert.equal(r.close, "partial");
-    assert.deepEqual(w.closed.map((a) => a[a.indexOf("--reason") + 1]), ["completed"], "#5152: merged with a tracked remainder is completed");
-    assert.ok(w.comments.some((c) => c.includes("<!-- FORGE:TRACKED -->") && /Closed as partial[\s\S]*Closed as completed by PR #[\s\S]*carried forward in #900/.test(c)));
-    assert.ok(traj(w)[0].includes("| Close | issue closed (partial) |"));
+    assert.deepEqual(w.closed, [], "#6973: a staging merge leaves it open, partial or not");
+    assert.ok(w.comments.some((c) => c.includes("<!-- FORGE:AWAITING_RELEASE -->") && /question is not answered[\s\S]*tracked in #900/.test(c)));
+    assert.ok(!w.comments.some((c) => /Closed as (partial|completed)/.test(c)), "no note claims a close");
+    assert.ok(traj(w)[0].includes("| Close | left open (merged into staging; closes once live and verified) |"));
   });
 
   it("#5099 a web/ diff gets frontend domain checks in the reviewer prompt; review.enforce_domains makes the lane enforce", async () => {
@@ -2716,19 +2728,19 @@ describe("conformance shadow mode (the default)", () => {
     assert.equal(r.terminalReason, "merged"); assert.equal(r.close, "partial");
     assert.equal(w.followups.length, 1); assert.match(w.followups[0].items[0].key, /^R1: /); assert.match(w.followups[0].items[0].why, /investigation question not answered/);
     assert.match(w.prs[0].join(" "), /#900/);
-    assert.deepEqual(w.closed.map((a) => a[a.indexOf("--reason") + 1]), ["completed"]);
+    assert.deepEqual(w.closed, [], "#6973");
   });
 
   it("#4398 an answered investigation and a non-investigation with a deferral both close completed", async () => {
     const a = world({ title: "investigate(x): why foo breaks", contract: { ...CONTRACT, preserve: [] }, reviews: [conf({}, { ...CONTRACT, preserve: [] })] });
     const ra = await runShadow(a);
     assert.equal(ra.terminalReason, "merged"); assert.equal(ra.close, undefined);
-    assert.deepEqual(a.closed.map((x) => x[x.indexOf("--reason") + 1]), ["completed"]);
+    assert.deepEqual(a.closed, [], "#6973"); assert.equal(ra.awaitingRelease, "staging");
     const k = { ...CONTRACT, preserve: [], requirements: [CONTRACT.requirements[0], { id: "R2", quote: "Existing callers of foo keep working.", disposition: "defer", why: "w", bucket: "owner:rotate the key" }] };
     const b = world({ contract: k, claims: [{ id: "R1", status: "implemented" }], reviews: [conf({}, k)] });
     await runShadow(b);
-    assert.deepEqual(b.closed.map((x) => x[x.indexOf("--reason") + 1]), ["completed"]);
-    assert.ok(traj(b)[0].includes("| Close | issue closed (completed) |"));
+    assert.deepEqual(b.closed, [], "#6973");
+    assert.ok(traj(b)[0].includes("| Close | left open (merged into staging; closes once live and verified) |"));
   });
 
   it("#4160 base-sync merge files (equal to the base) drop out of the scope check", async () => {
@@ -3521,7 +3533,7 @@ describe("comment templates", () => {
   it("missing stage files in a real run are rendered from result.json and noted as anomalies", async () => {
     const w = world({ noStages: true, result: { status: "fixed", summary: "fixed foo", evidence: ["src/foo.js:3 x"], root_cause: "bad at src/foo.js:3", changes: [{ file: "src/foo.js", change: "guard", why: "w" }], tests: [{ command: "t", result: "pass", fails_without_fix: false }] } });
     await run(w);
-    assert.deepEqual(w.comments.map(markerOf), ["FORGE:STARTED", "FORGE:INVESTIGATION", "FORGE:CONTRACT", "FORGE:IMPLEMENTATION", "FORGE:REVIEW", "FORGE:FACTS", "FORGE:TRAJECTORY"]);
+    assert.deepEqual(w.comments.map(markerOf), ["FORGE:STARTED", "FORGE:INVESTIGATION", "FORGE:CONTRACT", "FORGE:IMPLEMENTATION", "FORGE:REVIEW", "FORGE:AWAITING_RELEASE", "FORGE:FACTS", "FORGE:TRAJECTORY"]);
     assert.match(w.comments[1], /Verdict\*\*: CONFIRMED[\s\S]*Root Cause\nnot reported/, "the plan call has no result.json: a placeholder, still posted");
     assert.match(w.comments[3], /fails without fix: no/);
     assert.match(traj(w)[0], /investigation.md missing or empty: rendered from result.json/);
@@ -3548,7 +3560,7 @@ describe("comment templates", () => {
     assert.ok(w.liveSeen.afterInvestigation.includes("FORGE:INVESTIGATION"), "investigation posted while the plan call ran");
     assert.ok(!w.liveSeen.planCallEnd.includes("FORGE:IMPLEMENTATION"), "the implementation note is never published during the plan call");
     assert.ok(w.liveSeen.afterImplementation.includes("FORGE:IMPLEMENTATION"), "implementation posted while the implement call ran");
-    assert.deepEqual(w.comments.map(markerOf), ["FORGE:STARTED", "FORGE:INVESTIGATION", "FORGE:CONTRACT", "FORGE:IMPLEMENTATION", "FORGE:REVIEW", "FORGE:TRAJECTORY"], "each posted exactly once, in order");
+    assert.deepEqual(w.comments.map(markerOf), ["FORGE:STARTED", "FORGE:INVESTIGATION", "FORGE:CONTRACT", "FORGE:IMPLEMENTATION", "FORGE:REVIEW", "FORGE:AWAITING_RELEASE", "FORGE:TRAJECTORY"], "each posted exactly once, in order");
   });
 
   it("a file still being written is not posted until its mtime is stable", async () => {
@@ -3627,7 +3639,10 @@ describe("merge_wait policy", () => {
       const w = world(); w.io.requiredChecks = async () => ["build"]; w.io.checkStates = async () => states({ build: "success" });
       const r = await run(w, { mergeTrain: "on" });
       assert.equal(r.terminalReason, "pr-ready"); assert.equal(w.merges.length, 0);
-      assert.deepEqual(r.postMerge, { keepOpen: false, notes: [] }); assert.equal(r.laneSide.syncs, 0);
+      assert.equal(r.laneSide.syncs, 0);
+      // #6973: the record says the staging merge does not close; the note rides it for the train to post
+      assert.deepEqual({ ...r.postMerge, notes: r.postMerge.notes.map((n) => n.marker) }, { keepOpen: false, notes: ["FORGE:AWAITING_RELEASE"], mergeCloses: false, awaitingRelease: "staging" });
+      assert.match(r.postMerge.notes[0].body, new RegExp(`Merged into \`staging\` by PR #77 \\(merged at ${w.head}\\)`));
     });
     it("off, already-green checks merge in the lane (unchanged)", async () => {
       const w = world(); w.io.requiredChecks = async () => ["build"]; w.io.checkStates = async () => states({ build: "success" });
@@ -5721,7 +5736,7 @@ describe("batch robustness (#4112-#4115)", () => {
     const r = await run(w);
     assert.equal(r.terminalReason, "merged");
     assert.equal(w.mergeAttempts, 1);
-    assert.equal(w.closed.length, 1);
+    assert.equal(w.closed.length, 0, "#6973: left open until live");
     assert.ok(traj(w)[0].includes("is MERGED: recorded merged"));
   });
 
@@ -11778,6 +11793,55 @@ describe("thin lane (#6766)", () => {
     assert.ok(term.tester_usd > 0.2, "the adjudicator's cost is on the independent-session total");
   });
 
+  /** #6933: a declared check `bash scripts/inv.sh` whose rc on the lane worktree is `rcs[n]` for its n-th run there (last repeats); 0 elsewhere (the base). */
+  const redCheck = (w, rcs) => {
+    const orig = w.io.runCommand; w.invRuns = [];
+    w.io.runCommand = async (a) => {
+      if (!/scripts\/inv\.sh/.test(a.command)) return orig(a);
+      const onWt = a.cwd === WT, rc = onWt ? rcs[Math.min(w.invRuns.filter((x) => x.wt).length, rcs.length - 1)] : 0;
+      w.invRuns.push({ wt: onWt, rc });
+      return { rc, output: rc ? "ConnectionError: redis at localhost:6379 refused (tests/test_cache.py)" : "" };
+    };
+  };
+  const INV = { verify: { invariants: ["bash scripts/inv.sh"] } };
+
+  it("#6933: a declared check red once and green on its re-run is a flake: not charged, no builder round, the lane merges", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [0] } } }), dir = tmpDir("thin-");
+    redCheck(w, [1, 0]);
+    const r = await run(w, { dir, ...THIN, ...INV });
+    assert.equal(r.terminalReason, "merged");
+    assert.deepEqual(events(dir, "THIN_CHECK_FLAKY").map((e) => e.commands), [["bash scripts/inv.sh"]]);
+    assert.equal(events(dir, "THIN_STOP")[0].reason, "all_pass");
+    assert.equal(builders(w).length, 1, "no feedback round for a flake");
+  });
+
+  it("#6933: a declared check that stays red is disputable: DISPUTE check1 goes to the adjudicator, an unrelated ruling stops charging it and the lane does not stall no_commit_no_dispute", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [0] } } }), dir = tmpDir("thin-");
+    redCheck(w, [1]);
+    disputing(w, ["check1"], () => "RULING invalid: a redis connection error in a cache test the change does not touch", NO_COMMIT);
+    const r = await run(w, { dir, ...THIN, ...INV });
+    assert.equal(r.terminalReason, "merged");
+    assert.match(builders(w)[1][4], /DISPUTE check<N>/, "the feedback offers the check dispute");
+    assert.equal(w.adjudicated.length, 1);
+    assert.match(w.adjudicated[0].prompt, /=== CHECK check1 ===[\s\S]*scripts\/inv\.sh[\s\S]*ConnectionError/);
+    assert.match(w.adjudicated[0].prompt, /FILES THE CHANGE TOUCHES/);
+    assert.deepEqual(events(dir, "THIN_ADJUDICATED").map((e) => [e.check, e.ruling]), [["check1", "invalid"]]);
+    assert.equal(events(dir, "THIN_STOP")[0].reason, "all_pass");
+    assert.ok(!w.comments.some((c) => c.includes("<!-- FORGE:NEEDS_HUMAN -->")));
+  });
+
+  it("#6933: a check the adjudicator rules caused by the change goes back to the builder; with no fix and no new dispute the lane still stops no_commit_no_dispute", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [0] } } }), dir = tmpDir("thin-");
+    redCheck(w, [1]);
+    let n = 0; disputing(w, ["check1"], () => "RULING valid: the failing test covers src/foo.js", NO_COMMIT);
+    const orig = w.io.runner;
+    w.io.runner = async (c) => { const x = await orig(c); return c.role === "builder" && c.resume && ++n > 1 ? { ...x, text: "nothing to change" } : x; };
+    const r = await run(w, { dir, ...THIN, ...INV });
+    assert.notEqual(r.terminalReason, "merged");
+    assert.deepEqual(events(dir, "THIN_STOP").map((e) => [e.reason, e.failing_kind]), [["no_commit_no_dispute", "check"]]);
+    assert.match(builders(w)[2][4], /ruled this failure caused by the change/);
+  });
+
   it("every kept probe ruled invalid: no oracle remains, so the lane runs today's gates (review) before merge and records no_oracle_after_disputes (#6784)", async () => {
     const w = tworld({ probes: { p1: { base: 1, head: [1] } } }), dir = tmpDir("thin-");
     disputing(w, ["p1"], () => "RULING invalid: the issue states no such behaviour");
@@ -11804,16 +11868,28 @@ describe("thin lane (#6766)", () => {
     assert.match(builders(w)[2][4], /neutral adjudicator ruled this probe valid/);
   });
 
-  it("a disputed probe with no parseable ruling does not merge: needs-human thin.disputed", async () => {
+  it("a disputed probe with no readable ruling is asked once more, then falls back to valid: no merge, no thin.disputed (#6969)", async () => {
     const w = tworld({ probes: { p1: { base: 1, head: [1] } }, builder: BUILD_ONLY }), dir = tmpDir("thin-");
     disputing(w, ["p1"], () => "I am not sure, both readings are plausible");
     const r = await run(w, { dir, ...THIN });
-    assert.equal(r.terminalReason, "needs-human");
-    assert.equal(r.code, OUTCOME_CODES.THIN_DISPUTED);
-    assert.equal(r.code, "thin.disputed");
+    assert.notEqual(r.terminalReason, "merged");
+    assert.notEqual(r.code, OUTCOME_CODES.THIN_DISPUTED);
     assert.equal(w.merges.length, 0);
-    assert.equal(events(dir, "THIN_STOP")[0].reason, "no_ruling");
-    assert.match(w.comments.find((c) => c.includes("<!-- FORGE:NEEDS_HUMAN -->")), /no parseable ruling/);
+    assert.ok(w.adjudicated.length >= 2);
+    assert.doesNotMatch(w.adjudicated[0].prompt, /could not be read/);
+    assert.match(w.adjudicated[1].prompt, /could not be read/, "the second ask is the strict one");
+    const adj = events(dir, "THIN_ADJUDICATED")[0];
+    assert.deepEqual([adj.probe, adj.ruling, adj.fallback, adj.raw], ["p1", "valid", "unparsed", "I am not sure, both readings are plausible"]);
+    assert.ok(!events(dir, "THIN_STOP").some((e) => e.reason === "no_ruling"));
+  });
+
+  it("a markdown-decorated ruling on the strict retry is read: the probe is dropped and the lane merges (#6969)", async () => {
+    const w = tworld({ probes: { p1: { base: 1, head: [1] } } }), dir = tmpDir("thin-");
+    let n = 0; disputing(w, ["p1"], () => (++n === 1 ? "Let me think about the cherry-pick case." : "**RULING invalid**: a cherry-pick makes a new commit, so the SHA is never an ancestor"));
+    const r = await run(w, { dir, ...THIN });
+    assert.equal(r.terminalReason, "merged");
+    const adj = events(dir, "THIN_ADJUDICATED")[0];
+    assert.deepEqual([adj.ruling, adj.retried, adj.fallback], ["invalid", true, undefined]);
   });
 
   describe("merge-time probe gate (#6769)", () => {

@@ -29,13 +29,13 @@ const ok = (name) => ({ name, conclusion: "SUCCESS" });
 const entry = (issue, pr, extra = {}) => ({ issue, pr, head: H, required: ["build"], policy: "required", lane: "staging", ...extra });
 
 describe("mergetrain (#5836)", () => {
-  it("merges a green PR at the reviewed head, then closes, labels and deletes the branch", async () => {
+  it("merges a green PR at the reviewed head into staging, then labels and deletes the branch; #6973: the issue stays open", async () => {
     const f = fake({ 5: { head: H, checks: [ok("build")] } });
     const t = createMergeTrain({ gh: f.gh, repo: "o/r" }); t.add(entry(1, 5));
     const ev = await t.tick();
     assert.deepEqual(ev.map((e) => [e.kind, e.issue]), [["merged", 1]]);
     assert.deepEqual(f.calls.find((a) => a[1] === "merge").slice(-2), ["--match-head-commit", H]);
-    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "close" && a.includes("completed")));
+    assert.ok(!f.calls.some((a) => a[0] === "issue" && a[1] === "close"), "a staging merge never closes the issue");
     assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "edit" && a.includes("workflow:merged")));
     assert.ok(f.calls.some((a) => a.join(" ").includes("DELETE repos/o/r/git/refs/heads/feat/5")));
     assert.equal(t.size(), 0);
@@ -328,9 +328,20 @@ describe("mergetrain phase 3 (#5839)", () => {
     await t.tick();
     assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "comment" && a.join(" ").includes("FORGE:TRACKED")));
     assert.ok(!f.calls.some((a) => a[0] === "issue" && a[1] === "close"), "keepOpen: not closed");
-    t.add(entry(2, 6, { lane: "main" }));
+    t.add(entry(2, 6, { lane: "main", postMerge: { keepOpen: false, notes: [], mergeCloses: true } }));
     await t.tick();
-    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "close"), "a plain entry closes");
+    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "close"), "a record whose merge target is a default branch closes");
+  });
+  it("#6973: a non-default merge record posts its awaiting-release note, labels workflow:merged and never closes; an older record without mergeCloses does not close either", async () => {
+    const f = fake({ 5: { head: H, checks: [ok("build")] }, 6: { head: H, checks: [ok("build")] } });
+    const t = createMergeTrain({ gh: f.gh, repo: "o/r" });
+    t.add(entry(1, 5, { lane: "develop", postMerge: { keepOpen: false, mergeCloses: false, awaitingRelease: "develop", notes: [{ marker: "FORGE:AWAITING_RELEASE", body: "## Merged, awaiting release" }] } }));
+    await t.tick();
+    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "comment" && a.join(" ").includes("FORGE:AWAITING_RELEASE")));
+    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "edit" && a.includes("1") && a.includes("workflow:merged")), "labelled workflow:merged");
+    t.add(entry(2, 6, { postMerge: { keepOpen: false, notes: [] } }));
+    await t.tick();
+    assert.ok(!f.calls.some((a) => a[0] === "issue" && a[1] === "close"), "neither issue closed");
   });
   it("#6739: a record with a declared outcome binds awaiting-outcome and never closes the issue", async () => {
     const f = fake({ 5: { head: H, checks: [ok("build")] } });

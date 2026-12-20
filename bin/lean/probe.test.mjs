@@ -23,7 +23,7 @@ function world({ issue = {}, comments = [traj], onMain = true, prs = [], closed 
       if (a[0] === "issue" && a[1] === "reopen") { w.reopened.push(a[2]); return ""; }
       if (a[0] === "issue" && a[1] === "comment") { w.posted.push([a[2], a[a.indexOf("--body") + 1]]); return ""; }
       if (a[0] === "issue" && a[1] === "list") return JSON.stringify(closed.map((number) => ({ number })));
-      if (a[0] === "pr" && a[1] === "list") return JSON.stringify(prs);
+      if (a[0] === "pr" && a[1] === "list") return JSON.stringify(a.includes("--head") ? [] : prs); // #6973: fixSha now reads every source; this world has no lane-branch PRs
       if (a[0] === "repo") return "main\n";
       throw new Error(`unexpected gh ${a.join(" ")}`);
     },

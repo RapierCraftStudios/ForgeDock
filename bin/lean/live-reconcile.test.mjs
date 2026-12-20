@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { reconcileLive, formatReconcileSummary, liveReleaseCommand, checkIdsOf, hasHandOff } from "./live-reconcile.mjs";
+import { reconcileLive, formatReconcileSummary, liveReleaseCommand, checkIdsOf, hasHandOff, DEFAULT_MAX_CLOSE } from "./live-reconcile.mjs";
 import { REMEDIATION_TRACKED_MARKER } from "./issuewatch-reconcile.mjs";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpDir } from "../tests/_tmp.mjs";
 
 const BOT = { author_association: "NONE", user: { login: "forgedock[bot]", type: "Bot" } };
 const LIVE = "1111111111111111111111111111111111111111";
@@ -16,14 +19,17 @@ const config = { env: [], timeoutS: 30, sweepDays: 30, enabled: true };
  * A fake gh/git world. `ancestor` says whether the fix is in the live SHA; `liveOut` is the live-release command output (null: it fails);
  * `checks` the checks file on origin/main; `runs` maps a check command to its exit code.
  */
-function world({ body = "Fix.", comments = [traj], labels = ["workflow:merged"], ancestor = true, liveOut = LIVE, checks = null, runs = {}, releaseYaml = RELEASE_YAML, headPrs = [{ number: 5, baseRefName: "staging", mergeCommit: { oid: FIX } }] } = {}) {
+function world({ body = "Fix.", comments = [traj], labels = ["workflow:merged"], ancestor = true, liveOut = LIVE, checks = null, runs = {}, releaseYaml = RELEASE_YAML, headPrs = [{ number: 5, baseRefName: "staging", mergeCommit: { oid: FIX } }], events = [], closingPrs = [], numbers = null } = {}) {
   const w = { calls: [], comments: [], closed: [], edits: [], ran: [], state: "open", labels: [...labels], issueComments: [...comments] };
   w.io = {
     async rehearse(cmd) { w.ran.push(cmd); return liveOut == null ? { ok: false, output: "" } : { ok: true, output: `${liveOut}\n` }; },
     async gh(a) {
       w.calls.push(a);
       if (a[0] === "api" && /\/comments$/.test(a[1])) return w.issueComments.map((c) => JSON.stringify(c)).join("\n");
+      if (a[0] === "api" && /\/events$/.test(a[1])) return events.map((e) => e.join("\t")).join("\n"); // #6973: [event, created_at, label] as merged-park's --jq prints them
+      if (a[0] === "issue" && a[1] === "view") return JSON.stringify({ state: w.state.toUpperCase(), body, labels: w.labels.map((name) => ({ name })), closedByPullRequestsReferences: [] });
       if (a[0] === "api") return JSON.stringify({ number: 7, state: w.state, body, labels: w.labels.map((name) => ({ name })) });
+      if (a[0] === "issue" && a[1] === "list" && a.includes("--label") && numbers) return JSON.stringify(a[a.indexOf("--label") + 1] === "workflow:merged" ? numbers.map((number) => ({ number })) : []);
       if (a[0] === "issue" && a[1] === "list" && a.includes("--label")) return JSON.stringify(w.state === "open" && w.labels.includes(a[a.indexOf("--label") + 1]) ? [{ number: 7 }] : []);
       if (a[0] === "issue" && a[1] === "list") return JSON.stringify([{ number: 90, body: "<!-- FORGE:POSTDEPLOY_ROLLUP: x -->\n- [ ] `R1` — post-deploy: [check:smoke] #7" }]);
       if (a[0] === "issue" && a[1] === "comment") { const b = a[a.indexOf("--body") + 1]; w.comments.push(b); w.issueComments.push({ ...BOT, body: b }); return ""; }
@@ -37,6 +43,7 @@ function world({ body = "Fix.", comments = [traj], labels = ["workflow:merged"],
       }
       if (a[0] === "label") return "";
       if (a[0] === "pr" && a.includes("--head")) return JSON.stringify(headPrs); // #6680: the issue's own merged PRs
+      if (a[0] === "pr" && a[1] === "list" && a.includes("--search")) return JSON.stringify(closingPrs);
       if (a[0] === "pr") return "[]";
       throw new Error(`unexpected gh ${a.join(" ")}`);
     },
@@ -46,7 +53,7 @@ function world({ body = "Fix.", comments = [traj], labels = ["workflow:merged"],
       if (a[0] === "show" && a[1] === "origin/main:forge.yaml") throw new Error("no file");
       if (a[0] === "show" && a[1] === "origin/main:.forge/post-deploy-checks.json") { if (!checks) throw new Error("no file"); return JSON.stringify(checks); }
       if (a[0] === "rev-parse") return "ok\n";
-      if (a[0] === "merge-base") { if (!ancestor) throw new Error("exit 1"); return ""; }
+      if (a[0] === "merge-base") { if (typeof ancestor === "function" ? !ancestor(a[2]) : !ancestor) throw new Error("exit 1"); return ""; }
       throw new Error(`unexpected git ${a.join(" ")}`);
     },
   };
@@ -160,7 +167,7 @@ describe("live reconcile (#5704)", () => {
   });
 
   it("an unresolvable fix commit is skipped and reported; a named check missing from the file is not closed", async () => {
-    const w = world({ comments: [] });
+    const w = world({ comments: [], headPrs: [] }); // #6973: no TRAJECTORY, no closing PR and no merged lane-branch PR
     assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["unresolved"]);
     const m = world({ body: "[check:ghost]", checks: { smoke: "./s" } });
     assert.deepEqual((await reconcile(m)).rows.map((x) => x.outcome), ["missing-check"]);
@@ -180,5 +187,130 @@ describe("live reconcile (#5704)", () => {
     assert.equal(hasHandOff([{ body: "<!-- FORGE:TRACKED -->" }]), true);
     assert.equal(hasHandOff([{ body: REMEDIATION_TRACKED_MARKER }]), false);
     assert.equal(formatReconcileSummary({ live: LIVE, rows: [{ outcome: "verified" }, { outcome: "awaiting-promotion" }] }), "live reconcile at 111111111111: verified and closed 1, awaiting promotion 1");
+  });
+});
+
+describe("#6973 a lane-merged issue left open closes once live and verified", () => {
+  const awaiting = { ...BOT, body: `<!-- FORGE:AWAITING_RELEASE -->\n## Merged, awaiting release\nMerged into \`develop\` by PR #5 (merged at ${FIX}). Not closed.` };
+  const doneNote = { ...BOT, body: "<!-- FORGE:TRACKED -->\n## Remaining work tracked\nClosed as completed by PR #5. The contracted deferred and post-deploy requirements are tracked in #44451." };
+  it("the FORGE:AWAITING_RELEASE note places the fix: awaiting-promotion before the release, closed after it", async () => {
+    const before = world({ comments: [awaiting], ancestor: false, headPrs: [] });
+    assert.deepEqual((await reconcile(before)).rows.map((x) => x.outcome), ["awaiting-promotion"]);
+    assert.deepEqual(before.closed, []);
+    const after = world({ comments: [awaiting], ancestor: true, headPrs: [] });
+    const r = await reconcile(after);
+    assert.deepEqual(r.rows.map((x) => x.outcome), ["verified"]);
+    assert.deepEqual(after.closed, ["7"]);
+    assert.ok(after.comments.some((c) => c.includes(`FORGE:VERIFIED ${LIVE}`)));
+  });
+  it("no TRAJECTORY and no closing keyword: the lane branch's merged PR is the fix, and the lane's 'Remaining work tracked' note is no hand-off", async () => {
+    const w = world({ comments: [doneNote], ancestor: true });
+    const r = await reconcile(w);
+    assert.deepEqual(r.rows.map((x) => x.outcome), ["verified"], JSON.stringify(r.rows));
+    assert.deepEqual(w.closed, ["7"]);
+    assert.ok(w.calls.some((c) => c[0] === "pr" && c.includes("feat/issue-7-lean")));
+  });
+  it("an untrusted FORGE:AWAITING_RELEASE comment does not place the fix", async () => {
+    const forged = { author_association: "NONE", user: { login: "someone", type: "User" }, body: `<!-- FORGE:AWAITING_RELEASE -->\nmerged at ${FIX}` };
+    const w = world({ comments: [forged], headPrs: [] });
+    assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["unresolved"]);
+    assert.deepEqual(w.closed, []);
+  });
+  it("#6975: reopened after its merge but a trusted FORGE:AWAITING_RELEASE note postdates the reopen: reconciled (the reopen undid a premature close)", async () => {
+    const events = [["labeled", "2026-12-19T12:51:52Z", "workflow:merged"], ["reopened", "2026-12-19T17:07:51Z", ""]];
+    const note = { ...BOT, created_at: "2026-12-20T09:00:00Z", body: `<!-- FORGE:AWAITING_RELEASE -->\n## Merged, awaiting release\nMerged into \`develop\` by PR #5 (merged at ${FIX}).` };
+    const notLive = world({ events, comments: [note], ancestor: false, headPrs: [] });
+    assert.deepEqual((await reconcile(notLive)).rows.map((x) => x.outcome), ["awaiting-promotion"]);
+    const live = world({ events, comments: [note], ancestor: true, headPrs: [] });
+    assert.deepEqual((await reconcile(live)).rows.map((x) => x.outcome), ["verified"]);
+    assert.deepEqual(live.closed, ["7"]);
+  });
+  it("#6975: forge.yaml deploy.live_release_command (no deploy engine) is the last source of the live command", async () => {
+    const dir = tmpDir("fd-6975-");
+    writeFileSync(join(dir, "forge.yaml"), "deploy:\n  live_release_command: 'git rev-parse \"v$(npm view x version)^{commit}\"'\n");
+    const w = world({ releaseYaml: null });
+    assert.equal(await liveReleaseCommand({ io: w.io, cwd: dir, defaultBranch: "main" }), 'git rev-parse "v$(npm view x version)^{commit}"');
+    writeFileSync(join(dir, "forge.yaml"), "deploy:\n  engine:\n    enabled: true\n    live_release_command: ./engine.sh\n  live_release_command: ./plain.sh\n");
+    assert.equal(await liveReleaseCommand({ io: w.io, cwd: dir, defaultBranch: "main" }), "./engine.sh", "the deploy engine's command wins");
+    writeFileSync(join(dir, "forge.yaml"), "branches:\n  default: main\n");
+    assert.equal(await liveReleaseCommand({ io: w.io, cwd: dir, defaultBranch: "main" }), null);
+  });
+  it("an issue reopened after its merge is new work: skipped with no fix lookup, no label, no comment, no close", async () => {
+    const events = [["labeled", "2026-12-09T01:40:47Z", "workflow:merged"], ["reopened", "2026-12-19T10:34:23Z", ""]];
+    for (const dryRun of [false, true]) {
+      const w = world({ events, ancestor: true });
+      const r = await reconcile(w, { dryRun });
+      assert.deepEqual(r.rows.map((x) => x.outcome), ["reopened"]);
+      assert.deepEqual([w.closed, w.comments, w.edits], [[], [], []]);
+      assert.ok(!w.calls.some((c) => c[0] === "pr" && c[1] === "list"), "no fix lookup for a reopened issue");
+      assert.match(formatReconcileSummary(r), /reopened after merge \(skipped\) 1/);
+    }
+  });
+  it("merged again after the reopen (a newer workflow:merged label) is reconciled as usual", async () => {
+    const events = [["labeled", "2026-12-09T01:40:47Z", "workflow:merged"], ["reopened", "2026-12-10T00:00:00Z", ""], ["labeled", "2026-12-11T00:00:00Z", "workflow:merged"]];
+    const w = world({ events, ancestor: true });
+    assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["verified"]);
+    assert.deepEqual(w.closed, ["7"]);
+  });
+  it("the newest merge is the fix: a later closing PR not yet live keeps the issue open even though the first fix is live", async () => {
+    const NEW = "9999999999999999999999999999999999999999";
+    const old = { ...traj, created_at: "2026-12-09T01:41:00Z" };
+    const w = world({ comments: [old], headPrs: [], closingPrs: [{ number: 44969, title: "fix", body: "Closes #7", mergedAt: "2026-12-19T10:40:00Z", mergeCommit: { oid: NEW } }], ancestor: (sha) => sha !== NEW });
+    const r = await reconcile(w);
+    assert.deepEqual(r.rows.map((x) => x.outcome), ["awaiting-promotion"], JSON.stringify(r.rows));
+    assert.match(r.rows[0].detail, /fix 999999999999 is not in live/);
+    assert.deepEqual(w.closed, []);
+    // and an older closing PR loses to the newer TRAJECTORY comment
+    const w2 = world({ comments: [{ ...traj, created_at: "2026-12-19T10:40:00Z" }], headPrs: [], closingPrs: [{ number: 3, body: "Fixes #7", mergedAt: "2026-12-01T00:00:00Z", mergeCommit: { oid: NEW } }], ancestor: (sha) => sha !== NEW });
+    assert.deepEqual((await reconcile(w2)).rows.map((x) => x.outcome), ["verified"]);
+  });
+  it("#6977: a forge:hold issue whose fix is live and that names no check is neither commented, labelled nor closed (dry run too)", async () => {
+    for (const dryRun of [false, true]) {
+      const w = world({ labels: ["workflow:merged", "forge:hold"], ancestor: true });
+      const r = await reconcile(w, { dryRun });
+      assert.deepEqual(r.rows.map((x) => x.outcome), ["held"]);
+      assert.deepEqual([w.closed, w.comments, w.edits], [[], [], []]);
+      assert.ok(!w.calls.some((c) => c[0] === "git" && c[1] === "merge-base"), "no ancestry check for a held issue");
+      assert.match(formatReconcileSummary(r), /held \(forge:hold, skipped\) 1/);
+    }
+  });
+  it("#6977: held and not yet live: no awaiting-promotion label either; workflow:merged-unverified is held the same way", async () => {
+    for (const labels of [["workflow:merged", "forge:hold"], ["workflow:merged-unverified", "forge:hold", "awaiting-promotion"]]) {
+      const w = world({ labels, ancestor: false });
+      assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["held"]);
+      assert.deepEqual([w.closed, w.comments, w.edits], [[], [], []]);
+    }
+  });
+  it("#6977: a hold that appears between the first read and the fresh read still stops the close", async () => {
+    const w = world({ ancestor: true });
+    const gh = w.io.gh;
+    w.io.gh = async (a) => (a[0] === "api" && /issues\/7$/.test(a[1]) ? JSON.stringify({ number: 7, state: "open", body: "Fix.", labels: [{ name: "workflow:merged" }, { name: "forge:hold" }] }) : gh(a));
+    assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["held"]);
+    assert.deepEqual([w.closed, w.comments, w.edits], [[], [], []]);
+  });
+  it("#6977: held issues do not use the close budget: the unheld ones still close up to the cap", async () => {
+    const w = world({ numbers: [7, 8, 9] });
+    const gh = w.io.gh;
+    w.io.gh = async (a) => (a[0] === "issue" && a[1] === "view" && a[2] === "8" ? JSON.stringify({ state: "OPEN", body: "Fix.", labels: [{ name: "workflow:merged" }, { name: "forge:hold" }], closedByPullRequestsReferences: [] }) : gh(a));
+    const r = await reconcile(w, { maxClose: 2 });
+    assert.deepEqual(r.rows.map((x) => [x.issue, x.outcome]), [[7, "verified"], [8, "held"], [9, "verified"]]);
+    assert.deepEqual(w.closed, ["7", "9"]);
+  });
+  it("one run closes at most maxClose issues; the rest are reported capped for the next run (dry run counts the same)", async () => {
+    const w = world({ numbers: [7, 8, 9] });
+    const r = await reconcile(w, { maxClose: 2 });
+    assert.deepEqual(r.rows.map((x) => [x.issue, x.outcome]), [[7, "verified"], [8, "verified"], [9, "capped"]]);
+    assert.equal(w.closed.length, 2);
+    assert.match(r.rows[2].detail, /close cap \(2 per run\)/);
+    assert.match(formatReconcileSummary(r), /verified and closed 2, .*over the close cap \(next run\) 1/);
+    const d = world({ numbers: [7, 8, 9] });
+    assert.deepEqual((await reconcile(d, { maxClose: 1, dryRun: true })).rows.map((x) => x.outcome), ["verified", "capped", "capped"]);
+    assert.deepEqual(d.closed, []);
+    assert.equal(DEFAULT_MAX_CLOSE, 10);
+  });
+  it("hasHandOff: 'Remaining work tracked' and 'Closed as partial' are not hand-offs; a 'Left open' note still is", () => {
+    assert.equal(hasHandOff([doneNote]), false);
+    assert.equal(hasHandOff([{ body: "<!-- FORGE:TRACKED -->\n## Closed as partial\nClosed as completed by PR #5; carried forward in #9." }]), false);
+    assert.equal(hasHandOff([{ body: "<!-- FORGE:TRACKED -->\n## Left open: partial\nMerged by PR #5" }]), true);
   });
 });

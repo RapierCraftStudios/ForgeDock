@@ -60,6 +60,21 @@ describe("selector reconcile (R2, R13)", () => {
     const r = await harness({ issues: [], reconcile: { everyMs: 5000, list: async () => { if (++polls >= 3) ac.abort(); return []; } }, extra: { store, signal: ac.signal } });
     assert.deepEqual(r.calls, [7]);
   });
+  it("#6973: an open issue merged and awaiting release (workflow:merged, or FORGE:AWAITING_RELEASE in the body) is never selector work, whatever branch it merged from", () => {
+    const rows = [
+      { number: 1, labels: [{ name: "bug" }], body: "" },
+      { number: 2, labels: [{ name: "workflow:merged" }], body: "" },
+      { number: 3, labels: [{ name: "bug" }], body: "<!-- FORGE:AWAITING_RELEASE -->\nmerged at abc1234" },
+      { number: 4, labels: [{ name: "forge:hold" }, { name: "workflow:merged" }], body: "" },
+      { number: 5, labels: [{ name: "workflow:merged-unverified" }], body: "" },
+    ];
+    const out = parseSelected(JSON.stringify(rows));
+    assert.deepEqual(out.map((x) => x.number), [1, 5]);
+    assert.equal(out.excluded.merged, 2, "held rows count as held, not merged");
+    assert.equal(out.excluded.held, 1);
+    // a reopen strips the stale label (repairReopenedTerminal): the issue is selectable again
+    assert.deepEqual(parseSelected(JSON.stringify([{ number: 2, labels: [{ name: "bug" }], body: "" }])).map((x) => x.number), [2]);
+  });
   it("a failed read leaves nothing (parseSelected null)", () => {
     assert.equal(parseSelected("not json"), null);
     assert.deepEqual(parseSelected('[{"number":3,"labels":[{"name":"x"}]}]'), [{ number: 3, labels: ["x"] }]);
@@ -155,7 +170,7 @@ describe("staging lane close (R11)", () => {
     assert.ok(!closesManually("main"));
     assert.ok(!closesManually(""));
   });
-  it("the runner closes the issue after a merge into a staging lane", async () => {
+  it("the runner runs the lane-merge step after a merge into a staging lane", async () => {
     const closed = [];
     let polls = 0;
     const ac = new AbortController();
@@ -163,6 +178,15 @@ describe("staging lane close (R11)", () => {
       reconcile: { everyMs: 1000, list: async () => { if (++polls > 2) ac.abort(); return [{ number: 3 }]; }, closeIssue: async (n, o) => closed.push([n, o.lane]) },
       extra: { signal: ac.signal } }).catch(() => null);
     assert.deepEqual(closed, [[3, "staging"]]);
+  });
+  it("#6973: a seam that leaves the issue open is logged awaiting-release, never closed", async () => {
+    let polls = 0;
+    const ac = new AbortController(), rows = [];
+    await harness({ issues: [3], script: { 3: [{ terminalReason: "merged", pr: 1, lane: "staging" }] },
+      reconcile: { everyMs: 1000, list: async () => { if (++polls > 2) ac.abort(); return [{ number: 3 }]; }, closeIssue: async (n, o) => ({ closed: false, awaitingRelease: o.lane }) },
+      extra: { signal: ac.signal, onUpdate: (u) => rows.push(u) } }).catch(() => null);
+    assert.ok(rows.some((u) => u.issue === 3 && u.outcome === "awaiting-release" && /merged into staging; left open/.test(u.detail)), JSON.stringify(rows.filter((u) => u.issue === 3).map((u) => u.outcome)));
+    assert.ok(!rows.some((u) => u.issue === 3 && u.outcome === "closed"));
   });
 });
 
@@ -214,9 +238,10 @@ describe("#6764 closeIssue seam honours the lane's keep-open decision", () => {
     const calls = await seam({ labels: [], comments: [{ body: "<!-- FORGE:TRACKED -->\n## Left open: partial\nMerged by PR #1" }] });
     assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "close"));
   });
-  it("closeIssue seam still closes when nothing held it open", async () => {
+  it("#6973: closeIssue seam never closes a lane-merged issue: it ensures workflow:merged and reports awaiting release", async () => {
     const calls = await seam({ labels: [], comments: [] });
-    assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "close"));
+    assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "close"));
+    assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "edit" && a.includes("workflow:merged")));
   });
 });
 
@@ -250,9 +275,15 @@ describe("#6765 closeIssue seam needs the PR merged", () => {
     const calls = await seam({ state: "MERGED", baseRefName: "main" });
     assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "close"));
   });
-  it("a MERGED PR on the lane closes", async () => {
+  it("#6973: a MERGED PR on the lane leaves the issue open with workflow:merged", async () => {
     const calls = await seam({ state: "MERGED", baseRefName: "staging" });
-    assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "close"));
+    assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "close"));
+    assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "edit" && a.includes("workflow:merged")));
+  });
+  it("#6973: the seam's result is reported as awaiting-release, not closed", async () => {
+    const gh = async (a) => (a[0] === "issue" && a[1] === "view" ? JSON.stringify({ labels: [], comments: [] }) : a[0] === "pr" ? JSON.stringify({ state: "MERGED", baseRefName: "develop" }) : "");
+    const r = await makeReconcile({ select: "x", repo: "o/r", leanIo: { gh }, lane: "develop", argv: [] });
+    assert.deepEqual(await r.closeIssue(7, { lane: "develop", row: { pr: 9 } }), { closed: false, awaitingRelease: "develop" });
   });
 });
 

@@ -20,24 +20,22 @@ const NATIVE = () => "6.8.0-45-generic\n";
 const PS = JSON.stringify({ free_kb: 3355443, vmmem: [{ name: "vmmemWSL", bytes: 8 * 1024 ** 3 }, { name: "vmmem", bytes: 2.5 * 1024 ** 3 }] });
 
 test("hostMemFree parses FreePhysicalMemory (KB) and vmmem working sets (#5967)", () => {
-  const calls = [];
-  const r = hostMemFree({ osrelease: WSL, run: (cmd, args) => { calls.push([cmd, ...args].join(" ")); return PS; }, env: {}, meminfo: () => "" });
+  const r = hostMemFree({ osrelease: WSL, run: () => PS, meminfo: () => "" });
   assert.deepEqual(r, { free_gb: 3.2, win_free_gb: 3.2, guest_reclaimable_gb: 0, vmmem: [{ name: "vmmemWSL", gb: 8 }, { name: "vmmem", gb: 2.5 }] });
-  assert.match(calls[0], /powershell\.exe .*FreePhysicalMemory.*vmmem/);
   // PowerShell collapses a one-element array to an object; no vmmem at all is an empty list.
-  assert.deepEqual(hostMemFree({ osrelease: WSL, run: () => JSON.stringify({ free_kb: 1048576, vmmem: { name: "vmmem", bytes: 1073741824 } }), env: {}, meminfo: () => "" }), { free_gb: 1, win_free_gb: 1, guest_reclaimable_gb: 0, vmmem: [{ name: "vmmem", gb: 1 }] });
-  assert.deepEqual(hostMemFree({ osrelease: WSL, run: () => JSON.stringify({ free_kb: 1048576, vmmem: null }), env: {}, meminfo: () => "" }), { free_gb: 1, win_free_gb: 1, guest_reclaimable_gb: 0, vmmem: [] });
+  assert.deepEqual(hostMemFree({ osrelease: WSL, run: () => JSON.stringify({ free_kb: 1048576, vmmem: { name: "vmmem", bytes: 1073741824 } }), meminfo: () => "" }), { free_gb: 1, win_free_gb: 1, guest_reclaimable_gb: 0, vmmem: [{ name: "vmmem", gb: 1 }] });
+  assert.deepEqual(hostMemFree({ osrelease: WSL, run: () => JSON.stringify({ free_kb: 1048576, vmmem: null }), meminfo: () => "" }), { free_gb: 1, win_free_gb: 1, guest_reclaimable_gb: 0, vmmem: [] });
 });
 
 test("hostMemFree is null off WSL and on any error (#5967)", () => {
   let ran = false;
-  assert.equal(hostMemFree({ osrelease: NATIVE, run: () => { ran = true; return PS; }, env: {} }), null);
+  assert.equal(hostMemFree({ osrelease: NATIVE, run: () => { ran = true; return PS; } }), null);
   assert.equal(ran, false);
   assert.equal(hostMemFree({ osrelease: () => { throw new Error("no /proc"); } }), null);
-  assert.equal(hostMemFree({ osrelease: WSL, run: () => null, env: {} }), null);
-  assert.equal(hostMemFree({ osrelease: WSL, run: () => { throw new Error("interop"); }, env: {} }), null);
-  assert.equal(hostMemFree({ osrelease: WSL, run: () => "not json", env: {} }), null);
-  assert.equal(hostMemFree({ osrelease: WSL, run: () => JSON.stringify({ free_kb: "x" }), env: {} }), null);
+  assert.equal(hostMemFree({ osrelease: WSL, run: () => null }), null);
+  assert.equal(hostMemFree({ osrelease: WSL, run: () => { throw new Error("interop"); } }), null);
+  assert.equal(hostMemFree({ osrelease: WSL, run: () => "not json" }), null);
+  assert.equal(hostMemFree({ osrelease: WSL, run: () => JSON.stringify({ free_kb: "x" }) }), null);
 });
 
 function fakeDocker() {
@@ -205,14 +203,14 @@ test("guest reclaimable memory is MemAvailable - MemFree; unreadable or inconsis
   assert.equal(guestReclaimableKb(MEMINFO), 15400000);
   assert.equal(guestReclaimableKb(""), 0);
   assert.equal(guestReclaimableKb("MemFree: 5 kB\nMemAvailable: 3 kB\n"), 0);
-  const r = hostMemFree({ osrelease: WSL, run: () => lowWin(), env: {}, meminfo: () => MEMINFO });
+  const r = hostMemFree({ osrelease: WSL, run: () => lowWin(), meminfo: () => MEMINFO });
   assert.equal(r.win_free_gb, 1);
   assert.ok(r.free_gb > 15 && r.guest_reclaimable_gb > 14);
-  assert.equal(hostMemFree({ osrelease: WSL, run: () => lowWin(), env: {}, meminfo: () => { throw new Error("x"); } }).free_gb, 1);
+  assert.equal(hostMemFree({ osrelease: WSL, run: () => lowWin(), meminfo: () => { throw new Error("x"); } }).free_gb, 1);
 });
 
 test("1 GB Windows free with 15 GB guest available neither pauses nor refuses (#6270)", async () => {
-  const probe = () => hostMemFree({ osrelease: WSL, run: () => lowWin(), env: {}, meminfo: () => MEMINFO });
+  const probe = () => hostMemFree({ osrelease: WSL, run: () => lowWin(), meminfo: () => MEMINFO });
   const { agent, docker, clock } = agentFixture(probe);
   assert.equal((await agent.launch({ spec: spec("w1"), cpus: 1, mem_gb: 1 })).status, 201);
   clock.t += 31_000; await agent.reap();
