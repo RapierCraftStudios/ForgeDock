@@ -42,3 +42,7 @@ node_modules/
 /_*_diff.txt
 docs/site/.vitepress/dist/
 docs/site/.vitepress/cache/
+
+# #6989: pipeline scratch and code index written into a checkout by review/release runs; never committed
+.forge-scratch/
+.forge/index/

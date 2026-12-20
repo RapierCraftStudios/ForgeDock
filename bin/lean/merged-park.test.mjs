@@ -77,6 +77,14 @@ describe("repairReopenedTerminal (#6681)", () => {
     const out = await repairReopenedTerminal({ gh: h.gh, repo: "o/r", issues: [{ number: 7, labels: ["workflow:merged", "workflow:invalid"] }] });
     assert.deepEqual(out, [{ issue: 7, removed: ["workflow:merged"] }]);
   });
+  it("never touches an issue under forge:hold, even when reopened after its merge (#6977 follow-up)", async () => {
+    const h = ghFor({ events: ev([["labeled", "2026-12-08T05:39:00Z", "workflow:merged"], ["reopened", "2026-12-08T06:00:00Z"]]) });
+    for (const labels of [["workflow:merged", "forge:hold"], [{ name: "workflow:invalid" }, { name: "forge:hold" }]]) {
+      assert.deepEqual(await repairReopenedTerminal({ gh: h.gh, repo: "o/r", issues: [{ number: 7, labels }] }), []);
+    }
+    assert.ok(!h.calls.some((c) => c.includes("issue edit")), "no label removed on a held issue");
+    assert.deepEqual(await repairReopenedTerminal({ gh: h.gh, repo: "o/r", issues: [{ number: 7, labels: ["workflow:merged"] }] }), [{ issue: 7, removed: ["workflow:merged"] }]);
+  });
   it("keeps a label applied after the reopen, an issue never reopened, and unreadable events", async () => {
     const after = ghFor({ events: ev([["reopened", "2026-12-08T01:00:00Z"], ["labeled", "2026-12-08T02:00:00Z", "workflow:invalid"]]) });
     assert.deepEqual(await repairReopenedTerminal({ gh: after.gh, repo: "o/r", issues: [{ number: 7, labels: ["workflow:invalid"] }] }), []);
