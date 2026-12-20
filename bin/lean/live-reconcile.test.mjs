@@ -264,6 +264,38 @@ describe("#6973 a lane-merged issue left open closes once live and verified", ()
     const w2 = world({ comments: [{ ...traj, created_at: "2026-12-19T10:40:00Z" }], headPrs: [], closingPrs: [{ number: 3, body: "Fixes #7", mergedAt: "2026-12-01T00:00:00Z", mergeCommit: { oid: NEW } }], ancestor: (sha) => sha !== NEW });
     assert.deepEqual((await reconcile(w2)).rows.map((x) => x.outcome), ["verified"]);
   });
+  it("#6977: a forge:hold issue whose fix is live and that names no check is neither commented, labelled nor closed (dry run too)", async () => {
+    for (const dryRun of [false, true]) {
+      const w = world({ labels: ["workflow:merged", "forge:hold"], ancestor: true });
+      const r = await reconcile(w, { dryRun });
+      assert.deepEqual(r.rows.map((x) => x.outcome), ["held"]);
+      assert.deepEqual([w.closed, w.comments, w.edits], [[], [], []]);
+      assert.ok(!w.calls.some((c) => c[0] === "git" && c[1] === "merge-base"), "no ancestry check for a held issue");
+      assert.match(formatReconcileSummary(r), /held \(forge:hold, skipped\) 1/);
+    }
+  });
+  it("#6977: held and not yet live: no awaiting-promotion label either; workflow:merged-unverified is held the same way", async () => {
+    for (const labels of [["workflow:merged", "forge:hold"], ["workflow:merged-unverified", "forge:hold", "awaiting-promotion"]]) {
+      const w = world({ labels, ancestor: false });
+      assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["held"]);
+      assert.deepEqual([w.closed, w.comments, w.edits], [[], [], []]);
+    }
+  });
+  it("#6977: a hold that appears between the first read and the fresh read still stops the close", async () => {
+    const w = world({ ancestor: true });
+    const gh = w.io.gh;
+    w.io.gh = async (a) => (a[0] === "api" && /issues\/7$/.test(a[1]) ? JSON.stringify({ number: 7, state: "open", body: "Fix.", labels: [{ name: "workflow:merged" }, { name: "forge:hold" }] }) : gh(a));
+    assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["held"]);
+    assert.deepEqual([w.closed, w.comments, w.edits], [[], [], []]);
+  });
+  it("#6977: held issues do not use the close budget: the unheld ones still close up to the cap", async () => {
+    const w = world({ numbers: [7, 8, 9] });
+    const gh = w.io.gh;
+    w.io.gh = async (a) => (a[0] === "issue" && a[1] === "view" && a[2] === "8" ? JSON.stringify({ state: "OPEN", body: "Fix.", labels: [{ name: "workflow:merged" }, { name: "forge:hold" }], closedByPullRequestsReferences: [] }) : gh(a));
+    const r = await reconcile(w, { maxClose: 2 });
+    assert.deepEqual(r.rows.map((x) => [x.issue, x.outcome]), [[7, "verified"], [8, "held"], [9, "verified"]]);
+    assert.deepEqual(w.closed, ["7", "9"]);
+  });
   it("one run closes at most maxClose issues; the rest are reported capped for the next run (dry run counts the same)", async () => {
     const w = world({ numbers: [7, 8, 9] });
     const r = await reconcile(w, { maxClose: 2 });
