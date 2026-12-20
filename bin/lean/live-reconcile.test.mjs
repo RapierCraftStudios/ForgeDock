@@ -4,6 +4,9 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { reconcileLive, formatReconcileSummary, liveReleaseCommand, checkIdsOf, hasHandOff, DEFAULT_MAX_CLOSE } from "./live-reconcile.mjs";
 import { REMEDIATION_TRACKED_MARKER } from "./issuewatch-reconcile.mjs";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpDir } from "../tests/_tmp.mjs";
 
 const BOT = { author_association: "NONE", user: { login: "forgedock[bot]", type: "Bot" } };
 const LIVE = "1111111111111111111111111111111111111111";
@@ -223,10 +226,7 @@ describe("#6973 a lane-merged issue left open closes once live and verified", ()
     assert.deepEqual(live.closed, ["7"]);
   });
   it("#6975: forge.yaml deploy.live_release_command (no deploy engine) is the last source of the live command", async () => {
-    const { mkdtempSync, writeFileSync } = await import("node:fs");
-    const { join } = await import("node:path");
-    const { tmpdir } = await import("node:os");
-    const dir = mkdtempSync(join(tmpdir(), "fd-6975-"));
+    const dir = tmpDir("fd-6975-");
     writeFileSync(join(dir, "forge.yaml"), "deploy:\n  live_release_command: 'git rev-parse \"v$(npm view x version)^{commit}\"'\n");
     const w = world({ releaseYaml: null });
     assert.equal(await liveReleaseCommand({ io: w.io, cwd: dir, defaultBranch: "main" }), 'git rev-parse "v$(npm view x version)^{commit}"');
