@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "pr": 6979,
+  "repo": "RapierCraftStudios/ForgeDock",
+  "review_sha": "b608d60b4471a65f0938044f95c6ea2a586e222d",
+  "base_branch": "main",
+  "merge_issue": null,
+  "milestone": "",
+  "items": [
+    {
+      "id": "SEC-1",
+      "action": "file",
+      "route": "file",
+      "title": "fix: isMergedOpen trusts the FORGE:AWAITING_RELEASE marker in any issue body, silently excluding issues such as #6982 from selector batches while nothing closes them (review finding — PR #6979)",
+      "file": "bin/lean/reconcile.mjs",
+      "line": 33,
+      "severity": "MEDIUM",
+      "scope": "introduced",
+      "agent": "security",
+      "priority": "priority:P1",
+      "labels": [
+        "review-finding",
+        "needs-validation",
+        "priority:P1"
+      ],
+      "milestone": "",
+      "batchable": false,
+      "dedup_of": null,
+      "regression_of": 6022,
+      "note": "",
+      "pattern": {
+        "slug": "",
+        "subsystem": "",
+        "consolidate": false,
+        "prior": [],
+        "recurrence": "skipped - no pattern slug supplied"
+      }
+    },
+    {
+      "id": "SPEC-1",
+      "action": "skip-dedup",
+      "route": "file",
+      "title": "fix: parseRuling regex still has polynomial backtracking (RULING + 1000 spaces = 8s, 2000 = 35s): the js/redos fix does not work (review finding — PR #6979)",
+      "file": "bin/lean/thin.mjs",
+      "line": 267,
+      "severity": "MEDIUM",
+      "scope": "introduced",
+      "agent": "spec-cli",
+      "priority": "priority:P2",
+      "labels": [
+        "review-finding",
+        "needs-validation",
+        "priority:P2"
+      ],
+      "milestone": "",
+      "batchable": false,
+      "dedup_of": 6971,
+      "regression_of": null,
+      "note": "",
+      "pattern": {
+        "slug": "",
+        "subsystem": "",
+        "consolidate": false,
+        "prior": [],
+        "recurrence": "not-applicable"
+      }
+    },
+    {
+      "id": "BUG-1",
+      "action": "file",
+      "route": "file",
+      "title": "fix: require_visual_check defaults true: any repo with design.routes (even gate advisory) now gets a blocking lane visual_screenshots_missing row (review finding — PR #6979)",
+      "file": "bin/lean/design-gate.mjs",
+      "line": 226,
+      "severity": "MEDIUM",
+      "scope": "introduced",
+      "agent": "bug-hunter-general",
+      "priority": "priority:P2",
+      "labels": [
+        "review-finding",
+        "needs-validation",
+        "priority:P2"
+      ],
+      "milestone": "",
+      "batchable": false,
+      "dedup_of": null,
+      "regression_of": null,
+      "note": "",
+      "pattern": {
+        "slug": "",
+        "subsystem": "",
+        "consolidate": false,
+        "prior": [],
+        "recurrence": "skipped - no pattern slug supplied"
+      }
+    }
+  ]
+}

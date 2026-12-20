@@ -1,0 +1,40 @@
+diff --git a/bin/pool/router.mjs b/bin/pool/router.mjs
+index 51f98d8f7..6c7ea38cd 100644
+--- a/bin/pool/router.mjs
++++ b/bin/pool/router.mjs
+@@ -296,7 +296,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
+     const out = [];
+     for (const [name, a] of Object.entries(agents())) {
+       try {
+-        const r = await agentCall(a, "GET", "/capacity", undefined, 5000);
++        const r = await agentCall(a, "GET", capacityPath(name), undefined, 5000);
+         if (r.ok && Number.isInteger(r.data?.lane_target)) reportedTarget.set(name, r.data.lane_target); else reportedTarget.delete(name);
+         if (r.ok && a.transport !== "poll") lastOk.set(name, now());
+         if (!r.ok) dropPending(name);
+@@ -391,6 +391,8 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
+     const c = cfg.agents && Object.hasOwn(cfg.agents, name) ? cfg.agents[name]?.max_lanes : undefined;
+     return validCeiling(c) ? c : null;
+   }
++  /** A 0-lane agent is told so: it has nothing to admit, so it stops probing its host's memory and battery. */
++  function capacityPath(name) { return configuredCeiling(name) === 0 ? "/capacity?max_lanes=0" : "/capacity"; }
+   // #6061: the lower of the configured ceiling and the agent's own lane_target (from its last /capacity).
+   function ceilingOf(name) {
+     if (upgradeHold.has(name)) return 0;
+@@ -584,7 +586,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
+     if (!a) return { status: 404, body: { state: "gone" } };
+     if (s.fenced) return { status: 409, body: { error: "already fenced" } };
+     let up = false;
+-    try { up = (await agentCall(a, "GET", "/capacity", undefined, 5000)).ok; } catch { up = false; }
++    try { up = (await agentCall(a, "GET", capacityPath(s.agent), undefined, 5000)).ok; } catch { up = false; }
+     if (up) return { status: 409, body: { error: `agent ${s.agent} is answering: not fenced` } };
+     const key = `${id}~fenced-${now()}`;
+     sbx()[key] = { ...s, fenced: true, fencedAt: now(), origId: id };
+@@ -839,7 +841,7 @@ bash "$TMP/pool/install/install-agent-$OS.sh" "$@" --token "$CODE" --bundle "$TM
+       const force = body?.force === true, wait = body?.wait === true;
+       if (!inUpgradeWindow(a)) return { status: 423, body: { error: `agent ${name} is outside its upgrade_window; not restarted`, code: "pool.upgrade_window_closed", upgrade_window: a.upgrade_window } }; // #6537: never restarted outside the window, not even forced
+       if (!force) {
+-        const cap = await agentCall(a, "GET", "/capacity", undefined, 5000).catch(() => null);
++        const cap = await agentCall(a, "GET", capacityPath(name), undefined, 5000).catch(() => null);
+         const g = upgradeGate({ active: cap?.data?.active, force, wait });
+         if (g.action === "refuse") return { status: 409, body: { error: g.why, active: g.active } };
+       }

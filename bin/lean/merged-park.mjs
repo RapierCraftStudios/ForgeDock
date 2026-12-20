@@ -10,6 +10,7 @@ import { stateOf } from "./context.mjs";
 import { clearPipelineLabels, pipelineLabels } from "./statuscomment.mjs";
 import { AWAITING_RELEASE_MARKER } from "./merge-close.mjs";
 import { isTrustedComment } from "../engine/phases.mjs";
+import { isHeld } from "./hold.mjs";
 
 const MERGED_LABEL = "workflow:merged";
 export const TERMINAL_LABELS = [MERGED_LABEL, "workflow:invalid"];
@@ -133,6 +134,7 @@ export async function repairReopenedTerminal({ gh, repo, issues = null, onFail =
   for (const i of Array.isArray(list) ? list : []) {
     const held = TERMINAL_LABELS.filter((l) => (i?.labels ?? []).map(nameOf).includes(l));
     if (!held.length || !Number.isInteger(i?.number) || i.pull_request) continue;
+    if (isHeld(i)) continue; // #6977 follow-up: an operator hold (forge:hold) owns the issue's labels and close; the repair never touches it
     const t = await eventTimes({ gh, repo, issue: i.number });
     if (!t || !t.reopened) continue;
     const removed = [];

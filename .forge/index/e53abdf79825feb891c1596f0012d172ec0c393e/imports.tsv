@@ -1,0 +1,104 @@
+bin/lean/fixtures/enum-literals/hands_triggers.py	hands_protocol	
+bin/tests/fixtures/testengine/py-app/src/orders/report.py	importlib	
+bin/tests/fixtures/testengine/py-app/src/orders/service.py	orders	tax
+bin/tests/fixtures/testengine/py-app/src/orders/service.py	orders.store	(
+bin/tests/fixtures/testengine/py-app/src/orders/tax.py	.pricing	subtotal
+bin/tests/fixtures/testengine/py-app/tests/conftest.py	pytest	
+bin/tests/fixtures/testengine/py-app/tests/integration/conftest.py	pytest	
+bin/tests/fixtures/testengine/py-app/tests/integration/test_checkout.py	orders.service	
+bin/tests/fixtures/testengine/py-app/tests/integration/test_report.py	orders.report	render
+bin/tests/fixtures/testengine/py-app/tests/unit/store_test.py	unittest	mock
+bin/tests/fixtures/testengine/py-app/tests/unit/test_pricing.py	orders.pricing	subtotal
+bin/tests/fixtures/testengine/py-app/tests/unit/test_tax.py	helpers	
+bin/tests/fixtures/testengine/py-app/tests/unit/test_tax.py	orders	tax
+scripts/analytics-history.py	datetime	
+scripts/analytics-history.py	glob	
+scripts/analytics-history.py	json	
+scripts/analytics-history.py	os	
+scripts/analytics-history.py	subprocess	
+scripts/analytics-history.py	sys	
+scripts/fixtures/apishape/python/ichunked/base/more.py	itertools	islice
+scripts/fixtures/apishape/python/ichunked/head/more.py	itertools	islice
+scripts/fixtures/symbol-index/py/pkg/__init__.py	.c	value
+scripts/fixtures/symbol-index/py/pkg/a.py	pkg	b
+scripts/fixtures/symbol-index/py/pkg/b.py	typing	TYPE_CHECKING
+scripts/fixtures/symbol-index/py/pkg/b.py	.	c
+scripts/fixtures/symbol-index/py/pkg/b.py	.a	run as _run_alias  # noqa: E402  module-level a <-> b cycle
+scripts/fixtures/symbol-index/py/sample.py	os	
+scripts/fixtures/symbol-index/py/sample.py	collections	OrderedDict as OD
+scripts/fixtures/symbol-move/gen_big.py	os	
+scripts/fixtures/symbol-move/gen_big.py	sys	
+scripts/fixtures/symbol-move/gen_big.py	os	
+scripts/fixtures/symbol-move/gen_big.py	unittest	
+scripts/fixtures/symbol-move/gen_big.py	pkg.big	(
+scripts/fixtures/symbol-move/gen_big.py	pkg.big	
+scripts/fixtures/test-map/python/tests/test_mod.py	pkg.mod	add
+scripts/symbol-index.py	ast	
+scripts/symbol-index.py	json	
+scripts/symbol-index.py	os	
+scripts/symbol-index.py	sys	
+scripts/symbol-move.py	json	
+scripts/symbol-move.py	keyword	
+scripts/symbol-move.py	os	
+scripts/symbol-move.py	shutil	
+scripts/symbol-move.py	sys	
+scripts/symbol-move.py	tempfile	
+bin/tests/fixtures/testengine/js-app/packages/shared/src/format.test.js	./format.js	
+bin/tests/fixtures/testengine/js-app/src/cart.js	./util/math.js	
+bin/tests/fixtures/testengine/js-app/src/cart.js	@sample/shared	
+bin/tests/fixtures/testengine/js-app/src/cart.js	../data/rates.json	
+bin/tests/fixtures/testengine/js-app/test/cart.test.js	../src/cart.js	
+bin/tests/fixtures/testengine/js-app/test/math.test.js	../src/util/math.js	
+bin/tests/fixtures/testengine/js-app/test/plugins.test.js	../src/plugins.js	
+bin/tests/fixtures/testengine/js-app/test/schema.test.js	node:fs	
+bin/tests/fixtures/testengine/js-app/test/schema.test.js	node:path	
+bin/tests/fixtures/testengine/js-app/web/__tests__/button.tsx	../src/button.js	
+bin/tests/fixtures/testengine/js-app/web/src/button.tsx	@/lib/label	
+docs/site/.vitepress/theme/index.js	vitepress/theme	
+examples/forgedock-demo/scripts/smoke.js	http	
+examples/forgedock-demo/scripts/smoke.js	assert	
+examples/forgedock-demo/scripts/smoke.js	../src/server	
+examples/forgedock-demo/src/routes/notes.js	../db	
+examples/forgedock-demo/src/routes/notes.js	../auth	
+examples/forgedock-demo/src/server.js	http	
+examples/forgedock-demo/src/server.js	url	
+examples/forgedock-demo/src/server.js	./routes/notes	
+packages/protocol/src/card.js	node:crypto	
+packages/protocol/src/cli.js	node:fs	
+packages/protocol/src/cli.js	node:path	
+packages/protocol/src/cli.js	./parse.js	
+packages/protocol/src/cli.js	./validate.js	
+packages/protocol/src/cli.js	./emit.js	
+packages/protocol/src/cli.js	./card.js	
+packages/protocol/src/emit.js	./types.js	
+packages/protocol/src/emit.js	./html-comment-escape.js	
+packages/protocol/src/parse.js	./types.js	
+packages/protocol/src/parse.js	./html-comment-escape.js	
+packages/protocol/src/phases.js	./types.js	
+packages/protocol/src/validate.js	./types.js	
+packages/protocol/src/validate.js	./card.js	
+plugins/forgedock-splash/hooks/register.tsx	claude-code	
+plugins/forgedock-splash/hooks/register.tsx	claude-code	
+plugins/forgedock-splash/hooks/register.tsx	../types	
+plugins/forgedock-splash/hooks/register.tsx	./scene	
+plugins/forgedock-splash/tests/scene.test.ts	claude-code/testing	
+plugins/forgedock-splash/tests/scene.test.ts	../hooks/scene	
+scripts/fixtures/ci-local/no-ci/tests/a.test.js	node:test	
+scripts/fixtures/ci-local/no-ci/tests/a.test.js	../src/a.js	
+scripts/fixtures/ci-local/no-ci/tests/b.test.js	node:test	
+scripts/fixtures/ci-local/no-ci/tests/b.test.js	../src/b.js	
+scripts/fixtures/symbol-index/ts/sample.ts	node:fs	
+site/src/gl.js	three	
+site/src/gl.js	three/examples/jsm/postprocessing/EffectComposer.js	
+site/src/gl.js	three/examples/jsm/postprocessing/RenderPass.js	
+site/src/gl.js	three/examples/jsm/postprocessing/UnrealBloomPass.js	
+site/src/gl.js	three/examples/jsm/postprocessing/ShaderPass.js	
+site/src/gl.js	three/examples/jsm/postprocessing/OutputPass.js	
+site/src/gl.js	./shapes.js	
+site/src/main.js	lenis	
+site/src/main.js	./gl.js	
+site/src/shapes.js	three	
+site/vite.config.js	vite	
+site/vite.config.js	node:fs	
+site/vite.config.js	node:path	
+site/vite.config.js	./scripts/facts.mjs	

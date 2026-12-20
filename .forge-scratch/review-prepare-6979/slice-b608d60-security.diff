@@ -1,0 +1,1338 @@
+# OMITTED (too large for this slice, read it from the head checkout): bin/lean/lean.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/lean/lean.test.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/lean/orchestrate-reconcile.test.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/lean/orchestrate.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/lean/probe.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/lean/probe.test.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/lean/reconcile.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/lean/release-review.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/lean/release-review.test.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/lean/thin.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/lean/thin.test.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/pool/agent.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/pool/health.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/pool/router.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/tests/pool-battery.test.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/tests/pool-host-mem-gate.test.mjs
+# OMITTED (too large for this slice, read it from the head checkout): bin/tests/pool-host-probe.test.mjs
+# OMITTED (too large for this slice, read it from the head checkout): devdocs/decisions/6766-thin-path-lane-mode.md
+# OMITTED (too large for this slice, read it from the head checkout): devdocs/modules/lean.md
+# OMITTED (too large for this slice, read it from the head checkout): devdocs/modules/pool.md
+# OMITTED (too large for this slice, read it from the head checkout): docs/CONFIG.md
+# OMITTED (too large for this slice, read it from the head checkout): docs/EVENTS.md
+# OMITTED (too large for this slice, read it from the head checkout): docs/design/visual-gate.md
+# OMITTED (too large for this slice, read it from the head checkout): .github/workflows/ci.yml
+# OMITTED (too large for this slice, read it from the head checkout): .github/workflows/dco.yml
+diff --git a/bin/engine-cli.mjs b/bin/engine-cli.mjs
+index f03dd8c11..21e482334 100644
+--- a/bin/engine-cli.mjs
++++ b/bin/engine-cli.mjs
+@@ -1586,7 +1586,7 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
+   const c = batchMod.coverage({ state: st, open });
+   const n = (k) => c[k].length;
+   if (open.excluded?.heldNumbers?.length) { const { holdReport, holdReportLines } = await import("./lean/hold.mjs"); for (const l of holdReportLines(await holdReport(open.excluded.heldNumbers, (a) => io.gh(a[0] === "api" ? a : [...a, "-R", plan.repo]), { repo: plan.repo }))) print(l); } // #6682: expired / ownerless holds
+-  const ex = open.excluded; if (ex && (ex.held || ex.waitingDependency || ex.invalid)) print(`excluded by the selector: ${ex.held} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid`); // #6682
++  const ex = open.excluded; if (ex && (ex.held || ex.waitingDependency || ex.invalid || ex.merged)) print(`excluded by the selector: ${ex.held} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid${ex.merged ? `, ${ex.merged} merged awaiting release (workflow:merged)` : ""}`); // #6682, #6973
+   print(`batch ${id} selector '${select}': ${open.length} matching open = ${n("running")} running + ${n("claimed")} claimed + ${n("queued")} queued + ${n("backingOff")} backing-off + ${n("waitingDeps")} waiting on deps + ${n("humanBlocked")} human-blocked + ${n("unscheduled")} unscheduled`);
+   if (c.humanBlocked.length) print(`human-blocked: ${c.humanBlocked.map((x) => `#${x} (${c.reasons?.[x] ?? "needs a human"})`).join(", ")}; \`--requeue\` or \`--release\` lifts it`);
+   for (const x of c.claimed) print(`  #${x}: ${c.reasons[x]}`); // #6799
+@@ -1610,7 +1610,7 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
+   }
+   return { ok: true, batch: id, coverage: c, unscheduled: c.unscheduled, kept, drained, eligibility: elig };
+ }
+-/** #5978: the runner's reconcile seam for a `--select` batch: the gh search, the agent/lane-image version, the base sha, close-on-lane-merge. */
++/** #5978: the runner's reconcile seam for a `--select` batch: the gh search, the agent/lane-image version, the base sha, the lane-merge step (#6973: labels workflow:merged, never closes). */
+ export async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
+   const { selectArgs, parseSelected, RECONCILE_MS } = await import("./lean/reconcile.mjs");
+   const rollup = Number.parseInt(process.env.FORGE_POSTDEPLOY_ROLLUP ?? "", 10) > 0 ? Number.parseInt(process.env.FORGE_POSTDEPLOY_ROLLUP, 10) : null;
+@@ -1643,8 +1643,11 @@ export async function makeReconcile({ select, repo, leanIo, orch, lane, argv })
+           return;
+         }
+       }
+-      await leanIo.gh(["issue", "close", String(n), "-R", repo, "--comment", `Merged into \`${l}\`; closed by the batch (\`Closes\` does not fire on a lane branch).`]);
++      // #6973: a lane is never the default branch, so a lane merge is not live: the issue is not closed here. It keeps workflow:merged
++      // (ensured, in case the lane ended before labelling) and the live reconcile closes it once the fix is in the live SHA and verified.
++      await leanIo.gh(["issue", "edit", String(n), "-R", repo, "--add-label", "workflow:merged"]);
+       if (rollup) await leanIo.gh(["issue", "comment", String(rollup), "-R", repo, "--body", `#${n} merged into \`${l}\`: its post-deploy checks are folded into this release checklist.`]);
++      return { closed: false, awaitingRelease: l };
+     },
+   };
+ }
+@@ -2939,7 +2942,13 @@ export function makeDispatchCheck({ gh, reader = null, repo, owner: batchOwner =
+     if (pr !== null && state === "OPEN") {
+       const mergedAt = Date.parse(prs[0]?.mergedAt ?? "");
+       const reopened = await lastReopen(n);
+-      if (reopened === null || !Number.isFinite(mergedAt) || reopened > mergedAt) return null;
++      if (reopened === null || !Number.isFinite(mergedAt)) return null;
++      if (reopened > mergedAt) {
++        // #6973: a trusted FORGE:AWAITING_RELEASE note newer than the reopen: still merged, awaiting release (the reopen undid a premature close)
++        const { awaitingNoteAt } = await import("./lean/merged-park.mjs");
++        const note = await awaitingNoteAt({ gh, repo, issue: n }).catch(() => null);
++        if (!(note > reopened)) return null;
++      }
+     }
+     // #5592: a merged or closed issue keeps no needs-human / parked:* / remediation-queue (a verify reopen returned null above)
+     if (pr !== null || state === "CLOSED") { const { clearPipelineLabels } = await import("./lean/statuscomment.mjs"); await clearPipelineLabels({ gh, repo, issue: n, labels: iss?.labels }); }
+@@ -3101,6 +3110,9 @@ export function formatReclaimed(r) {
+   return `reclaimed: ${r.items} item(s), ${size} (preflight ${r.preflight}, admissions ${r.admissions})`;
+ }
+ 
++/** #6975: schedd's live-SHA gate for the close-once-live pass (one per daemon process). */
++let scheddDueGate = null;
++
+ /** #4627: the daemon's timer callback: re-run the due windowed post-deploy checks of the cwd repo. No repo, no work. */
+ async function scheddDue() {
+   const io = makeIo();
+@@ -3112,6 +3124,22 @@ async function scheddDue() {
+   await sweepParkedFollowups({ repo, io: leanIo }); // #4689: re-queue parked post-deploy follow-ups on the same pass
+   await sweepOrphanPrFollowups({ repo, io: leanIo }); // #5505: close open PRs whose issue is closed
+   try { const rr = await import("./lean/rollup-runner.mjs"); await rr.sweepRollups({ repo, cwd: process.cwd(), io: leanIo, minIntervalMs: rr.DAILY_MS }); } catch { /* best effort (#6716): daily rollup measurement */ }
++  // #6973/#6975: the close-once-live pass (live-due.mjs: reopen repair, closing-keyword sweep of hand merges, capped live reconcile),
++  // only when the live SHA moved or every DUE_EVERY_MS; the summary and every verified/capped/error row go to the daemon log
++  try {
++    const due = await import("./lean/live-due.mjs");
++    scheddDueGate ??= due.makeDueGate();
++    const g = await scheddDueGate.due({ repo, io: leanIo, cwd: process.cwd() });
++    if (g.go) {
++      const log = (m) => console.log(`schedd due: ${m}`);
++      const res = await due.dueReconcile({ repo, io: leanIo, cwd: process.cwd(), log });
++      g.mark();
++      const { formatReconcileSummary } = await import("./lean/live-reconcile.mjs");
++      const rec = res.reconcile;
++      if (rec.live && rec.rows.some((r) => r.outcome !== "awaiting-promotion" && r.outcome !== "tracked")) log(formatReconcileSummary(rec));
++      for (const r of rec.rows) if (r.outcome === "verified" || r.outcome === "capped" || r.outcome === "error") log(`live reconcile #${r.issue} → ${r.outcome}${r.detail ? ` (${r.detail})` : ""}`);
++    }
++  } catch { /* best effort: an unknown live SHA is a no-op */ }
+   try { const prem = await import("./lean/needs-human-premise.mjs"); await prem.sweepPremises({ repo, io: { gh: (a) => leanIo.gh(a), pkgVersion: prem.registryPkgVersion } }); } catch { /* best effort (#4725) */ } // clear needs-human whose recorded premise now holds
+   try { // #4894: opt-in nightly live selftest (forge.yaml selftest.nightly_interval_hours); best effort
+     const { nightlyDue, launchNightly } = await import("./lean/selftest-nightly.mjs");
+@@ -3813,24 +3841,37 @@ export function readIntegration(cwd = process.cwd()) {
+   return import("./lean/integration.mjs").then((m) => m.parseIntegration(ci));
+ }
+ 
+-/** #5704: run the live reconcile and print its rows and summary. */
+-async function runLiveReconcile({ repo, io, dryRun, spawn }) {
+-  const { reconcileLive, formatReconcileSummary } = await import("./lean/live-reconcile.mjs");
+-  const res = await reconcileLive({ repo, io, cwd: process.cwd(), dryRun, ...(spawn ? { spawn } : {}) });
+-  for (const r of res.rows) console.log(`#${r.issue} → ${r.outcome}${r.detail ? ` (${r.detail})` : ""}`);
+-  console.log(formatReconcileSummary(res) || "live reconcile: no merged issues open");
++/** #5704/#6975: run the close-once-live pass (reopen repair, closing-keyword sweep, live reconcile) and print its rows and summary. */
++async function runLiveReconcile({ repo, io, dryRun, spawn, print = (m) => console.log(m) }) {
++  const { dueReconcile } = await import("./lean/live-due.mjs");
++  const { formatReconcileSummary } = await import("./lean/live-reconcile.mjs");
++  const out = await dueReconcile({ repo, io, cwd: process.cwd(), dryRun, log: print, ...(spawn ? { spawn } : {}) });
++  const res = out.reconcile;
++  for (const r of res.rows) print(`#${r.issue} → ${r.outcome}${r.detail ? ` (${r.detail})` : ""}`);
++  print(formatReconcileSummary(res) || "live reconcile: no merged issues open");
+   return res;
+ }
+ 
+ /** #5704: `forgedock close reconcile [--repo R] [--dry-run]`: reconcile merged issues against the live SHA (fail closed when unknown). */
+ export async function closeReconcileFromCli(argv, deps = {}) {
+-  const [sub] = argv.filter((a, i) => !a.startsWith("--") && argv[i - 1] !== "--repo");
+-  if (sub !== "reconcile") throw new Error("usage: forgedock close reconcile [--repo owner/name] [--dry-run]");
++  const [sub, arg] = argv.filter((a, i) => !a.startsWith("--") && argv[i - 1] !== "--repo" && argv[i - 1] !== "--pr");
++  const usage = "usage: forgedock close reconcile [--repo owner/name] [--dry-run] | forgedock close track <issue> --pr <n> [--repo owner/name] [--dry-run]";
++  if (sub !== "reconcile" && sub !== "track") throw new Error(usage);
+   const io = deps.io ?? makeIo();
+   const repo = flag(argv, "--repo") ?? (await resolveDefaultRepo(io));
+-  if (!repo) throw new Error("close reconcile needs the repo: pass --repo or run inside a checkout with a GitHub remote");
++  if (!repo) throw new Error(`close ${sub} needs the repo: pass --repo or run inside a checkout with a GitHub remote`);
+   const leanIo = deps.leanIo ?? (await import("./lean/effects.mjs")).makeLeanIo({ repo });
+-  return runLiveReconcile({ repo, io: leanIo, dryRun: argv.includes("--dry-run"), spawn: deps.spawn });
++  if (sub === "track") { // #6975: record a hand-merged PR (e.g. one that said `Refs #N`) as the issue's fix, awaiting release
++    const issue = Number(String(arg ?? "").replace(/^#/, "")), pr = Number(String(flag(argv, "--pr") ?? "").replace(/^#/, ""));
++    if (!Number.isSafeInteger(issue) || issue <= 0 || !Number.isSafeInteger(pr) || pr <= 0) throw new Error(usage);
++    const { trackIssue } = await import("./lean/live-due.mjs");
++    const { resolveDefaultBranch } = await import("./lean/probe.mjs");
++    const def = await resolveDefaultBranch({ repo, io: leanIo, cwd: process.cwd() });
++    const r = await trackIssue({ repo, io: leanIo, issue, pr, def, dryRun: argv.includes("--dry-run") });
++    (deps.print ?? ((m) => console.log(m)))(`#${r.issue} ${r.action}: ${r.detail}`);
++    return r;
++  }
++  return runLiveReconcile({ repo, io: leanIo, dryRun: argv.includes("--dry-run"), spawn: deps.spawn, ...(deps.print ? { print: deps.print } : {}) });
+ }
+ 
+ export async function probeFromCli(argv, deps = {}) {
+diff --git a/bin/forgedock.mjs b/bin/forgedock.mjs
+index d85ac7761..6bfe6df84 100755
+--- a/bin/forgedock.mjs
++++ b/bin/forgedock.mjs
+@@ -4609,7 +4609,7 @@ switch (command) {
+     }
+     break;
+   }
+-  case "close": { // #5704: `forgedock close reconcile [--repo R] [--dry-run]`
++  case "close": { // #5704: `forgedock close reconcile [--repo R] [--dry-run]`; #6975: `forgedock close track <issue> --pr <n>`
+     const { closeReconcileFromCli } = await import("./engine-cli.mjs");
+     try {
+       await closeReconcileFromCli(restArgs);
+diff --git a/bin/help-text.mjs b/bin/help-text.mjs
+index ee0f4c4dc..64b9cddbc 100644
+--- a/bin/help-text.mjs
++++ b/bin/help-text.mjs
+@@ -70,6 +70,8 @@ export const FULL_COMMAND_GROUPS = [
+     ["npx forgedock orchestrate --resume <id> [N...] | --set-parallel <id> K | --set-max-remote <id> N | --set-placement <id> remote|hybrid|local | --status <id> | --add <id> N... | --requeue <id> N... [--reason \"...\"] | --cancel <id> | --hold <id> N... [--for 4h] [--reason \"...\"] | --adopt <issue> | --gc-orphans | --release <id> N... | --show-env <id> | --set-env <id> KEY=VAL | --unset-env <id> KEY", "Reattach to a running or finished batch (a finished one replays its report, an interrupted one resumes), change its concurrency or placement live, add, requeue, hold (with an owner and an optional expiry, --for) or release single issues, adopt an open hand-built PR, cancel orphaned batches (--gc-orphans), stop one batch without stopping the background scheduler, or print, set or unset the batch environment (secrets redacted; applies to newly started lanes)"],
+     ["npx forgedock triage <issue...> [--lane L] [--dry-run]", "Already-fixed pre-filter: close issues a merged PR or green CI already resolved; print the rest"],
+     ["npx forgedock probe [issue...] [--dry-run]", "Run declared acceptance probes for closed issues whose fix is on the default branch; a fail reopens the issue"],
++    ["npx forgedock close reconcile [--dry-run]", "Close open workflow:merged issues whose fix is in the live release and verified (also repairs stale labels on reopened issues and tracks hand merges that say Closes #N)"],
++    ["npx forgedock close track <issue> --pr <n>", "Record a PR merged into a non-default branch as the issue's fix, awaiting release (for a hand merge that said Refs #N)"],
+     ["npx forgedock interfaces check|register|contract", "Interface contracts: require an Interfaces section on a spike/epic with 2+ slices, register its rows in the decision register, generate seam contract tests"],
+     ["npx forgedock acceptance check|run|gate", "Feature-level acceptance: validate an epic's journeys, run them on the milestone branch, gate ship/close on a green run"],
+     ["npx forgedock conformance check [--base REF] [--json]", "In-session conformance preflight (same run as check): prints what the engine's post-hand-off conformance check would fail (omission, unimplemented, scope creep, preserve, deferrals, deliver requirements with no linked green test)"],
+diff --git a/bin/lean/batch.test.mjs b/bin/lean/batch.test.mjs
+index a3c8c5be3..e1f3dda3c 100644
+--- a/bin/lean/batch.test.mjs
++++ b/bin/lean/batch.test.mjs
+@@ -1033,6 +1033,20 @@ describe("#4481: a closed issue or a merged lane PR is skipped at dispatch", ()
+     assert.equal(await mk('{"body":"","labels":[]}', '{"body":""}')(9), null, "a stub without state or a list: run");
+     assert.equal(await mk(new Error("x"), new Error("y"))(9), null);
+   });
++  it("#6975 makeDispatchCheck: reopened after the lane merge but a trusted FORGE:AWAITING_RELEASE note postdates the reopen: merged, no lane", async () => {
++    const BOT = { author_association: "NONE", user: { login: "forgedock[bot]", type: "Bot" } };
++    const mk = (notes) => makeDispatchCheck({ repo: "o/r", gh: async (a) => {
++      if (a[0] === "issue") return '{"state":"OPEN"}';
++      if (a[0] === "api" && a[1].endsWith("/events")) return "2026-12-19T17:07:51Z\n";
++      if (a[0] === "api" && a[1].endsWith("/comments")) return notes.map((c) => JSON.stringify(c)).join("\n");
++      if (a[0] === "pr" && a.includes("merged")) return '[{"number":45026,"mergedAt":"2026-12-19T12:51:49Z"}]';
++      return "[]";
++    } });
++    const note = (at, who = BOT) => ({ ...who, created_at: at, body: "<!-- FORGE:AWAITING_RELEASE -->\n## Merged, awaiting release" });
++    assert.deepEqual(await mk([note("2026-12-20T09:00:00Z")])(9), { outcome: "merged", pr: 45026, detail: "PR #45026 already merged" });
++    assert.equal(await mk([note("2026-12-19T12:52:00Z")])(9), null, "a note older than the reopen: new work, the lane runs");
++    assert.equal(await mk([note("2026-12-20T09:00:00Z", { author_association: "NONE", user: { login: "someone", type: "User" } })])(9), null, "an untrusted note does not count");
++  });
+   it("#5152 makeDispatchCheck: a merged investigation closed as partial (NOT_PLANNED + workflow:merged) satisfies its dependents", async () => {
+     // the blocker's lane PR is not on feat/issue-9-lean (legacy or renamed branch): only its labels say it was delivered
+     let closed = false;
+diff --git a/bin/lean/conformance.e2e.test.mjs b/bin/lean/conformance.e2e.test.mjs
+index e4fb401c5..53bb0435b 100644
+--- a/bin/lean/conformance.e2e.test.mjs
++++ b/bin/lean/conformance.e2e.test.mjs
+@@ -187,16 +187,19 @@ const blocked = (o, code) => {
+ };
+ const merged = (o) => {
+   assert.equal(o.ret.terminalReason, "merged"); assert.equal(o.pr.state, "MERGED"); assert.equal(o.pr.base, "staging");
+-  assert.equal(o.issue.state, "CLOSED"); assert.equal(o.issue.reason, "completed"); assert.deepEqual([...o.issue.labels], ["workflow:merged"]);
++  // #6973: a merge into staging is not live: the issue stays open with workflow:merged and one FORGE:AWAITING_RELEASE note
++  assert.equal(o.issue.state, "OPEN"); assert.deepEqual([...o.issue.labels], ["workflow:merged"]);
++  assert.ok(o.issue.comments.some((c) => c.includes("<!-- FORGE:AWAITING_RELEASE -->") && c.includes("Merged into `staging`")));
++  assert.equal(o.ret.awaitingRelease, "staging");
+   assert.match(o.pr.body, /Closes #101$/);
+ };
+ 
+ describe("conformance gate end-to-end (real git, disposable repo)", { skip: !HAVE_GIT && "git not available" }, () => {
+-  it("1 complete: conforms, merges into staging, closes completed", async () => {
++  it("1 complete: conforms, merges into staging, stays open awaiting release (#6973)", async () => {
+     const o = await runCase({ contract: FULL, impl: (t) => fix(t, ["scrape", "search", "export"]) });
+     merged(o); assert.ok(o.staging.search && o.staging.export && !o.staging.billingChanged);
+     assert.deepEqual([o.counts.builder, o.counts.reviewer], [2, 1]);
+-    assert.deepEqual(o.markers, ["FORGE:STATUS", "FORGE:INVESTIGATION", "FORGE:CONTRACT", "FORGE:IMPLEMENTATION", "FORGE:REVIEW", "FORGE:FACTS"]); // #5592: STARTED and TRAJECTORY are sections of the one status comment
++    assert.deepEqual(o.markers, ["FORGE:STATUS", "FORGE:INVESTIGATION", "FORGE:CONTRACT", "FORGE:IMPLEMENTATION", "FORGE:REVIEW", "FORGE:AWAITING_RELEASE", "FORGE:FACTS"]); // #5592: STARTED and TRAJECTORY are sections of the one status comment
+   });
+   it("2 omission: the contract silently drops requirement 3; review catches it; issue stays open, nothing merged", async () => {
+     const o = await runCase({ contract: OMIT, impl: (t) => fix(t, ["scrape", "search"]) });
+@@ -223,14 +226,14 @@ describe("conformance gate end-to-end (real git, disposable repo)", { skip: !HAV
+     const o = await runCaseEnf({ contract: FULL, impl: (t) => fix(t, ["scrape", "search"]), claims: (k) => claimAll(k).map((r) => (r.id === "R3" ? { id: "R3", status: "deferred" } : r)),
+       resume: (t, res) => { res.amendments = [{ kind: "defer", requirement: "R3", why: "export ships on its own release train" }]; } });
+     merged(o); assert.equal(o.followups.length, 1); assert.equal(o.followups[0].state, "OPEN");
+-    assert.match(o.pr.body, new RegExp(`Remaining work tracked\\n- #${o.followups[0].number}`)); assert.ok(o.markers.includes("FORGE:TRACKED"));
++    assert.match(o.pr.body, new RegExp(`Remaining work tracked\\n- #${o.followups[0].number}`)); assert.ok(o.markers.includes("FORGE:AWAITING_RELEASE"));
+   });
+   it("5 a contracted deferral is filed once the reviewer accepts it, and the issue closes with the link", async () => {
+     const o = await runCase({ contract: DEFER, impl: (t) => fix(t, ["scrape", "search"]) });
+     merged(o); assert.equal(o.followups.length, 1); assert.deepEqual(o.followups[0].items, [`R3: ${Q.R3}`]);
+     assert.match(o.issue.comments.find((c) => c.includes("FORGE:CONTRACT")), /defer \(filed after review accepts it\)/);
+     assert.match(o.pr.body, new RegExp(`Remaining work tracked\\n- #${o.followups[0].number}`));
+-    assert.ok(o.issue.comments.some((c) => c.includes("FORGE:TRACKED") && c.includes(`#${o.followups[0].number}`)));
++    assert.ok(o.issue.comments.some((c) => c.includes("FORGE:AWAITING_RELEASE") && c.includes(`#${o.followups[0].number}`)));
+   });
+   it("shadow (default): an omission merges as today, and the posted review says the gate would block it", async () => {
+     const o = await runCase({ contract: OMIT, impl: (t) => fix(t, ["scrape", "search"]) }, "shadow");
+diff --git a/bin/lean/design-gate.mjs b/bin/lean/design-gate.mjs
+index cd9563d9e..aaafea1b7 100644
+--- a/bin/lean/design-gate.mjs
++++ b/bin/lean/design-gate.mjs
+@@ -14,7 +14,7 @@
+  */
+ import { OUTCOME_CODES } from "../engine/outcome-codes.mjs";
+ import { globToRegex } from "../../scripts/ci-local/lib.mjs";
+-import { designSpecApproved, pageRouteOf, pageChange } from "./pagegate.mjs";
++import { designSpecApproved, pageRouteOf, pageChange, viewportsMissing } from "./pagegate.mjs";
+ 
+ export const DEFAULT_VIEWPORTS = Object.freeze([390, 1440]);
+ const PAGE_ENTRY_RE = /(?:^|\/)page\.[cm]?[jt]sx?$|\.(?:vue|svelte)$/i;
+@@ -208,13 +208,26 @@ export function visualGate({ cfg = null, files = [], specs = false, sources = {}
+   return { gate: cfg.gate, verdict, routes, rows, viewports: cfg.viewports };
+ }
+ 
+-/** Lane precheck rows (conformance.unimplemented) for the diff's user-visible routes; [] unless design.routes is set and gate is blocking. */
+-export function designFailures({ cfg = null, files = [], specs = false, readFile = () => "", added = null, diff = "", covered = [], bugFix = false } = {}) {
+-  if (!designOn(cfg) || cfg.gate !== "blocking") return [];
+-  const sources = {}, changes = {};
++/**
++ * Lane precheck rows (conformance.unimplemented) for the diff's user-visible routes; [] unless design.routes is set.
++ * Spec and source-critique rows need gate: blocking. #6952: with require_visual_check and `shots` (an array of the lane's screenshot refs: result
++ * page_gate.screenshots plus the engine capture), each changed non-generated route needs an http(s) link or existing image path at every viewport,
++ * whatever design.gate is; text such as "not rendered: owed" never counts. `shots` null = the caller has no evidence to judge (staging review path).
++ */
++export function designFailures({ cfg = null, files = [], specs = false, readFile = () => "", added = null, diff = "", covered = [], bugFix = false, shots = null, exists = null } = {}) {
++  if (!designOn(cfg)) return [];
++  const sources = {}, changes = {}, code = OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED;
+   for (const f of designFiles(files, cfg)) changes[f] = pageChange(f, { added, diff, readFile, bugFix }); // no added list: "new", fail closed
+-  for (const f of designPages(files, cfg)) sources[f] = String(readFile(f) ?? "");
+-  return visualGate({ cfg, files, specs, sources, changes }).rows.filter((r) => !(r.kind === "design_spec_missing" && covered.includes(r.file))).map((r) => ({ code: OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED, kind: r.kind, detail: r.detail })); // #5729: `covered`: files the page gate already reports page_design_missing for
++  const rows = [];
++  if (cfg.gate === "blocking") {
++    for (const f of designPages(files, cfg)) sources[f] = String(readFile(f) ?? "");
++    rows.push(...visualGate({ cfg, files, specs, sources, changes }).rows.filter((r) => !(r.kind === "design_spec_missing" && covered.includes(r.file))).map((r) => ({ code, kind: r.kind, detail: r.detail }))); // #5729: `covered`: files the page gate already reports page_design_missing for
++  }
++  if (cfg.requireVisual && Array.isArray(shots)) {
++    const missing = viewportsMissing(shots, cfg.viewports, exists);
++    if (missing.length) for (const f of designFiles(files, cfg).filter((x) => changes[x] !== "generated")) rows.push({ code, kind: "visual_screenshots_missing", detail: `${routeOf(f)}: design.require_visual_check needs a screenshot link or image path at ${missing.join(", ")}px (free text such as "not rendered" or "owed" does not count; capture on a render-capable host)` });
++  }
++  return rows;
+ }
+ 
+ /** Markdown for the FORGE:VISUAL_GATE comment (review-pr-staging). Rendered screenshots are listed by path. */
+diff --git a/bin/lean/design-gate.test.mjs b/bin/lean/design-gate.test.mjs
+index 8cb7b8e5f..6fa7fe0fc 100644
+--- a/bin/lean/design-gate.test.mjs
++++ b/bin/lean/design-gate.test.mjs
+@@ -151,6 +151,7 @@ describe("visual gate (#5330 R12, R14; shared with #5369)", () => {
+     const g = visualGate({ cfg: a, files: [P], specs: false, sources: { [P]: HANDS_BAD } });
+     assert.equal(g.verdict, "ADVISORY"); assert.ok(g.rows.length >= 2);
+     assert.deepEqual(designFailures({ cfg: a, files: [P], readFile: () => HANDS_BAD }), []);
++    assert.deepEqual(designFailures({ cfg: a, files: [P], readFile: () => HANDS_BAD, shots: ["a-390.png", "a-1440.png"], exists: () => true }), []);
+   });
+   it("per-route specs: only the route without a spec is flagged", () => {
+     const Q = "web/src/app/(site)/pricing/page.tsx";
+@@ -168,6 +169,28 @@ describe("visual gate (#5330 R12, R14; shared with #5369)", () => {
+   });
+ });
+ 
++describe("lane precheck screenshot evidence (#6952)", () => {
++  const P = "web/src/app/(site)/dashboard/track/page.tsx", run = (o) => designFailures({ cfg, files: [P], specs: true, added: [], diff: "", readFile: () => HANDS_GOOD, ...o });
++  it("lane precheck refuses text-only visual check (#6952)", () => {
++    const rows = run({ shots: ["not rendered: no Chromium on this host. Screenshots at 1440/390 are owed"] });
++    assert.deepEqual(rows.map((r) => [r.code, r.kind]), [["conformance.unimplemented", "visual_screenshots_missing"]]);
++    assert.match(rows[0].detail, /390, 1440px/);
++    assert.equal(run({ shots: [] }).length, 1);
++  });
++  it("image links or existing paths at every viewport pass; one viewport missing is refused", () => {
++    assert.deepEqual(run({ shots: ["https://x/track-390.png", "https://x/track-1440.png"] }), []);
++    assert.match(run({ shots: ["https://x/track-1440.png"] })[0].detail, /390px/);
++    assert.equal(run({ shots: ["a-390.png", "a-1440.png"], exists: () => false }).length, 1);
++  });
++  it("advisory gate still refuses; require_visual_check false, generated routes and a caller without evidence do not", () => {
++    assert.equal(designFailures({ cfg: { ...cfg, gate: "advisory" }, files: [P], shots: [] }).length, 1);
++    assert.deepEqual(run({ cfg: { ...cfg, requireVisual: false }, shots: [] }), []);
++    assert.deepEqual(designFailures({ cfg, files: [P], specs: true, readFile: () => HANDS_GOOD }), []);
++    assert.deepEqual(designFailures({ cfg, files: ["services/api/x.py"], shots: [] }), []);
++    assert.deepEqual(designFailures({ cfg: { ...cfg, routes: [] }, files: [P], shots: [] }), []);
++  });
++});
++
+ describe("copy-only edits to existing pages (#5648)", () => {
+   const P = "web/src/app/(site)/docs/api/search/page.tsx", G = "web/src/app/(site)/docs/api/generated/search/page.tsx";
+   const diff = `+++ b/${P}\n-Google\n+the web\n+++ b/${G}\n-Google\n+the web\n`;
+diff --git a/bin/lean/engine-filed.mjs b/bin/lean/engine-filed.mjs
+index fac0098dc..d7fa4451b 100644
+--- a/bin/lean/engine-filed.mjs
++++ b/bin/lean/engine-filed.mjs
+@@ -8,8 +8,8 @@
+ export const ENV_ISSUE_LABEL = "forge:env";
+ /** Labels that mark an engine-filed or host/external issue; part of issuewatch-parity's DEFAULT_SKIP_LABELS. */
+ export const ENGINE_FILED_LABELS = ["host-task", "followup:host", "followup:external", "external-prerequisite", ENV_ISSUE_LABEL];
+-/** Hidden body markers of engine-filed issues (env issue signature, waiter list). */
+-export const ENGINE_FILED_MARKERS = ["FORGE:ENVSIG", "FORGE:WAITERS", "FORGE:POSTDEPLOY_ROLLUP"];
++/** Hidden body markers of engine-filed issues (env issue signature, waiter list, the release's own fix issue #6955). */
++export const ENGINE_FILED_MARKERS = ["FORGE:ENVSIG", "FORGE:WAITERS", "FORGE:POSTDEPLOY_ROLLUP", "FORGE:RELEASE_FIX"];
+ /** The title shape of an env issue filed before it carried a label: `fix(env): env.capability_remote (...)`. */
+ const ENV_TITLE = /^fix\(env\):\s*env\./i;
+ /** Default per-batch cap on engine-filed issues admitted (`orchestration.max_engine_filed`). */
+diff --git a/bin/lean/engine-filed.test.mjs b/bin/lean/engine-filed.test.mjs
+index 194300b5c..ba3160bca 100644
+--- a/bin/lean/engine-filed.test.mjs
++++ b/bin/lean/engine-filed.test.mjs
+@@ -9,6 +9,7 @@ import { orchestrate } from "./orchestrate.mjs";
+ import { engineFiledReason, isEngineFiled, ENGINE_FILED_LABELS, ENV_ISSUE_LABEL, DEFAULT_ENGINE_FILED_CAP } from "./engine-filed.mjs";
+ import { DEFAULT_SKIP_LABELS } from "./issuewatch-parity.mjs";
+ import { parseSelected, selectArgs, excludedCounts } from "./reconcile.mjs";
++import { realSeam } from "./release-review.mjs";
+ import { makeEnvIssue, readOrchestration } from "../engine-cli.mjs";
+ 
+ const lbl = (...n) => n.map((name) => ({ name }));
+@@ -172,7 +173,19 @@ describe("#6682 selector excluded counts", () => {
+     ];
+     const out = parseSelected(JSON.stringify(rows));
+     assert.deepEqual(out.map((x) => x.number), [1, 3, 4]);
+-    assert.deepEqual(out.excluded, { held: 1, heldNumbers: [2], waitingDependency: 1, invalid: 1 });
+-    assert.deepEqual(excludedCounts([{ number: 9, labels: lbl("bug") }]), { held: 0, heldNumbers: [], waitingDependency: 0, invalid: 0 });
++    assert.deepEqual(out.excluded, { held: 1, heldNumbers: [2], waitingDependency: 1, invalid: 1, merged: 0 });
++    assert.deepEqual(excludedCounts([{ number: 9, labels: lbl("bug") }]), { held: 0, heldNumbers: [], waitingDependency: 0, invalid: 0, merged: 0 });
++  });
++});
++
++describe("#6955: the release's own fix issue is never selector work", () => {
++  it("release fix marker is engine-filed and dropped by parseSelected", async () => {
++    const seam = realSeam({ repo: "o/r", def: "main", env: {}, cwd: "/tmp", gh: () => { throw new Error("no lookup"); } });
++    let item = null;
++    seam.fileIssue = async (a) => { item = a.item; return 9; };
++    assert.equal(await seam.fileFixIssue({ pr: 7, head: "b48bae6628432906aa96f509eddfe6d49608e725", brief: "b" }), 9);
++    assert.match(engineFiledReason({ labels: lbl("review-finding"), body: item.body }), /FORGE:RELEASE_FIX/);
++    const rows = [{ number: 1, state: "OPEN", labels: [], body: "plain" }, { number: 2, state: "OPEN", labels: lbl("review-finding"), body: item.body }];
++    assert.deepEqual(parseSelected(JSON.stringify(rows)).map((o) => o.number), [1]);
+   });
+ });
+diff --git a/bin/lean/envgap.mjs b/bin/lean/envgap.mjs
+index 85207bed0..fee9bbff0 100644
+--- a/bin/lean/envgap.mjs
++++ b/bin/lean/envgap.mjs
+@@ -19,7 +19,7 @@ const TOOL_GAP_BLOCK_RE = [
+   /\b(?:not installed|command not found|no module named|ModuleNotFoundError)\b/i,
+ ];
+ 
+-export const POLICY_TEST_RE = /\b(?:issue[- ]numbered|issue[- ]number|numbered)\b[^.]{0,80}\b(?:test|path|file|name)s?\b|\btest[- ](?:file[- ])?(?:naming|names?)\b[^.]{0,60}\b(?:polic|rule|ban|reject|forbid)|\b(?:lane[- ]checks?|test[- ]policy)\b[^.]{0,80}\b(?:reject|ban|forbid|conflict|disallow)/i;
++export const POLICY_TEST_RE = /\bfrozen\b[^.\n]{0,60}\b(?:tests?|paths?|files?)\b[^.\n]{0,60}\*_\d+\.\w+|\b(?:reject|ban|forbid|disallow)\w*\b[^.\n]{0,80}\blane[- ]checks?\b|\bfrozen\b[^.\n]{0,80}\b(?:require|name|freeze)s?\b[^.\n]{0,80}(?:_<?(?:n|issue|\d+)>?\.(?:py|mjs|js|ts|sh)|\*_\d+\.\w+)|\b(?:issue[- ]numbered|issue[- ]named|issue[- ]number|numbered)\b[^.]{0,80}\b(?:test|path|file|name)s?\b|\btest[- ](?:file[- ])?(?:naming|names?)\b[^.]{0,60}\b(?:polic|rule|ban|reject|forbid)|\b(?:lane[- ]checks?|test[- ]policy)\b[^.]{0,80}\b(?:reject|ban|forbid|conflict|disallow)/i;
+ /** #6926: text that says frozen test paths conflict with the repo's test-naming (lane-checks) policy. */
+ export function isTestPolicyConflict(text) { return POLICY_TEST_RE.test(String(text ?? "")); }
+ 
+diff --git a/bin/lean/envgap.test.mjs b/bin/lean/envgap.test.mjs
+index 0f471f8ce..9fa70e28f 100644
+--- a/bin/lean/envgap.test.mjs
++++ b/bin/lean/envgap.test.mjs
+@@ -5,6 +5,14 @@ import assert from "node:assert/strict";
+ import { baseMergeOnlyBlock, envGapBlockCode, toolGapFailures, packageDirsMissingDeps, failureOutsideDiff } from "./envgap.mjs";
+ 
+ describe("#6926 test-naming policy conflict", () => {
++  it("6953 frozen *_<n>.py paths and issue-named wording are policy conflicts", () => {
++    assert.equal(envGapBlockCode("product-decision", "Frozen V1/D5 require *_44201.py test files, which the lane-checks issue-named-test policy rejects"), "contract.policy_conflict");
++    assert.equal(envGapBlockCode("product-decision", "frozen V/D/D require test_keyless_serp_runner_<n>.py"), "contract.policy_conflict");
++  });
++  it("6953 unrelated product-decision text is not a policy conflict", () => {
++    assert.notEqual(envGapBlockCode("product-decision", "choose between two pricing tiers for the new plan"), "contract.policy_conflict");
++    assert.notEqual(envGapBlockCode("product-decision", "frozen schema requires a migration; which column name should we use"), "contract.policy_conflict");
++  });
+   it("6926 policy-conflict product-decision block is contract.policy_conflict", () => {
+     assert.equal(envGapBlockCode("product-decision", "lane-checks policy rejects new issue-numbered test files, frozen path test_x_6926.py conflicts"), "contract.policy_conflict");
+     assert.equal(envGapBlockCode("product-decision", "the repo test naming policy bans issue-numbered test paths"), "contract.policy_conflict");
+diff --git a/bin/lean/live-due.mjs b/bin/lean/live-due.mjs
+new file mode 100644
+index 000000000..9d585ac4c
+--- /dev/null
++++ b/bin/lean/live-due.mjs
+@@ -0,0 +1,143 @@
++// SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
++// SPDX-License-Identifier: AGPL-3.0-or-later
++/**
++ * #6975: the "close once live" pass, shared by schedd's due timer and `forgedock close reconcile`.
++ *
++ * 1. Reopen repair (merged-park.mjs `repairReopenedTerminal`): an issue reopened after its merge sheds a stale `workflow:merged`,
++ *    unless a trusted FORGE:AWAITING_RELEASE note postdates the reopen.
++ * 2. Hand merges (`trackClosingMerges`): a PR merged into a non-default branch whose title or body says `Closes/Fixes/Resolves #N`
++ *    for an open issue gets the same record a lane merge leaves: `workflow:merged` plus one FORGE:AWAITING_RELEASE note
++ *    (`merged at <sha>`), so the live reconcile closes it once that commit is live. GitHub ignores closing keywords on a
++ *    non-default base; `Refs #N` is never tracked (a reference is not a claim to fix). Lane PRs (`feat/issue-N-lean`) are skipped:
++ *    the lane posts its own note; an issue under an operator hold (`forge:hold`) is skipped. `trackIssue` (`forgedock close track <issue> --pr <n>`) does it for one named PR.
++ * 3. The live reconcile (live-reconcile.mjs `reconcileLive`, capped closes).
++ *
++ * schedd runs the pass only when the live SHA changed since its last pass or `DUE_EVERY_MS` elapsed (`dueGate`): a full pass reads
++ * every open merged issue (~7 GitHub calls each), and nothing can close before the live SHA moves.
++ */
++import { awaitingReleaseNote, AWAITING_RELEASE_MARKER } from "./merge-close.mjs";
++import { repairReopenedTerminal } from "./merged-park.mjs";
++import { reconcileLive, readLiveSha } from "./live-reconcile.mjs";
++import { resolveDefaultBranch } from "./probe.mjs";
++import { isTrustedComment } from "../engine/phases.mjs";
++import { isHeld } from "./hold.mjs";
++
++export const DUE_EVERY_MS = 6 * 60 * 60 * 1000;
++export const TRACK_DAYS = 14;
++const LANE_HEAD = /^feat\/issue-\d+-lean$/;
++const CLOSING_RE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?\s+(?:([\w.-]+\/[\w.-]+))?#(\d+)(?!\d)/gi;
++
++/** Issue numbers a PR text closes (`Closes #N`, `fixes owner/repo#N` for this repo), distinct, in order. */
++export function closingRefs(text, repo) {
++  const out = [];
++  for (const m of String(text ?? "").matchAll(CLOSING_RE)) {
++    if (m[1] && m[1].toLowerCase() !== String(repo ?? "").toLowerCase()) continue;
++    const n = Number(m[2]);
++    if (Number.isSafeInteger(n) && n > 0 && !out.includes(n)) out.push(n);
++  }
++  return out;
++}
++
++const ms = (t) => { const v = Date.parse(t ?? ""); return Number.isFinite(v) ? v : 0; };
++
++async function trustedNotes({ gh, repo, issue }) {
++  const out = String(await gh(["api", `repos/${repo}/issues/${issue}/comments`, "--paginate", "--jq", `.[] | select(.body | contains("${AWAITING_RELEASE_MARKER}")) | @json`]));
++  return out.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l)).filter(isTrustedComment);
++}
++
++async function lastReopen({ gh, repo, issue }) {
++  const out = String(await gh(["api", `repos/${repo}/issues/${issue}/events`, "--paginate", "--jq", '.[] | select(.event == "reopened") | .created_at']));
++  return out.split("\n").map(ms).reduce((a, b) => Math.max(a, b), 0);
++}
++
++async function record({ gh, repo, issue, pr, base, head }) {
++  await gh(["issue", "comment", String(issue), "-R", repo, "--body", `<!-- ${AWAITING_RELEASE_MARKER} -->\n${awaitingReleaseNote({ pr, target: base, head })}`]);
++  try { await gh(["issue", "edit", String(issue), "-R", repo, "--add-label", "workflow:merged"]); } catch { /* the note is the record; the reconcile lists by label, so a retry adds it */ }
++}
++
++/**
++ * Decide (and unless dryRun, record) one merged PR for one open issue.
++ * @returns {Promise<{issue:number, pr:number, action:"tracked"|"would-track"|"skip", detail:string}>}
++ */
++async function trackOne({ gh, repo, issue, pr, base, head, mergedAt, dryRun, force = false }) {
++  const row = (action, detail) => ({ issue, pr, action, detail });
++  const notes = await trustedNotes({ gh, repo, issue });
++  if (notes.some((c) => new RegExp(`by PR #${pr}(?!\\d)`).test(String(c.body ?? "")))) return row("skip", `PR #${pr} already tracked`);
++  if (!force) {
++    if (notes.some((c) => ms(c.created_at) > ms(mergedAt))) return row("skip", "a newer merge is already tracked");
++    const reopened = await lastReopen({ gh, repo, issue });
++    if (reopened > ms(mergedAt)) return row("skip", `reopened after PR #${pr} merged: new work`);
++  }
++  if (dryRun) return row("would-track", `PR #${pr} merged into ${base} at ${String(head).slice(0, 12)}`);
++  await record({ gh, repo, issue, pr, base, head });
++  return row("tracked", `PR #${pr} merged into ${base} at ${String(head).slice(0, 12)}`);
++}
++
++/** Hand PRs merged into a non-default branch in the last `days` that close an open issue: tracked as awaiting release. */
++export async function trackClosingMerges({ repo, io, def, days = TRACK_DAYS, dryRun = false, now = () => Date.now() }) {
++  const gh = (a) => io.gh(a);
++  const since = new Date(now() - days * 86400000).toISOString().slice(0, 10);
++  const prs = JSON.parse(String(await gh(["pr", "list", "-R", repo, "--state", "merged", "--search", `merged:>=${since} -base:${def}`, "--json", "number,headRefName,baseRefName,mergedAt,mergeCommit,title,body", "--limit", "200"])) || "[]");
++  const hand = (Array.isArray(prs) ? prs : []).filter((p) => p?.baseRefName && p.baseRefName !== def && !LANE_HEAD.test(String(p.headRefName ?? "")) && p.mergeCommit?.oid)
++    .map((p) => ({ ...p, refs: closingRefs(`${p.title ?? ""}\n${p.body ?? ""}`, repo) })).filter((p) => p.refs.length)
++    .sort((a, b) => ms(a.mergedAt) - ms(b.mergedAt)); // oldest first, so a newer merge's note is the newer one
++  const rows = [];
++  if (!hand.length) return rows;
++  // an operator hold (forge:hold) owns the issue: never recorded here
++  const open = new Set(JSON.parse(String(await gh(["issue", "list", "-R", repo, "--state", "open", "--limit", "5000", "--json", "number,labels"])) || "[]").filter((i) => !isHeld(i)).map((i) => Number(i.number)));
++  for (const p of hand) {
++    for (const n of p.refs) {
++      if (!open.has(n)) continue;
++      try { rows.push(await trackOne({ gh, repo, issue: n, pr: p.number, base: p.baseRefName, head: p.mergeCommit.oid, mergedAt: p.mergedAt, dryRun })); }
++      catch (e) { rows.push({ issue: n, pr: p.number, action: "error", detail: String(e?.message ?? e).split("\n")[0].slice(0, 160) }); }
++    }
++  }
++  return rows;
++}
++
++/** `forgedock close track <issue> --pr <n>`: record one merged PR as the issue's fix, awaiting release (the operator's explicit call: no newer-note or reopen check). */
++export async function trackIssue({ repo, io, issue, pr, def, dryRun = false }) {
++  const gh = (a) => io.gh(a);
++  const p = JSON.parse(String(await gh(["pr", "view", String(pr), "-R", repo, "--json", "number,state,baseRefName,mergeCommit,mergedAt"])));
++  if (String(p?.state).toUpperCase() !== "MERGED" || !p?.mergeCommit?.oid) throw new Error(`PR #${pr} is not merged`);
++  if (p.baseRefName === def) throw new Error(`PR #${pr} merged into the default branch ${def}: the live reconcile already places it`);
++  const v = JSON.parse(String(await gh(["issue", "view", String(issue), "-R", repo, "--json", "state"])));
++  if (String(v?.state).toUpperCase() !== "OPEN") throw new Error(`#${issue} is not open`);
++  return trackOne({ gh, repo, issue, pr: p.number, base: p.baseRefName, head: p.mergeCommit.oid, mergedAt: p.mergedAt, dryRun, force: true });
++}
++
++/**
++ * The whole pass. Dry run: no repair (it only writes), tracking and reconcile report what they would do.
++ * @returns {Promise<{repaired:object[], tracked:object[], reconcile:object}>}
++ */
++export async function dueReconcile({ repo, io, cwd = process.cwd(), dryRun = false, log = () => {}, maxClose, spawn }) {
++  const out = { repaired: [], tracked: [], reconcile: { live: null, rows: [] } };
++  if (!dryRun) {
++    try { out.repaired = await repairReopenedTerminal({ gh: (a) => io.gh(a), repo }); } catch { /* best effort (#6681) */ }
++    for (const r of out.repaired) log(`#${r.issue} reopened after its merge: removed ${r.removed.join(", ")}`);
++  }
++  try {
++    const def = await resolveDefaultBranch({ repo, io, cwd });
++    if (def) out.tracked = await trackClosingMerges({ repo, io, def, dryRun });
++  } catch (e) { log(`closing-keyword sweep failed: ${String(e?.message ?? e).split("\n")[0].slice(0, 160)}`); }
++  for (const r of out.tracked) if (r.action !== "skip") log(`#${r.issue} ${r.action} (${r.detail})`);
++  out.reconcile = await reconcileLive({ repo, io, cwd, dryRun, ...(maxClose !== undefined ? { maxClose } : {}), ...(spawn ? { spawn } : {}) });
++  return out;
++}
++
++/**
++ * schedd's gate: run when the live SHA differs from the last pass's, or `everyMs` elapsed, or never ran in this process.
++ * `state` is a Map repo → {live, at}; an unknown live SHA still runs on the timer (the repair and the sweep need no live SHA).
++ */
++export function makeDueGate({ everyMs = DUE_EVERY_MS, now = () => Date.now(), readLive = readLiveSha } = {}) {
++  const state = new Map();
++  return {
++    async due({ repo, io, cwd }) {
++      let live = null;
++      try { live = await readLive({ repo, io, cwd }); } catch { live = null; }
++      const last = state.get(repo);
++      const go = !last || (live && live !== last.live) || now() - last.at >= everyMs;
++      return { go, live, mark: () => state.set(repo, { live, at: now() }) };
++    },
++  };
++}
+diff --git a/bin/lean/live-due.test.mjs b/bin/lean/live-due.test.mjs
+new file mode 100644
+index 000000000..23a3e8d50
+--- /dev/null
++++ b/bin/lean/live-due.test.mjs
+@@ -0,0 +1,125 @@
++// SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
++// SPDX-License-Identifier: AGPL-3.0-or-later
++import { describe, it } from "node:test";
++import assert from "node:assert/strict";
++import { closingRefs, trackClosingMerges, trackIssue, makeDueGate, dueReconcile, DUE_EVERY_MS } from "./live-due.mjs";
++
++const BOT = { author_association: "NONE", user: { login: "forgedock[bot]", type: "Bot" } };
++const SHA = "abcdef1234567890abcdef1234567890abcdef12";
++const NOW = Date.parse("2026-12-20T12:00:00Z");
++
++/** A fake GitHub: `prs` (merged PR list rows), `open` issue numbers, `notes`/`reopens` per issue; records comments and edits. */
++function world({ prs = [], open = [7], notes = {}, reopens = {}, prView = {}, states = {}, held = [] } = {}) {
++  const w = { calls: [], comments: [], edits: [] };
++  w.gh = async (a) => {
++    w.calls.push(a);
++    if (a[0] === "repo" && a[1] === "view") return "main\n";
++    if (a[0] === "pr" && a[1] === "list") return JSON.stringify(prs);
++    if (a[0] === "pr" && a[1] === "view") return JSON.stringify(prView[a[2]] ?? {});
++    if (a[0] === "issue" && a[1] === "list") return JSON.stringify(open.map((number) => ({ number, labels: held.includes(number) ? [{ name: "forge:hold" }] : [{ name: "bug" }] })));
++    if (a[0] === "issue" && a[1] === "view") return JSON.stringify({ state: states[a[2]] ?? "OPEN" });
++    if (a[0] === "api" && /\/comments$/.test(a[1])) { const n = Number(a[1].match(/issues\/(\d+)/)[1]); return (notes[n] ?? []).map((c) => JSON.stringify(c)).join("\n"); }
++    if (a[0] === "api" && /\/events$/.test(a[1])) { const n = Number(a[1].match(/issues\/(\d+)/)[1]); return (reopens[n] ?? []).join("\n"); }
++    if (a[0] === "issue" && a[1] === "comment") { w.comments.push({ issue: Number(a[2]), body: a[a.indexOf("--body") + 1] }); return ""; }
++    if (a[0] === "issue" && a[1] === "edit") { w.edits.push({ issue: Number(a[2]), args: a.slice(3) }); return ""; }
++    throw new Error(`unexpected gh ${a.join(" ")}`);
++  };
++  w.io = { gh: w.gh };
++  return w;
++}
++const hand = (over = {}) => ({ number: 44969, headRefName: "fix/shopify-gate", baseRefName: "develop", mergedAt: "2026-12-19T10:41:56Z", mergeCommit: { oid: SHA }, title: "fix: gate", body: "Closes #7", ...over });
++const track = (w, extra = {}) => trackClosingMerges({ repo: "o/r", io: w.io, def: "main", now: () => NOW, ...extra });
++
++describe("#6975 closingRefs", () => {
++  it("closing keywords only, this repo only, distinct; Refs is not a claim to fix", () => {
++    assert.deepEqual(closingRefs("Closes #7, fixes #8 and resolves o/r#9; Refs #10; closes other/repo#11; Fixed: #7", "o/r"), [7, 8, 9]);
++    assert.deepEqual(closingRefs("Refs #45021", "o/r"), []);
++    assert.deepEqual(closingRefs("closes #712", "o/r"), [712]);
++  });
++});
++
++describe("#6975 trackClosingMerges: a hand merge into a non-default branch is recorded as awaiting release", () => {
++  it("posts one trusted-shaped FORGE:AWAITING_RELEASE note with merged at <sha> and adds workflow:merged", async () => {
++    const w = world({ prs: [hand()] });
++    const rows = await track(w);
++    assert.deepEqual(rows.map((r) => [r.issue, r.action]), [[7, "tracked"]]);
++    assert.equal(w.comments.length, 1);
++    assert.match(w.comments[0].body, /^<!-- FORGE:AWAITING_RELEASE -->\n## Merged, awaiting release\nMerged into `develop` by PR #44969 \(merged at abcdef1234567890abcdef1234567890abcdef12\)/);
++    assert.deepEqual(w.edits, [{ issue: 7, args: ["-R", "o/r", "--add-label", "workflow:merged"] }]);
++    const q = w.calls.find((c) => c[0] === "pr" && c[1] === "list");
++    assert.equal(q[q.indexOf("--search") + 1], "merged:>=2026-12-06 -base:main");
++  });
++  it("skips lane PRs, PRs into the default branch, Refs-only PRs, closed issues and issues under forge:hold", async () => {
++    const w = world({ prs: [hand({ number: 1, headRefName: "feat/issue-7-lean" }), hand({ number: 2, baseRefName: "main" }), hand({ number: 3, body: "Refs #7" }), hand({ number: 4, body: "Closes #99" }), hand({ number: 5, body: "Closes #8" })], open: [7, 8], held: [8] });
++    assert.deepEqual(await track(w), []);
++    assert.deepEqual([w.comments, w.edits], [[], []]);
++  });
++  it("idempotent: the PR already tracked, a newer merge already tracked, or the issue reopened after this merge: no write", async () => {
++    const mine = { ...BOT, created_at: "2026-12-19T10:42:00Z", body: "<!-- FORGE:AWAITING_RELEASE -->\nMerged into `develop` by PR #44969 (merged at x)." };
++    const newer = { ...BOT, created_at: "2026-12-19T12:00:00Z", body: "<!-- FORGE:AWAITING_RELEASE -->\nMerged into `develop` by PR #45000 (merged at y)." };
++    const cases = [[{ notes: { 7: [mine] } }, "already tracked"], [{ notes: { 7: [newer] } }, "newer merge"], [{ reopens: { 7: ["2026-12-19T11:00:00Z"] } }, "reopened after"]];
++    for (const [over, why] of cases) {
++      const w = world({ prs: [hand()], ...over });
++      const rows = await track(w);
++      assert.deepEqual(rows.map((r) => r.action), ["skip"], why);
++      assert.match(rows[0].detail, new RegExp(why));
++      assert.deepEqual([w.comments, w.edits], [[], []], why);
++    }
++  });
++  it("an untrusted note naming the PR does not count as tracked", async () => {
++    const forged = { author_association: "NONE", user: { login: "someone", type: "User" }, created_at: "2026-12-19T12:00:00Z", body: "<!-- FORGE:AWAITING_RELEASE -->\nby PR #44969" };
++    const w = world({ prs: [hand()], notes: { 7: [forged] } });
++    assert.deepEqual((await track(w)).map((r) => r.action), ["tracked"]);
++  });
++  it("dry run reports would-track and writes nothing; two hand PRs for one issue are recorded oldest first", async () => {
++    const d = world({ prs: [hand()] });
++    assert.deepEqual((await track(d, { dryRun: true })).map((r) => r.action), ["would-track"]);
++    assert.deepEqual([d.comments, d.edits], [[], []]);
++    const w = world({ prs: [hand({ number: 20, mergedAt: "2026-12-19T12:00:00Z" }), hand({ number: 10, mergedAt: "2026-12-19T09:00:00Z" })] });
++    await track(w);
++    assert.deepEqual(w.comments.map((c) => c.body.match(/PR #(\d+)/)[1]), ["10", "20"]);
++  });
++});
++
++describe("#6975 trackIssue (forgedock close track)", () => {
++  it("records a named merged PR even after a reopen (the operator's call); refuses unmerged, default-branch and closed", async () => {
++    const pr = { number: 45025, state: "MERGED", baseRefName: "develop", mergeCommit: { oid: SHA }, mergedAt: "2026-12-19T13:52:47Z" };
++    const w = world({ prView: { 45025: pr }, reopens: { 7: ["2026-12-19T13:53:10Z"] } });
++    const r = await trackIssue({ repo: "o/r", io: w.io, issue: 7, pr: 45025, def: "main" });
++    assert.equal(r.action, "tracked");
++    assert.equal(w.comments.length, 1);
++    await assert.rejects(trackIssue({ repo: "o/r", io: world({ prView: { 1: { ...pr, state: "OPEN" } } }).io, issue: 7, pr: 1, def: "main" }), /not merged/);
++    await assert.rejects(trackIssue({ repo: "o/r", io: world({ prView: { 1: { ...pr, baseRefName: "main" } } }).io, issue: 7, pr: 1, def: "main" }), /default branch/);
++    await assert.rejects(trackIssue({ repo: "o/r", io: world({ prView: { 1: pr }, states: { 7: "CLOSED" } }).io, issue: 7, pr: 1, def: "main" }), /not open/);
++    // the same PR twice is still idempotent
++    const again = world({ prView: { 45025: pr }, notes: { 7: [{ ...BOT, created_at: "2026-12-20T00:00:00Z", body: "<!-- FORGE:AWAITING_RELEASE -->\nby PR #45025" }] } });
++    assert.equal((await trackIssue({ repo: "o/r", io: again.io, issue: 7, pr: 45025, def: "main" })).action, "skip");
++  });
++});
++
++describe("#6975 schedd's due gate", () => {
++  it("runs on the first pass, when the live SHA moves, and every DUE_EVERY_MS; not otherwise", async () => {
++    let t = NOW, live = "a";
++    const g = makeDueGate({ now: () => t, readLive: async () => live });
++    const step = async () => { const d = await g.due({ repo: "o/r" }); if (d.go) d.mark(); return d.go; };
++    assert.equal(await step(), true);
++    t += 15 * 60000; assert.equal(await step(), false);
++    live = "b"; assert.equal(await step(), true);
++    t += DUE_EVERY_MS - 1; assert.equal(await step(), false);
++    t += 1; assert.equal(await step(), true);
++    const dead = makeDueGate({ now: () => t, readLive: async () => { throw new Error("x"); } });
++    assert.equal((await dead.due({ repo: "o/r" })).go, true, "an unknown live SHA still runs on the timer");
++  });
++  it("dueReconcile dry run: no repair, the sweep reports, the reconcile is a no-op without a live command", async () => {
++    const w = world({ prs: [hand()] });
++    w.io.git = async () => { throw new Error("no file"); };
++    const lines = [];
++    const out = await dueReconcile({ repo: "o/r", io: w.io, cwd: "/nonexistent-6975", dryRun: true, log: (m) => lines.push(m) });
++    assert.deepEqual(out.repaired, []);
++    assert.deepEqual(out.tracked.map((r) => r.action), ["would-track"]);
++    assert.equal(out.reconcile.live, null);
++    assert.ok(!w.calls.some((c) => c[0] === "api" && /issues\?state=open/.test(c[1])), "no repair listing in a dry run");
++    assert.deepEqual([w.comments, w.edits], [[], []]);
++    assert.ok(lines.some((l) => /#7 would-track/.test(l)));
++  });
++});
+diff --git a/bin/lean/live-reconcile.mjs b/bin/lean/live-reconcile.mjs
+index 965908a0b..64d7ecffa 100644
+--- a/bin/lean/live-reconcile.mjs
++++ b/bin/lean/live-reconcile.mjs
+@@ -11,6 +11,8 @@
+  *     origin/<default> run (the probe runner, `expect` included); a windowed entry (`for`) leaves it open under the monitoring label;
+  *   - any fail -> `post-deploy-failed` plus a comment with the output; never closed;
+  *   - all pass, or no checks and no FORGE:TRACKED hand-off (the orphan path) -> `FORGE:VERIFIED <live sha>`, close, tick the rollup.
++ *   - #6977: under an operator hold (`forge:hold`, hold.mjs `isHeld`, the same test the batch selector uses) -> `held`: no label,
++ *     comment or close; the operator who holds it owns the close (e.g. a manual production check).
+  * Helper-level reuse of the #5562 engine (verifiedMarker, hasVerified, readTarget) and of the #4626 check runner, so managed and
+  * unmanaged modes share one marker and one check implementation; `closeIssues`/`verifyStep` are not called (they need the managed
+  * release ctx and fence). Idempotent: a FORGE:VERIFIED for the live SHA is never re-posted, a `post-deploy-failed` issue is not re-run.
+@@ -22,25 +24,38 @@ import { readTarget } from "./release-deploy.mjs";
+ import { verifiedMarker, hasVerified } from "./release-verify.mjs";
+ import { parsePolicy, POLICY_PATH } from "./release-config.mjs";
+ import { readEngine } from "./deploy-stages.mjs";
++import { load, JSON_SCHEMA } from "../vendor/js-yaml/js-yaml.mjs";
+ import { checksAt, runNamedChecks, tickItems, addMonitoringLabel, CHECKS_FILE } from "./postdeploy-check.mjs";
+ import { fixSha, readProbeConfig, resolveDefaultBranch, spawnProbe, clearAwaitingPromotion, markPostDeployFailed, POST_DEPLOY_FAILED_LABEL, OUTPUT_TAIL } from "./probe.mjs";
+ import { REMEDIATION_TRACKED_MARKER } from "./issuewatch-reconcile.mjs";
+ import { AWAITING_PROMOTION_LABEL } from "./prefilter.mjs";
+ import { evaluateHold, WAITING_DEPENDENCY_LABEL } from "./promotion-evidence.mjs";
++import { mergedEvidence } from "./merged-park.mjs";
++import { isHeld, HOLD_LABEL } from "./hold.mjs";
+ 
+ export const MERGED_LABELS = ["workflow:merged", "workflow:merged-unverified"];
++/** #6973: the most issues one pass may close; the rest are reported `capped` and close on a later pass (schedd runs every 15 min). */
++export const DEFAULT_MAX_CLOSE = 10;
+ const CHECK_RE = /\[check:\s*([a-z0-9][a-z0-9._-]{0,63})\s*\]/g;
+ const short = (s) => String(s ?? "").slice(0, 12);
+ const labelsOf = (iss) => (iss?.labels ?? []).map((l) => String(l?.name ?? l));
+ const fenced = (s) => { const f = "`".repeat(Math.max(3, ...[...String(s).matchAll(/`+/g)].map((m) => m[0].length + 1))); return `${f}\n${String(s).trim() || "(no output)"}\n${f}`; };
+ 
+-/** A FORGE:TRACKED hand-off that defers the issue (the remediation merge's own note is not one: it waits for this reconcile). */
+-export const hasHandOff = (comments) => (comments ?? []).some((c) => { const b = String(c?.body ?? ""); return /FORGE:TRACKED/.test(b) && !b.includes(REMEDIATION_TRACKED_MARKER); });
++/**
++ * A FORGE:TRACKED hand-off that defers the issue (the remediation merge's own note is not one: it waits for this reconcile).
++ * #6973: nor are the lane's "Remaining work tracked" / "Closed as partial" notes: the lane judged the issue done and tracked the rest elsewhere.
++ */
++const DONE_NOTE_RE = /^##\s*(?:Remaining work tracked|Closed as partial)\b/m;
++export const hasHandOff = (comments) => (comments ?? []).some((c) => { const b = String(c?.body ?? ""); return /FORGE:TRACKED/.test(b) && !b.includes(REMEDIATION_TRACKED_MARKER) && !DONE_NOTE_RE.test(b); });
+ 
+ /** The `[check:<id>]` ids an issue body names, in order, distinct. */
+ export const checkIdsOf = (body) => [...new Set([...String(body ?? "").matchAll(CHECK_RE)].map((m) => m[1]))];
+ 
+-/** `deploy.live_release_command`: `.forge/release.yaml` on origin/<default>, else forge.yaml `deploy.engine` (default branch's copy wins). */
++/**
++ * `deploy.live_release_command`: `.forge/release.yaml` on origin/<default>, else forge.yaml `deploy.engine` (default branch's copy wins),
++ * else (#6975) forge.yaml `deploy.live_release_command` with no deploy engine: a repo that only needs the live SHA for this reconcile
++ * (e.g. a package whose live release is its latest published version) sets that one key.
++ */
+ export async function liveReleaseCommand({ io, cwd, defaultBranch }) {
+   let text = null;
+   try { text = String(await io.git(["show", `origin/${defaultBranch}:${POLICY_PATH}`], { cwd })); } catch { text = null; }
+@@ -51,21 +66,43 @@ export async function liveReleaseCommand({ io, cwd, defaultBranch }) {
+   let raw = null;
+   try { raw = String(await io.git(["show", `origin/${defaultBranch}:forge.yaml`], { cwd })); } catch { try { raw = readFileSync(join(cwd, "forge.yaml"), "utf8"); } catch { raw = null; } }
+   const cmd = readEngine({ raw, io: null, def: null })?.live_release_command;
+-  return typeof cmd === "string" && cmd.trim() ? cmd.trim() : null;
++  if (typeof cmd === "string" && cmd.trim()) return cmd.trim();
++  let plain = null;
++  try { plain = load(String(raw ?? ""), { schema: JSON_SCHEMA })?.deploy?.live_release_command; } catch { plain = null; }
++  return typeof plain === "string" && plain.trim() ? plain.trim() : null;
+ }
+ 
++
+ /** `io.rehearse` when the io has one (release io), else the probe runner with the caller's env. */
+ const rehearseOf = (io, cwd, env, spawn) => io.rehearse ? io.rehearse.bind(io) : async (cmd, { timeout = 120_000 } = {}) => {
+   const r = await (spawn ?? spawnProbe)({ run: cmd, cwd, env, timeoutMs: timeout });
+   return { ok: !r.timedOut && r.code === 0, code: r.code, output: String(r.stdout ?? "") };
+ };
+ 
++/** #6975: the live SHA alone (null when unknown), for callers that gate a reconcile pass on it changing. */
++export async function readLiveSha({ repo, io, cwd = process.cwd(), env = process.env, spawn, defaultBranch }) {
++  const def = defaultBranch ?? await resolveDefaultBranch({ repo, io, cwd });
++  if (!def) return null;
++  const cmd = await liveReleaseCommand({ io, cwd, defaultBranch: def });
++  if (!cmd) return null;
++  return (await readTarget({ rehearse: rehearseOf(io, cwd, env, spawn) }, cmd))?.sha ?? null;
++}
++
+ async function readIssue(n, repo, io) {
+   const iss = JSON.parse(String(await io.gh(["api", `repos/${repo}/issues/${n}`])));
+   const raw = String(await io.gh(["api", `repos/${repo}/issues/${n}/comments`, "--paginate", "--jq", ".[]"]));
+   return { ...iss, number: n, comments: raw.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l)) };
+ }
+ 
++/** The issue as mergedEvidence reads it; `workflow:merged-unverified` counts as the merged label. Null (unreadable) lets mergedEvidence read it. */
++async function mergedView(n, repo, io) {
++  try {
++    const v = JSON.parse(String(await io.gh(["issue", "view", String(n), "-R", repo, "--json", "state,body,labels,closedByPullRequestsReferences"])));
++    const names = labelsOf(v);
++    return names.includes("workflow:merged-unverified") && !names.includes("workflow:merged") ? { ...v, labels: [...(v.labels ?? []), { name: "workflow:merged" }] } : v;
++  } catch { return null; }
++}
++
+ async function openMerged(repo, io, limit) {
+   const seen = new Set();
+   for (const label of MERGED_LABELS) {
+@@ -100,9 +137,9 @@ async function tickRollup({ io, repo, iss, ids }) {
+ 
+ /**
+  * Reconcile the open merged issues against the live SHA. @returns {Promise<{live: ?string, reason?: string, rows: Array<{issue, outcome, detail}>}>}
+- * Outcomes: unresolved | awaiting-promotion | monitoring | failed | failed-earlier | missing-check | tracked | verified | error.
++ * Outcomes: held | unresolved | awaiting-promotion | monitoring | failed | failed-earlier | missing-check | tracked | verified | error.
+  */
+-export async function reconcileLive({ repo, io, cwd = process.cwd(), dryRun = false, config = readProbeConfig(cwd), env = process.env, spawn, defaultBranch, limit = 200 }) {
++export async function reconcileLive({ repo, io, cwd = process.cwd(), dryRun = false, config = readProbeConfig(cwd), env = process.env, spawn, defaultBranch, limit = 200, maxClose = DEFAULT_MAX_CLOSE }) {
+   const def = defaultBranch ?? await resolveDefaultBranch({ repo, io, cwd });
+   if (!def) return { live: null, reason: "default branch unknown", rows: [] };
+   const cmd = await liveReleaseCommand({ io, cwd, defaultBranch: def });
+@@ -113,16 +150,24 @@ export async function reconcileLive({ repo, io, cwd = process.cwd(), dryRun = fa
+   if (!(await hasCommit(io, live, cwd))) return { live, reason: `live SHA ${short(live)} is not in this clone (fetch first): nothing reconciled`, rows: [] };
+   const checks = await checksAt((a, o) => io.git(a, o), [`origin/${def}`], cwd);
+   const rows = [];
++  const budget = { left: Math.max(0, Number.isFinite(Number(maxClose)) ? Math.floor(Number(maxClose)) : DEFAULT_MAX_CLOSE), max: maxClose };
+   for (const n of await openMerged(repo, io, limit)) {
+-    try { rows.push(await reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, live, checks, def })); }
++    try { rows.push(await reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, live, checks, def, budget })); }
+     catch (e) { rows.push({ issue: n, outcome: "error", detail: String(e?.message ?? e).split("\n")[0].slice(0, 200) }); }
+   }
+   return { live, rows };
+ }
+ 
+-async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, live, checks, def }) {
++async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, live, checks, def, budget }) {
+   const row = (outcome, detail = "") => ({ issue: n, outcome, detail });
++  const held = row("held", `${HOLD_LABEL}: an operator owns the close, not reconciled`);
++  const view = await mergedView(n, repo, io);
++  // #6977: an operator hold (the batch selector's own isHeld) wins over everything here: no label, comment or close
++  if (view && isHeld(view)) return held;
++  // #6973: an issue reopened after its merge is new work: its `workflow:merged` is stale, so nothing here touches it (unreadable: skipped too)
++  if (!(await mergedEvidence({ gh: io.gh, repo, issue: n, view }))) return row("reopened", "reopened after its merge (or its merge history is unreadable): new work, not reconciled");
+   const iss = await readIssue(n, repo, io);
++  if (isHeld(iss)) return held; // #6977: re-checked on the fresh read, before the first write
+   const labels = labelsOf(iss);
+   const fix = await fixSha(iss, io, repo);
+   if (!fix || !(await hasCommit(io, fix, cwd))) return row("unresolved", fix ? `fix ${short(fix)} is not in this clone` : "no fix commit found (FORGE:TRAJECTORY or a merged closing PR)");
+@@ -143,6 +188,8 @@ async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, li
+   const ids = verified ? [] : checkIdsOf(iss.body);
+   const missing = ids.filter((id) => !checks[id]);
+   if (missing.length) return row("missing-check", `names ${missing.map((m) => `[check:${m}]`).join(", ")} but ${CHECKS_FILE} on ${def} has no such entry`);
++  if (!verified && !ids.length && hasHandOff(iss.comments)) return row("tracked", "no checks and a FORGE:TRACKED hand-off: left open");
++  if (budget && budget.left <= 0) return row("capped", `close cap (${budget.max} per run) reached: left for the next run`);
+   const windowed = ids.filter((id) => checks[id].forMs), now = ids.filter((id) => !checks[id].forMs);
+   const results = now.length ? await runNamedChecks({ ids: now, checks, cwd, config, env, spawn }) : [];
+   const failed = results.filter((r) => r.result !== "pass");
+@@ -158,7 +205,7 @@ async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, li
+     if (!dryRun) await addMonitoringLabel({ io, repo, issue: n });
+     return row("monitoring", `windowed ${windowed.join(", ")}: left open under monitoring`);
+   }
+-  if (!verified && !ids.length && hasHandOff(iss.comments)) return row("tracked", "no checks and a FORGE:TRACKED hand-off: left open");
++  if (budget) budget.left -= 1;
+   if (dryRun) return row("verified", `live ${short(live)}${ids.length ? `, ${ids.length} check(s) passed` : ", no checks"} (dry run: not closed)`);
+   const note = ids.length ? `${ids.map((i) => `\`${i}\``).join(", ")} passed against the live release.` : "No post-deploy checks and no hand-off: closed once the fix is live.";
+   if (!verified) await io.gh(["issue", "comment", String(n), "-R", repo, "--body", `${verifiedMarker(live)}\n## Live and verified\nThe fix \`${short(fix)}\` is in the live release \`${short(live)}\`. ${note}`]);
+@@ -167,7 +214,7 @@ async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, li
+   return row("verified", `closed at live ${short(live)}${verified ? " (already verified)" : ""}`);
+ }
+ 
+-const GROUPS = [["verified", "verified and closed"], ["failed", "failed (post-deploy-failed)"], ["awaiting-promotion", "awaiting promotion"], ["monitoring", "monitoring"], ["tracked", "tracked hand-off"], ["missing-check", "missing check"], ["failed-earlier", "failed earlier"], ["unresolved", "unresolved fix"], ["error", "error"]];
++const GROUPS = [["verified", "verified and closed"], ["failed", "failed (post-deploy-failed)"], ["awaiting-promotion", "awaiting promotion"], ["monitoring", "monitoring"], ["tracked", "tracked hand-off"], ["missing-check", "missing check"], ["failed-earlier", "failed earlier"], ["unresolved", "unresolved fix"], ["reopened", "reopened after merge (skipped)"], ["held", "held (forge:hold, skipped)"], ["capped", "over the close cap (next run)"], ["error", "error"]];
+ 
+ /** One line: `live <sha>: verified 2, awaiting promotion 1`, the no-op reason, or "" when nothing was open. */
+ export function formatReconcileSummary({ live, reason, rows = [] } = {}) {
+diff --git a/bin/lean/live-reconcile.test.mjs b/bin/lean/live-reconcile.test.mjs
+index 984d708c0..45c3b48fc 100644
+--- a/bin/lean/live-reconcile.test.mjs
++++ b/bin/lean/live-reconcile.test.mjs
+@@ -2,8 +2,11 @@
+ // SPDX-License-Identifier: AGPL-3.0-or-later
+ import { describe, it } from "node:test";
+ import assert from "node:assert/strict";
+-import { reconcileLive, formatReconcileSummary, liveReleaseCommand, checkIdsOf, hasHandOff } from "./live-reconcile.mjs";
++import { reconcileLive, formatReconcileSummary, liveReleaseCommand, checkIdsOf, hasHandOff, DEFAULT_MAX_CLOSE } from "./live-reconcile.mjs";
+ import { REMEDIATION_TRACKED_MARKER } from "./issuewatch-reconcile.mjs";
++import { writeFileSync } from "node:fs";
++import { join } from "node:path";
++import { tmpDir } from "../tests/_tmp.mjs";
+ 
+ const BOT = { author_association: "NONE", user: { login: "forgedock[bot]", type: "Bot" } };
+ const LIVE = "1111111111111111111111111111111111111111";
+@@ -16,14 +19,17 @@ const config = { env: [], timeoutS: 30, sweepDays: 30, enabled: true };
+  * A fake gh/git world. `ancestor` says whether the fix is in the live SHA; `liveOut` is the live-release command output (null: it fails);
+  * `checks` the checks file on origin/main; `runs` maps a check command to its exit code.
+  */
+-function world({ body = "Fix.", comments = [traj], labels = ["workflow:merged"], ancestor = true, liveOut = LIVE, checks = null, runs = {}, releaseYaml = RELEASE_YAML, headPrs = [{ number: 5, baseRefName: "staging", mergeCommit: { oid: FIX } }] } = {}) {
++function world({ body = "Fix.", comments = [traj], labels = ["workflow:merged"], ancestor = true, liveOut = LIVE, checks = null, runs = {}, releaseYaml = RELEASE_YAML, headPrs = [{ number: 5, baseRefName: "staging", mergeCommit: { oid: FIX } }], events = [], closingPrs = [], numbers = null } = {}) {
+   const w = { calls: [], comments: [], closed: [], edits: [], ran: [], state: "open", labels: [...labels], issueComments: [...comments] };
+   w.io = {
+     async rehearse(cmd) { w.ran.push(cmd); return liveOut == null ? { ok: false, output: "" } : { ok: true, output: `${liveOut}\n` }; },
+     async gh(a) {
+       w.calls.push(a);
+       if (a[0] === "api" && /\/comments$/.test(a[1])) return w.issueComments.map((c) => JSON.stringify(c)).join("\n");
++      if (a[0] === "api" && /\/events$/.test(a[1])) return events.map((e) => e.join("\t")).join("\n"); // #6973: [event, created_at, label] as merged-park's --jq prints them
++      if (a[0] === "issue" && a[1] === "view") return JSON.stringify({ state: w.state.toUpperCase(), body, labels: w.labels.map((name) => ({ name })), closedByPullRequestsReferences: [] });
+       if (a[0] === "api") return JSON.stringify({ number: 7, state: w.state, body, labels: w.labels.map((name) => ({ name })) });
++      if (a[0] === "issue" && a[1] === "list" && a.includes("--label") && numbers) return JSON.stringify(a[a.indexOf("--label") + 1] === "workflow:merged" ? numbers.map((number) => ({ number })) : []);
+       if (a[0] === "issue" && a[1] === "list" && a.includes("--label")) return JSON.stringify(w.state === "open" && w.labels.includes(a[a.indexOf("--label") + 1]) ? [{ number: 7 }] : []);
+       if (a[0] === "issue" && a[1] === "list") return JSON.stringify([{ number: 90, body: "<!-- FORGE:POSTDEPLOY_ROLLUP: x -->\n- [ ] `R1` — post-deploy: [check:smoke] #7" }]);
+       if (a[0] === "issue" && a[1] === "comment") { const b = a[a.indexOf("--body") + 1]; w.comments.push(b); w.issueComments.push({ ...BOT, body: b }); return ""; }
+@@ -37,6 +43,7 @@ function world({ body = "Fix.", comments = [traj], labels = ["workflow:merged"],
+       }
+       if (a[0] === "label") return "";
+       if (a[0] === "pr" && a.includes("--head")) return JSON.stringify(headPrs); // #6680: the issue's own merged PRs
++      if (a[0] === "pr" && a[1] === "list" && a.includes("--search")) return JSON.stringify(closingPrs);
+       if (a[0] === "pr") return "[]";
+       throw new Error(`unexpected gh ${a.join(" ")}`);
+     },
+@@ -46,7 +53,7 @@ function world({ body = "Fix.", comments = [traj], labels = ["workflow:merged"],
+       if (a[0] === "show" && a[1] === "origin/main:forge.yaml") throw new Error("no file");
+       if (a[0] === "show" && a[1] === "origin/main:.forge/post-deploy-checks.json") { if (!checks) throw new Error("no file"); return JSON.stringify(checks); }
+       if (a[0] === "rev-parse") return "ok\n";
+-      if (a[0] === "merge-base") { if (!ancestor) throw new Error("exit 1"); return ""; }
++      if (a[0] === "merge-base") { if (typeof ancestor === "function" ? !ancestor(a[2]) : !ancestor) throw new Error("exit 1"); return ""; }
+       throw new Error(`unexpected git ${a.join(" ")}`);
+     },
+   };
+@@ -160,7 +167,7 @@ describe("live reconcile (#5704)", () => {
+   });
+ 
+   it("an unresolvable fix commit is skipped and reported; a named check missing from the file is not closed", async () => {
+-    const w = world({ comments: [] });
++    const w = world({ comments: [], headPrs: [] }); // #6973: no TRAJECTORY, no closing PR and no merged lane-branch PR
+     assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["unresolved"]);
+     const m = world({ body: "[check:ghost]", checks: { smoke: "./s" } });
+     assert.deepEqual((await reconcile(m)).rows.map((x) => x.outcome), ["missing-check"]);
+@@ -182,3 +189,128 @@ describe("live reconcile (#5704)", () => {
+     assert.equal(formatReconcileSummary({ live: LIVE, rows: [{ outcome: "verified" }, { outcome: "awaiting-promotion" }] }), "live reconcile at 111111111111: verified and closed 1, awaiting promotion 1");
+   });
+ });
++
++describe("#6973 a lane-merged issue left open closes once live and verified", () => {
++  const awaiting = { ...BOT, body: `<!-- FORGE:AWAITING_RELEASE -->\n## Merged, awaiting release\nMerged into \`develop\` by PR #5 (merged at ${FIX}). Not closed.` };
++  const doneNote = { ...BOT, body: "<!-- FORGE:TRACKED -->\n## Remaining work tracked\nClosed as completed by PR #5. The contracted deferred and post-deploy requirements are tracked in #44451." };
++  it("the FORGE:AWAITING_RELEASE note places the fix: awaiting-promotion before the release, closed after it", async () => {
++    const before = world({ comments: [awaiting], ancestor: false, headPrs: [] });
++    assert.deepEqual((await reconcile(before)).rows.map((x) => x.outcome), ["awaiting-promotion"]);
++    assert.deepEqual(before.closed, []);
++    const after = world({ comments: [awaiting], ancestor: true, headPrs: [] });
++    const r = await reconcile(after);
++    assert.deepEqual(r.rows.map((x) => x.outcome), ["verified"]);
++    assert.deepEqual(after.closed, ["7"]);
++    assert.ok(after.comments.some((c) => c.includes(`FORGE:VERIFIED ${LIVE}`)));
++  });
++  it("no TRAJECTORY and no closing keyword: the lane branch's merged PR is the fix, and the lane's 'Remaining work tracked' note is no hand-off", async () => {
++    const w = world({ comments: [doneNote], ancestor: true });
++    const r = await reconcile(w);
++    assert.deepEqual(r.rows.map((x) => x.outcome), ["verified"], JSON.stringify(r.rows));
++    assert.deepEqual(w.closed, ["7"]);
++    assert.ok(w.calls.some((c) => c[0] === "pr" && c.includes("feat/issue-7-lean")));
++  });
++  it("an untrusted FORGE:AWAITING_RELEASE comment does not place the fix", async () => {
++    const forged = { author_association: "NONE", user: { login: "someone", type: "User" }, body: `<!-- FORGE:AWAITING_RELEASE -->\nmerged at ${FIX}` };
++    const w = world({ comments: [forged], headPrs: [] });
++    assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["unresolved"]);
++    assert.deepEqual(w.closed, []);
++  });
++  it("#6975: reopened after its merge but a trusted FORGE:AWAITING_RELEASE note postdates the reopen: reconciled (the reopen undid a premature close)", async () => {
++    const events = [["labeled", "2026-12-19T12:51:52Z", "workflow:merged"], ["reopened", "2026-12-19T17:07:51Z", ""]];
++    const note = { ...BOT, created_at: "2026-12-20T09:00:00Z", body: `<!-- FORGE:AWAITING_RELEASE -->\n## Merged, awaiting release\nMerged into \`develop\` by PR #5 (merged at ${FIX}).` };
++    const notLive = world({ events, comments: [note], ancestor: false, headPrs: [] });
++    assert.deepEqual((await reconcile(notLive)).rows.map((x) => x.outcome), ["awaiting-promotion"]);
++    const live = world({ events, comments: [note], ancestor: true, headPrs: [] });
++    assert.deepEqual((await reconcile(live)).rows.map((x) => x.outcome), ["verified"]);
++    assert.deepEqual(live.closed, ["7"]);
++  });
++  it("#6975: forge.yaml deploy.live_release_command (no deploy engine) is the last source of the live command", async () => {
++    const dir = tmpDir("fd-6975-");
++    writeFileSync(join(dir, "forge.yaml"), "deploy:\n  live_release_command: 'git rev-parse \"v$(npm view x version)^{commit}\"'\n");
++    const w = world({ releaseYaml: null });
++    assert.equal(await liveReleaseCommand({ io: w.io, cwd: dir, defaultBranch: "main" }), 'git rev-parse "v$(npm view x version)^{commit}"');
++    writeFileSync(join(dir, "forge.yaml"), "deploy:\n  engine:\n    enabled: true\n    live_release_command: ./engine.sh\n  live_release_command: ./plain.sh\n");
++    assert.equal(await liveReleaseCommand({ io: w.io, cwd: dir, defaultBranch: "main" }), "./engine.sh", "the deploy engine's command wins");
++    writeFileSync(join(dir, "forge.yaml"), "branches:\n  default: main\n");
++    assert.equal(await liveReleaseCommand({ io: w.io, cwd: dir, defaultBranch: "main" }), null);
++  });
++  it("an issue reopened after its merge is new work: skipped with no fix lookup, no label, no comment, no close", async () => {
++    const events = [["labeled", "2026-12-09T01:40:47Z", "workflow:merged"], ["reopened", "2026-12-19T10:34:23Z", ""]];
++    for (const dryRun of [false, true]) {
++      const w = world({ events, ancestor: true });
++      const r = await reconcile(w, { dryRun });
++      assert.deepEqual(r.rows.map((x) => x.outcome), ["reopened"]);
++      assert.deepEqual([w.closed, w.comments, w.edits], [[], [], []]);
++      assert.ok(!w.calls.some((c) => c[0] === "pr" && c[1] === "list"), "no fix lookup for a reopened issue");
++      assert.match(formatReconcileSummary(r), /reopened after merge \(skipped\) 1/);
++    }
++  });
++  it("merged again after the reopen (a newer workflow:merged label) is reconciled as usual", async () => {
++    const events = [["labeled", "2026-12-09T01:40:47Z", "workflow:merged"], ["reopened", "2026-12-10T00:00:00Z", ""], ["labeled", "2026-12-11T00:00:00Z", "workflow:merged"]];
++    const w = world({ events, ancestor: true });
++    assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["verified"]);
++    assert.deepEqual(w.closed, ["7"]);
++  });
++  it("the newest merge is the fix: a later closing PR not yet live keeps the issue open even though the first fix is live", async () => {
++    const NEW = "9999999999999999999999999999999999999999";
++    const old = { ...traj, created_at: "2026-12-09T01:41:00Z" };
++    const w = world({ comments: [old], headPrs: [], closingPrs: [{ number: 44969, title: "fix", body: "Closes #7", mergedAt: "2026-12-19T10:40:00Z", mergeCommit: { oid: NEW } }], ancestor: (sha) => sha !== NEW });
++    const r = await reconcile(w);
++    assert.deepEqual(r.rows.map((x) => x.outcome), ["awaiting-promotion"], JSON.stringify(r.rows));
++    assert.match(r.rows[0].detail, /fix 999999999999 is not in live/);
++    assert.deepEqual(w.closed, []);
++    // and an older closing PR loses to the newer TRAJECTORY comment
++    const w2 = world({ comments: [{ ...traj, created_at: "2026-12-19T10:40:00Z" }], headPrs: [], closingPrs: [{ number: 3, body: "Fixes #7", mergedAt: "2026-12-01T00:00:00Z", mergeCommit: { oid: NEW } }], ancestor: (sha) => sha !== NEW });
++    assert.deepEqual((await reconcile(w2)).rows.map((x) => x.outcome), ["verified"]);
++  });
++  it("#6977: a forge:hold issue whose fix is live and that names no check is neither commented, labelled nor closed (dry run too)", async () => {
++    for (const dryRun of [false, true]) {
++      const w = world({ labels: ["workflow:merged", "forge:hold"], ancestor: true });
++      const r = await reconcile(w, { dryRun });
++      assert.deepEqual(r.rows.map((x) => x.outcome), ["held"]);
++      assert.deepEqual([w.closed, w.comments, w.edits], [[], [], []]);
++      assert.ok(!w.calls.some((c) => c[0] === "git" && c[1] === "merge-base"), "no ancestry check for a held issue");
++      assert.match(formatReconcileSummary(r), /held \(forge:hold, skipped\) 1/);
++    }
++  });
++  it("#6977: held and not yet live: no awaiting-promotion label either; workflow:merged-unverified is held the same way", async () => {
++    for (const labels of [["workflow:merged", "forge:hold"], ["workflow:merged-unverified", "forge:hold", "awaiting-promotion"]]) {
++      const w = world({ labels, ancestor: false });
++      assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["held"]);
++      assert.deepEqual([w.closed, w.comments, w.edits], [[], [], []]);
++    }
++  });
++  it("#6977: a hold that appears between the first read and the fresh read still stops the close", async () => {
++    const w = world({ ancestor: true });
++    const gh = w.io.gh;
++    w.io.gh = async (a) => (a[0] === "api" && /issues\/7$/.test(a[1]) ? JSON.stringify({ number: 7, state: "open", body: "Fix.", labels: [{ name: "workflow:merged" }, { name: "forge:hold" }] }) : gh(a));
++    assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["held"]);
++    assert.deepEqual([w.closed, w.comments, w.edits], [[], [], []]);
++  });
++  it("#6977: held issues do not use the close budget: the unheld ones still close up to the cap", async () => {
++    const w = world({ numbers: [7, 8, 9] });
++    const gh = w.io.gh;
++    w.io.gh = async (a) => (a[0] === "issue" && a[1] === "view" && a[2] === "8" ? JSON.stringify({ state: "OPEN", body: "Fix.", labels: [{ name: "workflow:merged" }, { name: "forge:hold" }], closedByPullRequestsReferences: [] }) : gh(a));
++    const r = await reconcile(w, { maxClose: 2 });
++    assert.deepEqual(r.rows.map((x) => [x.issue, x.outcome]), [[7, "verified"], [8, "held"], [9, "verified"]]);
++    assert.deepEqual(w.closed, ["7", "9"]);
++  });
++  it("one run closes at most maxClose issues; the rest are reported capped for the next run (dry run counts the same)", async () => {
++    const w = world({ numbers: [7, 8, 9] });
++    const r = await reconcile(w, { maxClose: 2 });
++    assert.deepEqual(r.rows.map((x) => [x.issue, x.outcome]), [[7, "verified"], [8, "verified"], [9, "capped"]]);
++    assert.equal(w.closed.length, 2);
++    assert.match(r.rows[2].detail, /close cap \(2 per run\)/);
++    assert.match(formatReconcileSummary(r), /verified and closed 2, .*over the close cap \(next run\) 1/);
++    const d = world({ numbers: [7, 8, 9] });
++    assert.deepEqual((await reconcile(d, { maxClose: 1, dryRun: true })).rows.map((x) => x.outcome), ["verified", "capped", "capped"]);
++    assert.deepEqual(d.closed, []);
++    assert.equal(DEFAULT_MAX_CLOSE, 10);
++  });
++  it("hasHandOff: 'Remaining work tracked' and 'Closed as partial' are not hand-offs; a 'Left open' note still is", () => {
++    assert.equal(hasHandOff([doneNote]), false);
++    assert.equal(hasHandOff([{ body: "<!-- FORGE:TRACKED -->\n## Closed as partial\nClosed as completed by PR #5; carried forward in #9." }]), false);
++    assert.equal(hasHandOff([{ body: "<!-- FORGE:TRACKED -->\n## Left open: partial\nMerged by PR #5" }]), true);
++  });
++});
+diff --git a/bin/lean/merge-close.mjs b/bin/lean/merge-close.mjs
+new file mode 100644
+index 000000000..4e9ff6342
+--- /dev/null
++++ b/bin/lean/merge-close.mjs
+@@ -0,0 +1,27 @@
++// SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
++// SPDX-License-Identifier: AGPL-3.0-or-later
++/**
++ * #6973: "merged" is not "live". A merge closes its issue only when it lands on a default (production) branch; a merge into
++ * any other branch (staging, develop, milestone/*, release/*, lane/*) leaves the issue open with `workflow:merged` and one
++ * FORGE:AWAITING_RELEASE note. The live reconcile (live-reconcile.mjs, `forgedock close reconcile`, schedd's due timer) closes
++ * it once the fix is an ancestor of the live SHA and its post-deploy checks pass. Lanes never merge into a default branch
++ * (lean.mjs refuses it), so in practice no lane merge closes its issue. Pure helpers, no I/O.
++ */
++
++export const AWAITING_RELEASE_MARKER = "FORGE:AWAITING_RELEASE";
++
++/** True only when `target` (the branch the PR merged into) is one of the repo's default branches. Unknown target or defaults: false (fail closed: the issue stays open). */
++export function mergeCloses(target, defaults) {
++  const t = String(target ?? "").trim();
++  return Boolean(t) && (defaults ?? []).some((d) => typeof d === "string" && d.trim() === t);
++}
++
++/**
++ * The FORGE:AWAITING_RELEASE body: where the change merged, the head it merged at (`merged at <sha>`, read by probe.mjs fixSha so the
++ * live reconcile can place the fix), and the tracked remainder. Never says "closed".
++ */
++export function awaitingReleaseNote({ pr, target, head = null, tracked = [], partial = false }) {
++  const at = head ? ` (merged at ${String(head).slice(0, 40)})` : "";
++  const rest = tracked?.length ? `\n\n${partial ? "The investigation's stated question is not answered in this change; it is" : "The contracted deferred and post-deploy requirements are"} tracked in ${tracked.join(", ")}.` : "";
++  return `## Merged, awaiting release\nMerged into \`${target}\` by PR #${pr}${at}. Not closed: \`${target}\` is not the default branch. The issue keeps \`workflow:merged\` and closes once the fix is in the live release and verified (\`forgedock close reconcile\`, also run by the schedd due timer).${rest}`;
++}
+diff --git a/bin/lean/merge-close.test.mjs b/bin/lean/merge-close.test.mjs
+new file mode 100644
+index 000000000..0f3d06e4f
+--- /dev/null
++++ b/bin/lean/merge-close.test.mjs
+@@ -0,0 +1,35 @@
++// SPDX-FileCopyrightText: Copyright (c) RapierCraft Studios
++// SPDX-License-Identifier: AGPL-3.0-or-later
++import { describe, it } from "node:test";
++import assert from "node:assert/strict";
++import { mergeCloses, awaitingReleaseNote, AWAITING_RELEASE_MARKER } from "./merge-close.mjs";
++import { closeMergedIssue } from "./lean.mjs";
++
++describe("#6973 merge-close rule", () => {
++  it("only a merge into a default branch closes; develop, staging, milestone/* and release/* do not; unknown fails closed", () => {
++    assert.equal(mergeCloses("main", ["main"]), true);
++    assert.equal(mergeCloses("trunk", ["main", "trunk"]), true);
++    for (const b of ["develop", "staging", "milestone/v2", "release/20261219-1", "lane/x"]) assert.equal(mergeCloses(b, ["main"]), false, b);
++    assert.equal(mergeCloses("", ["main"]), false);
++    assert.equal(mergeCloses(null, ["main"]), false);
++    assert.equal(mergeCloses("main", []), false);
++    assert.equal(mergeCloses("main", undefined), false);
++  });
++  it("the awaiting-release note names the target and the merged head, carries the tracked remainder and never says closed", () => {
++    const b = awaitingReleaseNote({ pr: 45026, target: "develop", head: "37c39cdbce6dcda068617ff1a0f262910c28fc90", tracked: ["#44451"] });
++    assert.match(b, /Merged into `develop` by PR #45026 \(merged at 37c39cdbce6dcda068617ff1a0f262910c28fc90\)/);
++    assert.match(b, /tracked in #44451/);
++    assert.match(b, /workflow:merged/);
++    assert.doesNotMatch(b, /Closed as completed/i);
++    assert.doesNotMatch(b, /FORGE:TRACKED/, "not a hand-off for the live reconcile");
++    assert.equal(AWAITING_RELEASE_MARKER, "FORGE:AWAITING_RELEASE");
++  });
++  it("closeMergedIssue close:false labels workflow:merged and never calls issue close (nor the close guard)", async () => {
++    const calls = [];
++    const gh = async (a) => { calls.push(a); if (a[0] === "issue" && a[1] === "view") return JSON.stringify({ labels: [{ name: "workflow:in-review" }] }); return ""; };
++    await closeMergedIssue({ gh, repo: "o/r", issue: 7, branch: "feat/issue-7-lean", close: false });
++    assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "close"));
++    assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "edit" && a.includes("workflow:merged")));
++    assert.ok(calls.some((a) => a.join(" ").includes("DELETE repos/o/r/git/refs/heads/feat/issue-7-lean")));
++  });
++});
+diff --git a/bin/lean/merged-park.mjs b/bin/lean/merged-park.mjs
+index 1eb81be91..e921dbb58 100644
+--- a/bin/lean/merged-park.mjs
++++ b/bin/lean/merged-park.mjs
+@@ -8,6 +8,8 @@
+  */
+ import { stateOf } from "./context.mjs";
+ import { clearPipelineLabels, pipelineLabels } from "./statuscomment.mjs";
++import { AWAITING_RELEASE_MARKER } from "./merge-close.mjs";
++import { isTrustedComment } from "../engine/phases.mjs";
+ 
+ const MERGED_LABEL = "workflow:merged";
+ export const TERMINAL_LABELS = [MERGED_LABEL, "workflow:invalid"];
+@@ -34,6 +36,29 @@ async function eventTimes({ gh, repo, issue }) {
+   } catch { return null; }
+ }
+ 
++/**
++ * #6973: time (ms) of the latest trusted FORGE:AWAITING_RELEASE note on the issue (0 = none), null when unreadable. The note is
++ * ForgeDock's own record "merged, awaiting release" (posted by the lane, `forgedock close track` or the closing-keyword sweep), so
++ * one newer than a reopen says the reopen did not make it new work (e.g. a reopen that undid a premature close on a develop merge).
++ * `comments` (REST comment objects) skips the read.
++ */
++export async function awaitingNoteAt({ gh, repo, issue, comments = null }) {
++  let list = comments;
++  if (!Array.isArray(list)) {
++    try {
++      const out = String(await gh(["api", `repos/${repo}/issues/${issue}/comments`, "--paginate", "--jq", `.[] | select(.body | contains("${AWAITING_RELEASE_MARKER}")) | {created_at, author_association, body: "${AWAITING_RELEASE_MARKER}", user: {login: .user.login, type: .user.type}} | @json`]));
++      list = out.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
++    } catch { return null; }
++  }
++  let at = 0;
++  for (const c of list) {
++    if (!String(c?.body ?? "").includes(AWAITING_RELEASE_MARKER) || !isTrustedComment(c)) continue;
++    const ms = Date.parse(c?.created_at ?? "");
++    if (Number.isFinite(ms)) at = Math.max(at, ms);
++  }
++  return at;
++}
++
+ /**
+  * `{source, pr?}` when the open issue's fix merged and was not reopened afterwards, else null. `view` is an already-read
+  * `{state, body, labels, closedByPullRequestsReferences}` (read here when null).
+@@ -54,8 +79,14 @@ export async function mergedEvidence({ gh, repo, issue, view = null }) {
+     if (pr === null && !labelled) return null;
+     const t = await eventTimes({ gh, repo, issue });
+     if (t === null) return null;
+-    const at = pr !== null ? mergedAt : t.merged;
+-    if (t.reopened > 0 && (at === 0 || t.reopened > at)) return null;
++    // #6973: the newest merge signal (a merged PR, the workflow:merged label being applied) must postdate the last reopen; else a
++    // trusted FORGE:AWAITING_RELEASE note newer than the reopen still counts
++    const at = Math.max(pr !== null ? mergedAt : 0, t.merged);
++    if (t.reopened > 0 && t.reopened > at) {
++      const note = await awaitingNoteAt({ gh, repo, issue, comments: Array.isArray(v?.comments) ? v.comments : null });
++      if (!(note > t.reopened)) return null;
++      return { source: "awaiting-note", ...(pr !== null ? { pr } : {}) };
++    }
+     return pr !== null ? { source: "pr", pr } : { source: "label" };
+   } catch { return null; }
+ }
+@@ -84,7 +115,8 @@ export async function repairMergedParked({ gh, repo, issues = null, onFail = nul
+ /**
+  * #6681: an open issue still carrying `workflow:merged` or `workflow:invalid` that was reopened after the label was applied is new
+  * work: the stale terminal label comes off, whoever reopened it (a GITHUB_TOKEN reopen triggers no reopen-clean workflow). A label
+- * with no readable labeled event, or an unreadable event list, is left alone.
++ * with no readable labeled event, or an unreadable event list, is left alone. #6973: so is `workflow:merged` when a trusted
++ * FORGE:AWAITING_RELEASE note postdates the reopen (or the notes cannot be read).
+  * @returns {Promise<{issue:number, removed:string[]}[]>} one row per repaired issue.
+  */
+ export async function repairReopenedTerminal({ gh, repo, issues = null, onFail = null }) {
+@@ -104,8 +136,11 @@ export async function repairReopenedTerminal({ gh, repo, issues = null, onFail =
+     const t = await eventTimes({ gh, repo, issue: i.number });
+     if (!t || !t.reopened) continue;
+     const removed = [];
++    let note;
+     for (const l of held) {
+       if (!(t.labeled[l] > 0 && t.reopened > t.labeled[l])) continue;
++      // #6973: a trusted FORGE:AWAITING_RELEASE note newer than the reopen keeps workflow:merged (the issue still waits for its release)
++      if (l === MERGED_LABEL) { note ??= await awaitingNoteAt({ gh, repo, issue: i.number }); if (note === null || note > t.reopened) continue; }
+       try { await gh(["issue", "edit", String(i.number), "-R", repo, "--remove-label", l]); removed.push(l); } catch (e) { onFail?.([l], e); }
+     }
+     if (removed.length) out.push({ issue: i.number, removed });
+diff --git a/bin/lean/merged-park.test.mjs b/bin/lean/merged-park.test.mjs
+index a58000292..d79c768c7 100644
+--- a/bin/lean/merged-park.test.mjs
++++ b/bin/lean/merged-park.test.mjs
+@@ -2,15 +2,16 @@
+ // SPDX-License-Identifier: AGPL-3.0-or-later
+ import { describe, it } from "node:test";
+ import assert from "node:assert/strict";
+-import { mergedEvidence, repairMergedParked, repairReopenedTerminal, isClassSync } from "./merged-park.mjs";
++import { mergedEvidence, repairMergedParked, repairReopenedTerminal, isClassSync, awaitingNoteAt } from "./merged-park.mjs";
+ 
+ /** gh over a scripted issue: view, pr view, events, edit (records removals). */
+-const ghFor = ({ view = {}, prs = {}, events = "", failRemove = [] } = {}) => {
++const ghFor = ({ view = {}, prs = {}, events = "", comments = [], failRemove = [] } = {}) => {
+   const calls = [];
+   const gh = async (a) => {
+     calls.push(a.join(" "));
+     if (a[0] === "issue" && a[1] === "view") return JSON.stringify(view);
+     if (a[0] === "pr" && a[1] === "view") return JSON.stringify(prs[a[2]] ?? {});
++    if (a[0] === "api" && /\/comments$/.test(a[1])) return comments.map((c) => JSON.stringify(c)).join("\n"); // #6973: the --jq output, one JSON object per line
+     if (a[0] === "api") return events;
+     if (a[0] === "issue" && a[1] === "edit") { if (failRemove.includes(a[a.indexOf("--remove-label") + 1])) throw new Error("no such label"); return ""; }
+     return "";
+@@ -117,3 +118,38 @@ describe("repairReopenedTerminal (#6681)", () => {
+     assert.equal(isClassSync({}), false);
+   });
+ });
++
++describe("#6973 a trusted FORGE:AWAITING_RELEASE note newer than the reopen is merge evidence", () => {
++  const BOT = { author_association: "NONE", user: { login: "forgedock[bot]", type: "Bot" } };
++  const note = (at, who = BOT) => ({ ...who, created_at: T(at), body: "<!-- FORGE:AWAITING_RELEASE -->\n## Merged, awaiting release" });
++  const ev = (rows) => rows.map(([e, at, n = ""]) => `${e}\t${T(at)}\t${n}`).join("\n");
++  const prs = { 41: { state: "MERGED", mergedAt: T("2026-12-19T12:51:49Z") } };
++  const view = { state: "OPEN", body: STATE(41), labels: [{ name: "workflow:merged" }] };
++  const reopened = ev([["labeled", "2026-12-19T12:51:52Z", "workflow:merged"], ["reopened", "2026-12-19T17:07:51Z"]]);
++  it("awaitingNoteAt: the latest trusted note's time; untrusted notes and other comments do not count; unreadable is null", async () => {
++    const someone = { author_association: "NONE", user: { login: "someone", type: "User" } };
++    const h = ghFor({ comments: [note("2026-12-19T10:00:00Z"), note("2026-12-20T09:00:00Z", someone), { ...BOT, created_at: T("2026-12-20T10:00:00Z"), body: "hello" }] });
++    assert.equal(await awaitingNoteAt({ gh: h.gh, repo: "o/r", issue: 7 }), Date.parse("2026-12-19T10:00:00Z"));
++    assert.equal(await awaitingNoteAt({ gh: ghFor().gh, repo: "o/r", issue: 7 }), 0);
++    assert.equal(await awaitingNoteAt({ gh: async () => { throw new Error("x"); }, repo: "o/r", issue: 7 }), null);
++  });
++  it("reopen after the merge, then a note: evidence (a reopen that undid a premature close); a note older than the reopen is not", async () => {
++    const undo = ghFor({ view, prs, events: reopened, comments: [note("2026-12-20T09:00:00Z")] });
++    assert.equal((await mergedEvidence({ gh: undo.gh, repo: "o/r", issue: 7 }))?.source, "awaiting-note");
++    const stale = ghFor({ view, prs, events: reopened, comments: [note("2026-12-19T12:52:00Z")] });
++    assert.equal(await mergedEvidence({ gh: stale.gh, repo: "o/r", issue: 7 }), null);
++  });
++  it("the workflow:merged label applied after the reopen is evidence even when the FORGE:STATE PR is older", async () => {
++    const h = ghFor({ view, prs, events: ev([["reopened", "2026-12-19T13:00:00Z"], ["labeled", "2026-12-19T14:00:00Z", "workflow:merged"]]) });
++    assert.equal((await mergedEvidence({ gh: h.gh, repo: "o/r", issue: 7 }))?.pr, 41);
++  });
++  it("repairReopenedTerminal keeps workflow:merged when a note postdates the reopen, or the notes are unreadable; strips it otherwise", async () => {
++    const keep = ghFor({ events: reopened, comments: [note("2026-12-20T09:00:00Z")] });
++    assert.deepEqual(await repairReopenedTerminal({ gh: keep.gh, repo: "o/r", issues: [{ number: 7, labels: ["workflow:merged"] }] }), []);
++    assert.ok(!keep.calls.some((c) => c.includes("issue edit")));
++    const strip = ghFor({ events: reopened, comments: [note("2026-12-19T12:52:00Z")] });
++    assert.deepEqual(await repairReopenedTerminal({ gh: strip.gh, repo: "o/r", issues: [{ number: 7, labels: ["workflow:merged"] }] }), [{ issue: 7, removed: ["workflow:merged"] }]);
++    const unreadable = async (a) => { if (a[0] === "api" && /\/comments$/.test(a[1])) throw new Error("x"); return a[0] === "api" ? reopened : ""; };
++    assert.deepEqual(await repairReopenedTerminal({ gh: unreadable, repo: "o/r", issues: [{ number: 7, labels: ["workflow:merged"] }] }), []);
++  });
++});
+diff --git a/bin/lean/mergetrain.mjs b/bin/lean/mergetrain.mjs
+index bf20f3f1c..b6a6414fd 100644
+--- a/bin/lean/mergetrain.mjs
++++ b/bin/lean/mergetrain.mjs
+@@ -84,13 +84,14 @@ export function createMergeTrain({ gh, repo, now = () => Date.now(), saved = nul
+     return { kind: "merged", issue: e.issue, pr: e.pr, detail, entry: e };
+   };
+ 
+-  /** #5839: replays the lane's persisted post-merge record (notes, then close unless the record keeps the issue open). */
++  /** #5839: replays the lane's persisted post-merge record (notes, then close unless the record keeps the issue open). #6973: closes only when `mergeCloses` is true. */
+   const postMerge = async (e) => {
+     const rec = e.postMerge;
+     for (const n of rec?.notes ?? []) { try { await gh(["issue", "comment", String(e.issue), "-R", repo, "--body", `<!-- ${n.marker} -->\n${n.body}`]); } catch { /* the lane result carries it too */ } }
+     if (rec?.outcome?.decl) await bindDeclared({ gh, repo, issue: e.issue, decl: rec.outcome.decl, pr: rec.outcome.pr ?? e.pr, authorTrusted: rec.outcome.authorTrusted === true }); // #6739: awaiting-outcome, not closed
+     if (rec?.keepOpen) { if (e.branch) { try { await gh(["api", "-X", "DELETE", `repos/${repo}/git/refs/heads/${e.branch}`]); } catch { /* already gone */ } } return; }
+-    await closeMergedIssue({ gh, repo, issue: e.issue, branch: e.branch }); // the lane's shared post-merge helper
++    // #6973: only a record that says its merge target is a default branch closes; a non-default merge (and an older record without the field) keeps the issue open with workflow:merged for the live reconcile
++    await closeMergedIssue({ gh, repo, issue: e.issue, branch: e.branch, close: rec?.mergeCloses === true }); // the lane's shared post-merge helper
+   };
+ 
+   const ref = (b) => `repos/${repo}/git/refs/heads/${b}`;
+diff --git a/bin/lean/mergetrain.test.mjs b/bin/lean/mergetrain.test.mjs
+index 94c0f79be..f8ff3980f 100644
+--- a/bin/lean/mergetrain.test.mjs
++++ b/bin/lean/mergetrain.test.mjs
+@@ -29,13 +29,13 @@ const ok = (name) => ({ name, conclusion: "SUCCESS" });
+ const entry = (issue, pr, extra = {}) => ({ issue, pr, head: H, required: ["build"], policy: "required", lane: "staging", ...extra });
+ 
+ describe("mergetrain (#5836)", () => {
+-  it("merges a green PR at the reviewed head, then closes, labels and deletes the branch", async () => {
++  it("merges a green PR at the reviewed head into staging, then labels and deletes the branch; #6973: the issue stays open", async () => {
+     const f = fake({ 5: { head: H, checks: [ok("build")] } });
+     const t = createMergeTrain({ gh: f.gh, repo: "o/r" }); t.add(entry(1, 5));
+     const ev = await t.tick();
+     assert.deepEqual(ev.map((e) => [e.kind, e.issue]), [["merged", 1]]);
+     assert.deepEqual(f.calls.find((a) => a[1] === "merge").slice(-2), ["--match-head-commit", H]);
+-    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "close" && a.includes("completed")));
++    assert.ok(!f.calls.some((a) => a[0] === "issue" && a[1] === "close"), "a staging merge never closes the issue");
+     assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "edit" && a.includes("workflow:merged")));
+     assert.ok(f.calls.some((a) => a.join(" ").includes("DELETE repos/o/r/git/refs/heads/feat/5")));
+     assert.equal(t.size(), 0);
+@@ -328,9 +328,20 @@ describe("mergetrain phase 3 (#5839)", () => {
+     await t.tick();
+     assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "comment" && a.join(" ").includes("FORGE:TRACKED")));
+     assert.ok(!f.calls.some((a) => a[0] === "issue" && a[1] === "close"), "keepOpen: not closed");
+-    t.add(entry(2, 6, { lane: "main" }));
++    t.add(entry(2, 6, { lane: "main", postMerge: { keepOpen: false, notes: [], mergeCloses: true } }));
+     await t.tick();
+-    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "close"), "a plain entry closes");
++    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "close"), "a record whose merge target is a default branch closes");
++  });
++  it("#6973: a non-default merge record posts its awaiting-release note, labels workflow:merged and never closes; an older record without mergeCloses does not close either", async () => {
++    const f = fake({ 5: { head: H, checks: [ok("build")] }, 6: { head: H, checks: [ok("build")] } });
++    const t = createMergeTrain({ gh: f.gh, repo: "o/r" });
++    t.add(entry(1, 5, { lane: "develop", postMerge: { keepOpen: false, mergeCloses: false, awaitingRelease: "develop", notes: [{ marker: "FORGE:AWAITING_RELEASE", body: "## Merged, awaiting release" }] } }));
++    await t.tick();
++    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "comment" && a.join(" ").includes("FORGE:AWAITING_RELEASE")));
++    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "edit" && a.includes("1") && a.includes("workflow:merged")), "labelled workflow:merged");
++    t.add(entry(2, 6, { postMerge: { keepOpen: false, notes: [] } }));
++    await t.tick();
++    assert.ok(!f.calls.some((a) => a[0] === "issue" && a[1] === "close"), "neither issue closed");
+   });
+   it("#6739: a record with a declared outcome binds awaiting-outcome and never closes the issue", async () => {
+     const f = fake({ 5: { head: H, checks: [ok("build")] } });
