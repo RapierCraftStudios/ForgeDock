@@ -4,6 +4,9 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { reconcileLive, formatReconcileSummary, liveReleaseCommand, checkIdsOf, hasHandOff, DEFAULT_MAX_CLOSE } from "./live-reconcile.mjs";
 import { REMEDIATION_TRACKED_MARKER } from "./issuewatch-reconcile.mjs";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpDir } from "../tests/_tmp.mjs";
 
 const BOT = { author_association: "NONE", user: { login: "forgedock[bot]", type: "Bot" } };
 const LIVE = "1111111111111111111111111111111111111111";
@@ -212,6 +215,25 @@ describe("#6973 a lane-merged issue left open closes once live and verified", ()
     const w = world({ comments: [forged], headPrs: [] });
     assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["unresolved"]);
     assert.deepEqual(w.closed, []);
+  });
+  it("#6975: reopened after its merge but a trusted FORGE:AWAITING_RELEASE note postdates the reopen: reconciled (the reopen undid a premature close)", async () => {
+    const events = [["labeled", "2026-12-19T12:51:52Z", "workflow:merged"], ["reopened", "2026-12-19T17:07:51Z", ""]];
+    const note = { ...BOT, created_at: "2026-12-20T09:00:00Z", body: `<!-- FORGE:AWAITING_RELEASE -->\n## Merged, awaiting release\nMerged into \`develop\` by PR #5 (merged at ${FIX}).` };
+    const notLive = world({ events, comments: [note], ancestor: false, headPrs: [] });
+    assert.deepEqual((await reconcile(notLive)).rows.map((x) => x.outcome), ["awaiting-promotion"]);
+    const live = world({ events, comments: [note], ancestor: true, headPrs: [] });
+    assert.deepEqual((await reconcile(live)).rows.map((x) => x.outcome), ["verified"]);
+    assert.deepEqual(live.closed, ["7"]);
+  });
+  it("#6975: forge.yaml deploy.live_release_command (no deploy engine) is the last source of the live command", async () => {
+    const dir = tmpDir("fd-6975-");
+    writeFileSync(join(dir, "forge.yaml"), "deploy:\n  live_release_command: 'git rev-parse \"v$(npm view x version)^{commit}\"'\n");
+    const w = world({ releaseYaml: null });
+    assert.equal(await liveReleaseCommand({ io: w.io, cwd: dir, defaultBranch: "main" }), 'git rev-parse "v$(npm view x version)^{commit}"');
+    writeFileSync(join(dir, "forge.yaml"), "deploy:\n  engine:\n    enabled: true\n    live_release_command: ./engine.sh\n  live_release_command: ./plain.sh\n");
+    assert.equal(await liveReleaseCommand({ io: w.io, cwd: dir, defaultBranch: "main" }), "./engine.sh", "the deploy engine's command wins");
+    writeFileSync(join(dir, "forge.yaml"), "branches:\n  default: main\n");
+    assert.equal(await liveReleaseCommand({ io: w.io, cwd: dir, defaultBranch: "main" }), null);
   });
   it("an issue reopened after its merge is new work: skipped with no fix lookup, no label, no comment, no close", async () => {
     const events = [["labeled", "2026-12-09T01:40:47Z", "workflow:merged"], ["reopened", "2026-12-19T10:34:23Z", ""]];

@@ -1537,6 +1537,8 @@ A post-deploy check whose output has a line `BLOCKED: <flag> = off ...` is not a
 
 ## `deploy` (OPTIONAL)
 
+`deploy.live_release_command` (#6975): a command printing the SHA (or JSON `{sha}`) of the release that is live now. A merge into a non-default branch (staging, develop) never closes its issue; the issue keeps `workflow:merged` and `forgedock close reconcile` (also run by the schedd due timer) closes it once the fix is an ancestor of this SHA and its post-deploy checks pass. Read from `.forge/release.yaml` on the default branch, else `deploy.engine.live_release_command`, else this key; unset means merged issues stay open. A package whose live release is its latest published version can use, for example, `git fetch -q --tags origin && git rev-parse "v$(npm view <name> version)^{commit}"`.
+
 `deploy.engine` (#5712) turns the deploy of a release into a resumable stage machine (`bin/lean/deploy-stages.mjs`). Default off: without `enabled: true` the deploy step is unchanged. Your repo keeps its own tooling (ssh, compose, k8s): a stage is a host command (`run`) or a dispatched workflow (`workflow`).
 
 ```yaml

@@ -22,6 +22,7 @@ import { readTarget } from "./release-deploy.mjs";
 import { verifiedMarker, hasVerified } from "./release-verify.mjs";
 import { parsePolicy, POLICY_PATH } from "./release-config.mjs";
 import { readEngine } from "./deploy-stages.mjs";
+import { load, JSON_SCHEMA } from "../vendor/js-yaml/js-yaml.mjs";
 import { checksAt, runNamedChecks, tickItems, addMonitoringLabel, CHECKS_FILE } from "./postdeploy-check.mjs";
 import { fixSha, readProbeConfig, resolveDefaultBranch, spawnProbe, clearAwaitingPromotion, markPostDeployFailed, POST_DEPLOY_FAILED_LABEL, OUTPUT_TAIL } from "./probe.mjs";
 import { REMEDIATION_TRACKED_MARKER } from "./issuewatch-reconcile.mjs";
@@ -47,7 +48,11 @@ export const hasHandOff = (comments) => (comments ?? []).some((c) => { const b =
 /** The `[check:<id>]` ids an issue body names, in order, distinct. */
 export const checkIdsOf = (body) => [...new Set([...String(body ?? "").matchAll(CHECK_RE)].map((m) => m[1]))];
 
-/** `deploy.live_release_command`: `.forge/release.yaml` on origin/<default>, else forge.yaml `deploy.engine` (default branch's copy wins). */
+/**
+ * `deploy.live_release_command`: `.forge/release.yaml` on origin/<default>, else forge.yaml `deploy.engine` (default branch's copy wins),
+ * else (#6975) forge.yaml `deploy.live_release_command` with no deploy engine: a repo that only needs the live SHA for this reconcile
+ * (e.g. a package whose live release is its latest published version) sets that one key.
+ */
 export async function liveReleaseCommand({ io, cwd, defaultBranch }) {
   let text = null;
   try { text = String(await io.git(["show", `origin/${defaultBranch}:${POLICY_PATH}`], { cwd })); } catch { text = null; }
@@ -58,14 +63,27 @@ export async function liveReleaseCommand({ io, cwd, defaultBranch }) {
   let raw = null;
   try { raw = String(await io.git(["show", `origin/${defaultBranch}:forge.yaml`], { cwd })); } catch { try { raw = readFileSync(join(cwd, "forge.yaml"), "utf8"); } catch { raw = null; } }
   const cmd = readEngine({ raw, io: null, def: null })?.live_release_command;
-  return typeof cmd === "string" && cmd.trim() ? cmd.trim() : null;
+  if (typeof cmd === "string" && cmd.trim()) return cmd.trim();
+  let plain = null;
+  try { plain = load(String(raw ?? ""), { schema: JSON_SCHEMA })?.deploy?.live_release_command; } catch { plain = null; }
+  return typeof plain === "string" && plain.trim() ? plain.trim() : null;
 }
+
 
 /** `io.rehearse` when the io has one (release io), else the probe runner with the caller's env. */
 const rehearseOf = (io, cwd, env, spawn) => io.rehearse ? io.rehearse.bind(io) : async (cmd, { timeout = 120_000 } = {}) => {
   const r = await (spawn ?? spawnProbe)({ run: cmd, cwd, env, timeoutMs: timeout });
   return { ok: !r.timedOut && r.code === 0, code: r.code, output: String(r.stdout ?? "") };
 };
+
+/** #6975: the live SHA alone (null when unknown), for callers that gate a reconcile pass on it changing. */
+export async function readLiveSha({ repo, io, cwd = process.cwd(), env = process.env, spawn, defaultBranch }) {
+  const def = defaultBranch ?? await resolveDefaultBranch({ repo, io, cwd });
+  if (!def) return null;
+  const cmd = await liveReleaseCommand({ io, cwd, defaultBranch: def });
+  if (!cmd) return null;
+  return (await readTarget({ rehearse: rehearseOf(io, cwd, env, spawn) }, cmd))?.sha ?? null;
+}
 
 async function readIssue(n, repo, io) {
   const iss = JSON.parse(String(await io.gh(["api", `repos/${repo}/issues/${n}`])));
