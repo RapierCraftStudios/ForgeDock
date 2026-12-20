@@ -60,7 +60,7 @@ describe("selector reconcile (R2, R13)", () => {
     const r = await harness({ issues: [], reconcile: { everyMs: 5000, list: async () => { if (++polls >= 3) ac.abort(); return []; } }, extra: { store, signal: ac.signal } });
     assert.deepEqual(r.calls, [7]);
   });
-  it("#6973: an open issue merged and awaiting release (workflow:merged, or FORGE:AWAITING_RELEASE in the body) is never selector work, whatever branch it merged from", () => {
+  it("#6973: an open issue merged and awaiting release (workflow:merged) is never selector work, whatever branch it merged from; #6983: a FORGE:AWAITING_RELEASE marker in the body alone does not exclude it", () => {
     const rows = [
       { number: 1, labels: [{ name: "bug" }], body: "" },
       { number: 2, labels: [{ name: "workflow:merged" }], body: "" },
@@ -69,8 +69,8 @@ describe("selector reconcile (R2, R13)", () => {
       { number: 5, labels: [{ name: "workflow:merged-unverified" }], body: "" },
     ];
     const out = parseSelected(JSON.stringify(rows));
-    assert.deepEqual(out.map((x) => x.number), [1, 5]);
-    assert.equal(out.excluded.merged, 2, "held rows count as held, not merged");
+    assert.deepEqual(out.map((x) => x.number), [1, 3, 5]);
+    assert.equal(out.excluded.merged, 1, "held rows count as held, not merged");
     assert.equal(out.excluded.held, 1);
     // a reopen strips the stale label (repairReopenedTerminal): the issue is selectable again
     assert.deepEqual(parseSelected(JSON.stringify([{ number: 2, labels: [{ name: "bug" }], body: "" }])).map((x) => x.number), [2]);

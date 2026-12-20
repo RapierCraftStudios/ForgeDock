@@ -7,7 +7,6 @@
 
 import { isEngineFiled } from "./engine-filed.mjs";
 import { isHeld } from "./hold.mjs";
-import { AWAITING_RELEASE_MARKER } from "./merge-close.mjs";
 
 /** How often the runner re-reads the selector ("every few minutes"). */
 export const RECONCILE_MS = 3 * 60 * 1000;
@@ -25,12 +24,13 @@ export const selectArgs = (repo, select) => ["issue", "list", "-R", repo, "--sta
 const labelNames = (x) => (x?.labels ?? []).map((l) => String(typeof l === "string" ? l : l?.name ?? "").toLowerCase());
 
 /**
- * #6973: an open issue whose fix merged and waits for the release (`workflow:merged`, or the FORGE:AWAITING_RELEASE marker in its body)
- * is never selector work, whatever branch the fix merged from: the live reconcile closes it. The lane posts the marker as a comment
- * together with the label, so the label is what a selector row shows. A reopen strips the stale label (schedd's due timer,
+ * #6973: an open issue whose fix merged and waits for the release (`workflow:merged`) is never selector work, whatever branch the fix
+ * merged from: the live reconcile closes it. The lane posts the FORGE:AWAITING_RELEASE marker as a comment together with the label, so
+ * the label is the signal. #6983: the issue body is never read for the marker: anyone can write a body, and an issue that only
+ * mentions the marker would be neither worked nor closed (the live reconcile lists by the label). A reopen strips the stale label (schedd's due timer,
  * merged-park.mjs repairReopenedTerminal), and the issue is selectable again.
  */
-export const isMergedOpen = (x) => labelNames(x).includes("workflow:merged") || String(x?.body ?? "").includes(AWAITING_RELEASE_MARKER);
+export const isMergedOpen = (x) => labelNames(x).includes("workflow:merged");
 
 /** Open issue numbers (and labels) from the `gh issue list --json` output; null when it cannot be read (nobody leaves on a failed read). */
 export function parseSelected(text, { skipLabels } = {}) {
