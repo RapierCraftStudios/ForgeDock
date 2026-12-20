@@ -11,6 +11,8 @@
  *     origin/<default> run (the probe runner, `expect` included); a windowed entry (`for`) leaves it open under the monitoring label;
  *   - any fail -> `post-deploy-failed` plus a comment with the output; never closed;
  *   - all pass, or no checks and no FORGE:TRACKED hand-off (the orphan path) -> `FORGE:VERIFIED <live sha>`, close, tick the rollup.
+ *   - #6977: under an operator hold (`forge:hold`, hold.mjs `isHeld`, the same test the batch selector uses) -> `held`: no label,
+ *     comment or close; the operator who holds it owns the close (e.g. a manual production check).
  * Helper-level reuse of the #5562 engine (verifiedMarker, hasVerified, readTarget) and of the #4626 check runner, so managed and
  * unmanaged modes share one marker and one check implementation; `closeIssues`/`verifyStep` are not called (they need the managed
  * release ctx and fence). Idempotent: a FORGE:VERIFIED for the live SHA is never re-posted, a `post-deploy-failed` issue is not re-run.
@@ -29,6 +31,7 @@ import { REMEDIATION_TRACKED_MARKER } from "./issuewatch-reconcile.mjs";
 import { AWAITING_PROMOTION_LABEL } from "./prefilter.mjs";
 import { evaluateHold, WAITING_DEPENDENCY_LABEL } from "./promotion-evidence.mjs";
 import { mergedEvidence } from "./merged-park.mjs";
+import { isHeld, HOLD_LABEL } from "./hold.mjs";
 
 export const MERGED_LABELS = ["workflow:merged", "workflow:merged-unverified"];
 /** #6973: the most issues one pass may close; the rest are reported `capped` and close on a later pass (schedd runs every 15 min). */
@@ -134,7 +137,7 @@ async function tickRollup({ io, repo, iss, ids }) {
 
 /**
  * Reconcile the open merged issues against the live SHA. @returns {Promise<{live: ?string, reason?: string, rows: Array<{issue, outcome, detail}>}>}
- * Outcomes: unresolved | awaiting-promotion | monitoring | failed | failed-earlier | missing-check | tracked | verified | error.
+ * Outcomes: held | unresolved | awaiting-promotion | monitoring | failed | failed-earlier | missing-check | tracked | verified | error.
  */
 export async function reconcileLive({ repo, io, cwd = process.cwd(), dryRun = false, config = readProbeConfig(cwd), env = process.env, spawn, defaultBranch, limit = 200, maxClose = DEFAULT_MAX_CLOSE }) {
   const def = defaultBranch ?? await resolveDefaultBranch({ repo, io, cwd });
@@ -157,9 +160,14 @@ export async function reconcileLive({ repo, io, cwd = process.cwd(), dryRun = fa
 
 async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, live, checks, def, budget }) {
   const row = (outcome, detail = "") => ({ issue: n, outcome, detail });
+  const held = row("held", `${HOLD_LABEL}: an operator owns the close, not reconciled`);
+  const view = await mergedView(n, repo, io);
+  // #6977: an operator hold (the batch selector's own isHeld) wins over everything here: no label, comment or close
+  if (view && isHeld(view)) return held;
   // #6973: an issue reopened after its merge is new work: its `workflow:merged` is stale, so nothing here touches it (unreadable: skipped too)
-  if (!(await mergedEvidence({ gh: io.gh, repo, issue: n, view: await mergedView(n, repo, io) }))) return row("reopened", "reopened after its merge (or its merge history is unreadable): new work, not reconciled");
+  if (!(await mergedEvidence({ gh: io.gh, repo, issue: n, view }))) return row("reopened", "reopened after its merge (or its merge history is unreadable): new work, not reconciled");
   const iss = await readIssue(n, repo, io);
+  if (isHeld(iss)) return held; // #6977: re-checked on the fresh read, before the first write
   const labels = labelsOf(iss);
   const fix = await fixSha(iss, io, repo);
   if (!fix || !(await hasCommit(io, fix, cwd))) return row("unresolved", fix ? `fix ${short(fix)} is not in this clone` : "no fix commit found (FORGE:TRAJECTORY or a merged closing PR)");
@@ -206,7 +214,7 @@ async function reconcileIssue({ n, repo, io, cwd, dryRun, config, env, spawn, li
   return row("verified", `closed at live ${short(live)}${verified ? " (already verified)" : ""}`);
 }
 
-const GROUPS = [["verified", "verified and closed"], ["failed", "failed (post-deploy-failed)"], ["awaiting-promotion", "awaiting promotion"], ["monitoring", "monitoring"], ["tracked", "tracked hand-off"], ["missing-check", "missing check"], ["failed-earlier", "failed earlier"], ["unresolved", "unresolved fix"], ["reopened", "reopened after merge (skipped)"], ["capped", "over the close cap (next run)"], ["error", "error"]];
+const GROUPS = [["verified", "verified and closed"], ["failed", "failed (post-deploy-failed)"], ["awaiting-promotion", "awaiting promotion"], ["monitoring", "monitoring"], ["tracked", "tracked hand-off"], ["missing-check", "missing check"], ["failed-earlier", "failed earlier"], ["unresolved", "unresolved fix"], ["reopened", "reopened after merge (skipped)"], ["held", "held (forge:hold, skipped)"], ["capped", "over the close cap (next run)"], ["error", "error"]];
 
 /** One line: `live <sha>: verified 2, awaiting promotion 1`, the no-op reason, or "" when nothing was open. */
 export function formatReconcileSummary({ live, reason, rows = [] } = {}) {
