@@ -106,6 +106,12 @@ describe("disputes and rulings", () => {
     assert.equal(parseRuling("RULING invalid: a\nRULING valid: b").ruling, "valid");
     assert.deepEqual(parseRuling("I think it is fine"), { ruling: null, reason: "", raw: "I think it is fine" });
   });
+  it("parseRuling is linear on long marker runs (CodeQL js/redos on the #6969 prefix)", () => {
+    const t0 = Date.now();
+    for (const s of ["#".repeat(50_000) + " x", "- ".repeat(25_000) + "x", " ".repeat(50_000) + "x", "1.".repeat(25_000) + "x"]) assert.equal(parseRuling(s).ruling, null);
+    assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
+    assert.equal(parseRuling("> ## **RULING** — <invalid>").ruling, "invalid");
+  });
   it("parseRuling reads a decorated or loosely separated RULING line, never an echoed template (#6969)", () => {
     const cases = [
       ["**RULING invalid**: a cherry-pick makes a new commit", "invalid", "a cherry-pick makes a new commit"],
