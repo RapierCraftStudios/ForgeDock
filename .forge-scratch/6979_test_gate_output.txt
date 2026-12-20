@@ -1,4 +1,0 @@
-ADVISORY: verification.integration_tests is not configured in forge.yaml.
-No tests to run. Emitting SKIP verdict.
-<!-- FORGE:TEST_GATE:SKIP|reason=no-tests-configured -->
-<!-- FORGE:TEST_GATE:RESULT=SKIP -->
