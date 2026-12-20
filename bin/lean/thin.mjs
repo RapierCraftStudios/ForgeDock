@@ -264,7 +264,7 @@ export function parseRuling(text) {
   const src = String(text ?? "");
   let out = { ruling: null, reason: "" };
   for (const line of src.split(/\r?\n/)) {
-    const m = /^\s*(?:(?:[-+>#]+|\d+[.)])\s*)*[*_`]*\s*RULING\b[*_`]*\s*[:=\-\u2013\u2014]?\s*[*_`<]*\s*(valid|invalid)(?![\w|/-])\s*[*_`>]*\s*[:.\-\u2013\u2014]?\s*(.*?)[*_`]*\s*$/i.exec(line);
+    const m = /^(?:[-+>#\s]|\d+[.)])*(?:[*_`]+\s*)?RULING\b[*_`]*\s*[:=\-\u2013\u2014]?\s*[*_`<]*\s*(valid|invalid)(?![\w|/-])\s*[*_`>]*\s*[:.\-\u2013\u2014]?\s*(.*?)[*_`]*\s*$/i.exec(line);
     if (m) out = { ruling: m[1].toLowerCase(), reason: m[2].trim() };
   }
   return out.ruling ? out : { ...out, raw: src.trim().slice(0, 300) };
