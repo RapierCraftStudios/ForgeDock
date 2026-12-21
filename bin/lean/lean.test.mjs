@@ -10607,6 +10607,14 @@ describe("design gate routing in the lane (#5330 R11, R13, R15)", () => {
     assert.ok(builders(w).length >= 2);
   });
 
+  it("#6995 a remote lane that cannot take screenshots parks with the reason and the way out on the issue", async () => {
+    const w = mk({ labels: [{ name: "design:approved" }] }), r = await run(w, { designConfig: dg("advisory"), placement: { where: "remote" } });
+    assert.equal(r.terminalReason, "needs-human");
+    const c = w.comments.find((x) => x.includes("FORGE:NEEDS_HUMAN"));
+    assert.match(c, /Blocked only on screenshots/); assert.match(c, /no `pages\.capture` command/); assert.match(c, /To unblock, do one of/);
+    assert.match(c, /feat\/issue-7-lean/);
+  });
+
   it("#6596 decompose copies design approval to children under design.routes and posts a pointer", async () => {
     const w = world({ changed: [], labels: [{ name: "design:approved" }], result: { status: "blocked", summary: "epic", block: { kind: "split-required", subissues: [
       { title: "feeds", body: "do A", files: [PAGE] }, { title: "api", body: "do B", files: ["src/b"] }] } } });
