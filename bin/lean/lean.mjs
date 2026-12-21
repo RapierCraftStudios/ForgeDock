@@ -667,6 +667,7 @@ export async function runCore(o) {
   let adequacy = null, adequacyIn = {}, adequacyTel = null; // #5449: the Test adequacy rows of the last gate and the facts they were computed from
   let riskEnforced = null, gateRan = false; // #4398: declared risk paths that made a shadow lane enforce (sticky); the gate ran
   let done = null, finishing = null, wtCreated = false, salvagedRef = null;
+  let exiting = false; // #6996: teardown has started
   let thinTried = false, thinFallback = null, thinKept = null, thinRounds = null, thinStop = null, thinTesterUsd = 0, thinTesterMs = 0, thinDisputes = 0, thinGateResult = null; // #6769: disputes raised and the merge gate result; #6768: the thin lane (lean.lane_mode thin) ran a thin step; the rest is what RUN_TERMINAL and MERGE_LEDGER carry
   const thinFields = () => ({ issue_class: issueClass(iss?.labels), ...(thinTried ? { thin_fallback: thinFallback, thin_probes_kept: thinKept ?? 0, thin_rounds: thinRounds ?? 0, thin_stop: thinStop, tester_usd: Math.round(thinTesterUsd * 1e6) / 1e6, tester_ms: Math.round(thinTesterMs), thin_disputes: thinDisputes, thin_merge_gate: thinGateResult } : {}) });
   let light = false, modelMs = 0; // #4451: the light lane finished without an upgrade (the same structure/hotspot gates as the full lane, #4502); summed session time
@@ -1233,7 +1234,6 @@ export async function runCore(o) {
     } else if (r.state === "foreign" || r.state === "error") ev({ event: "CHECKPOINT_RECONCILE_SKIPPED", state: r.state, ...(r.commits ? { commits: r.commits.length } : {}), ...(r.error ? { error: r.error } : {}) });
     return r;
   };
-  let exiting = false; // teardown has started
   const stopHeld = (what, m) => {
     ev({ event: "LANE_SUSPENDED", what, reason: "held" });
     throw Object.assign(new Error(`refusing to ${what}: the issue is held`), { deferCode: "lane.suspended", deferDetail: `stopped before ${what}: the issue is held by the operator (${m.batch ?? "batch"}); its work is saved on ${branch} and continues after --release` });
