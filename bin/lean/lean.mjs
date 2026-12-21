@@ -623,7 +623,7 @@ export async function runCore(o) {
   let leaseTaken = false, checkpointAt = null;
   /** #6575: the dispatcher asked for a WIP checkpoint (`checkpoint` on FORGE:STATE) before it stops this lane: commit and push once per request. */
   const checkpointOnRequest = async (st) => { const c = st?.checkpoint; if (!c || c.at === checkpointAt || (c.batch && o.batchId && c.batch !== o.batchId)) return; checkpointAt = c.at; try { await checkpoint(c.reason ?? "dispatcher stop"); } catch { /* best effort */ } };
-  const renew = async () => { if (io.projector && leaseState && !finishing) { /* never re-take a lease a finish (or signal) released */ try { if (o.batchId && io.projector.readState) { const cur = await io.projector.readState(issue); const m = cur?.suspend; if (m && !keptMarkerSatisfied(m, markerOpts())) { await checkpointOnRequest(cur); return; } if (cur?.lease?.by === agentId) leaseTaken = true; if (cur && !cur.lease && leaseTaken) { if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; } return; } /* #6575: the dispatcher released this lease (it recorded the lane ended): never re-take it */ await checkpointOnRequest(cur); } /* #6008: the dispatcher's suspend marker stays; the lease is not renewed under it */ await writeLease(leaseObj()); } catch { /* best effort */ } } };
+  const renew = async () => { if (io.projector && leaseState && !finishing) { /* never re-take a lease a finish (or signal) released */ try { if (o.batchId && io.projector.readState) { const cur = await io.projector.readState(issue); const m = cur?.suspend; if (m && !(m.reason === "held" && cur?.lease?.by === agentId) /* #6996: a held lane keeps its lease until it stops at its next step */ && !keptMarkerSatisfied(m, markerOpts())) { await checkpointOnRequest(cur); return; } if (cur?.lease?.by === agentId) leaseTaken = true; if (cur && !cur.lease && leaseTaken) { if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; } return; } /* #6575: the dispatcher released this lease (it recorded the lane ended): never re-take it */ await checkpointOnRequest(cur); } /* #6008: the dispatcher's suspend marker stays; the lease is not renewed under it */ await writeLease(leaseObj()); } catch { /* best effort */ } } };
   async function releaseLease(reason, code = null, mergedTo = null) {
     if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; }
     if (!io.projector || !leaseState) return;
@@ -749,6 +749,7 @@ export async function runCore(o) {
   const protectedBranch = (b) => isProtectedLaneBranch(b, { issue, lane, branches, defaults });
   /** Teardown from the ledger (#4179), on every exit path: builder pids, checkpoint of unpushed work, run tmp, worktree, branch, docker. */
   async function teardown(reason, extra) {
+    exiting = true;
     const builderPids = (ledger ? ledger.entries("pid") : []).map((p) => Number(p.value));
     for (const p of ledger ? ledger.entries("pid") : []) {
       try { if (await io.killGroup?.(p.value, p.marker)) ledgerDo((l) => l.release("pid", p.value)); } catch { /* keep it listed */ }
@@ -1232,6 +1233,18 @@ export async function runCore(o) {
     } else if (r.state === "foreign" || r.state === "error") ev({ event: "CHECKPOINT_RECONCILE_SKIPPED", state: r.state, ...(r.commits ? { commits: r.commits.length } : {}), ...(r.error ? { error: r.error } : {}) });
     return r;
   };
+  let exiting = false; // teardown has started
+  const stopHeld = (what, m) => {
+    ev({ event: "LANE_SUSPENDED", what, reason: "held" });
+    throw Object.assign(new Error(`refusing to ${what}: the issue is held`), { deferCode: "lane.suspended", deferDetail: `stopped before ${what}: the issue is held by the operator (${m.batch ?? "batch"}); its work is saved on ${branch} and continues after --release` });
+  };
+  /** #6996: an operator hold placed after the lane claimed the issue stops it at its next step (a builder session, a split), not only at push and merge. */
+  const heldStop = async (what) => {
+    if (!o.batchId || !io.projector?.readState || !leaseState || finishing) return;
+    let m = null;
+    try { m = (await io.projector.readState(issue))?.suspend; } catch { return; /* unreadable: fail open; push and merge check again */ }
+    if (m?.reason === "held" && (!m.batch || m.batch === o.batchId)) stopHeld(what, m);
+  };
   /** #6008: a batch-dispatched lane re-reads its FORGE:STATE before it pushes or merges. No current lease of its batch, or a dispatcher hold/pause marker (`suspend`), suspends it (deferred, sandbox kept for adopt). Lanes without a batch (run-issue, tests) are not guarded. */
   const suspensionGuard = async (what) => {
     if (!o.batchId || !io.projector?.readState || !leaseState) return;
@@ -1243,6 +1256,7 @@ export async function runCore(o) {
     const why = ownMarker && !keptMarkerSatisfied(st.suspend, markerOpts()) ? `the issue is ${st.suspend.reason ?? "held"} by the dispatcher (${st.suspend.batch ?? "batch"})` // #6400: a kept-for-adopt marker of this lane's own batch is satisfied by its own (re)launch
       : !l ? "no dispatcher lease is current" : l.until <= now() ? "the dispatcher lease expired" : !mine && !gone(l) ? `the lease belongs to ${l.batch ?? l.by}, not batch ${o.batchId}` : null;
     if (!why) return;
+    if (ownMarker && st.suspend.reason === "held") { if (what === "push" && exiting) return; /* #6996: the exit checkpoint of a held lane still saves its work to the lane branch */ stopHeld(what, st.suspend); }
     ev({ event: "LANE_SUSPENDED", what, reason: why });
     throw Object.assign(new Error(`refusing to ${what}: ${why}`), { deferCode: "lane.suspended", deferDetail: `suspended before ${what}: ${why}; the sandbox is kept for adopt` });
   };
@@ -1396,6 +1410,7 @@ export async function runCore(o) {
     opts = { ...opts };
     const ceiled = laneCeiling > 0 && !opts.noCeiling && !UNCEILED.includes(opts.trigger); // #5346: per-size ceiling; noCeiling = a restart is certain
     for (;;) {
+      await heldStop("start a builder session"); // #6996
       // after CONTEXT_RESTARTS_MAX restarts the call runs uncapped: a loop guard, never a refusal of work
       opts.contextMax = ceiled && contextRestarts < CONTEXT_RESTARTS_MAX ? laneCeiling : 0;
       const budgeted = stage === "implement" && tb.on() && !opts.noTurnBudget; // #4392: the build and its restarts spend the implement turn budget; #6768: the thin builder has none (#6734)
@@ -1664,6 +1679,7 @@ export async function runCore(o) {
   }
   /** Files a split's sub-issues, posts FORGE:DECOMPOSED and ends the lane "decomposed" (the builder block of #4396 and the up-front decision of #6563). */
   async function fileSplit(b, s, refs) {
+      await heldStop("file sub-issues"); // #6996: sub-issues of a held issue would run unheld
       if (flowLane) { const sw = flowLane.switchTo("tracker", `split into ${b.subissues.length} sub-issue(s)`); if (sw) ev(sw); } // #6724: decompose only
       const filed = [];
       try {
