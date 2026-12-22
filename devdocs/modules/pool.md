@@ -10,6 +10,14 @@ last_compacted: "2026-11-15"
 
 Rolling per-module knowledge log. Hard cap: 150 lines.
 
+## Entry 2026-12-22 — free lane slots and named waits (#6954, #6949)
+
+- `GET /status` reports `free` (sum of ceiling - used over the agents the repo may use) and, at 0, `free_reason` naming each host's cause: disk low with free/floor/reserved GB, lane disk cap, memory, draining, upgrade pending, lane limit. The dispatcher (`capwait.mjs`, `orchestrate.mjs` `grant`) then queues lanes instead of launching them to be refused, keeps `no pool slot: <reason>` as the issue's capacity reason and logs one `capacity.wait` event.
+- `free` is omitted (unknown: lanes launch as before) when an open agent has no ceiling or runs an engine behind the router's: `launch()` is what upgrades an idle stale agent, so a 0 there would hold its lanes for good.
+- A refusal while slots are free (image building, host busy) keeps its retry-in. Minutes queued on `free: 0` count toward `execution.capacity_fallback_after`.
+- Agent `/capacity` adds `host_disk_floor_gb` and `host_disk_reserved_gb`. A launch refused only because of a pending upgrade is `pool.upgrade_pending`, not `pool.host_lane_ceiling`; a host with lane limit 0 no longer hides another host's disk reason.
+- The floor is `host_disk_floor_gb` in the agent config or `forgedock pool policy` floors (default 25 GB); set it above any other disk guard on a shared host. Tests: `bin/tests/pool-lane-target.test.mjs`, `bin/lean/capwait.test.mjs`.
+
 ## Entry 2026-11-26 — project-deps image layer (#6038)
 `bin/pool/project-layer.mjs`. `deriveProjectDeps(worktree, fs)` returns `{ecosystems, lockfiles, node, python, files, hash}`: lockfiles come from depcache `detect`
 (pnpm/npm/yarn/uv/poetry, nested service dirs), runtimes from `.nvmrc`, `.tool-versions`, `.python-version` and CI `setup-node`/`setup-python`; `hash` covers lockfile+manifest
