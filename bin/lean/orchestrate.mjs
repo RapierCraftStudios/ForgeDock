@@ -1905,7 +1905,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     }
     if (requeue.length || parked.length) save();
   };
-  const refusedPulls = new Set(); // #7029: reported once
+  const refusedPulls = new Set(), unreadAdds = new Map(), ADD_READS = 5; // #7029: refused adds (reported once); added numbers whose type could not be read yet -> reads so far
   const drainAdds = async () => {
     const kids = await drainChildren();
     await reconcileTick();
@@ -1916,7 +1916,12 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     if (typeof pullState === "function") for (const n of [...fresh]) { // #7029: an operator --add of a pull request is refused; an unreadable type is retried on the next pass (the add list is re-read)
       if (viaSel.has(n)) continue; // `gh issue list` returns no pull requests
       let pull = refusedPulls.has(n), known = true;
-      if (!pull) try { pull = (await pullState(n)) !== null; } catch { known = false; }
+      if (!pull) try { pull = (await pullState(n)) !== null; } catch (e) {
+        known = false;
+        const k = (unreadAdds.get(n) ?? 0) + 1; unreadAdds.set(n, k);
+        if (k === ADD_READS) decided({ issue: null, what: `#${n} not added yet: could not read whether it is an issue or a pull request (${firstLine(e?.message ?? e)})`, why: "an unreadable number is never queued", alternative: "add it again once GitHub answers" });
+      }
+      if (known) unreadAdds.delete(n);
       if (pull && !refusedPulls.has(n)) { refusedPulls.add(n); decided({ issue: null, what: `#${n} not added: it is a pull request, not an issue`, why: "a lane works on an issue, never on a pull request", alternative: `add the issue PR #${n} fixes` }); }
       if (pull || !known) fresh.splice(fresh.indexOf(n), 1);
     }
@@ -2482,6 +2487,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if (!pending.length && !running.size && !train?.size()) {
         if (closeRetries.size && !signal?.aborted) { await nap(Math.max(1000, Math.min(pollMs * 6, Math.min(...[...closeRetries.values()].map((e) => e.due)) - now()))); continue; } // a close is still being retried
         if (envWaiting() && !signal?.aborted) { await nap(ehWatchMs); continue; } // #5805: only engine/env holds remain: keep re-checking them
+        if ([...unreadAdds.values()].some((k) => k < ADD_READS) && !signal?.aborted && !cancelled) { await nap(Math.max(1000, pollMs)); continue; } // #7029: an operator's add is not lost to one failed read
         if (reconcile && !signal?.aborted && !cancelled) { await nap(reconcile.everyMs ?? RECONCILE_MS); continue; } // #5978: a standing order stays open (#6517: even with a tripped breaker, which may clear): the next reconcile may bring issues
         break;
       }

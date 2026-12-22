@@ -53,6 +53,13 @@ describe("#7029 a pull request is not a dependency issue", () => {
     assert.deepEqual(r.ran.sort(), [10, 21]);
     assert.equal(r.decisions.filter((d) => /#20 not added: it is a pull request/.test(d.what)).length, 1);
   });
+  it("an added issue is not lost to a failed read, and a number that stays unreadable is reported and ends the wait", async () => {
+    let reads = 0;
+    const add = (pullState) => batch({ issues: [10], pulls: {}, script: { 10: [MERGED] }, extra: { getAdded: () => [21], pullState } });
+    assert.deepEqual((await add(async (n) => { if (n === 21 && ++reads <= 3) throw new Error("HTTP 502"); return null; })).ran, [10, 21]);
+    const r = await add(async () => { throw new Error("HTTP 502"); });
+    assert.deepEqual([r.ran, r.decisions.filter((d) => /#21 not added yet/.test(d.what)).length], [[10], 1]);
+  });
   it("the probe tells a PR from an issue and throws on an empty read", async () => {
     const read = (v) => pullStateOf({ repo: "o/r", n: 5, gh: async () => JSON.stringify(v) });
     assert.equal(await read({ url: "https://github.com/o/r/issues/5", state: "OPEN" }), null);
