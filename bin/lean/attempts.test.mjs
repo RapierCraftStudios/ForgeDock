@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { computeInputHash, emptyLedger, normalizeLedger, recordFailure, breach, admitInput, markEscalated, blockerSignature, frozenContractHash, renderEscalation, renderAttempts, parseAttempts, budgets, makeAttemptsSeam, failureClass, outputHash } from "./attempts.mjs";
+import { computeInputHash, emptyLedger, normalizeLedger, recordFailure, breach, admitInput, markEscalated, blockerSignature, frozenContractHash, renderEscalation, renderAttempts, parseAttempts, budgets, makeAttemptsSeam, failureClass, outputHash, wouldStop, recordRecovered } from "./attempts.mjs";
 import { renderContract } from "./render.mjs";
 import { postKeyed } from "./statuscomment.mjs";
 
@@ -167,5 +167,22 @@ describe("#6334 escalation counts by failure class", () => {
   it("a legacy ledger without class or output still loads and counts by signature", () => {
     const l = normalizeLedger({ attempts: 1, signatures: [{ sig: "ci.red|x" }] });
     assert.equal(breach(l, {}), null);
+  });
+});
+
+describe("report-only wouldStop", () => {
+  const led = (...codes) => ({ lanes: codes.map((c) => ({ sig: `${c}|x` })) });
+  it("repeat needs the same non-environment code twice in a row", () => {
+    assert.deepEqual(wouldStop(led("conformance.unimplemented", "conformance.unimplemented"), { maxIdentical: 9, maxAttempts: 9 }), ["repeat"]);
+    assert.deepEqual(wouldStop(led("env.validate_placement", "env.validate_placement"), { maxIdentical: 9, maxAttempts: 9 }), []);
+    assert.deepEqual(wouldStop(led("conformance.unimplemented", "ci.red"), {}), []);
+    assert.deepEqual(wouldStop(led("ci.red"), {}), []);
+    assert.deepEqual(wouldStop(null, {}), []);
+  });
+  it("lanes survive the register round trip and start from the signatures of an older ledger", () => {
+    const old = recordFailure(null, { signature: "ci.red|x" }); delete old.lanes;
+    const l = recordRecovered(old, "ci.red|y");
+    assert.equal(l.attempts, 1);
+    assert.deepEqual(parseAttempts(renderAttempts(l)).lanes, [{ sig: "ci.red|x" }, { sig: "ci.red|y", recovered: true }]);
   });
 });

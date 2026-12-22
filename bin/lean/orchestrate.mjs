@@ -155,7 +155,7 @@ import { GH_TRANSIENT_RE } from "./retry.mjs";
 import { withParked } from "./parked.mjs";
 import { isSkewSig, skewPin, staleAgents, staleText, skewRepeats } from "./engine-skew.mjs";
 import { exempt as redExempt } from "./staging-red-hold.mjs";
-import { admitInput, breach, recordFailure, outputHash, blockerSignature, markEscalated, NO_NEW_INPUT } from "./attempts.mjs";
+import { admitInput, breach, recordFailure, recordRecovered, wouldStop, lanesOf, outputHash, blockerSignature, markEscalated, NO_NEW_INPUT } from "./attempts.mjs";
 const STAGING_RED_POLL_MS = 60_000; // #6482: the staging-red read runs at most once a minute
 
 // A dependency that finished like this no longer blocks its dependents.
@@ -427,6 +427,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const heldSigs = toMap(saved?.heldSigs); // #5893: root -> {sig, removedAt} of the needs-human block last released; an identical block needs a newer removal event
   const readmit = toMap(saved?.readmit); // #5978: re-admission policy state (backoff step, version and base seen) per ended issue
   const ledgers = toMap(saved?.attempts); // #5986: issue -> attempts ledger; never cleared by releaseHeld, --requeue or --set-env (see attempts.mjs)
+  const laneLog = toMap(saved?.attemptLanes); // report-only: issue -> every failed lane, recovered ones included
   const deterministic = new Set(saved?.deterministicSigs ?? []);
   const toolReadmits = new Set(saved?.toolReadmits ?? []);
   const ehMaxMs = Number(envHold?.maxMs) > 0 ? Number(envHold.maxMs) : ENV_HOLD_MAX_MS;
@@ -605,7 +606,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       ...(requeueApplied.size ? { requeueApplied: [...requeueApplied], requeued: toObj(requeuedInfo) } : {}),
       ...(relabelled.size ? { relabelled: [...relabelled] } : {}), ...(cancelled ? { cancelled } : {}), ...(train ? { train: train.snapshot() } : {}),
       ...(estimate ? { estimates: toObj(estimates), enqueued: toObj(enqueued) } : {}), queueClock: queueClock.toJSON(), ...(heads.size ? { heads: [...heads] } : {}),
-      ...(engineSigs.size ? { engineSigs: toObj(engineSigs) } : {}), ...(skewPins.size ? { skewPins: toObj(skewPins), skewReadmits: toObj(skewReadmits) } : {}), ...(staleNow.length ? { staleAgents: staleNow, agentsTotal } : {}), ...(heldSigs.size ? { heldSigs: toObj(heldSigs) } : {}), ...(deterministic.size ? { deterministicSigs: [...deterministic] } : {}), ...(toolReadmits.size ? { toolReadmits: [...toolReadmits] } : {}), ...(select ? { select } : {}), ...(readmit.size ? { readmit: toObj(readmit) } : {}), ...(envSigs.size ? { envSigs: toObj(envSigs) } : {}), ...(ledgers.size ? { attempts: toObj(ledgers) } : {}), ...(selMatched.size ? { selMatched: [...selMatched] } : {}), ...(engineAdmitted.size ? { engineAdmitted: [...engineAdmitted] } : {}) });
+      ...(engineSigs.size ? { engineSigs: toObj(engineSigs) } : {}), ...(skewPins.size ? { skewPins: toObj(skewPins), skewReadmits: toObj(skewReadmits) } : {}), ...(staleNow.length ? { staleAgents: staleNow, agentsTotal } : {}), ...(heldSigs.size ? { heldSigs: toObj(heldSigs) } : {}), ...(deterministic.size ? { deterministicSigs: [...deterministic] } : {}), ...(toolReadmits.size ? { toolReadmits: [...toolReadmits] } : {}), ...(select ? { select } : {}), ...(readmit.size ? { readmit: toObj(readmit) } : {}), ...(envSigs.size ? { envSigs: toObj(envSigs) } : {}), ...(ledgers.size ? { attempts: toObj(ledgers) } : {}), ...(laneLog.size ? { attemptLanes: toObj(laneLog) } : {}), ...(selMatched.size ? { selMatched: [...selMatched] } : {}), ...(engineAdmitted.size ? { engineAdmitted: [...engineAdmitted] } : {}) });
   };
   const update = (row) => { row = withParked(row); /* #6205: typed parked{reason, auto_clear} */ store?.log?.(row); onUpdate(row); };
   // #5978 R11: a merge into a staging lane branch does not fire `Closes`: the seam folds its post-deploy checks into the release rollup.
@@ -1103,8 +1104,10 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if (row.placement?.where === "remote" && r?.engineVersion) attempts.noteSandboxVersion?.(r.engineVersion); // #5931: the version the lane ran feeds the input hash
       const hash = (await attempts.hash?.(n)) ?? null;
       let l = ledgers.get(n) ?? (await attempts.load?.(n)) ?? null;
+      if (laneLog.has(n)) l = { ...l, lanes: laneLog.get(n) };
       l = recordFailure(l, { signature: failureSignature(row.code ?? r?.code, row.detail), hash, spend: Number(row.cost_usd) || 0, run: r?.runUrl ?? null, output: outputHash(row.detail),
         blocker: blockerSignature({ code: row.code ?? r?.code, detail: row.detail, contractHash: r?.contractHash ?? null, engineVersion: r?.engineVersion ?? (row.placement?.where === "remote" ? null : curVersion()), placement: row.placement?.where ?? null, env: curEnvValues() }) });
+      laneLog.set(n, l.lanes);
       const b = breach(l, attempts.cfg);
       if (b && !l.escalated) {
         l = markEscalated(l);
@@ -1116,6 +1119,18 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       const comments = await attempts.mirror?.(n, l);
       if (Number.isInteger(comments)) ledgers.set(n, { ...l, comments });
     } catch { /* the ledger is best effort: a failed write never changes the lane's outcome */ }
+  };
+  // Report-only: a failed lane that a recovery follows is counted, and the rules that would have stopped that recovery are logged. The recovery
+  // always runs. The count lives in `laneLog`, never in `ledgers`: a ledger seeded here after a failed read would hide the real counters.
+  const noteRecovered = async (n, row, r) => {
+    if (!attempts) return;
+    try {
+      const known = ledgers.get(n) ?? (await attempts.load?.(n)) ?? null;
+      const l = recordRecovered({ ...known, lanes: laneLog.get(n) ?? lanesOf(known) }, failureSignature(row.code ?? r?.code, row.detail));
+      laneLog.set(n, l.lanes); save();
+      const rules = wouldStop(l, attempts.cfg);
+      if (rules.length) update({ issue: n, event: "attempts.would_stop", rules, code: row.code ?? null, lanes: l.lanes.length, prior_cost_usd: Number(row.cost_usd) || 0, prior_minutes: Number(row.minutes) || 0, detail: `report-only: ${rules.join(", ")} would stop the recovery for ${row.code}; it still runs`, batch: batchId ?? null });
+    } catch { /* report-only: never changes the lane's outcome */ }
   };
   // #6575: the lane's lease token (`by`) is recorded on its run record the first time the dispatcher can read it, so the release when the lane ends is fenced on it
   const noteLeaseHolder = (n, rec) => {
@@ -1558,6 +1573,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         requeue(n, 0); done(); save();
         // #5647: the first lane labelled needs-human before the batch chose to recover; swap it for workflow:recovering while the recovery runs
         if (typeof markRecovering === "function") { try { await markRecovering({ issue: n, code, attempt, max }); } catch { /* best effort: needs-human stays */ } }
+        await noteRecovered(n, row, r);
         decided({ issue: n, what: `recovery lane for ${code} (attempt ${attempt}/${max}); dependents stay queued`, why: firstLine(row.detail) || code,
           alternative: "leave needs-human for the operator and skip the dependents" });
         update({ ...row, outcome: "recovering", detail: `recovering (${code}), attempt ${attempt}/${max}: ${firstLine(row.detail)}` });
