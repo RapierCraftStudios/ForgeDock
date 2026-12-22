@@ -205,3 +205,21 @@ describe("flow.mode (#6721)", () => {
     assert.ok(codes(BASE + "flow:\n  bogus: 1\n").length > 0);
   });
 });
+
+describe("design.require_visual_check without a capture command (#6995)", () => {
+  const DESIGN = 'design:\n  routes:\n    - "web/app/**/page.tsx"\n', CAPTURE = '  capture: "forgedock capture-pages --cwd web"\n';
+  const found = (yaml) => validateForgeYaml(BASE + yaml).map((f) => `${f.level}:${f.code}:${f.key}`);
+  const WARN = ["warn:visual-check-without-capture:pages.capture"];
+  it("warns when screenshots are required and no capture command is in effect", () => {
+    assert.deepEqual(found(DESIGN), WARN, "require_visual_check defaults to true");
+    assert.deepEqual(found(DESIGN + "  require_visual_check: true\n"), WARN);
+    assert.deepEqual(found(DESIGN + 'pages:\n  design_only: ["web/app/**/page.tsx"]\n'), WARN, "a pages block without capture");
+    assert.deepEqual(found(DESIGN + "pages:\n  enabled: false\n" + CAPTURE), WARN, "the engine ignores capture when pages is off");
+  });
+  it("is silent with a capture command, with the check off, or without gated routes", () => {
+    assert.deepEqual(found(DESIGN + "pages:\n" + CAPTURE), []);
+    assert.deepEqual(found(DESIGN + "  require_visual_check: false\n"), []);
+    assert.deepEqual(found("design:\n  gate: advisory\n"), []);
+    assert.deepEqual(found(""), []);
+  });
+});

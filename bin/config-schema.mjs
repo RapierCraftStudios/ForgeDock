@@ -7,6 +7,8 @@
 // Nested keys are only checked where a section is listed in CLOSED; elsewhere only the top level and typed keys are.
 
 import { parseForgeYaml } from "./forge-utils.mjs";
+import { parseDesignConfig, designOn } from "./lean/design-gate.mjs";
+import { parsePagesConfig } from "./lean/pagegate.mjs";
 
 // A release merge conflicts here when main and staging each append a group (#7039): resolve it by keeping the union, every key once (bin/tests/config-schema.test.mjs pins it).
 export const TOP_LEVEL = [
@@ -202,6 +204,11 @@ export function validateForgeYaml(text, { path } = {}) {
       const want = typeError(TYPES[key], node);
       if (want) add("error", "wrong-type", key, `"${key}" must be ${want} (got ${node.kind === "scalar" ? JSON.stringify(node.value) : node.kind})`);
     }
+  }
+  // #6995: screenshots are required but the engine has no command to take them: a remote lane would do all its work, then park. `hasAppPages`: only the capture command matters here.
+  const design = parseDesignConfig(parsed.design);
+  if (designOn(design) && design.requireVisual && !parsePagesConfig(parsed.pages, { hasAppPages: true })?.capture) {
+    add("warn", "visual-check-without-capture", "pages.capture", `"design.routes" needs a screenshot of every changed page, but no "pages.capture" command is in effect, so a remote lane that changes one stops before merge; set pages.capture (for example \`forgedock capture-pages\`), or design.require_visual_check: false`);
   }
   return findings;
 }
