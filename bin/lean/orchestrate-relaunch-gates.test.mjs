@@ -55,3 +55,35 @@ describe("#6081: relaunch gates", () => {
     assert.equal(r.byIssue[3].outcome, "merged");
   });
 });
+
+describe("#6996: a hold reaches a lane that already claimed the issue", () => {
+  const HELD = { terminalReason: "deferred", code: "lane.suspended", detail: "stopped before start a builder session: the issue is held by the operator (b1); its work is saved on feat/issue-1-lean and continues after --release" };
+  // a stand-in for FORGE:STATE: the lane stops at its next step while the marker is set
+  const lanes = ({ marks, marker, held, steps = 3, onStep = () => {} }) => ({
+    suspendLane: async (n, on, why) => { marks.push([n, on, why]); marker.v = on; },
+    runOne: async () => { for (let i = 0; i < steps; i++) { onStep(i, held); await new Promise((r) => setTimeout(r, 5)); if (marker.v) return HELD; } return MERGED; },
+  });
+  const go = (o, store = memStore()) => { const updates = []; return orchestrate({ issues: [1], parallel: 1, pollMs: 1, readBody: async () => "", trusted: () => true, store, getHeld: () => o.held.v,
+    recovery: { maxAttempts: 1 }, breaker: { errors: 1, window_min: 30 }, onUpdate: (r) => updates.push(r), ...lanes(o) }).then((rows) => ({ row: rows[0], updates })); };
+
+  it("the marker is written while the lane runs, the lane ends as a hold, and a release runs it again with the marker cleared", async () => {
+    const store = memStore(), held = { v: [] }, marks = [], marker = { v: false };
+    const a = await go({ held, marks, marker, steps: 50, onStep: (i) => { if (i === 1) held.v = [1]; } }, store);
+    assert.deepEqual(marks, [[1, true, "held"]]);
+    assert.equal(a.row.outcome, "held");
+    assert.ok(a.updates.some((u) => u.issue === 1 && u.outcome === "hold" && /stopped by operator hold/.test(u.detail)));
+    assert.ok(!a.updates.some((u) => ["deferred", "recovering", "breaker"].includes(u.outcome)), "no deferral, recovery or breaker count");
+    held.v = [];
+    const b = await go({ held, marks, marker }, store); // a resumed batch: the marker written by the earlier runner is cleared before the relaunch
+    assert.deepEqual(marks, [[1, true, "held"], [1, false, "held"]]);
+    assert.equal(b.row.outcome, "merged");
+  });
+
+  it("a release before the lane reaches a step clears the marker and the lane finishes", async () => {
+    const held = { v: [] }, marks = [], marker = { v: false }; let k = 0;
+    const r = await orchestrate({ issues: [1], parallel: 1, pollMs: 1, readBody: async () => "", trusted: () => true, store: memStore(), getHeld: () => held.v,
+      suspendLane: async (n, on) => { marks.push(on); marker.v = on; }, onUpdate: () => {},
+      runOne: async () => { k++; held.v = [1]; for (let i = 0; i < 200 && !marks.includes(true); i++) await new Promise((x) => setTimeout(x, 2)); held.v = []; for (let i = 0; i < 200 && !marks.includes(false); i++) await new Promise((x) => setTimeout(x, 2)); return marker.v ? HELD : MERGED; } });
+    assert.deepEqual([r[0].outcome, k, marks], ["merged", 1, [true, false]]);
+  });
+});

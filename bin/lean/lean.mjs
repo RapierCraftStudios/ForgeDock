@@ -106,7 +106,7 @@ import { recordGateVerdict } from "./gate-stats.mjs"; // #6208
 import { pageFailures, designSpecApproved, designLabelApproved, pageFiles, designOnlyFiles } from "./pagegate.mjs"; // #5428
 import { changedRoutes, captureVisualCheck, publishToRef, visualMarkdown } from "./page-capture.mjs"; // #5770
 import { uiBuildRule, uiIssue, uiChanged } from "./ui-quality.mjs"; // #5330
-import { designGate, designGateNote, designFailures, specRouteRows, bindingNote, specApproved as designSpecOk, inheritedApproval, designFiles } from "./design-gate.mjs"; // #5330
+import { designGate, designGateNote, designFailures, visualParkNote, specRouteRows, bindingNote, specApproved as designSpecOk, inheritedApproval, designFiles } from "./design-gate.mjs"; // #5330
 import { parseCoupled, coupledFailures } from "./coupled.mjs";
 import { analyzeRelaxations, relaxationFailures } from "./relaxation.mjs";
 import { startSpeculative } from "./overlap.mjs";
@@ -623,7 +623,7 @@ export async function runCore(o) {
   let leaseTaken = false, checkpointAt = null;
   /** #6575: the dispatcher asked for a WIP checkpoint (`checkpoint` on FORGE:STATE) before it stops this lane: commit and push once per request. */
   const checkpointOnRequest = async (st) => { const c = st?.checkpoint; if (!c || c.at === checkpointAt || (c.batch && o.batchId && c.batch !== o.batchId)) return; checkpointAt = c.at; try { await checkpoint(c.reason ?? "dispatcher stop"); } catch { /* best effort */ } };
-  const renew = async () => { if (io.projector && leaseState && !finishing) { /* never re-take a lease a finish (or signal) released */ try { if (o.batchId && io.projector.readState) { const cur = await io.projector.readState(issue); const m = cur?.suspend; if (m && !keptMarkerSatisfied(m, markerOpts())) { await checkpointOnRequest(cur); return; } if (cur?.lease?.by === agentId) leaseTaken = true; if (cur && !cur.lease && leaseTaken) { if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; } return; } /* #6575: the dispatcher released this lease (it recorded the lane ended): never re-take it */ await checkpointOnRequest(cur); } /* #6008: the dispatcher's suspend marker stays; the lease is not renewed under it */ await writeLease(leaseObj()); } catch { /* best effort */ } } };
+  const renew = async () => { if (io.projector && leaseState && !finishing) { /* never re-take a lease a finish (or signal) released */ try { if (o.batchId && io.projector.readState) { const cur = await io.projector.readState(issue); const m = cur?.suspend; if (m && !(m.reason === "held" && cur?.lease?.by === agentId) /* #6996: a held lane keeps its lease until it stops at its next step */ && !keptMarkerSatisfied(m, markerOpts())) { await checkpointOnRequest(cur); return; } if (cur?.lease?.by === agentId) leaseTaken = true; if (cur && !cur.lease && leaseTaken) { if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; } return; } /* #6575: the dispatcher released this lease (it recorded the lane ended): never re-take it */ await checkpointOnRequest(cur); } /* #6008: the dispatcher's suspend marker stays; the lease is not renewed under it */ await writeLease(leaseObj()); } catch { /* best effort */ } } };
   async function releaseLease(reason, code = null, mergedTo = null) {
     if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = null; }
     if (!io.projector || !leaseState) return;
@@ -667,6 +667,7 @@ export async function runCore(o) {
   let adequacy = null, adequacyIn = {}, adequacyTel = null; // #5449: the Test adequacy rows of the last gate and the facts they were computed from
   let riskEnforced = null, gateRan = false; // #4398: declared risk paths that made a shadow lane enforce (sticky); the gate ran
   let done = null, finishing = null, wtCreated = false, salvagedRef = null;
+  let exiting = false; // #6996: teardown has started
   let thinTried = false, thinFallback = null, thinKept = null, thinRounds = null, thinStop = null, thinTesterUsd = 0, thinTesterMs = 0, thinDisputes = 0, thinGateResult = null; // #6769: disputes raised and the merge gate result; #6768: the thin lane (lean.lane_mode thin) ran a thin step; the rest is what RUN_TERMINAL and MERGE_LEDGER carry
   const thinFields = () => ({ issue_class: issueClass(iss?.labels), ...(thinTried ? { thin_fallback: thinFallback, thin_probes_kept: thinKept ?? 0, thin_rounds: thinRounds ?? 0, thin_stop: thinStop, tester_usd: Math.round(thinTesterUsd * 1e6) / 1e6, tester_ms: Math.round(thinTesterMs), thin_disputes: thinDisputes, thin_merge_gate: thinGateResult } : {}) });
   let light = false, modelMs = 0; // #4451: the light lane finished without an upgrade (the same structure/hotspot gates as the full lane, #4502); summed session time
@@ -749,6 +750,7 @@ export async function runCore(o) {
   const protectedBranch = (b) => isProtectedLaneBranch(b, { issue, lane, branches, defaults });
   /** Teardown from the ledger (#4179), on every exit path: builder pids, checkpoint of unpushed work, run tmp, worktree, branch, docker. */
   async function teardown(reason, extra) {
+    exiting = true;
     const builderPids = (ledger ? ledger.entries("pid") : []).map((p) => Number(p.value));
     for (const p of ledger ? ledger.entries("pid") : []) {
       try { if (await io.killGroup?.(p.value, p.marker)) ledgerDo((l) => l.release("pid", p.value)); } catch { /* keep it listed */ }
@@ -1232,6 +1234,17 @@ export async function runCore(o) {
     } else if (r.state === "foreign" || r.state === "error") ev({ event: "CHECKPOINT_RECONCILE_SKIPPED", state: r.state, ...(r.commits ? { commits: r.commits.length } : {}), ...(r.error ? { error: r.error } : {}) });
     return r;
   };
+  const stopHeld = (what, m) => {
+    ev({ event: "LANE_SUSPENDED", what, reason: "held" });
+    throw Object.assign(new Error(`refusing to ${what}: the issue is held`), { deferCode: "lane.suspended", deferDetail: `stopped before ${what}: the issue is held by the operator (${m.batch ?? "batch"}); its work is saved on ${branch} and continues after --release` });
+  };
+  /** #6996: an operator hold placed after the lane claimed the issue stops it at its next step (a builder session, a split), not only at push and merge. */
+  const heldStop = async (what) => {
+    if (!o.batchId || !io.projector?.readState || !leaseState || finishing) return;
+    let m = null;
+    try { m = (await io.projector.readState(issue))?.suspend; } catch { return; /* unreadable: fail open; push and merge check again */ }
+    if (m?.reason === "held" && (!m.batch || m.batch === o.batchId)) stopHeld(what, m);
+  };
   /** #6008: a batch-dispatched lane re-reads its FORGE:STATE before it pushes or merges. No current lease of its batch, or a dispatcher hold/pause marker (`suspend`), suspends it (deferred, sandbox kept for adopt). Lanes without a batch (run-issue, tests) are not guarded. */
   const suspensionGuard = async (what) => {
     if (!o.batchId || !io.projector?.readState || !leaseState) return;
@@ -1243,6 +1256,7 @@ export async function runCore(o) {
     const why = ownMarker && !keptMarkerSatisfied(st.suspend, markerOpts()) ? `the issue is ${st.suspend.reason ?? "held"} by the dispatcher (${st.suspend.batch ?? "batch"})` // #6400: a kept-for-adopt marker of this lane's own batch is satisfied by its own (re)launch
       : !l ? "no dispatcher lease is current" : l.until <= now() ? "the dispatcher lease expired" : !mine && !gone(l) ? `the lease belongs to ${l.batch ?? l.by}, not batch ${o.batchId}` : null;
     if (!why) return;
+    if (ownMarker && st.suspend.reason === "held") { if (what === "push" && exiting) return; /* #6996: the exit checkpoint of a held lane still saves its work to the lane branch */ stopHeld(what, st.suspend); }
     ev({ event: "LANE_SUSPENDED", what, reason: why });
     throw Object.assign(new Error(`refusing to ${what}: ${why}`), { deferCode: "lane.suspended", deferDetail: `suspended before ${what}: ${why}; the sandbox is kept for adopt` });
   };
@@ -1396,6 +1410,7 @@ export async function runCore(o) {
     opts = { ...opts };
     const ceiled = laneCeiling > 0 && !opts.noCeiling && !UNCEILED.includes(opts.trigger); // #5346: per-size ceiling; noCeiling = a restart is certain
     for (;;) {
+      await heldStop("start a builder session"); // #6996
       // after CONTEXT_RESTARTS_MAX restarts the call runs uncapped: a loop guard, never a refusal of work
       opts.contextMax = ceiled && contextRestarts < CONTEXT_RESTARTS_MAX ? laneCeiling : 0;
       const budgeted = stage === "implement" && tb.on() && !opts.noTurnBudget; // #4392: the build and its restarts spend the implement turn budget; #6768: the thin builder has none (#6734)
@@ -1664,6 +1679,7 @@ export async function runCore(o) {
   }
   /** Files a split's sub-issues, posts FORGE:DECOMPOSED and ends the lane "decomposed" (the builder block of #4396 and the up-front decision of #6563). */
   async function fileSplit(b, s, refs) {
+      await heldStop("file sub-issues"); // #6996: sub-issues of a held issue would run unheld
       if (flowLane) { const sw = flowLane.switchTo("tracker", `split into ${b.subissues.length} sub-issue(s)`); if (sw) ev(sw); } // #6724: decompose only
       const filed = [];
       try {
@@ -5022,6 +5038,7 @@ export async function runCore(o) {
         if (outcome.state === "conforms") { await gatePassed("conformance"); firstRounds.length > 1 ? gateRec("conformance", "block", true) : gateRec("conformance", "pass"); break; } // #6208: a fix round that ended conforming means the block caught a real gap
         const explained = explainFailures(outcome.failures, effective); // #4265: name the unmet requirement, not only the code
         const list = explained.slice(0, 15).map((f) => `- ${f.code}: ${f.detail}`).join("\n");
+        const visualNote = visualParkNote({ failures: outcome.failures, capture: pagesConfig?.capture, captureErrors: pageVisual?.errors, remote: o.placement?.where === "remote", branch, viewports: designConfig?.viewports }); // #6995
         if (outcome.state === "environment") return await envNeedsHuman(outcome.failures);
         // #5371: a remote sandbox is a different environment from the host: its failed frozen validate is rerun once in a local recovery lane before it counts
         // #5732: so is a repro head failure whose output carries no assertion text (an env error of the sandbox, not a red test)
@@ -5054,7 +5071,7 @@ export async function runCore(o) {
           if (fr.futile) {
             ev({ event: "CONFORMANCE_NO_PROGRESS", round: resumes, ids: fr.ids, kinds: fr.kinds, codes: [...new Set((outcome.failures ?? []).map((f) => f.code))] });
             T.decisions.push(`Conformance round ${resumes} made no progress: ${fr.reason}; parked instead of spending another round`);
-            return await needsHuman(`The conformance fix round made no progress: ${fr.reason}. Another round would see the same input, so none was spent; nothing merged:\n${list}`, outcome.failures?.[0]?.code, { kind: "conformance_no_progress", requirements: fr.ids });
+            return await needsHuman(`The conformance fix round made no progress: ${fr.reason}. Another round would see the same input, so none was spent; nothing merged:\n${list}${visualNote}`, outcome.failures?.[0]?.code, { kind: "conformance_no_progress", requirements: fr.ids });
           }
         }
         let failKey = JSON.stringify((outcome.failures ?? []).map((f) => `${f.code}|${f.detail}`).sort()); // #5644: a round that leaves the failure set unchanged ends the rounds
@@ -5062,7 +5079,7 @@ export async function runCore(o) {
           // #6058: a requirement with no status row was skipped after the targeted resume, not failed: a distinct park (kind requirement_no_status)
           const skippedIds = [...new Set((outcome.failures ?? []).filter((f) => f?.kind === "requirement_no_status" && f.reqId).map((f) => f.reqId))];
           if (skippedIds.length) return await needsHuman(`The builder did not address ${skippedIds.join(", ")}: no status row in ${RESULT_FILE}${resumes ? ` after ${resumes === 1 ? "a targeted resume" : `${resumes} targeted resumes`} naming ${skippedIds.length === 1 ? "it" : "them"}` : " (no session to resume)"} (skipped, not a failing check); nothing merged:\n${list}`, outcome.failures?.[0]?.code, { kind: "requirement_no_status", requirements: skippedIds });
-          return await needsHuman(`The change does not conform to the issue and its frozen contract after ${resumes ? (resumes === 1 ? "one builder resume" : `${resumes} builder resumes`) : "the build (no session to resume)"} (${outcome.by}); nothing merged:\n${list}`, outcome.failures?.[0]?.code);
+          return await needsHuman(`The change does not conform to the issue and its frozen contract after ${resumes ? (resumes === 1 ? "one builder resume" : `${resumes} builder resumes`) : "the build (no session to resume)"} (${outcome.by}); nothing merged:\n${list}${visualNote}`, outcome.failures?.[0]?.code);
         }
         lastFailKey = failKey;
         lastRound = { signature: roundSignature(outcome.failures), head: String(await git(["rev-parse", "HEAD"]).catch(() => "")).trim() };

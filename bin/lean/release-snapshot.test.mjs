@@ -96,6 +96,25 @@ describe("cherry-picks and the verifier (#5276)", () => {
     return { s, c, fix };
   };
 
+  it("pickFixes picks onto the live branch head when it moved outside the tool, and refuses a rewritten branch (#6959)", async () => {
+    const { s, c, fix } = await blockerWorld();
+    const br = c.record.branch;
+    s.git(["checkout", "-q", "-b", "rel", `origin/${br}`]);
+    writeFileSync(join(s.work, "sync.txt"), "s\n"); s.git(["add", "."]); s.git(["commit", "-qm", "main-sync"]);
+    s.git(["push", "-q", "origin", `rel:${br}`]);
+    const live = s.git(["rev-parse", "HEAD"]).trim();
+    const out = await pickFixes(s.ctx);
+    assert.deepEqual(out.picked, [40]);
+    assert.equal(s.git(["rev-parse", `${s.ctx.state.release.picks[0].sha}^`]).trim(), live);
+    assert.equal(s.git(["ls-remote", "origin", `refs/heads/${br}`]).split("\t")[0], s.ctx.state.release.picks[0].sha);
+    // rewritten branch: the record's head is no longer on origin
+    s.ctx.state.release.picks.length = 0;
+    s.git(["push", "-q", "-f", "origin", `${c.record.snapshot}~0:refs/heads/${br}`]);
+    s.git(["checkout", "-q", "--detach", fix]); s.git(["checkout", "-q", "-b", "other"]);
+    s.ctx.state.release.snapshot = live;
+    assert.match((await pickFixes(s.ctx)).err, /does not contain the recorded release head/);
+  });
+
   it("pickFixes records closedIssues from PR body keywords when closingIssuesReferences is empty (#6906)", async () => {
     const { s } = await blockerWorld();
     s.w.prs[0].body = "Fixes #31\nRefs #32";
@@ -195,6 +214,7 @@ describe("cherry-picks and the verifier (#5276)", () => {
     await cut(s);
     const fix = s.commit("a.txt", "fixed\n", "fix: touches a");
     s.git(["checkout", "-q", "-B", "side", "main"]); writeFileSync(join(s.work, "a.txt"), "other\n"); s.git(["commit", "-qam", "diverge"]);
+    s.git(["push", "-q", "-f", "origin", `HEAD:refs/heads/${s.ctx.state.release.branch}`]);
     s.ctx.state.release.snapshot = s.git(["rev-parse", "HEAD"]).trim(); // a branch head whose a.txt differs from the fix's parent
     s.w.prs = [{ number: 41, mergeCommit: { oid: fix }, mergedAt: "t", labels: [{ name: "release-blocker" }], closingIssuesReferences: [] }];
     const out = await pickFixes(s.ctx);

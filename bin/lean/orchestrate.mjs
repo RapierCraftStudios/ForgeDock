@@ -47,7 +47,7 @@
  * `getAdded()` (#4408, `forgedock orchestrate --add`) is read on every pass too: issues it returns that are not in the batch
  * join it through `addIssues` (the still-pending issues' `Depends on` are re-read first, so edges hold both ways), with one
  * batch decision and one `added` row; while it is set, lanes running with an empty queue still wake every `pollMs`.
- * `getHeld()` (#4592, `--hold`/`--release`) is read on every pass: the issues it returns are never admitted (a running lane is not stopped);
+ * `getHeld()` (#4592, `--hold`/`--release`) is read on every pass: the issues it returns are never admitted (a running lane stops at its next step, #6996);
  * when only held issues (and their dependents) remain and nothing runs, the batch ends with them `held` ("held by operator"), and a `--resume <id> <issue...>` naming them (or `--release`) re-admits them.
  * `getBlocked()` (#4773, the `blocked` label) is read on every pass: the issues it returns are in the batch but not dispatched; removing the label
  * releases them on the next pass (the batch polls while only blocked issues wait). `trusted(n)` gates `Blocked by`/`Depends on` edges to a trusted body author.
@@ -203,6 +203,7 @@ export const AGENT_LOST_REQUEUE_MS = 60000;
 export const AUTH_PROBE_MS = 5 * 60000;
 export const AUTH_ESCALATE_MS = 30 * 60000;
 export const HOLD_RAMP_STEP_MS = 30000; // #5988: hold-expiry release ramp: one more lane per step
+export const HELD_REMARK_MS = 5 * 60000; // #6996: how often the held marker of a still-running lane is written again
 /** #5988: a cause that belongs to one placement host: errors are counted per (signature, agent), not batch-wide. */
 const hostSignature = (r, detail) => { const text = `${r?.code ?? ""} ${detail ?? ""}`; return /\bsandbox\.exited\b/.test(text) ? "sandbox.exited" : /credential fetch failed/.test(text) ? "credential" : null; }; // #6517: a credential-fetch failure is the agent's, not the batch's
 export const HOST_BUSY_RETRY_S = 60;
@@ -398,6 +399,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const results = toMap(saved?.results); // issue -> final row
   const running = new Map(); // issue -> promise
   const keptBoxes = toMap(saved?.kept); // #6008: issue -> {issue, since, phase}: sandboxes kept for adopt (no dispatcher lease)
+  const heldMarks = new Map((saved?.heldMarks ?? []).map((n) => [n, -Infinity])); // #6996: issue -> when its "held" suspend marker was last written; cleared on release or at the next launch
   const runRecs = toMap(saved?.running); // issue -> {startedAt, lane, pid?}: persisted so a restart can adopt the lane
   const pending = [...(saved?.pending ?? [])];
   const selMatched = new Set(saved?.selMatched ?? []); // #6029: issues the selector has matched (persisted: a resumed runner keeps the leave provenance)
@@ -593,7 +595,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   let halted = false; // #4454: stopped by `signal`; the batch's state is no longer this process's to write
   const save = () => {
     if (!store || halted) return;
-    store.save({ v: 1, ...(setup ? { phase: "setup", setup: { ...setup } } : {}), engineVersion: version, order, deps: toObj(deps), ...(rtDeps.size ? { rtDeps: toObj(rtDeps) } : {}), lanes: toObj(lanes), crossSeen: [...crossSeen], results: toObj(results), running: toObj(runRecs), ...(keptBoxes.size ? { kept: toObj(keptBoxes) } : {}),
+    store.save({ v: 1, ...(setup ? { phase: "setup", setup: { ...setup } } : {}), engineVersion: version, order, deps: toObj(deps), ...(rtDeps.size ? { rtDeps: toObj(rtDeps) } : {}), lanes: toObj(lanes), crossSeen: [...crossSeen], results: toObj(results), running: toObj(runRecs), ...(keptBoxes.size ? { kept: toObj(keptBoxes) } : {}), ...(heldMarks.size ? { heldMarks: [...heldMarks.keys()] } : {}),
       pending, notBefore: toObj(notBefore), requeues: toObj(requeues), deferrals: toObj(deferrals), engineErrors: toObj(engineErrors), ...(transients.size ? { transientRetries: toObj(transients) } : {}), ...(quota.size ? { quota: toObj(quota) } : {}), ...(limitedAccounts.size ? { limitedAccounts: toObj(limitedAccounts) } : {}), ...(capDefers.size ? { capDeferrals: toObj(capDefers) } : {}), ...(capReasons.size ? { capReasons: toObj(capReasons) } : {}), ...(ownedWaits.size ? { ownedWaits: toObj(ownedWaits) } : {}), ...(claimHeld.size ? { claimed: toObj(claimHeld) } : {}),
       prefilter: toObj(checked), errorTimes, breaker: tripped, ...(agentRestarts.length ? { agentRestarts, lostRequeued: [...lostOnce] } : {}), ...(budget ? { classes: toObj(classes), dispatch: { ...dispatch } } : {}),
       ...(reg ? { priorities: toObj(priorities) } : {}), ...(sandboxUse.size ? { sandbox: toObj(sandboxUse) } : {}),
@@ -1290,6 +1292,12 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       update({ ...row, detail: `requeued after cascade ${r.cascade}: ${firstLine(row.detail)}` });
       return;
     }
+    // #6996: a running lane that stopped at its next step because of an operator hold: a hold row, no deferral spent; pending until --release (which may already have come)
+    if (row.outcome === "deferred" && r?.code === "lane.suspended" && (refreshHeld(), opHeld.has(n) || /the issue is held by/.test(String(r?.detail ?? "")))) {
+      requeue(n, 0); done(); save();
+      update({ ...row, outcome: "hold", detail: `#${n} stopped by operator hold: ${firstLine(r?.detail)}` });
+      return;
+    }
     if (row.outcome === "deferred") {
       // #6572: another live batch owning the issue is an uncapped wait (re-checked every OWNED_RETRY_S), recorded so the stall evaluator skips it
       const ownedNow = r?.code === "batch.owned" || r?.code === "lease.held";
@@ -1646,6 +1654,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       }
       // #5526: a hold placed since the pass read is honoured at launch: the issue goes back to pending, no lane
       if (!cancelled && !halted) { refreshHeld(); refreshPause(); if (opHeld.has(n) || opPause) { await null; /* #6081: track() registers this promise after the sync prefix; delete after it, or the entry leaks and the runner never ends */ running.delete(n); runRecs.delete(n); releaseSlot(n); endRemote(n); requeue(n, 0); save(); return; } }
+      if (heldMarks.has(n) && !halted && !cancelled) { await markHeld(n, false); heldMarks.delete(n); save(); } // #6996: the hold was lifted: its marker must not stop the relaunch
       if (halted) return; // #4454: stopped before launch; no pid, so a resume queues it again
       let r;
       if (cancelled) r = { terminalReason: "deferred", code: "run.interrupted", cost_usd: 0, detail: "cancelled before launch" }; // #4376
@@ -1976,6 +1985,14 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   }
   // #6008: hold and pause reach a kept sandbox through the durable marker on its issue (the sandbox cannot read batch files); cleared on release/unpause.
   const markKept = (ns, on, reason) => { if (!suspendLane) return; for (const n of ns) { try { Promise.resolve(suspendLane(n, on, reason)).catch(() => {}); } catch { /* best effort */ } } };
+  // #6996: a hold also binds a claimed or running lane: the marker stops it at its next step. Writes are ordered per issue, so a quick release never loses to its hold.
+  const markChain = new Map();
+  function markHeld(n, on) {
+    if (!suspendLane) return Promise.resolve();
+    const p = (markChain.get(n) ?? Promise.resolve()).then(() => suspendLane(n, on, "held")).catch(() => {}); // best effort; a lost hold write is repeated by refreshHeld
+    markChain.set(n, p);
+    return p;
+  }
   // #5975: the batch pause. `paused (reason, until …)`, the one text every surface shows.
   function pauseText(p = opPause) { return `paused (${p?.reason ?? "no reason given"}, until ${p?.expiresAt ?? "unpause"})`; }
   function refreshPause() {
@@ -2034,7 +2051,9 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     opHeld = next;
     markKept(held.filter((n) => keptBoxes.has(n)), true, "held");
     markKept(freed.filter((n) => keptBoxes.has(n) && !opPause), false, "held");
-    for (const n of held) if (running.has(n)) update({ issue: n, outcome: "hold", detail: `#${n} held after launch: lane still running` }); // #5526
+    for (const n of opHeld) if (suspendLane && running.has(n) && now() - (heldMarks.get(n) ?? -Infinity) >= HELD_REMARK_MS) { heldMarks.set(n, now()); markHeld(n, true); } // #6996: repeated while the lane runs: a concurrent FORGE:STATE write can drop the marker
+    for (const n of freed) if (heldMarks.has(n) && !keptBoxes.has(n)) markHeld(n, false).then(() => { if (!opHeld.has(n)) heldMarks.delete(n); });
+    for (const n of held) if (running.has(n)) update({ issue: n, outcome: "hold", detail: `#${n} held after launch: lane still running${suspendLane ? "; it stops at its next step" : ""}` }); // #5526
     // #6658: `--stop` holds with a "stop lane" reason: the running lane (a remote sandbox too) is stopped, not left to run
     let stopInfo = null; try { stopInfo = held.some((n) => running.has(n)) ? getHoldInfo?.() ?? null : null; } catch { stopInfo = null; }
     for (const n of held) if (running.has(n) && String(stopInfo?.[n]?.reason ?? "").startsWith("stop lane") && stopLane) {

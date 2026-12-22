@@ -43,7 +43,7 @@ export async function captureVisualCheck({ cfg, routes, dir, run, read, publish 
   const fail = (route, viewport, error) => out.errors.push({ route, viewport, error: String(error).slice(0, 300) });
   let r;
   try { r = await run({ command: cfg.capture, env: { FORGE_PAGE_ROUTES: routes.join(","), FORGE_PAGE_VIEWPORTS: vps.join(","), FORGE_CAPTURE_DIR: dir } }); r = r?.r ?? r; } catch (e) { r = { rc: 127, output: String(e?.message ?? e) }; }
-  if (r?.rc !== 0) { fail(null, null, `capture command exited ${r?.rc ?? "?"}: ${String(r?.output ?? "").trim().split("\n").slice(-3).join(" | ")}`); return out; }
+  if (r?.rc !== 0) { fail(null, null, `capture command exited ${r?.rc ?? "?"}: ${String(r?.output ?? "").trim().split("\n").slice(-3).join(" | ").slice(-260)}`); return out; } // the cause is the last line: cut from the front
   const files = [];
   for (const route of routes) for (const vp of vps) {
     const name = `${routeSlug(route)}-${vp}.png`, buf = await read(`${dir}/${name}`);
