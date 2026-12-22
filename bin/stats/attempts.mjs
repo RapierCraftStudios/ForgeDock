@@ -72,7 +72,8 @@ export function attemptsReport({ batchRoot, repo = null, windows, now = Date.now
       }
     }
     const { detail, ...m } = attemptMetrics(rows, ledgers);
-    out[windowLabel(w)] = { batches: inWin.length, ...m, detail, would_stop: stops };
+    const capped = Object.entries(ledgers).filter(([, l]) => l?.capped).map(([n, l]) => ({ issue: Number(n), code: l.capped, usd: l.usd ?? 0, reviews: l.reviews ?? 0 })); // #7033
+    out[windowLabel(w)] = { batches: inWin.length, ...m, detail, would_stop: stops, capped };
   }
   return out;
 }
@@ -81,5 +82,6 @@ export function formatAttemptLines(windows) {
   return Object.entries(windows).flatMap(([w, m]) => [`attempts ${w}: ${m.batches} batch${m.batches === 1 ? "" : "es"}, ${m.merged} merged issue${m.merged === 1 ? "" : "s"}`,
     `  attempts per merged issue: ${m.attempts_mean == null ? "n/a" : `mean ${m.attempts_mean}, p50 ${m.attempts_p50}, max ${m.attempts_max}`}`,
     `  engine comments per issue: ${m.comments_p50 == null ? "n/a" : `p50 ${m.comments_p50}, max ${m.comments_max}`}`,
+    ...(m.capped?.length ? [`  stopped by the issue cap: ${m.capped.map((c) => `#${c.issue} (${c.code}: $${c.usd.toFixed(2)}, ${c.reviews} reviewer sessions)`).join(", ")}`] : []),
     ...Object.entries(m.would_stop ?? {}).map(([k, s]) => `  would stop (report-only) ${k}: ${s.stopped} recover${s.stopped === 1 ? "y" : "ies"}, $${s.cost_usd.toFixed(2)}, ${Math.round(s.minutes)} min; ${s.merged} merged anyway${s.false_positives.length ? ` (${s.false_positives.map((n) => `#${n}`).join(", ")})` : ""}${s.pending ? `; ${s.pending} pending` : ""}`)]);
 }

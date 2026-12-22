@@ -33,6 +33,10 @@ describe("validateForgeYaml (#5315)", () => {
     assert.deepEqual(codes(t, { path: "core" }), []);
     assert.deepEqual(codes(BASE + "verify:\n  mode: ci\n"), []);
   });
+  it("accepts the per-issue cap (#7033) and flags a limit that is not above zero", () => {
+    assert.deepEqual(validateForgeYaml(BASE + "orchestration:\n  max_usd_per_issue: 12.5\n  max_reviews_per_issue: 30\n"), []);
+    assert.deepEqual(codes(BASE + "orchestration:\n  max_usd_per_issue: 0\n  max_reviews_per_issue: 2.5\n").sort(), ["wrong-type:orchestration.max_reviews_per_issue", "wrong-type:orchestration.max_usd_per_issue"]);
+  });
   it("flags wrong types", () => {
     const t = BASE + "verification:\n  ci_local:\n    extra_commands: make lint\n    max_parallel: many\n    mode: sometimes\n";
     assert.deepEqual(codes(t).sort(), ["wrong-type:verification.ci_local.extra_commands", "wrong-type:verification.ci_local.max_parallel", "wrong-type:verification.ci_local.mode"]);

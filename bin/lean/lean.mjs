@@ -96,6 +96,7 @@ import { CHECKS_CLI, FORGEDOCK_CLI, REVIEWER_SYSTEM, LEAN_DIR, RESULT_FILE, INVE
 import { autoRepairContract } from "./contract-repair.mjs";
 import { segmentSpans, spanPromptBlock } from "./skeleton.mjs"; // #6562
 import { postMergeCommands } from "./postmerge.mjs";
+import { makeIssueCap, isCapCode, renderCapStop } from "./attempts.mjs"; // #7033
 import { reportParityGaps, splitParityGaps, classifyBaseRed, diffTouchesGuard, attribute as attributeBaseRed, runOnBase, reportBaseRed, recordBaseVerdict, bypassesGuard, missingTrackedFile } from "./basered.mjs"; // #5239
 import { guardAfterMerge, withHistoryRows } from "./guards.mjs";
 import { launchSurfaceNotes } from "./launchsurfaces.mjs";
@@ -430,7 +431,7 @@ export async function runCore(o) {
   const ghMeter = makeGhMeter(), ghBudgetAtStart = o.io?.ghBudget?.stats?.() ?? null; // GH_CALLS: this lane's gh calls by kind (requested) next to what reached GitHub
   if (typeof o.io?.gh === "function") { const rawIo = o.io; o = { ...o, io: new Proxy(rawIo, { get: (t, k, r) => (k === "gh" ? ghMeter.wrap(Reflect.get(t, k, r).bind(t)) : Reflect.get(t, k, r)) }) }; }
   const { issue, repo, lane: requestedLane = null, laneOverride = false, branches = {}, cwd, dir, io, builderModel = null, reviewerModel = DEFAULT_REVIEWER_MODEL, fixModel = null,
-    flowMode = "off", toolchainOverride = null, testRunners = null, coupledFiles = null, validateRecipes = null, validateRegenerate = null, validateCatalogSources = null, routeReachability = null, docsConfig = null, launchSurfaces = null, outcomeEvidenceConfig = null, ciBudget = null, pagesConfig = null, designConfig = null, prodParity = null, envSetup = null, ciMaxMinutes = 360, mergeTrain = "off", holdMergesDuringReleaseCi = true, conformance = "shadow", conformanceKinds = null, conformanceMutation = "off", reviewIncomplete = "needs-human", reviewShardFiles = 40, reviewMinCoverage = 0.8, reproTest = "prefer", reproQuality = "shadow", closeParent = false, maxRequirements = DEFAULT_MAX_REQUIREMENTS, mergeWait = "required", maxSessionLimitPauses = DEFAULT_MAX_SESSION_LIMIT_PAUSES, cliIdleMinutes = 15, cliMaxMinutes = 180, cliBusyMinutes = 45, contextCeilingTokens = null, contextWindowShare = WINDOW_SHARE, contextRestartCostUsd = RESTART_COST_USD, contextCeilingBySize = null, routeHandoffTokens: routeHandoffCfg = null, splitPlan = false, turnBudgets = null, laneLimits = null, maxMergeRetries = 5, contractMaxCorrections = 3, reviewMaxResumes = 3, sessionLimitMaxWaitMs = DEFAULT_SESSION_LIMIT_WAIT_MS, contextWaitSeconds = 5, onProgress = () => {}, emitTelemetry = null, random = Math.random } = o;
+    flowMode = "off", toolchainOverride = null, testRunners = null, coupledFiles = null, validateRecipes = null, validateRegenerate = null, validateCatalogSources = null, routeReachability = null, docsConfig = null, launchSurfaces = null, outcomeEvidenceConfig = null, ciBudget = null, pagesConfig = null, designConfig = null, prodParity = null, envSetup = null, ciMaxMinutes = 360, mergeTrain = "off", holdMergesDuringReleaseCi = true, conformance = "shadow", conformanceKinds = null, conformanceMutation = "off", reviewIncomplete = "needs-human", reviewShardFiles = 40, reviewMinCoverage = 0.8, reproTest = "prefer", reproQuality = "shadow", closeParent = false, maxRequirements = DEFAULT_MAX_REQUIREMENTS, mergeWait = "required", maxSessionLimitPauses = DEFAULT_MAX_SESSION_LIMIT_PAUSES, cliIdleMinutes = 15, cliMaxMinutes = 180, cliBusyMinutes = 45, contextCeilingTokens = null, contextWindowShare = WINDOW_SHARE, contextRestartCostUsd = RESTART_COST_USD, contextCeilingBySize = null, routeHandoffTokens: routeHandoffCfg = null, splitPlan = false, turnBudgets = null, issueCaps = null, laneLimits = null, maxMergeRetries = 5, contractMaxCorrections = 3, reviewMaxResumes = 3, sessionLimitMaxWaitMs = DEFAULT_SESSION_LIMIT_WAIT_MS, contextWaitSeconds = 5, onProgress = () => {}, emitTelemetry = null, random = Math.random } = o;
   // #6207: one builder session by default. The plan session is always resumed by the build (no digest restart); `engine.split_plan: true` restores the
   // two-session path, where a plan above engine.route_handoff_tokens (default 40000) hands the build a digest. An explicit route_handoff_tokens wins.
   const routeHandoffTokens = routeHandoffCfg ?? (splitPlan === true ? 40000 : 0);
@@ -481,7 +482,7 @@ export async function runCore(o) {
   let sessionId = null;
 
   let ciVerifies = 0, ciMergeFixRounds = 0; // #6203: counted off the run-log events for the MERGE_LEDGER record
-  const ev = (e) => { if (e?.event !== "LANE_STAGE") stageRep?.touch(); if (e?.event === "CI_VERIFY") ciVerifies++; else if (e?.event === "CI_FIX_ROUND") { if (e.trigger === "merge") ciMergeFixRounds++; } return appendEvent(dir, issue, e, { repo }); }; // #4432: the run log is keyed by repo + issue
+  const ev = (e) => { if (e?.event !== "LANE_STAGE") stageRep?.touch(); if (e?.event === "CI_VERIFY") ciVerifies++; else if (e?.event === "CI_FIX_ROUND") { if (e.trigger === "merge") ciMergeFixRounds++; } if (e?.event === "CONFORMANCE" && e.failures?.length) lastBlocker = `review ${e.state} (${[...new Set(e.failures)].join(", ")})`; return appendEvent(dir, issue, e, { repo }); }; // #4432: the run log is keyed by repo + issue
   const fixTrunc = (t) => ev({ event: "FIX_PROMPT_TRUNCATED", ...t }); // #6734
   const capLogsEv = (failures) => { const out = capLogs(failures); const d = out.reduce((a, f) => a + (f.dropped_chars ?? 0), 0); if (d) ev({ event: "CI_LOG_TRUNCATED", dropped_bytes: d, logs: out.filter((f) => f.dropped_chars).length }); return out; }; // #6734
   /** #5435: time one sandbox_start step (SANDBOX_STEP event + ledger sub-timing); the result and errors pass through. */
@@ -491,6 +492,7 @@ export async function runCore(o) {
   };
   const expTag = armed.tag; // #4629: same arm for the whole run; #5206: plus the applied overrides
   let ctxKind; // #6423: issue kind of a contextual-router lane, carried on RUN_TERMINAL so later decisions can warm-start per context
+  let issueCap = null, lastBlocker = null; // #7033: the issue's cost and reviewer cap (makeIssueCap), set at intake when the caller passes issueCaps
   const decisionLog = []; // #6421: every DECISION_LOG of the lane, carried on RUN_TERMINAL and MERGE_LEDGER
   const emit = async (rec) => { try { await emitTelemetry?.({ ...rec, issue }); } catch { /* never fails a run */ } };
   if (expTag.arm && o.experiment) { try { const dec = experimentDecision(o.experiment, expTag.arm, o.issue); decisionLog.push(dec); ev(dec); await emit(dec); } catch { /* #6421 */ } }
@@ -536,6 +538,7 @@ export async function runCore(o) {
     const est = killed && num(r?.costUsd) == null ? estimateCostUsd(r?.usage, r?.model) : null;
     const c = sessionCostDelta(sessionCosts, { resume, sessionId: r?.sessionId ?? null, cost: est ?? num(r?.costUsd) });
     if (killed && !r?.usage) usageUnknown = true;
+    if (issueCap && !r?.capCounted) { issueCap.spend(c.delta); issueCap.save(); } // #7033: other sessions are counted in callRunner
     if (trigger === "plan") planAttempts++; // plan_sessions: planning attempts this run (one for a typical lane)
     const rec = { event: "PHASE_ATTEMPT_USAGE", phase, attempt: n, trigger, ...(restartOf ? { restart_of: restartOf } : {}), usage: r?.usage ?? null, duration_ms: num(r?.durationMs) ?? 0,
       cost_usd: est ?? num(r?.costUsd), cost_usd_delta: c.delta, ...(est != null ? { cost_estimated: true } : {}), ...(killed && !r?.usage ? { usage_unknown: true } : {}), cost_usd_session: c.session, model: r?.model ?? null, turns: num(r?.turns), ...(mode ? { mode } : {}),
@@ -851,6 +854,7 @@ export async function runCore(o) {
   async function finishOnce(reason, detail = "", extra = {}, codeOverride = null) {
     stageRep?.close(); // #6245
     await flushInflight(); // #5334: a signal mid-attempt: the session's usage so far is recorded before RUN_TERMINAL
+    if (issueCap) { await issueCap.finish(); ev({ event: "ISSUE_BUDGET", ...issueCap.record() }); } // #7033
     try { io.host?.recordPeakRss?.(Math.ceil(process.resourceUsage().maxRSS / 1024)); } catch { /* fail-open (#5845): the learned lane footprint is best effort */ }
     try { seqLease?.release(); } catch { /* fail-open */ }
     seqLease = null;
@@ -937,7 +941,7 @@ export async function runCore(o) {
     if (deferTail) postRun.add("teardown", () => teardown(reason, extra)); // last: the structure delta and guard read the worktree
     if (reason === "merged" || reason === "invalid") await clearPipelineLabels({ gh: ghc, repo, issue, onFail: (n, e) => T.anomalies.push(`pipeline labels not cleared${n.length ? `: ${n.join(", ")}` : ""} (${String(e?.message ?? e).slice(0, 120)})`) }); // #5592/#5759: a merged or closed issue keeps no needs-human / parked:* / remediation-queue
     await releaseLease(reason, code, extra.mergedTo ?? null);
-    done = { terminalReason: reason, detail, branch, worktree: wt, engineVersion: ENGINE_VERSION, ...(postContractHash ? { contractHash: postContractHash } : {}), ...(cascadeLog.kinds.length ? { cascade: cascadeLog.kinds[cascadeLog.kinds.length - 1], cascades: [...cascadeLog.kinds], cascade_cost_usd: Math.round(cascadeLog.costUsd * 1e6) / 1e6, cascade_minutes: Math.round(cascadeLog.ms / 6000) / 10 } : {}), cost_usd: usage.cost_usd, tokens: { input: usage.input, output: usage.output, cache: usage.cache }, wall_ms: now() - t0, model_ms: modelMs, phases: phaseLedger.snapshot(),
+    done = { terminalReason: reason, detail, branch, worktree: wt, engineVersion: ENGINE_VERSION, ...(issueCap ? { issueBudget: issueCap.record() } : {}), ...(postContractHash ? { contractHash: postContractHash } : {}), ...(cascadeLog.kinds.length ? { cascade: cascadeLog.kinds[cascadeLog.kinds.length - 1], cascades: [...cascadeLog.kinds], cascade_cost_usd: Math.round(cascadeLog.costUsd * 1e6) / 1e6, cascade_minutes: Math.round(cascadeLog.ms / 6000) / 10 } : {}), cost_usd: usage.cost_usd, tokens: { input: usage.input, output: usage.output, cache: usage.cache }, wall_ms: now() - t0, model_ms: modelMs, phases: phaseLedger.snapshot(),
       ...(laneHead && reason !== "merged" ? { laneHead: { ...laneHead } } : {}), light, ...(lightVerdict ? { light_eligibility: lightVerdict } : {}), ...(lightUpgrade ? { light_upgrade: lightUpgrade } : {}), // #4453
       ...(Object.keys(waits).length ? { waits: { ...waits } } : {}), ...(followupsFiled.length ? { followups: followupsFiled.map((f) => ({ ...f })) } : {}), ...(pendingRecord().length ? { pendingFollowups: pendingRecord() } : {}), ...(heavyQueueMax ? { heavyQueueMax } : {}), ...(precheckRan ? { precheckMs, precheckPlanMs, precheckDeferred } : {}),
       ...(firstPassOf(builderTriggers) != null ? { firstPass: firstPassOf(builderTriggers) } : {}), ...(tb.record() ? { turns: tb.record() } : {}), context: { ...ctxStats, cost_usd: impl.cost }, // #4392, #5829
@@ -989,6 +993,12 @@ export async function runCore(o) {
     } catch { return ""; }
   }
   async function needsHuman(why, code = OUTCOME_CODES.ENGINE_ERROR, { ask: askText, note: askNote = "", ...extra } = {}) {
+    if (issueCap && isCapCode(code)) { // #7033: one comment and the label, on any lane (a recovery too); finish() pushes the work
+      if (issueCap.stop(code)) { try { await postKeyed({ gh: ghw, repo, issue, marker: "FORGE:NEEDS_HUMAN", body: `## Needs human\n${why}\n\n_${usageLine()}_`, cap: capComment, limit: Infinity }); } catch (e) { labelFailed("comment", e); } }
+      issueCap.save();
+      try { await ghc(["issue", "edit", String(issue), "-R", repo, ...labelEditArgs("needs-human")]); } catch (e) { labelFailed("label", e); }
+      return finish("needs-human", why, { code, ...extra, ...(recover ? { recovery: true } : {}) }, code);
+    }
     // #4725: a recorded premise (`Premise: <kind>:<arg>`) that already holds is no blocker: no label, the lane runs again.
     const predicate = parsePredicate(why);
     if (predicate && (!recover || recover.final) && await evalPredicate(predicate, { repo, io: { gh: ghc, pkgVersion: io.pkgVersion ?? registryPkgVersion } }) === true) {
@@ -1157,6 +1167,15 @@ export async function runCore(o) {
   /** Runner call with the per-run TMPDIR and FORGE_HOST_PARALLELISM; a usage limit pauses and resumes the same step, or defers past the cap (#4101). */
   let firstSession = false, setupWait = null, firstCallAt = null, packDoneAt = null, spawnLogged = false; // #5434
   async function callRunner(args) {
+    if (!issueCap) return runSession(args);
+    issueCap.take(args.role); // #7033: throws once the issue has reached its cap; a reviewer reserves its slot here
+    if (args.role === "builder") return runSession(args); // its session cost is cumulative over resumes: attempt() adds the delta
+    let cost = null;
+    try { const res = await runSession(args); cost = num(res?.costUsd); return res && typeof res === "object" ? { ...res, capCounted: true } : res; }
+    catch (e) { cost = e?.usage ? estimateCostUsd(e.usage, args.model) : null; throw e; }
+    finally { issueCap.spend(cost); issueCap.save(); }
+  }
+  async function runSession(args) {
     let pauses = 0, rotations = 0, pinned = null, credTries = 0;
     if (!firstSession) { firstSession = true; firstCallAt = now(); ev({ event: "FIRST_SESSION", ms: firstCallAt - t0, role: args.role ?? null, ...(packDoneAt != null ? { since_context_pack_ms: firstCallAt - packDoneAt } : {}) }); } // #5434: lane start to the first model session
     for (;;) {
@@ -1873,6 +1892,7 @@ export async function runCore(o) {
   await emit({ event: "RUN_START", run: `core_${issue}_${t0}`, lane, path: "core" }); // #4630: lifecycle event stream
   try {
     iss = JSON.parse(await ghc(["issue", "view", String(issue), "-R", repo, "--json", "number,title,body,state,comments,labels,updatedAt,createdAt,milestone,author"]));
+    if (issueCaps) { issueCap = makeIssueCap({ cfg: issueCaps, gh: ghw, repo, issue, trusted: isTrustedIssueComment }); issueCap.seed(iss.comments); if (recover) lastBlocker = recover.code; } // #7033
     ev(buildInputSnapshot(iss)); // #6420: the lane input, engine markup stripped, from this same read
     if (flowMode !== "off") { // #6722: shadow classification, logged and used for nothing else; fail open
       try {
@@ -4570,7 +4590,7 @@ export async function runCore(o) {
           run.findings = parseVerifierFindings(rr?.text, { pathExists: (x) => listed.has(x) });
           run.cost_usd = num(rr?.costUsd) ?? 0;
         } catch (e) {
-          if (e?.deferUsageLimit || e?.deferCode === OUTCOME_CODES.BACKEND_AUTH || e?.deferCode === OUTCOME_CODES.BACKEND_CLI_FAILED) throw e; // #5168: a login failure (backend.auth) is not swallowed as a verifier error
+          if (e?.deferUsageLimit || e?.deferCode === OUTCOME_CODES.BACKEND_AUTH || e?.deferCode === OUTCOME_CODES.BACKEND_CLI_FAILED || (e?.issueCap && run.mode === "enforce")) throw e; // #5168: a login failure (backend.auth) is not swallowed as a verifier error
           run.error = String(e?.code || e?.message || e).split("\n")[0].slice(0, 200);
           T.anomalies.push(`Independent verifier failed at ${head.slice(0, 12)}: ${run.error}`);
         }
@@ -5968,6 +5988,7 @@ export async function runCore(o) {
     if (e?.laneCode === OUTCOME_CODES.BUDGET_EXCEEDED && !(recover?.final && recover.code === OUTCOME_CODES.BUDGET_EXCEEDED)) {
       return finish("budget-exceeded", e.message, { code: OUTCOME_CODES.BUDGET_EXCEEDED, branch, ...(recover ? { recovery: true } : {}) }, OUTCOME_CODES.BUDGET_EXCEEDED);
     }
+    if (e?.issueCap) return await needsHuman(renderCapStop(e.issueCap, { blocker: lastBlocker, branch }), e.laneCode); // #7033
     if (e?.laneCode) return await needsHuman(e.message, e.laneCode);
     if (e?.code === "CLI_SPAWN_FAILED" || e?.spawnDeterministic === true) { // #4129: certain to fail again, so not engine-error (orchestrate would relaunch it)
       return await needsHuman(`The claude CLI could not be started (${e.spawnErrno ?? "spawn error"}); a rerun fails the same way: ${String(e.message).slice(0, 400)}`, OUTCOME_CODES.CLI_SPAWN_FAILED);

@@ -4026,3 +4026,16 @@ Why: after the 1.88.0 upgrade restart the new schedd did resume the batch at onc
 - schedd drops its own claim when a hosted run ends or is stopped, so a clean restart leaves no dead claim.
 
 Tests: `schedd.test.mjs` "#7010".
+
+## Entry 2026-12-22 — hard cap on cost and reviewer sessions per issue (#7033)
+
+Why: AlterLab#44609 cost $82.60 over 129 reviewer sessions and merged nothing; its first lane alone cost $33.72, so a check between lanes is not enough. Owner defaults (2026-12-22): $10 or 20 reviewer sessions per issue, whichever comes first.
+
+- `attempts.mjs makeIssueCap` lives inside the lane. `callRunner` calls `take(role)` before every model session: it throws once a limit is reached and reserves a `reviewer`/`verifier` slot synchronously, so parallel reviewers cannot overrun. Builder cost is added in `attempt()` (its session cost is cumulative), every other session in `callRunner`, so a discarded speculative review still counts.
+- One register: `usd`, `reviews` and `capped` are fields of the #5986 ledger (`FORGE:ATTEMPTS`). The lane reads them at intake and writes them after each session, so a recovery, a requeue, another batch and a remote lane all continue the same totals. Merges take the maximum, so a stale batch copy cannot erase spend. A ledger without `usd` starts from `spend`.
+- The stop ends `needs-human` with `budget.issue_usd` / `budget.issue_reviews`, both in `HUMAN_CODES`: no recovery, no remediation queue. `orchestrate` also refuses to start a recovery at the cap, and `gateAdmit` refuses a readmission whatever else changed, until the limit is raised or a person posts `FORGE:BUDGET_GRANT` (bots are ignored, so a lane cannot raise its own cap).
+- Steps without a model session are never blocked: a lane whose last review passed at the limit merges. A shadow verifier is skipped at the cap; an enforcing one stops the lane.
+- Not covered: the small classifier calls outside `callRunner` (flow type, lane audit) and `--path full`.
+- The #7008 rules stay report-only.
+
+Tests: "#7033" in `attempts.test.mjs`, `orchestrate-attempts.test.mjs`, `lean.test.mjs`, `config-schema.test.mjs`.

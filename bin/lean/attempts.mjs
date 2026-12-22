@@ -9,14 +9,19 @@
 import { createHash } from "node:crypto";
 import { parseContractComment } from "./render.mjs";
 import { AMENDMENT_ERROR_RE } from "./amendment-schema.mjs";
-import { recoveryClassOf } from "../engine/outcome-codes.mjs";
-import { postUpsert, findLeading, engineCommentCount } from "./statuscomment.mjs";
+import { recoveryClassOf, OUTCOME_CODES } from "../engine/outcome-codes.mjs";
+import { postUpsert, postKeyed, findLeading, engineCommentCount } from "./statuscomment.mjs";
 
 export const ATTEMPTS_MARKER = "FORGE:ATTEMPTS";
 export const ESCALATION_MARKER = "FORGE:ESCALATION";
 export const NO_NEW_INPUT = "loop.no_new_input";
 export const DEFAULT_ISSUE_ATTEMPTS = 4;
 export const DEFAULT_MAX_IDENTICAL = 2;
+/** #7033: the hard cap per issue, over every attempt and requeue (owner decision 2026-12-22): whichever is reached first stops the lane. */
+export const DEFAULT_MAX_USD = 10;
+export const DEFAULT_MAX_REVIEWS = 20;
+/** A comment starting with `<!-- FORGE:BUDGET_GRANT usd=N reviews=N -->` from a person with write access raises that issue's cap. */
+export const GRANT_MARKER = "FORGE:BUDGET_GRANT";
 
 const sha = (s) => createHash("sha256").update(String(s)).digest("hex").slice(0, 16);
 const majorMinor = (v) => (/^v?(\d+)\.(\d+)/.exec(String(v ?? "")) ?? []).slice(1, 3).join(".");
@@ -44,11 +49,81 @@ export const emptyLedger = () => ({ attempts: 0, signatures: [], lastInputHash: 
 export function normalizeLedger(x) {
   if (!x || typeof x !== "object") return emptyLedger();
   return { attempts: Number.isInteger(x.attempts) && x.attempts > 0 ? x.attempts : 0, signatures: Array.isArray(x.signatures) ? x.signatures.map((s) => ({ ...s, sig: String(s?.sig ?? "") })) : [],
-    lastInputHash: typeof x.lastInputHash === "string" ? x.lastInputHash : null, spend: Number(x.spend) > 0 ? Number(x.spend) : 0, ...(Number.isInteger(x.comments) && x.comments >= 0 ? { comments: x.comments } : {}), ...(x.escalated ? { escalated: x.escalated } : {}), ...(x.hostPin ? { hostPin: true } : {}), ...(Array.isArray(x.lanes) ? { lanes: x.lanes.map((s) => ({ sig: String(s?.sig ?? ""), ...(s?.recovered ? { recovered: true } : {}) })) } : {}) };
+    lastInputHash: typeof x.lastInputHash === "string" ? x.lastInputHash : null, spend: Number(x.spend) > 0 ? Number(x.spend) : 0, ...(Number.isInteger(x.comments) && x.comments >= 0 ? { comments: x.comments } : {}), ...(x.escalated ? { escalated: x.escalated } : {}), ...(x.hostPin ? { hostPin: true } : {}), ...(Number(x.usd) > 0 ? { usd: Number(x.usd) } : {}), ...(Number.isInteger(x.reviews) && x.reviews > 0 ? { reviews: x.reviews } : {}), ...(isCapCode(x.capped) ? { capped: x.capped } : {}), ...(Array.isArray(x.lanes) ? { lanes: x.lanes.map((s) => ({ sig: String(s?.sig ?? ""), ...(s?.recovered ? { recovered: true } : {}) })) } : {}) };
 }
 
 /** `{maxAttempts, maxIdentical}` from the orchestration config (posint, else the defaults 4 and 2). */
 export const budgets = (cfg) => ({ maxAttempts: Number(cfg?.maxAttempts) >= 1 ? Math.floor(cfg.maxAttempts) : DEFAULT_ISSUE_ATTEMPTS, maxIdentical: Number(cfg?.maxIdentical) >= 1 ? Math.floor(cfg.maxIdentical) : DEFAULT_MAX_IDENTICAL });
+/** #7033: `{maxUsd, maxReviews}` (positive, else the defaults $10 and 20). */
+export const capsOf = (cfg) => ({ maxUsd: Number(cfg?.maxUsd) > 0 ? Number(cfg.maxUsd) : DEFAULT_MAX_USD, maxReviews: Number(cfg?.maxReviews) >= 1 ? Math.floor(cfg.maxReviews) : DEFAULT_MAX_REVIEWS });
+
+const micro = (x) => Math.round(x * 1e6) / 1e6;
+export const isCapCode = (code) => code === OUTCOME_CODES.BUDGET_ISSUE_USD || code === OUTCOME_CODES.BUDGET_ISSUE_REVIEWS;
+/** #7033: an issue's lifetime `{usd, reviews}`. A ledger written before `usd` existed starts from its failed lanes' `spend`. */
+export const lifetimeOf = (ledger) => { const l = normalizeLedger(ledger); return { usd: Math.max(l.usd ?? 0, l.spend), reviews: l.reviews ?? 0 }; };
+/** The ledger with its lifetime totals raised to `t` (they never go down, so a stale copy cannot erase spend). */
+export function mergeTotals(ledger, t) {
+  const l = normalizeLedger(ledger), usd = micro(Math.max(l.usd ?? 0, Number(t?.usd) || 0)), reviews = Math.max(l.reviews ?? 0, Number(t?.reviews) || 0);
+  return { ...l, ...(usd > 0 ? { usd } : {}), ...(reviews > 0 ? { reviews } : {}) };
+}
+/** The cap `totals` has reached (`{code, detail}`), or null. Reached means no further model session starts. */
+export function capBreach({ usd = 0, reviews = 0 } = {}, cfg) {
+  const { maxUsd, maxReviews } = capsOf(cfg), totals = `$${usd.toFixed(2)} of $${maxUsd.toFixed(2)}, ${reviews} of ${maxReviews} reviewer sessions`;
+  if (usd >= maxUsd) return { code: OUTCOME_CODES.BUDGET_ISSUE_USD, limit: "cost limit", key: "max_usd_per_issue", totals };
+  if (reviews >= maxReviews) return { code: OUTCOME_CODES.BUDGET_ISSUE_REVIEWS, limit: "reviewer-session limit", key: "max_reviews_per_issue", totals };
+  return null;
+}
+/** `cfg` plus every grant on the issue. Only a person with write access can grant: never a bot, so a lane cannot raise its own cap. */
+export function withGrants(cfg, comments) {
+  let { maxUsd, maxReviews } = capsOf(cfg);
+  for (const c of comments ?? []) {
+    const m = new RegExp(`^\\s*<!--\\s*${GRANT_MARKER}\\s([^>]*?)-->`).exec(String(c?.body ?? ""));
+    if (!m || !["OWNER", "MEMBER", "COLLABORATOR"].includes(c?.authorAssociation) || c?.author?.is_bot || /\[bot\]$|^app\//.test(String(c?.author?.login ?? ""))) continue;
+    maxUsd += Number(/\busd=(\d+(?:\.\d+)?)/.exec(m[1])?.[1] ?? 0); maxReviews += Number(/\breviews=(\d+)/.exec(m[1])?.[1] ?? 0);
+  }
+  return { ...cfg, maxUsd, maxReviews };
+}
+/** The one comment (and lane detail) of a capped issue: which limit tripped, the totals, the last blocker, where the work is, how to continue. */
+export function renderCapStop(b, { blocker = null, branch = null } = {}) {
+  return [`Stopped: this issue reached its ${b.limit} (\`orchestration.${b.key}\`).`, "", `**Total so far, all attempts**: ${b.totals}`,
+    ...(blocker ? [`**Last blocker**: ${blocker}`] : []), ...(branch ? [`**Work so far**: branch \`${branch}\``] : []), "",
+    `No further model session starts. To continue, raise the limit in forge.yaml, or have someone with write access post a comment that starts with \`<!-- ${GRANT_MARKER} usd=5 reviews=10 -->\`; then remove \`needs-human\` or requeue. Removing the label alone does not restart it.`].join("\n");
+}
+
+export const REVIEW_ROLES = Object.freeze(["reviewer", "verifier"]);
+/**
+ * #7033: the cap inside one lane. `seed` reads the earlier totals from the issue's FORGE:ATTEMPTS comment; `take(role)` runs before every
+ * model session, throws once a limit is reached, and reserves a reviewer's slot synchronously (parallel reviewers cannot overrun it; a failed
+ * or discarded session stays counted); `spend` adds a session's cost; `save` writes the totals back, coalesced and best effort.
+ */
+export function makeIssueCap({ cfg, gh, repo, issue, trusted }) {
+  let caps = capsOf(cfg), base = { usd: 0, reviews: 0 }, wasCapped = false, usd = 0, reviews = 0, sessions = 0, capped = null, queued = null, last = Promise.resolve();
+  const totals = () => ({ usd: micro(base.usd + usd), reviews: base.reviews + reviews });
+  const write = async () => {
+    const comments = JSON.parse(String(await gh(["issue", "view", String(issue), "-R", repo, "--json", "comments"]))).comments ?? [];
+    const prior = findLeading(comments, ATTEMPTS_MARKER, trusted), { capped: _, ...l } = mergeTotals(prior ? parseAttempts(prior.body) : null, totals());
+    await postUpsert({ gh, repo, issue, markers: ATTEMPTS_MARKER, body: "", trusted, comments, attrs: JSON.stringify(normalizeLedger({ ...l, ...(capped ? { capped } : {}) })) });
+  };
+  return {
+    seed(comments) {
+      const c = findLeading(comments, ATTEMPTS_MARKER, trusted), l = c ? parseAttempts(c.body) : null;
+      base = lifetimeOf(l); wasCapped = Boolean(l?.capped); caps = capsOf(withGrants(cfg, comments));
+    },
+    take(role) {
+      const b = capBreach(totals(), caps);
+      if (b) throw Object.assign(new Error(`${b.code}: ${b.totals}`), { laneCode: b.code, issueCap: b });
+      sessions++;
+      if (REVIEW_ROLES.includes(role)) reviews++;
+    },
+    spend(x) { if (Number(x) > 0) usd += Number(x); },
+    save() { return (queued ??= last = last.then(() => { queued = null; return write(); }).catch(() => {})); },
+    /** Marks the ledger capped; false when an earlier lane already told the person and nothing ran since. */
+    stop(code) { capped = code; return !(wasCapped && sessions === 0); },
+    /** The last write of the lane: a reserved slot whose session never reported is saved too. */
+    async finish() { if (sessions || capped) this.save(); await last; },
+    record: () => ({ ...totals(), maxUsd: caps.maxUsd, maxReviews: caps.maxReviews }),
+  };
+}
 
 /** The ledger after one failed lane (a new object): attempts+1, the signature with its run link, the hash it ran under, spend added. */
 const normDetail = (d) => String(d ?? "").replace(/https?:\/\/\S+/g, "").replace(/\b[0-9a-f]{7,40}\b/g, "").replace(/\d+/g, "#").replace(/\s+/g, " ").trim().slice(0, 200);
@@ -68,7 +143,7 @@ export const lanesOf = (ledger) => ledger?.lanes ?? (ledger?.signatures ?? []).m
 export function recordFailure(ledger, { signature, hash = null, spend = 0, run = null, blocker = null, output = null }) {
   const l = normalizeLedger(ledger);
   const changed = hash && l.lastInputHash && hash !== l.lastInputHash; // a new input starts a new escalation window, the lifetime counters stay
-  const { escalated, ...rest } = l;
+  const { escalated, capped, ...rest } = l; // #7033: a lane that ran and failed otherwise is no longer stopped by the cap
   const cls = failureClass(String(signature ?? "").split("|")[0], String(signature ?? "").split("|").slice(1).join("|"));
   const pin = l.hostPin || (blocker && isCredentialsBlock(blocker.detail)); // `comments` (the engine comment count seen at the last mirror) rides along
   return { ...rest, lanes: [...lanesOf(l), { sig: String(signature ?? "") }], ...(pin ? { hostPin: true } : {}), ...(escalated && !changed ? { escalated } : {}), attempts: l.attempts + 1, signatures: [...l.signatures, { sig: String(signature ?? ""), ...(cls ? { cls } : {}), ...(output ? { out: output } : {}), ...(hash ? { hash } : {}), ...(run ? { run } : {}), ...(blocker ? { blocker } : {}) }], lastInputHash: hash ?? l.lastInputHash, spend: Math.round((l.spend + (Number(spend) || 0)) * 1e6) / 1e6 };
@@ -164,7 +239,7 @@ export function frozenContractHash(comments, trusted) {
 
 /**
  * The orchestrate seam, bound to GitHub: `hash(n)` reads the issue and computes the input hash (null on any read failure: fail open),
- * `load(n)` reads the FORGE:ATTEMPTS comment, `mirror(n, ledger)` upserts it, `notify(...)` posts the one escalation or the no-new-input note.
+ * `load(n)` reads the FORGE:ATTEMPTS comment, `caps(n)` the issue's cap with its grants, `mirror(n, ledger)` upserts the ledger, `notify(...)` posts the one escalation or the no-new-input note.
  */
 export function makeAttemptsSeam({ gh, repo, engineVersion = null, hostVersion = null, sandboxVersion = null, cfg = {}, trusted = null, contractHash = null }) {
   const view = async (n) => JSON.parse(String(await gh(["issue", "view", String(n), "-R", repo, "--json", "title,body,labels,comments"])));
@@ -184,13 +259,21 @@ export function makeAttemptsSeam({ gh, repo, engineVersion = null, hostVersion =
     async load(n) {
       try { const c = findLeading((await view(n)).comments, ATTEMPTS_MARKER, await isTrusted()); return c ? parseAttempts(c.body) : null; } catch { return null; }
     },
-    /** Upserts the ledger comment; returns the issue's engine comment count (for stats). */
+    /** #7033: the cap config plus the issue's grants; the plain config when the issue is unreadable. */
+    async caps(n) { try { return withGrants(cfg, (await view(n)).comments); } catch { return cfg; } },
+    /** Upserts the ledger comment (its lifetime totals never go down); returns the issue's engine comment count (for stats). */
     async mirror(n, ledger) {
       const t = await isTrusted();
+      ledger = mergeTotals(ledger, await this.load(n));
       await postUpsert({ gh, repo, issue: n, markers: ATTEMPTS_MARKER, body: "", trusted: t, attrs: JSON.stringify(normalizeLedger(ledger)) });
       try { return engineCommentCount((await view(n)).comments, t); } catch { return null; }
     },
     async notify({ issue, code, ledger, reason, relabel = false }) {
+      if (isCapCode(code)) { // #7033: `reason` is the comment of a stop decided here; a refused readmission only puts the label back
+        if (reason) await postKeyed({ gh, repo, issue, marker: "FORGE:NEEDS_HUMAN", body: `## Needs human\n${reason}`, trusted: await isTrusted(), limit: Infinity }); // the stop is always told, however noisy the issue
+        await gh(["issue", "edit", String(issue), "-R", repo, "--add-label", "needs-human"]);
+        return;
+      }
       if (code === "escalate") {
         await postUpsert({ gh, repo, issue, markers: ESCALATION_MARKER, body: renderEscalation(ledger, reason), trusted: await isTrusted() });
         await gh(["issue", "edit", String(issue), "-R", repo, "--add-label", "needs-human"]);
