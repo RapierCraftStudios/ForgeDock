@@ -404,7 +404,7 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   }
   const lanesOn = (name) => {
     const ids = new Set(pending.get(name) ?? []);
-    for (const [id, s] of Object.entries(sbx())) if (s?.agent === name && !s.fenced && isLane(id)) ids.add(id);
+    for (const [id, s] of Object.entries(sbx() ?? {})) if (s?.agent === name && !s.fenced && isLane(id)) ids.add(id);
     return ids.size;
   };
   const atCeiling = (name) => { const c = ceilingOf(name); return c !== null && lanesOn(name) >= c; };

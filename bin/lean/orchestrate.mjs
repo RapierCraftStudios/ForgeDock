@@ -1312,6 +1312,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       const ownedNow = r?.code === "batch.owned" || r?.code === "lease.held";
       if (ownedNow) ownedWaits.set(n, { code: r.code, count: (ownedWaits.get(n)?.count ?? 0) + 1 }); else ownedWaits.delete(n);
       const pol = r?.code === "batch.owned" ? { delayMs: OWNED_RETRY_S * 1000, host: true } : deferPolicy(r, { now: now(), deferrals: deferrals.get(n) ?? 0, maxDeferrals });
+      let capTimer = false; // #6954: refused while slots are free (image building, host busy): still a quiet wait, but it keeps its retry-in, or it would relaunch at once
       let capGated = false; // #4909: the pool reports free slots, so the slot (not the retry-in timer) gates the relaunch
       if (r?.code === "sandbox.unreachable") notePool(true, r.detail ?? "sandbox unreachable");
       if (r?.code === "base.red" && baseProbe && !baseRedHold) { // #5992: a lane's base.red result raises the one batch hold at once (its guardRed verdict is cached, so this runs no second probe)
@@ -1324,7 +1325,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         if (r.detail) capReasons.set(n, String(r.detail).slice(0, 300));
         // #5112: counted for the fallback_local capacity fallback; #5746: a host-busy refusal is not pool capacity
         if (!/host[ _-]?busy|headroom/i.test(String(r.detail ?? ""))) capDefers.set(n, (capDefers.get(n) ?? 0) + 1);
-        try { const c = remote?.capacity?.(); capGated = capWait.blocked(n, c) || capWait.conditional(n, c); /* #6954: a refusal while slots are free (image building, host busy) keeps its retry-in */ } catch { capGated = false; }
+        try { const c = remote?.capacity?.(); capGated = Number.isInteger(c?.free) || capWait.conditional(n, c); capTimer = capGated && !capWait.blocked(n, c) && !capWait.conditional(n, c); } catch { capGated = false; }
       }
       if (!pol.capped) {
         if (!pol.host && !pol.hold) deferrals.set(n, (deferrals.get(n) ?? 0) + 1);
@@ -1374,7 +1375,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
           if (r?.code === "quota.exhausted") { const ev = { event: "quota.exhausted", issue: n, batch: batchId ?? null, resumeAt: iso, detail: `quota.exhausted: no account has capacity; resuming ${iso}` }; try { store?.log?.(ev); } catch { /* best effort */ } onUpdate(ev); } // #5236: batch-level event supervisors see
           return;
         }
-        requeue(n, capGated ? 0 : delayMs); done(); save();
+        requeue(n, capGated && !capTimer ? 0 : delayMs); done(); save();
         // #6204: admit-or-don't-start: a pool refusal the capacity sample gates is a wait, not a deferral row: the issue stays pending and
         // the sample (polled every pollMs) wakes it. The first refusal of a wait is one batch event; queue_wait is attributed to `capacity` by the clock.
         if (capGated && r?.code === "sandbox.capacity") {
