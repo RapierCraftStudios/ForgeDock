@@ -8,6 +8,7 @@
 
 import { parseForgeYaml } from "./forge-utils.mjs";
 
+// A release merge conflicts here when main and staging each append a group (#7039): resolve it by keeping the union, every key once (bin/tests/config-schema.test.mjs pins it).
 export const TOP_LEVEL = [
   "project", "paths", "branches", "agents", "repos", "project_board", "orchestration", "orchestrate", "notify", "decisions",
   "hygiene", "pipeline", "execution", "engine", "prod_watch", "selftest", "release", "issue_watch", "followups", "rollouts", "owner_digest",
