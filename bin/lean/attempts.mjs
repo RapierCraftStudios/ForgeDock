@@ -60,6 +60,11 @@ export function blockerSignature({ code = null, detail = "", contractHash = null
 /** A credentials block naming ops_credentials is pinned to the host on readmit. */
 export const isCredentialsBlock = (detail) => /ops_credentials/i.test(String(detail ?? "")) && /credential/i.test(String(detail ?? ""));
 
+/**
+ * Report-only: every failed lane, including one an automatic recovery followed. `attempts` and `signatures` (which enforce) count only the
+ * final failure of a recovery chain, so AlterLab#44609 ran 4 full lanes and read as 2. A ledger written before `lanes` starts from its signatures.
+ */
+export const lanesOf = (ledger) => ledger?.lanes ?? (ledger?.signatures ?? []).map((s) => ({ sig: String(s?.sig ?? "") }));
 export function recordFailure(ledger, { signature, hash = null, spend = 0, run = null, blocker = null, output = null }) {
   const l = normalizeLedger(ledger);
   const changed = hash && l.lastInputHash && hash !== l.lastInputHash; // a new input starts a new escalation window, the lifetime counters stay
@@ -69,11 +74,6 @@ export function recordFailure(ledger, { signature, hash = null, spend = 0, run =
   return { ...rest, lanes: [...lanesOf(l), { sig: String(signature ?? "") }], ...(pin ? { hostPin: true } : {}), ...(escalated && !changed ? { escalated } : {}), attempts: l.attempts + 1, signatures: [...l.signatures, { sig: String(signature ?? ""), ...(cls ? { cls } : {}), ...(output ? { out: output } : {}), ...(hash ? { hash } : {}), ...(run ? { run } : {}), ...(blocker ? { blocker } : {}) }], lastInputHash: hash ?? l.lastInputHash, spend: Math.round((l.spend + (Number(spend) || 0)) * 1e6) / 1e6 };
 }
 
-/**
- * Report-only: every failed lane, including one an automatic recovery followed. `attempts` and `signatures` (which enforce) count only the
- * final failure of a recovery chain, so AlterLab#44609 ran 4 full lanes and read as 2. A ledger written before `lanes` starts from its signatures.
- */
-export const lanesOf = (ledger) => ledger?.lanes ?? (ledger?.signatures ?? []).map((s) => ({ sig: String(s?.sig ?? "") }));
 /** The ledger with one failed lane that is about to be recovered (a new object); nothing that enforces changes. */
 export function recordRecovered(ledger, signature) {
   const l = normalizeLedger(ledger);

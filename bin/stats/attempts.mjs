@@ -29,6 +29,8 @@ export function attemptMetrics(rows, ledgers) {
     comments_p50: p50(com), comments_max: com.length ? Math.max(...com) : null, detail };
 }
 
+const newRule = () => ({ stopped: 0, merged: 0, pending: 0, cost_usd: 0, minutes: 0, issues: [], false_positives: [] });
+const ENDED = new Set(["merged", "needs-human", "recovering", "engine-error", "budget-exceeded", "ci-pending", "failed", "held", "invalid", "decomposed"]);
 /**
  * Report-only stops from one batch's log rows (`attempts.would_stop`): per rule, the recoveries it would have stopped, what they cost
  * (the recovery's own share: its row sums the chain) and how many merged anyway (false positives). An unfinished recovery is `pending`.
@@ -51,8 +53,6 @@ export function wouldStopMetrics(logRows) {
   for (const e of open.values()) for (const k of e.rules ?? []) (rules[k] ??= newRule()).pending++;
   return rules;
 }
-const newRule = () => ({ stopped: 0, merged: 0, pending: 0, cost_usd: 0, minutes: 0, issues: [], false_positives: [] });
-const ENDED = new Set(["merged", "needs-human", "recovering", "engine-error", "budget-exceeded", "ci-pending", "failed", "held", "invalid", "decomposed"]);
 const readLog = (f) => { try { return readFileSync(f, "utf8").split("\n").flatMap((l) => { try { return l ? [JSON.parse(l)] : []; } catch { return []; } }); } catch { return []; } };
 
 export function attemptsReport({ batchRoot, repo = null, windows, now = Date.now() }) {
