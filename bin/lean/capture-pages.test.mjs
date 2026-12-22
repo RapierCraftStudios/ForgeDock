@@ -60,7 +60,7 @@ describe("#6995 capture-pages evidence", () => {
     assert.match(st({ blank: true }), /blank/);
     assert.match(st({ busy: true }), /loading state/);
     for (const t of ["Errors", "840 failed", "Error rate 3.4%", "No credit card required", "Retry"]) assert.equal(st({ main: [t] }), null, t);
-    assert.equal(st({ alerts: ["Welcome offer ends soon"], main: ["No jobs yet"] }, [/welcome offer/i, /^no jobs yet$/i]), null);
+    assert.equal(st({ alerts: ["Welcome offer ends soon"], main: ["No jobs yet"] }, ["welcome OFFER", "No jobs yet"]), null);
   });
   it("a refused page parks the lane with that reason, not a pass", async () => {
     const file = "app/billing/page.tsx", reason = "capture-pages: /billing at 390px shows an error state: \"Couldn't verify your balance.\"";
