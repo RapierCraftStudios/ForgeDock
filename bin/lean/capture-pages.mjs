@@ -15,12 +15,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { routeSlug } from "./page-capture.mjs";
 
-export const USAGE = `usage: forgedock capture-pages [--cwd <dir>] [--dev <command>] [--query <a=b&c=d>] [--param <name>=<value>]... [--timeout <s>]
+export const USAGE = `usage: forgedock capture-pages [--cwd <dir>] [--dev <command>] [--query <a=b&c=d>] [--param <name>=<value>]... [--allow <regex>]... [--timeout <s>]
 Screenshots the changed pages for the page gate; set it as forge.yaml \`pages.capture\`. Runs only inside a lane sandbox.
   --cwd      the web app's directory (default: .)
   --dev      dev server command; {port} is replaced (default: npx next dev -p {port})
   --query    query string added to every route, e.g. a fixture switch (seed=busy)
   --param    value of a dynamic segment: keyId=key-1 fills /keys/[keyId]
+  --allow    text that is not an error or empty state although it reads like one (case-insensitive)
   --timeout  seconds for the whole run (default 600)
 Reads FORGE_PAGE_ROUTES, FORGE_PAGE_VIEWPORTS and FORGE_CAPTURE_DIR, which the engine sets.`;
 
@@ -29,9 +30,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** argv + engine env -> options; throws an Error naming what is wrong. Pure. */
 export function parseCaptureArgs(argv, env = {}) {
-  const o = { cwd: ".", dev: "npx next dev -p {port}", query: "", params: {}, timeoutS: 600 };
+  const o = { cwd: ".", dev: "npx next dev -p {port}", query: "", params: {}, allow: [], timeoutS: 600 };
   for (let i = 0; i < argv.length; i++) {
-    const m = /^--(cwd|dev|query|param|timeout)(?:=([\s\S]*))?$/.exec(argv[i]);
+    const m = /^--(cwd|dev|query|param|allow|timeout)(?:=([\s\S]*))?$/.exec(argv[i]);
     if (!m) throw new Error(`unknown argument ${argv[i]}`);
     const v = m[2] ?? argv[++i];
     if (!v) throw new Error(`--${m[1]} needs a value`);
@@ -39,6 +40,8 @@ export function parseCaptureArgs(argv, env = {}) {
       const eq = v.indexOf("=");
       if (eq < 1 || eq === v.length - 1) throw new Error(`--param needs name=value, got ${v}`);
       o.params[v.slice(0, eq)] = v.slice(eq + 1);
+    } else if (m[1] === "allow") {
+      try { o.allow.push(new RegExp(v, "i")); } catch { throw new Error(`--allow is not a valid regex: ${v}`); }
     } else if (m[1] === "timeout") {
       o.timeoutS = Number(v);
       if (!(o.timeoutS > 0)) throw new Error("--timeout needs a number of seconds");
@@ -98,6 +101,28 @@ export function pageProblem(want, state) {
   return null;
 }
 
+const ERROR_TEXT = [
+  /^(?:sorry,? )?(?:we )?(?:couldn't|could not|can't|cannot|unable to|failed to) (?:load|fetch|verify|reach|connect|get|retrieve|show|display|find|open|refresh|read)\b/i,
+  /\b(?:couldn't|could not|can't|cannot|failed to) be (?:loaded|fetched|verified|reached|retrieved|displayed|found)\b/i,
+  /\bsomething went wrong\b|\b(?:an|unexpected) error (?:has )?occurred\b|^application error\b|^internal server error\b|\bpage (?:could not be|not) found\b|^try again\b/i,
+  /^.{0,40}\bunavailable\.?$/i,
+];
+const EMPTY_TEXT = [/^no .{1,50} (?:yet|found|available|to (?:show|display))\b/i, /^nothing (?:here|to show|to see|yet)\b/i, /^you (?:have no|haven't|don't have any)\b/i];
+/**
+ * Why the rendered content is not the real page, or null: an error, empty or loading state is a valid 200 page but no visual evidence.
+ * `seen` is what PROBE returns: {alerts, texts, main: the main region's texts, blank, busy}. `allow`: regexes of text that is fine. Pure.
+ */
+export function stateProblem(seen, allow = []) {
+  const clean = (l) => (l ?? []).map((t) => t.replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, " ").trim()).filter((t) => t && !allow.some((a) => a.test(t)));
+  const quote = (t) => `"${t.slice(0, 100)}"`, hit = (l, res) => l.find((t) => t.length <= 160 && res.some((x) => x.test(t)));
+  const err = clean(seen.alerts)[0] ?? hit(clean(seen.texts), ERROR_TEXT);
+  if (err) return `shows an error state: ${quote(err)}`;
+  const empty = hit(clean(seen.main), EMPTY_TEXT);
+  if (empty) return `shows an empty state: ${quote(empty)}`;
+  if (seen.blank) return "shows an empty state: the main content is blank";
+  return seen.busy ? "still shows a loading state after 20s" : null;
+}
+
 /** Minimal DevTools client: send(method, params, sessionId) and once(event, sessionId). */
 export async function connectCdp(url, { WS = globalThis.WebSocket } = {}) {
   const ws = new WS(url), pending = new Map(), waiters = new Set(), listeners = new Set();
@@ -130,8 +155,18 @@ const SETTLE = `(async () => {
 })()`;
 const OVERLAY = `(() => { for (const p of document.querySelectorAll("nextjs-portal")) { const d = p.shadowRoot?.querySelector("[data-nextjs-dialog]"); if (d) return d.textContent.trim().slice(0, 200) || "error overlay"; } return document.querySelector("vite-error-overlay") ? "vite error overlay" : ""; })()`;
 
-/** One screenshot in its own browser context; resolves {png, unsettled}, throws when the page is not evidence. */
-export async function shoot(cdp, { url, width }) {
+/** In the page: the visible text of each element (own text nodes only, code samples skipped), alerts apart, for stateProblem. */
+const PROBE = `(() => {
+  const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 1 && r.height > 1 && e.checkVisibility({ visibilityProperty: true, opacityProperty: true }); };
+  const texts = (root) => [...root.querySelectorAll("*")].filter((e) => !e.closest("pre, code, script, style, noscript"))
+    .map((e) => [e, [...e.childNodes].filter((n) => n.nodeType === 3).map((n) => n.data).join(" ").trim()]).filter(([e, t]) => t && seen(e)).map(([, t]) => t.slice(0, 200));
+  const main = document.querySelector("main, [role=main]") ?? document.body, inMain = texts(main);
+  return { alerts: [...document.querySelectorAll("[role=alert]")].filter(seen).map((e) => e.innerText.slice(0, 200)), texts: texts(document.body), main: inMain,
+    blank: !inMain.length && ![...main.querySelectorAll("img, svg, canvas, video, input")].some(seen) };
+})()`;
+
+/** One screenshot in its own browser context; resolves the PNG, throws when the page is not evidence. */
+export async function shoot(cdp, { url, width, allow = [] }) {
   const { browserContextId } = await cdp.send("Target.createBrowserContext");
   try {
     const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank", browserContextId });
@@ -150,14 +185,16 @@ export async function shoot(cdp, { url, width }) {
       for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
       await sleep(500);
     }
-    const unsettled = await evaluate(SETTLE);
+    const busy = await evaluate(SETTLE);
     const want = new URL(url).pathname, problem = pageProblem(want, { status, path: await evaluate("location.pathname"), overlay: await evaluate(OVERLAY) });
     if (problem) throw new Error(problem);
+    const state = stateProblem({ ...(await evaluate(PROBE)), busy }, allow);
+    if (state) throw new Error(`${want} at ${width}px ${state}`);
     await evaluate(`document.querySelectorAll("nextjs-portal").forEach((e) => { e.style.display = "none"; })`); // the dev badge covers page content
     const { cssContentSize } = await send("Page.getLayoutMetrics");
     const clip = { x: 0, y: 0, width, height: Math.min(MAX_HEIGHT, Math.max(height, Math.ceil(cssContentSize.height))), scale: 1 };
     const { data } = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true, clip });
-    return { png: Buffer.from(data, "base64"), unsettled: !!unsettled };
+    return Buffer.from(data, "base64");
   } finally { await cdp.send("Target.disposeBrowserContext", { browserContextId }).catch(() => {}); }
 }
 
@@ -181,6 +218,7 @@ export async function capturePagesFromCli(argv, { env = process.env, log = conso
   const stop = () => { for (const c of kids) { try { process.kill(-c.pid, "SIGKILL"); } catch { /* gone */ } } try { rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* sandbox is disposable */ } };
   const onSignal = () => { stop(); process.exit(143); };
   process.once("SIGTERM", onSignal); process.once("SIGINT", onSignal);
+  const refused = []; // every page is tried, so one run reports all that is wrong
   const work = async () => {
     const port = await freePort(), origin = `http://localhost:${port}`;
     const dev = start("bash", ["-c", o.dev.replaceAll("{port}", String(port))], { cwd: resolve(o.cwd), env: { ...childEnv, PORT: String(port) } });
@@ -202,13 +240,15 @@ export async function capturePagesFromCli(argv, { env = process.env, log = conso
     cdp = await connectCdp(`ws://127.0.0.1:${dport}${dpath}`);
     mkdirSync(o.dir, { recursive: true });
     for (const { route, path } of targets) for (const width of o.viewports) {
-      const { png, unsettled } = await shoot(cdp, { url: `${origin}${path}${o.query ? `?${o.query}` : ""}`, width });
+      let png;
+      try { png = await shoot(cdp, { url: `${origin}${path}${o.query ? `?${o.query}` : ""}`, width, allow: o.allow }); } catch (e) { refused.push(e.message); continue; }
       writeFileSync(join(o.dir, `${routeSlug(route)}-${width}.png`), png);
-      log(`${path} at ${width}px: ${png.length} bytes after ${took()}${unsettled ? " (still shows a loading state)" : ""}`);
+      log(`${path} at ${width}px: ${png.length} bytes after ${took()}`);
     }
   };
   try {
-    await Promise.race([work(), new Promise((_, no) => { timer = setTimeout(() => no(new Error(`not done after ${o.timeoutS}s`)), o.timeoutS * 1000); })]);
+    await Promise.race([work(), new Promise((_, no) => { timer = setTimeout(() => no(new Error(`not done after ${o.timeoutS}s${refused.length ? ` (${refused.join("; ")})` : ""}`)), o.timeoutS * 1000); })]);
+    if (refused.length) { error(`capture-pages: ${refused.join("; ")}`); return 1; }
     return 0;
   } catch (e) {
     // the engine keeps the last 3 lines of the output as the park reason, so the cause goes last

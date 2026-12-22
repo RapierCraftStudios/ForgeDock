@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { captureEnv, capturePagesFromCli, chromiumArgs, findChromium, pageProblem, parseCaptureArgs, routePath } from "./capture-pages.mjs";
-import { routeSlug } from "./page-capture.mjs";
+import { captureEnv, capturePagesFromCli, chromiumArgs, findChromium, pageProblem, parseCaptureArgs, routePath, stateProblem } from "./capture-pages.mjs";
+import { tmpDir } from "../tests/_tmp.mjs";
+import { designFailures, visualParkNote } from "./design-gate.mjs";
+import { captureVisualCheck, routeSlug } from "./page-capture.mjs";
 
 const ENV = { FORGE_PAGE_ROUTES: "/dash,/dash/keys/[keyId]", FORGE_PAGE_VIEWPORTS: "390,1440", FORGE_CAPTURE_DIR: "/d" };
 const run = async (argv, opts) => { const out = [], err = []; const rc = await capturePagesFromCli(argv, { log: (x) => out.push(x), error: (x) => err.push(x), ...opts }); return { rc, out: out.join("\n"), err: err.join("\n") }; };
@@ -51,6 +52,26 @@ describe("#6995 capture-pages evidence", () => {
     assert.match(pageProblem("/a", { status: 200, path: "/login" }), /redirected to \/login/);
     assert.match(pageProblem("/a", { status: 200, path: "/a", overlay: "Boom" }), /shows an error: Boom/);
   });
+  it("refuses error, empty, blank and loading states, and takes real content", () => {
+    const st = (x, allow) => stateProblem({ alerts: [], texts: x.main ?? [], main: [], blank: false, busy: false, ...x }, allow);
+    assert.match(st({ alerts: ["Couldn\u2019t verify your balance."] }), /error state: "Couldn't verify your balance\."/);
+    for (const t of ["Balance unavailable", "Failed to load schedules", "Usage could not be loaded.", "Something went wrong. Try again.", "Page not found"]) assert.match(st({ main: [t] }), /error state/, t);
+    for (const t of ["No jobs yet", "No results found", "Nothing here", "You haven't created a key"]) assert.match(st({ main: [t] }), /empty state/, t);
+    assert.match(st({ blank: true }), /blank/);
+    assert.match(st({ busy: true }), /loading state/);
+    for (const t of ["Errors", "840 failed", "Error rate 3.4%", "No credit card required", "Retry"]) assert.equal(st({ main: [t] }), null, t);
+    assert.equal(st({ alerts: ["Welcome offer ends soon"], main: ["No jobs yet"] }, [/welcome offer/i, /^no jobs yet$/i]), null);
+  });
+  it("a refused page parks the lane with that reason, not a pass", async () => {
+    const file = "app/billing/page.tsx", reason = "capture-pages: /billing at 390px shows an error state: \"Couldn't verify your balance.\"";
+    const c = await captureVisualCheck({ cfg: { capture: "x", viewports: [390] }, routes: ["/billing"], dir: "/d", read: () => null, publish: async () => ({}), run: async () => ({ rc: 1, output: `${"noise ".repeat(200)}\n${reason}` }) });
+    assert.deepEqual(c.screenshots, []);
+    const failures = designFailures({ cfg: { gate: "advisory", routes: ["app/**/page.tsx"], exclude: [], viewports: [390], requireVisual: true }, files: [file], shots: c.screenshots, readFile: () => "" }).filter((f) => f.kind === "visual_screenshots_missing");
+    assert.equal(failures.length, 1);
+    const note = visualParkNote({ failures: [...failures, { kind: "page_visual_failed" }], capture: "x", captureErrors: c.errors, remote: true, branch: "b", viewports: [390] });
+    assert.match(note, /Blocked only on screenshots/);
+    assert.ok(note.includes("shows an error state: \"Couldn't verify your balance.\""), note);
+  });
   it("picks the newest headless shell, then Chromium", () => {
     const exists = () => true;
     assert.equal(findChromium("/b", { list: () => ["chromium-9", "chromium_headless_shell-9", "chromium_headless_shell-10"], exists }), "/b/chromium_headless_shell-10/chrome-linux/headless_shell");
@@ -60,12 +81,13 @@ describe("#6995 capture-pages evidence", () => {
 
   const browser = findChromium(process.env.PLAYWRIGHT_BROWSERS_PATH) ?? ["/usr/bin/google-chrome", "/usr/bin/chromium"].find((p) => existsSync(p));
   it("renders real pages at each width, and a login redirect fails with the cause last", { skip: browser ? false : "no Chrome on this host", timeout: 90000 }, async () => {
-    const dir = mkdtempSync(join(tmpdir(), "capture-pages-test-"));
-    try {
+    const dir = tmpDir("capture-pages-test-");
       writeFileSync(join(dir, "server.mjs"), `import { createServer } from "node:http";
         createServer((q, r) => {
           if (q.url.startsWith("/private")) { r.writeHead(302, { location: "/login" }); return r.end(); }
-          r.writeHead(q.url === "/favicon.ico" ? 404 : 200, { "content-type": "text/html" });
+          r.writeHead(q.url === "/favicon.ico" ? 404 : 200, { "content-type": "text/html; charset=utf-8" });
+          if (q.url.startsWith("/broken")) return r.end("<main><h1>Billing</h1><div role=alert>Couldn\u2019t verify your balance. Try again to refresh billing.</div></main>");
+          if (q.url.startsWith("/empty")) return r.end("<main><h1>Jobs</h1><p>No jobs yet</p></main>");
           r.end("<meta name=viewport content='width=device-width'><body style='margin:0;background:linear-gradient(red,blue);height:1500px'><h1 style='margin:0'>" + q.url + (process.env.GH_TOKEN ?? "") + "</h1></body>");
         }).listen(Number(process.argv[2]));`);
       const env = { PATH: process.env.PATH, IS_SANDBOX: "1", GH_TOKEN: "secret", FORGE_PAGE_ROUTES: "/dash/[id]", FORGE_PAGE_VIEWPORTS: "390,1440", FORGE_CAPTURE_DIR: join(dir, "out") };
@@ -79,6 +101,10 @@ describe("#6995 capture-pages evidence", () => {
       const bad = await run(args, { env: { ...env, FORGE_PAGE_ROUTES: "/private" }, browser });
       assert.equal(bad.rc, 1);
       assert.match(bad.err.trim().split("\n").at(-1), /\/private: redirected to \/login/);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+      const out = join(dir, "states");
+      const states = await run(args, { env: { ...env, FORGE_PAGE_ROUTES: "/broken,/empty,/dash/[id]", FORGE_PAGE_VIEWPORTS: "390", FORGE_CAPTURE_DIR: out }, browser });
+      assert.equal(states.rc, 1);
+      assert.match(states.err.trim().split("\n").at(-1), /\/broken at 390px shows an error state: "Couldn't verify your balance\..*; \/empty at 390px shows an empty state: "No jobs yet"$/);
+      assert.deepEqual(["broken", "empty", routeSlug("/dash/[id]")].map((n) => existsSync(join(out, `${n}-390.png`))), [false, false, true]);
   });
 });
