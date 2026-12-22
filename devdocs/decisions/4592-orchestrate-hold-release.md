@@ -14,7 +14,7 @@ created: 2026-10-25
 ## Decision
 
 - **Hold file:** a per-batch `hold` file (sorted unique issue numbers, `batch.mjs` `holdIssues`/`releaseIssues`/`readHeld`), the same pattern as `parallel`, `add` and `cancel`. The schedd `hold`/`release` ops write it; with no daemon the client writes it directly.
-- **Runner:** `orchestrate()` re-reads it every pass through `getHeld`. A held issue is never ready, so it and its dependents stay pending. A running lane is not stopped. One `hold`/`release` row and decision are logged when the set changes. When only held issues remain and nothing runs, the batch ends with them `held: held by operator`, the existing `held` outcome that a resume re-admits.
+- **Runner:** `orchestrate()` re-reads it every pass through `getHeld`. A held issue is never ready, so it and its dependents stay pending. A running lane is not stopped (superseded by [6996](6996-hold-running-lane.md): it stops at its next step). One `hold`/`release` row and decision are logged when the set changes. When only held issues remain and nothing runs, the batch ends with them `held: held by operator`, the existing `held` outcome that a resume re-admits.
 - **Resume:** `--resume <id> N...` releases the named issues that are held, so they run. The schedd `attach` op takes `resume: true` and clears a pending cancel even when the batch is still hosted, as the rehost path already did (`engine-cli.mjs` `runBatch`). A daemon restart keeps both the cancel and the holds.
 
 ## Rejected

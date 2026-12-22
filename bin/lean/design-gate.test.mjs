@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseDesignConfig, designOn, designFiles, designPages, routeOf, specApproved, parentRefOf, inheritedApproval, designGate, designGateNote, critiqueMarkup, visualGate, designFailures, visualGateComment, bindingNote, specRoutes, specRouteRows } from "./design-gate.mjs";
+import { parseDesignConfig, designOn, designFiles, designPages, routeOf, specApproved, parentRefOf, inheritedApproval, designGate, designGateNote, critiqueMarkup, visualGate, designFailures, visualParkNote, visualGateComment, bindingNote, specRoutes, specRouteRows } from "./design-gate.mjs";
 import { precheck } from "./conformance.mjs";
 import { parseForgeYaml } from "../forge-utils.mjs";
 
@@ -188,6 +188,21 @@ describe("lane precheck screenshot evidence (#6952)", () => {
     assert.deepEqual(designFailures({ cfg, files: [P], specs: true, readFile: () => HANDS_GOOD }), []);
     assert.deepEqual(designFailures({ cfg, files: ["services/api/x.py"], shots: [] }), []);
     assert.deepEqual(designFailures({ cfg: { ...cfg, routes: [] }, files: [P], shots: [] }), []);
+  });
+});
+
+describe("park note for missing screenshots (#6995)", () => {
+  const P = "web/src/app/(site)/dashboard/billing/page.tsx", failures = designFailures({ cfg, files: [P], specs: true, added: [], diff: "", readFile: () => HANDS_GOOD, shots: [] });
+  const note = (o = {}) => visualParkNote({ failures, remote: true, branch: "feat/issue-7-lean", viewports: [390, 1440], ...o });
+  it("no capture configured: names the route, widths, cause, branch and both ways out", () => {
+    const n = note();
+    for (const re of [/Blocked only on screenshots\*\* of \/dashboard\/billing at 390px and 1440px/, /no `pages\.capture` command/, /remote sandbox/, /`feat\/issue-7-lean`/, /Set `pages\.capture` in forge\.yaml/, /merge it by hand/]) assert.match(n, re);
+    assert.doesNotMatch(note({ remote: false }), /remote sandbox/);
+  });
+  it("a capture that failed names its error; other failures say the screenshots are not the only blocker; no screenshot failure adds nothing", () => {
+    assert.match(note({ capture: "bash cap.sh", captureErrors: [{ error: "capture command exited 127" }] }), /ran but failed: capture command exited 127/);
+    assert.match(note({ failures: [...failures, { code: "x", kind: "validate_failed", detail: "y" }] }), /Also blocked on screenshots/);
+    assert.equal(visualParkNote({ failures: [{ kind: "validate_failed", detail: "y" }] }), "");
   });
 });
 
