@@ -838,6 +838,16 @@ describe("core work-on", () => {
     assert.ok(seen.some((c) => c.includes("deadbeefcafe0000") && c.includes("origin/")), seen.join("|"));
   });
 
+  it("#6996 a split of a held issue files no sub-issues", async () => {
+    const w = depWorld({ changed: [], result: { status: "blocked", summary: "epic", block: { kind: "split-required", subissues: [
+      { title: "part A", body: "do A", paths: ["src/a"] }, { title: "part B", body: "do B", paths: ["src/b"] }] } } }, {});
+    let reads = 0;
+    const state = () => ({ v: 1, lease: { by: "x", batch: "b1", until: Date.now() + 600000 }, ...(builders(w).length ? { suspend: { reason: "held", batch: "b1" } } : {}) });
+    w.io.projector = { readState: async () => (++reads <= 2 ? null : state()), writeState: async () => {} };
+    const r = await run(w, { batchId: "b1" });
+    assert.deepEqual([r.terminalReason, r.code, w.created.length], ["deferred", "lane.suspended", 0]);
+  });
+
   it("#4124 split-required files sub-issues with Parent / Depends-on lines and ends decomposed", async () => {
     const w = depWorld({ changed: [], result: { status: "blocked", summary: "epic", block: { kind: "split-required", subissues: [
       { title: "part A", body: "do A", paths: ["src/a"] }, { title: "part B", body: "do B", paths: ["src/b"], depends_on: [0] }] } } }, {});
@@ -11307,6 +11317,32 @@ describe("#6008 lease/hold/pause guard before push and merge (kept sandbox)", ()
   it("a lane without a batch id (interactive run-issue) is not guarded", async () => {
     const w = guarded(() => ({ v: 1, lease: null }));
     assert.equal((await run(w)).terminalReason, "merged");
+  });
+});
+
+describe("#6996 a hold placed after the claim stops the lane at its next step", () => {
+  const live = () => ({ v: 1, lease: { by: "x", batch: "b1", until: Date.now() + 600000 } });
+  /** The issue is held (by batch `by`) once `when(w)` is true. */
+  const heldWhen = (when, by = "b1", o = {}) => { const w = world(o); let reads = 0;
+    w.io.projector = { readState: async () => (++reads <= 2 ? null : when(w) ? { ...live(), suspend: { reason: "held", batch: by } } : live()), writeState: async () => {} }; return w; }; // the two admission reads see no state
+  it("held before the first session: no builder session starts", async () => {
+    const w = heldWhen(() => true);
+    const r = await run(w, { batchId: "b1" });
+    assert.deepEqual([r.terminalReason, r.code], ["deferred", "lane.suspended"]);
+    assert.match(r.detail, /the issue is held by the operator/);
+    assert.equal(builders(w).length, 0);
+  });
+  it("held during a session: no further session, no PR, no merge, and the work is pushed to the lane branch", async () => {
+    const w = heldWhen((x) => builders(x).length >= 1, "b1", { dirty: true });
+    const r = await run(w, { batchId: "b1" });
+    assert.deepEqual([r.terminalReason, r.code], ["deferred", "lane.suspended"]);
+    assert.equal(builders(w).length, 1);
+    assert.deepEqual([w.prs.length, w.merges.length], [0, 0]);
+    assert.ok(w.pushes >= 1, "the exit checkpoint is not refused by the hold");
+  });
+  it("another batch's hold and a lane that is not held are unaffected", async () => {
+    assert.equal((await run(heldWhen(() => true, "other"), { batchId: "b1" })).terminalReason, "merged");
+    assert.equal((await run(heldWhen(() => false), { batchId: "b1" })).terminalReason, "merged");
   });
 });
 

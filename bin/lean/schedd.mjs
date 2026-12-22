@@ -21,7 +21,7 @@
  *                                   and the rest end held; no other batch and not the daemon. A finished, unhosted batch:
  *                                   {type:"ok", cancelled:false, finished:true}, nothing written
  *   {op:"hold"|"release", id, issues} → {type:"ok", changed, hosted} (#4592): merges into / removes from the batch's `hold` file; a hosted
- *                                   runner admits no held issue from its next pass (running lanes are not stopped)
+ *                                   runner admits no held issue from its next pass (a running lane stops at its next step, #6996)
  *   {op:"status"}                 → {type:"status", pid, lastTick, batches:[{id, running, lastProgressAt, lastProgressAgeSec, pendingAdds}], unhosted, host} (#4775: also an unhosted batch with pending adds;
  *                                   #5174: host = hostload.mjs snapshot {overloaded, load1, cores, perCore, threshold} from the
  *                                   `hostLoad` probe, null when it throws)

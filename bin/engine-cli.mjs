@@ -1559,6 +1559,7 @@ const issuesOf = (argv) => {
 const suspendMarker = (projector, batchId) => async (n, on, reason) => {
   const cur = (await projector.readState(n)) ?? {};
   const { parkedFromSuspend } = await import("./lean/parked.mjs"); // #6205: the typed park rides on FORGE:STATE next to the legacy marker
+  if (on && cur.suspend?.reason === reason && cur.suspend.batch === batchId) return; // #6996: already marked
   if (on) { const at = new Date().toISOString(); await projector.writeState(n, { ...cur, suspend: { reason, batch: batchId, at }, parked: parkedFromSuspend(reason, at) }); }
   else if (cur.suspend || cur.parked) { const { suspend: _s, parked: _p, ...rest } = cur; await projector.writeState(n, rest); }
 };
@@ -1856,7 +1857,7 @@ async function pauseBatch({ op, id, root, viaDaemon = null, meta = null, project
 
 /**
  * `--hold <id> N...` / `--release <id> N...` (#4592): the batch's `hold` file, through the daemon (`viaDaemon(op, issues)`, null
- * when none runs) or directly. A held issue is not admitted (a running lane is not stopped); `--release` (or a `--resume` that
+ * when none runs) or directly. A held issue is not admitted, and a running lane stops at its next step (#6996; `--stop` ends it at once); `--release` (or a `--resume` that
  * names it) lets it run again. @returns {{ok, batch, changed:number[]}}
  */
 async function holdBatch({ op, id, tokens, root, viaDaemon = null, takeover = null, meta = null, print = (l) => console.log(l) }) {
