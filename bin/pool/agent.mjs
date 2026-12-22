@@ -331,7 +331,8 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     return pooled.length >= min ? p90Gb(pooled) : (cfg.sandbox_disk_growth_gb ?? 3.5);
   };
   const diskPaused = () => activeRecs().some((r) => r.diskPaused);
-  const hostDiskLow = (free, active, slug = null) => free < floorGb() || diskPaused() || free - (activeRecs().reduce((a, r) => a + reservationGb(r.slug), 0) + reservationGb(slug)) < floorGb();
+  const reservedGb = (slug = null) => activeRecs().reduce((a, r) => a + reservationGb(r.slug), 0) + reservationGb(slug); // running lanes plus the next one
+  const hostDiskLow = (free, active, slug = null) => free < floorGb() || diskPaused() || free - reservedGb(slug) < floorGb();
   const hostSamples = []; // [{t, gb}] over the last 3h: the drive's growth rate and time-to-full
   function noteHostDisk(gb) {
     const t = now();
@@ -395,7 +396,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     if (!hd || !Number.isFinite(hd.gb)) return {};
     noteHostDisk(hd.gb);
     const g = hostGrowthPerH();
-    return { host_disk_free_gb: hd.gb, host_disk_low: hostDiskLow(hd.gb, active, slug), ...(g === null ? {} : { host_disk_growth_gb_per_h: g, ...(g > 0 ? { host_disk_full_in_h: Math.round((hd.gb / g) * 10) / 10 } : {}) }), ...(diskPaused() ? { disk_paused: activeRecs().filter((r) => r.diskPaused).length } : {}) };
+    return { host_disk_free_gb: hd.gb, host_disk_low: hostDiskLow(hd.gb, active, slug), host_disk_floor_gb: floorGb(), host_disk_reserved_gb: Math.round(reservedGb(slug) * 10) / 10, ...(g === null ? {} : { host_disk_growth_gb_per_h: g, ...(g > 0 ? { host_disk_full_in_h: Math.round((hd.gb / g) * 10) / 10 } : {}) }), ...(diskPaused() ? { disk_paused: activeRecs().filter((r) => r.diskPaused).length } : {}) };
   }
   // #5856: priority classes. `reserved` sandboxes are admitted up to a named reservation (cfg.reservations) and may reclaim
   // capacity from `borrow` ones (throttle first, then SIGTERM so the lane checkpoints and reports run.interrupted);
@@ -707,7 +708,7 @@ export function createAgent(cfg, { docker, now = () => Date.now(), log = console
     const gate = hostDiskView(c.active, spec.repo?.slug ?? null);
     if (gate.host_disk_low) { // #5733: before any mkdir or docker run; the lane defers on the 503 (SANDBOX_CAPACITY)
       const floor = floorGb();
-      return { status: 503, body: { error: `host disk low: ${gate.host_disk_free_gb} GB free, floor ${floor} GB with ${c.active} running`, code: "pool.disk_low", host_disk_free_gb: gate.host_disk_free_gb, floor_gb: floor }, retryAfter: cfg.disk_low_retry_after_s ?? 300 };
+      return { status: 503, body: { error: `host disk low: ${gate.host_disk_free_gb} GB free, floor ${floor} GB plus ${gate.host_disk_reserved_gb} GB reserved for lanes, with ${c.active} running`, code: "pool.disk_low", host_disk_free_gb: gate.host_disk_free_gb, floor_gb: floor }, retryAfter: cfg.disk_low_retry_after_s ?? 300 };
     }
     const mg = hostMemView();
     if (mg.host_mem_low) { // #5967: after the disk gate, before any mkdir or docker run; the lane defers on the 503 (SANDBOX_CAPACITY)

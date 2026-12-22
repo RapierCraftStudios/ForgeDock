@@ -93,6 +93,12 @@ describe("ci-green step (#6164)", () => {
     assert.deepEqual(r.flakes, [{ check: "build", test: "parses the thing", issue: 77 }]);
     assert.equal(c.state.ciGreen.flakes.length, 1);
   });
+  it("a gate job that is red because its run was cancelled is rerun once but never filed as a flaky test (#6993)", async () => {
+    const s = seam([[row("fail", 5), { name: "unit", bucket: "cancel", link: link(5) }], [row("pass", 5)]]);
+    const r = await ciGreenStep(ctx(s));
+    assert.equal(r.green, true);
+    assert.deepEqual(s.log.filter((x) => /^(rerun|flake)/.test(x)), ["rerun:5"]);
+  });
   it("a check still red after its one rerun is real: one fix round, then wait again; green afterwards continues", async () => {
     const s = seam([[row("fail", 5)]]); // the attempt never moves on: the stale grace passes, then the failure is real
     const c = ctx(s, { io: { ciGreen: s, print() {}, review: {} } });

@@ -155,7 +155,7 @@ import { GH_TRANSIENT_RE } from "./retry.mjs";
 import { withParked } from "./parked.mjs";
 import { isSkewSig, skewPin, staleAgents, staleText, skewRepeats } from "./engine-skew.mjs";
 import { exempt as redExempt } from "./staging-red-hold.mjs";
-import { admitInput, breach, recordFailure, outputHash, blockerSignature, markEscalated, NO_NEW_INPUT } from "./attempts.mjs";
+import { admitInput, breach, recordFailure, recordRecovered, wouldStop, lanesOf, outputHash, blockerSignature, markEscalated, NO_NEW_INPUT } from "./attempts.mjs";
 const STAGING_RED_POLL_MS = 60_000; // #6482: the staging-red read runs at most once a minute
 
 // A dependency that finished like this no longer blocks its dependents.
@@ -427,6 +427,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const heldSigs = toMap(saved?.heldSigs); // #5893: root -> {sig, removedAt} of the needs-human block last released; an identical block needs a newer removal event
   const readmit = toMap(saved?.readmit); // #5978: re-admission policy state (backoff step, version and base seen) per ended issue
   const ledgers = toMap(saved?.attempts); // #5986: issue -> attempts ledger; never cleared by releaseHeld, --requeue or --set-env (see attempts.mjs)
+  const laneLog = toMap(saved?.attemptLanes); // report-only: issue -> every failed lane, recovered ones included
   const deterministic = new Set(saved?.deterministicSigs ?? []);
   const toolReadmits = new Set(saved?.toolReadmits ?? []);
   const ehMaxMs = Number(envHold?.maxMs) > 0 ? Number(envHold.maxMs) : ENV_HOLD_MAX_MS;
@@ -605,7 +606,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       ...(requeueApplied.size ? { requeueApplied: [...requeueApplied], requeued: toObj(requeuedInfo) } : {}),
       ...(relabelled.size ? { relabelled: [...relabelled] } : {}), ...(cancelled ? { cancelled } : {}), ...(train ? { train: train.snapshot() } : {}),
       ...(estimate ? { estimates: toObj(estimates), enqueued: toObj(enqueued) } : {}), queueClock: queueClock.toJSON(), ...(heads.size ? { heads: [...heads] } : {}),
-      ...(engineSigs.size ? { engineSigs: toObj(engineSigs) } : {}), ...(skewPins.size ? { skewPins: toObj(skewPins), skewReadmits: toObj(skewReadmits) } : {}), ...(staleNow.length ? { staleAgents: staleNow, agentsTotal } : {}), ...(heldSigs.size ? { heldSigs: toObj(heldSigs) } : {}), ...(deterministic.size ? { deterministicSigs: [...deterministic] } : {}), ...(toolReadmits.size ? { toolReadmits: [...toolReadmits] } : {}), ...(select ? { select } : {}), ...(readmit.size ? { readmit: toObj(readmit) } : {}), ...(envSigs.size ? { envSigs: toObj(envSigs) } : {}), ...(ledgers.size ? { attempts: toObj(ledgers) } : {}), ...(selMatched.size ? { selMatched: [...selMatched] } : {}), ...(engineAdmitted.size ? { engineAdmitted: [...engineAdmitted] } : {}) });
+      ...(engineSigs.size ? { engineSigs: toObj(engineSigs) } : {}), ...(skewPins.size ? { skewPins: toObj(skewPins), skewReadmits: toObj(skewReadmits) } : {}), ...(staleNow.length ? { staleAgents: staleNow, agentsTotal } : {}), ...(heldSigs.size ? { heldSigs: toObj(heldSigs) } : {}), ...(deterministic.size ? { deterministicSigs: [...deterministic] } : {}), ...(toolReadmits.size ? { toolReadmits: [...toolReadmits] } : {}), ...(select ? { select } : {}), ...(readmit.size ? { readmit: toObj(readmit) } : {}), ...(envSigs.size ? { envSigs: toObj(envSigs) } : {}), ...(ledgers.size ? { attempts: toObj(ledgers) } : {}), ...(laneLog.size ? { attemptLanes: toObj(laneLog) } : {}), ...(selMatched.size ? { selMatched: [...selMatched] } : {}), ...(engineAdmitted.size ? { engineAdmitted: [...engineAdmitted] } : {}) });
   };
   const update = (row) => { row = withParked(row); /* #6205: typed parked{reason, auto_clear} */ store?.log?.(row); onUpdate(row); };
   // #5978 R11: a merge into a staging lane branch does not fire `Closes`: the seam folds its post-deploy checks into the release rollup.
@@ -877,10 +878,18 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   };
   // #5112: opt-in (`execution.fallback_local`): an issue the pool refused `capacityFallbackAfter` times (default CAPACITY_FALLBACK_AFTER)
   // for `sandbox.capacity` runs on the host when the host-busy guard (`remote.headroom()`, absent = allowed) passes; not ok or a throw waits.
+  // #6954: a lane queued on `free: 0` is no longer refused once a minute, so its waited minutes count as the refusals they replace.
+  const capRefusals = (n) => (capDefers.get(n) ?? 0) + Math.floor(capWait.waitedMs(n) / 60000);
+  /** One `capacity.wait` batch event per wait. */
+  const noteCapWait = (n, reason) => {
+    if (capQuiet.has(n)) return;
+    capQuiet.add(n);
+    try { store?.log?.({ event: "capacity.wait", issue: n, batch: batchId ?? null, reason: reason ?? null }); } catch { /* best effort */ }
+  };
   const capacityFallback = (n) => {
     if (!remote?.offlineFallback || !hostFallbackOn()) return false; // #5746: host_fallback: false keeps the lane on the pool
     const after = Number.isInteger(remote.capacityFallbackAfter) && remote.capacityFallbackAfter > 0 ? remote.capacityFallbackAfter : CAPACITY_FALLBACK_AFTER;
-    if ((capDefers.get(n) ?? 0) < after) return false;
+    if (capRefusals(n) < after) return false;
     // #5592: an overloaded host holds every local admission (host_overloaded), so falling back would park the lane indefinitely: keep retrying the pool
     if (overload) { try { if (overload()?.overloaded) return false; } catch { /* unknown load: the headroom guard decides */ } }
     if (typeof remote.headroom !== "function") return true;
@@ -928,16 +937,17 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         if (remote.offlineFallback && hostFallbackOn() && cap && cap.online === 0) {
           p = { where: "local", reason: `fallback to local: no pool agent online (${p.reason})` };
         } else if (capacityFallback(n)) {
-          p = { where: "local", reason: `fallback to local: pool at capacity after ${capDefers.get(n)} deferrals (${p.reason})` };
+          p = { where: "local", reason: `fallback to local: pool at capacity after ${capRefusals(n)} deferrals (${p.reason})` };
           if (!capFellBack.has(n)) {
             capFellBack.add(n);
-            decided({ issue: n, what: `run #${n} on the host: the pool refused it ${capDefers.get(n)} times for capacity (execution.fallback_local)`, why: "sustained sandbox.capacity and the host has headroom",
+            decided({ issue: n, what: `run #${n} on the host: the pool refused it ${capRefusals(n)} times for capacity (execution.fallback_local)`, why: "sustained sandbox.capacity and the host has headroom",
               alternative: "keep deferring until a pool slot frees" });
           }
         } else if (cap && (Number.isInteger(cap.free) || capWait.conditional(n, cap))) {
           if (cap.at !== capAt) { capAt = cap.at; capAdmits = 0; }
           // #5985: a refusal's named condition (load < 1.0, free mem > floor) and the per-lane refusal hold gate the relaunch, not the timer
-          if (capWait.blocked(n, cap) || conc.holding(n, cap)) { notBefore.set(n, now() + Math.max(pollMs, 1)); return false; }
+          if (cap.free === 0 && !capWait.waiting(n)) capWait.refused(n); // #6954: no slot anywhere: queue it as if refused, without the launch
+          if (capWait.blocked(n, cap) || (capWait.conditional(n, cap) && conc.holding(n, cap))) { if (cap.free === 0) { if (cap.free_reason) capReasons.set(n, `no pool slot: ${cap.free_reason}`.slice(0, 300)); noteCapWait(n, cap.free_reason ?? null); } notBefore.set(n, now() + Math.max(pollMs, 1)); return false; }
           if (Number.isInteger(cap.free) && capAdmits >= cap.free && remoteRun.size < remoteMax()) { notBefore.set(n, now() + Math.max(pollMs, 1)); return false; }
         }
         if (p.where === "remote" && remoteRun.size < remoteMax()) { remoteCapped.delete(n); capWait.admitted(n); remoteRun.add(n); capAdmits++; placed.set(n, p); return true; }
@@ -1103,8 +1113,10 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if (row.placement?.where === "remote" && r?.engineVersion) attempts.noteSandboxVersion?.(r.engineVersion); // #5931: the version the lane ran feeds the input hash
       const hash = (await attempts.hash?.(n)) ?? null;
       let l = ledgers.get(n) ?? (await attempts.load?.(n)) ?? null;
+      if (laneLog.has(n)) l = { ...l, lanes: laneLog.get(n) };
       l = recordFailure(l, { signature: failureSignature(row.code ?? r?.code, row.detail), hash, spend: Number(row.cost_usd) || 0, run: r?.runUrl ?? null, output: outputHash(row.detail),
         blocker: blockerSignature({ code: row.code ?? r?.code, detail: row.detail, contractHash: r?.contractHash ?? null, engineVersion: r?.engineVersion ?? (row.placement?.where === "remote" ? null : curVersion()), placement: row.placement?.where ?? null, env: curEnvValues() }) });
+      laneLog.set(n, l.lanes);
       const b = breach(l, attempts.cfg);
       if (b && !l.escalated) {
         l = markEscalated(l);
@@ -1116,6 +1128,18 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       const comments = await attempts.mirror?.(n, l);
       if (Number.isInteger(comments)) ledgers.set(n, { ...l, comments });
     } catch { /* the ledger is best effort: a failed write never changes the lane's outcome */ }
+  };
+  // Report-only: a failed lane that a recovery follows is counted, and the rules that would have stopped that recovery are logged. The recovery
+  // always runs. The count lives in `laneLog`, never in `ledgers`: a ledger seeded here after a failed read would hide the real counters.
+  const noteRecovered = async (n, row, r) => {
+    if (!attempts) return;
+    try {
+      const known = ledgers.get(n) ?? (await attempts.load?.(n)) ?? null;
+      const l = recordRecovered({ ...known, lanes: laneLog.get(n) ?? lanesOf(known) }, failureSignature(row.code ?? r?.code, row.detail));
+      laneLog.set(n, l.lanes); save();
+      const rules = wouldStop(l, attempts.cfg);
+      if (rules.length) update({ issue: n, event: "attempts.would_stop", rules, code: row.code ?? null, lanes: l.lanes.length, prior_cost_usd: Number(row.cost_usd) || 0, prior_minutes: Number(row.minutes) || 0, detail: `report-only: ${rules.join(", ")} would stop the recovery for ${row.code}; it still runs`, batch: batchId ?? null });
+    } catch { /* report-only: never changes the lane's outcome */ }
   };
   // #6575: the lane's lease token (`by`) is recorded on its run record the first time the dispatcher can read it, so the release when the lane ends is fenced on it
   const noteLeaseHolder = (n, rec) => {
@@ -1279,7 +1303,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       update({ ...row, detail: `stopped by cancel: ${r?.code ?? row.outcome}${r?.detail ? ` ${r.detail}` : ""}` });
       return;
     }
-    if (!(row.outcome === "deferred" && r?.code === "sandbox.capacity")) { capDefers.delete(n); capQuiet.delete(n); } // #5746: a lane the pool accepted resets the capacity count
+    if (!(row.outcome === "deferred" && r?.code === "sandbox.capacity")) { capDefers.delete(n); capQuiet.delete(n); capWait.admitted(n); } // #5746: a lane the pool accepted resets the capacity count
     if (row.outcome === "deferred" && (r?.code === "stack.replan" || r?.code === "stack.restart") && !cancelled) {
       // #5833: the stacked dependent's PR and branch were dropped. replan: it builds as a normal lane on the lane base (today's held/skipped
       // rules decide while its dependency is unsatisfied); restart: it may stack again on the dependency's new head, from the frozen contract.
@@ -1303,6 +1327,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       const ownedNow = r?.code === "batch.owned" || r?.code === "lease.held";
       if (ownedNow) ownedWaits.set(n, { code: r.code, count: (ownedWaits.get(n)?.count ?? 0) + 1 }); else ownedWaits.delete(n);
       const pol = r?.code === "batch.owned" ? { delayMs: OWNED_RETRY_S * 1000, host: true } : deferPolicy(r, { now: now(), deferrals: deferrals.get(n) ?? 0, maxDeferrals });
+      let capTimer = false; // #6954: refused while slots are free (image building, host busy): still a quiet wait, but it keeps its retry-in, or it would relaunch at once
       let capGated = false; // #4909: the pool reports free slots, so the slot (not the retry-in timer) gates the relaunch
       if (r?.code === "sandbox.unreachable") notePool(true, r.detail ?? "sandbox unreachable");
       if (r?.code === "base.red" && baseProbe && !baseRedHold) { // #5992: a lane's base.red result raises the one batch hold at once (its guardRed verdict is cached, so this runs no second probe)
@@ -1315,7 +1340,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         if (r.detail) capReasons.set(n, String(r.detail).slice(0, 300));
         // #5112: counted for the fallback_local capacity fallback; #5746: a host-busy refusal is not pool capacity
         if (!/host[ _-]?busy|headroom/i.test(String(r.detail ?? ""))) capDefers.set(n, (capDefers.get(n) ?? 0) + 1);
-        try { const c = remote?.capacity?.(); capGated = Number.isInteger(c?.free) || capWait.conditional(n, c); } catch { capGated = false; }
+        try { const c = remote?.capacity?.(); capGated = Number.isInteger(c?.free) || capWait.conditional(n, c); capTimer = capGated && !capWait.blocked(n, c) && !capWait.conditional(n, c); } catch { capGated = false; }
       }
       if (!pol.capped) {
         if (!pol.host && !pol.hold) deferrals.set(n, (deferrals.get(n) ?? 0) + 1);
@@ -1365,11 +1390,11 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
           if (r?.code === "quota.exhausted") { const ev = { event: "quota.exhausted", issue: n, batch: batchId ?? null, resumeAt: iso, detail: `quota.exhausted: no account has capacity; resuming ${iso}` }; try { store?.log?.(ev); } catch { /* best effort */ } onUpdate(ev); } // #5236: batch-level event supervisors see
           return;
         }
-        requeue(n, capGated ? 0 : delayMs); done(); save();
+        requeue(n, capGated && !capTimer ? 0 : delayMs); done(); save();
         // #6204: admit-or-don't-start: a pool refusal the capacity sample gates is a wait, not a deferral row: the issue stays pending and
         // the sample (polled every pollMs) wakes it. The first refusal of a wait is one batch event; queue_wait is attributed to `capacity` by the clock.
         if (capGated && r?.code === "sandbox.capacity") {
-          if (!capQuiet.has(n)) { capQuiet.add(n); try { store?.log?.({ event: "capacity.wait", issue: n, batch: batchId ?? null, reason: r.reason ?? null }); } catch { /* best effort */ } }
+          noteCapWait(n, r.reason ?? null);
           return;
         }
         update({ ...row, detail: `requeued in ${Math.round(pol.delayMs / 1000)}s: ${r?.code ?? "deferred"}${r?.detail ? ` ${r.detail}` : ""}` });
@@ -1558,6 +1583,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         requeue(n, 0); done(); save();
         // #5647: the first lane labelled needs-human before the batch chose to recover; swap it for workflow:recovering while the recovery runs
         if (typeof markRecovering === "function") { try { await markRecovering({ issue: n, code, attempt, max }); } catch { /* best effort: needs-human stays */ } }
+        await noteRecovered(n, row, r);
         decided({ issue: n, what: `recovery lane for ${code} (attempt ${attempt}/${max}); dependents stay queued`, why: firstLine(row.detail) || code,
           alternative: "leave needs-human for the operator and skip the dependents" });
         update({ ...row, outcome: "recovering", detail: `recovering (${code}), attempt ${attempt}/${max}: ${firstLine(row.detail)}` });

@@ -66,3 +66,35 @@ describe("capwait wakes on the named condition (#5985)", () => {
     assert.equal(w.blocked(4, { free: 1, load_per_core: 3 }), false, "no reason: slot gate only");
   });
 });
+
+describe("lanes queue on free: 0 instead of being launched and refused (#6954)", () => {
+  const run = async ({ capacity, runOne, remote = {}, ticks = 400 }) => {
+    const c = { t: 1_000_000, sleeps: 0 }, events = [];
+    const rows = await orchestrate({ issues: [1], parallel: 1, now: () => c.t, pollMs: 1000, readBody: async () => "",
+      sleep: async (ms) => { await new Promise((r) => setImmediate(r)); c.t += ms; if (++c.sleeps > ticks) throw new Error("stuck"); },
+      store: { log: (e) => events.push(e), save(s) { c.saved = s; } },
+      remote: { max: 1, isRemote: () => true, capacity: () => capacity(c), ...remote }, runOne: () => runOne(c) });
+    return { rows, events, c };
+  };
+  it("never launches while no slot is free, logs the pool's reason once, and starts when one frees", async () => {
+    const why = "marcode2: disk low (38 GB free, floor 40 GB)";
+    let launchedAt = null;
+    const { rows, events } = await run({ capacity: (c) => (c.t < 1_030_000 ? { free: 0, free_reason: why, online: 1, at: c.t } : { free: 1, online: 1, at: c.t }),
+      runOne: async (c) => { launchedAt ??= c.t; return { terminalReason: "merged", pr: 5 }; } });
+    assert.equal(rows[0].outcome, "merged");
+    assert.ok(launchedAt >= 1_030_000, `launched at ${launchedAt}`);
+    assert.deepEqual(events.filter((e) => e.event === "capacity.wait").map((e) => e.reason), [why]);
+  });
+  it("a refusal while slots are free keeps its retry-in: no relaunch storm", async () => {
+    const at = [];
+    await run({ capacity: (c) => ({ free: 5, online: 1, at: c.t }),
+      runOne: async (c) => { at.push(c.t); return at.length < 3 ? { terminalReason: "deferred", code: "sandbox.capacity", retryInSeconds: 60, detail: "HTTP 503: lane image building" } : { terminalReason: "merged", pr: 5 }; } });
+    assert.equal(at.length, 3);
+    assert.ok(at[1] - at[0] >= 60_000 && at[2] - at[1] >= 60_000, at.join(","));
+  });
+  it("execution.fallback_local still reaches the host when the pool stays full", async () => {
+    const { rows } = await run({ capacity: (c) => ({ free: 0, online: 1, at: c.t }), remote: { offlineFallback: true, capacityFallbackAfter: 2, headroom: () => ({ ok: true }) },
+      runOne: async () => ({ terminalReason: "merged", pr: 5 }) });
+    assert.equal(rows[0].outcome, "merged");
+  });
+});

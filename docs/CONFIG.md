@@ -1228,6 +1228,7 @@ One row per key path of `POLICY_SCHEMA` (`bin/lean/release-config.mjs`). `<name>
 | `preflight.blocking` | boolean | none | A failure stops the release. |
 | `deploy` | object | - | Deploy stage. |
 | `deploy.live_release_command` | string | none | Command that reads the live release. |
+| `deploy.close_requires_check` | boolean | false | `true`: the live reconcile closes an issue only when a post-deploy check it names passes; see [Close only on a passing check](#close-only-on-a-passing-check). |
 | `deploy.freeze_variable` | string | none | Repository variable that freezes deploys. |
 | `deploy.concurrency_group` | string | none | Concurrency group of the deploy workflows. |
 | `deploy.start_timeout_s` | number | 60 | Seconds to wait for a deploy run to start. |
@@ -1538,6 +1539,12 @@ A post-deploy check whose output has a line `BLOCKED: <flag> = off ...` is not a
 ## `deploy` (OPTIONAL)
 
 `deploy.live_release_command` (#6975): a command printing the SHA (or JSON `{sha}`) of the release that is live now. A merge into a non-default branch (staging, develop) never closes its issue; the issue keeps `workflow:merged` and `forgedock close reconcile` (also run by the schedd due timer) closes it once the fix is an ancestor of this SHA and its post-deploy checks pass. Read from `.forge/release.yaml` on the default branch, else `deploy.engine.live_release_command`, else this key; unset means merged issues stay open. A package whose live release is its latest published version can use, for example, `git fetch -q --tags origin && git rev-parse "v$(npm view <name> version)^{commit}"`.
+
+#### Close only on a passing check
+
+`deploy.close_requires_check: true` (default off) changes what the live reconcile does with an issue whose fix is live. Without it, an issue that names no `[check:<id>]` and has no hand-off note closes as soon as its commit is live. With it, only a named check from `.forge/post-deploy-checks.json` that passes in the same pass closes the issue. An issue that names no check stays open with `workflow:merged-unverified` and one comment saying how to add a check (at most 10 newly marked per pass; `workflow:merged` stays, so batches do not re-run it). An older `FORGE:VERIFIED` comment does not count as a check. The setting has no exemption for tests-only or docs-only issues, and it does not cover closes made outside the live reconcile: by hand, by GitHub's closing keywords on the default branch, or by a managed release (`verify`).
+
+Set it in `forge.yaml` (`deploy.close_requires_check`, or `deploy.engine.close_requires_check`) or in `.forge/release.yaml` on the default branch; either one turns it on. ForgeDock versions without the setting reject the key in `.forge/release.yaml`, so upgrade every host and pinned workflow first. In `forge.yaml` an older version ignores it. Preview the effect with `forgedock close reconcile --dry-run`.
 
 `deploy.engine` (#5712) turns the deploy of a release into a resumable stage machine (`bin/lean/deploy-stages.mjs`). Default off: without `enabled: true` the deploy step is unchanged. Your repo keeps its own tooling (ssh, compose, k8s): a stage is a host command (`run`) or a dispatched workflow (`workflow`).
 

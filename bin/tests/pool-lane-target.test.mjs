@@ -141,3 +141,44 @@ test("router: a vanished agent frees its pending slots and a newly enrolled agen
   assert.equal(joined.status, 201);
   assert.equal(joined.body.agent, "fresh");
 });
+
+const status = (router, q = "") => new Promise((resolve) => { let out = ""; router.handle({ async *[Symbol.asyncIterator]() {}, method: "GET", url: `/status${q}`, headers: { authorization: "Bearer fd" }, socket: {} },
+  { writeHead() {}, setHeader() {}, write(x) { out += x; }, end(b) { resolve(JSON.parse(out + (b ?? ""))); } }); });
+
+test("GET /status counts free lane slots, and says why when there are none (#6954)", async () => {
+  const { router, caps } = routerFixture({ big: cap(), small: cap() });
+  Object.assign(router.store.data.agents.big, { max_lanes: 3 }); Object.assign(router.store.data.agents.small, { max_lanes: 0 });
+  assert.equal((await status(router)).free, 3);
+  assert.equal((await router.launch(spec("fdrsbx-1-a"))).body.agent, "big");
+  assert.equal((await status(router)).free, 2);
+  caps.big = cap({ host_disk_low: true, host_disk_free_gb: 38, host_disk_floor_gb: 40, host_disk_reserved_gb: 7 });
+  const low = await status(router);
+  assert.equal(low.free, 0);
+  assert.equal(low.free_reason, "big: disk low (38 GB free, floor 40 GB plus 7 GB reserved for lanes); small: lane limit 0");
+  const r = await router.launch(spec("fdrsbx-2-a"));
+  assert.deepEqual([r.status, r.body.code], [503, "pool.disk_low"]);
+  assert.match(r.body.error, /big disk low \(38 GB free, floor 40 GB/);
+  caps.big = cap({ draining: true, accepting: false, draining_reason: "host busy for 9m" });
+  assert.match((await status(router)).free_reason, /big: draining \(host busy for 9m\)/);
+  caps.big = cap();
+  assert.equal((await status(router)).free, 2); // the disk recovered
+});
+
+test("a host held for an upgrade reports no slot and refuses as pool.upgrade_pending, not as a full host (#6949)", async () => {
+  const { router } = routerFixture({ m: cap({ pending_upgrade: true }) });
+  router.store.data.agents.m.max_lanes = 20;
+  const s = await status(router);
+  assert.deepEqual([s.free, s.free_reason], [0, "m: draining for an upgrade (0 running)"]);
+  const r = await router.launch(spec("fdrsbx-1-a"));
+  assert.deepEqual([r.status, r.body.code, r.body.error], [503, "pool.upgrade_pending", "pool.upgrade_pending: m draining for an upgrade (0 running)"]);
+});
+
+test("GET /status leaves free unknown when an open agent has no ceiling or runs an old engine (launch() is what upgrades it)", async () => {
+  const { router, caps } = routerFixture({ a: cap(), b: cap() });
+  router.store.data.agents.a.max_lanes = 2;
+  assert.equal("free" in (await status(router)), false);
+  router.store.data.agents.b.max_lanes = 0;
+  assert.equal((await status(router)).free, 2);
+  caps.a = cap({ version: "0.0.1", active: 0 });
+  assert.equal("free" in (await status(router)), false);
+});
