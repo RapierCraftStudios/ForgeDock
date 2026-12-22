@@ -143,10 +143,12 @@ export async function connectCdp(url, { WS = globalThis.WebSocket } = {}) {
   };
 }
 
+/** In the page: the inner boxes that scroll the main content (an app shell pinned to the viewport height); a sidebar or menu is narrower. */
+const SCROLLERS = `[...document.querySelectorAll("body *")].filter((e) => e.clientWidth >= innerWidth / 2 && e.clientHeight >= innerHeight / 2 && e.scrollHeight > e.clientHeight + 4 && /auto|scroll/.test(getComputedStyle(e).overflowY))`;
 /** In the page: scroll through (lazy panels load), then wait (20 s cap) until nothing is marked busy and fonts are ready. */
 const SETTLE = `(async () => {
   const nap = (ms) => new Promise((r) => setTimeout(r, ms));
-  const boxes = [document.scrollingElement, ...document.querySelectorAll("main, [data-scroll-root]")].filter((e) => e && e.scrollHeight > e.clientHeight + 4);
+  const boxes = [document.scrollingElement, ...${SCROLLERS}];
   for (const b of boxes) { for (let y = 0; y < Math.min(b.scrollHeight, ${MAX_HEIGHT}); y += 500) { b.scrollTop = y; await nap(60); } b.scrollTop = 0; }
   const busy = () => [...document.querySelectorAll('[aria-busy="true"], [data-skeleton]')].some((e) => e.getClientRects().length);
   for (let i = 0; i < 80 && busy(); i++) await nap(250);
@@ -191,6 +193,14 @@ export async function shoot(cdp, { url, width, allow = [] }) {
     const state = stateProblem({ ...(await evaluate(PROBE)), busy }, allow);
     if (state) throw new Error(`${want} at ${width}px ${state}`);
     await evaluate(`document.querySelectorAll("nextjs-portal").forEach((e) => { e.style.display = "none"; })`); // the dev badge covers page content
+    // a full-page shot sees only the document's height: grow the viewport until inner scrollers show all their content
+    for (let i = 0, h = height; i < 3 && h < MAX_HEIGHT; i++) {
+      const extra = await evaluate(`Math.max(0, ...${SCROLLERS}.map((e) => e.scrollHeight - e.clientHeight))`);
+      if (!extra) break;
+      h = Math.min(MAX_HEIGHT, h + extra);
+      await send("Emulation.setDeviceMetricsOverride", { width, height: h, deviceScaleFactor: 1, mobile });
+      await sleep(500);
+    }
     const { cssContentSize } = await send("Page.getLayoutMetrics");
     const clip = { x: 0, y: 0, width, height: Math.min(MAX_HEIGHT, Math.max(height, Math.ceil(cssContentSize.height))), scale: 1 };
     const { data } = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true, clip });
@@ -210,7 +220,7 @@ export async function capturePagesFromCli(argv, { env = process.env, log = conso
   const home = mkdtempSync(join(tmpdir(), "forge-capture-")), kids = [], childEnv = captureEnv(env, home), t0 = Date.now(), took = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
   let devTail = "", cdp = null, timer;
   const start = (cmd, args, opts) => { // own process group: the dev server's workers go down with it
-    const c = spawn(cmd, args, { env: childEnv, detached: true, stdio: ["ignore", "pipe", "pipe"], ...opts });
+    const c = spawn(cmd, args, { env: childEnv, detached: true, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], ...opts });
     c.on("error", () => {});
     kids.push(c);
     return c;

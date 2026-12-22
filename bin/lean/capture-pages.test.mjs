@@ -87,6 +87,7 @@ describe("#6995 capture-pages evidence", () => {
           if (q.url.startsWith("/private")) { r.writeHead(302, { location: "/login" }); return r.end(); }
           r.writeHead(q.url === "/favicon.ico" ? 404 : 200, { "content-type": "text/html; charset=utf-8" });
           if (q.url.startsWith("/broken")) return r.end("<main><h1>Billing</h1><div role=alert>Couldn\u2019t verify your balance. Try again to refresh billing.</div></main>");
+          if (q.url.startsWith("/shell")) return r.end("<meta name=viewport content='width=device-width'><body style='margin:0;height:100vh;overflow:hidden'><main style='height:100%;overflow-y:auto'><div style='height:2000px'>Pinned shell</div></main></body>");
           if (q.url.startsWith("/empty")) return r.end("<main><h1>Jobs</h1><p>No jobs yet</p></main>");
           r.end("<meta name=viewport content='width=device-width'><body style='margin:0;background:linear-gradient(red,blue);height:1500px'><h1 style='margin:0'>" + q.url + (process.env.GH_TOKEN ?? "") + "</h1></body>");
         }).listen(Number(process.argv[2]));`);
@@ -101,6 +102,9 @@ describe("#6995 capture-pages evidence", () => {
       const bad = await run(args, { env: { ...env, FORGE_PAGE_ROUTES: "/private" }, browser });
       assert.equal(bad.rc, 1);
       assert.match(bad.err.trim().split("\n").at(-1), /\/private: redirected to \/login/);
+      const shell = await run(args, { env: { ...env, FORGE_PAGE_ROUTES: "/shell", FORGE_PAGE_VIEWPORTS: "390" }, browser });
+      assert.equal(shell.rc, 0, shell.err);
+      assert.equal(readFileSync(join(dir, "out", "shell-390.png")).readUInt32BE(20), 2000, "content in an inner scroller is shown in full");
       const out = join(dir, "states");
       const states = await run(args, { env: { ...env, FORGE_PAGE_ROUTES: "/broken,/empty,/dash/[id]", FORGE_PAGE_VIEWPORTS: "390", FORGE_CAPTURE_DIR: out }, browser });
       assert.equal(states.rc, 1);
