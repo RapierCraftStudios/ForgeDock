@@ -170,6 +170,16 @@ function typeError(spec, { kind, value }) {
   return "";
 }
 
+// The two reads of the visual-check warning. They mirror parseDesignConfig and parsePagesConfig without importing them: the CLI loads this file, and
+// those modules reach outside bin/. bin/tests/config-schema.test.mjs compares both against the real parsers.
+const block = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
+const needsScreenshots = (raw) => {
+  const { routes, require_visual_check: need } = block(raw);
+  const any = (Array.isArray(routes) ? routes : [String(routes ?? "").replace(/^\s*\[|\]\s*$/g, "")]).some((x) => String(x ?? "").replace(/[\s,"']/g, ""));
+  return any && (need === undefined || need === null || /^(?:|true|yes|on|1)$/i.test(String(need).trim()));
+};
+const captureInEffect = (raw) => { const { enabled, capture } = block(raw); return String(enabled).toLowerCase() !== "false" && typeof capture === "string" && Boolean(capture.trim()); };
+
 /**
  * @param {string} text forge.yaml content
  * @param {{path?: string}} [opts] active engine path: core|full|lean|auto (anything but full reads as core)
@@ -202,6 +212,10 @@ export function validateForgeYaml(text, { path } = {}) {
       const want = typeError(TYPES[key], node);
       if (want) add("error", "wrong-type", key, `"${key}" must be ${want} (got ${node.kind === "scalar" ? JSON.stringify(node.value) : node.kind})`);
     }
+  }
+  // #6995: screenshots are required but the engine has no command to take them: a remote lane would do all its work, then park.
+  if (needsScreenshots(parsed.design) && !captureInEffect(parsed.pages)) {
+    add("warn", "visual-check-without-capture", "pages.capture", `"design.routes" needs a screenshot of every changed page, but no "pages.capture" command is in effect, so a remote lane that changes one stops before merge; set pages.capture (for example \`forgedock capture-pages\`), or design.require_visual_check: false`);
   }
   return findings;
 }
