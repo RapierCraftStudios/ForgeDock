@@ -11328,6 +11328,60 @@ describe("#6008 lease/hold/pause guard before push and merge (kept sandbox)", ()
   });
 });
 
+describe("#7029 the merge step reads forge:hold and the issue's source right before merging", () => {
+  /** `labels(w)`: {pr, issue} label names now; `issues`: number -> {url, body} for the source chain. */
+  const merging = ({ labels = () => ({}), issues = {}, o = {} } = {}) => { const w = world(o), gh = w.io.gh;
+    w.io.gh = async (a, opts) => {
+      if (a[0] === "pr" && a[1] === "view" && a.at(-1) === "labels") return JSON.stringify({ labels: (labels(w).pr ?? []).map((name) => ({ name })) });
+      const out = await gh(a, opts);
+      if (a[0] !== "issue" || a[1] !== "view") return out;
+      return JSON.stringify({ ...JSON.parse(out), url: `https://github.com/o/r/issues/${a[2]}`, ...(a[2] === "7" ? { labels: (labels(w).issue ?? []).map((name) => ({ name })) } : {}), ...issues[a[2]] });
+    };
+    return w; };
+  const PULL = { url: "https://github.com/o/r/pull/3" };
+  for (const where of ["pr", "issue"]) {
+    it(`forge:hold on the ${where}, set after the PR opened: no merge while it is on, merged once it is removed`, async () => {
+      let polls = 0;
+      const w = merging({ labels: (x) => (x.prs.length && ++polls <= 4 ? { [where]: ["forge:hold"] } : {}) });
+      const sleep = w.io.sleep; let mergesWhileHeld = 0;
+      w.io.sleep = async (ms) => { if (polls <= 4) mergesWhileHeld += w.merges.length; return sleep(ms); };
+      const r = await run(w);
+      assert.ok(polls > 4, "the labels were read again after the wait");
+      assert.deepEqual([r.terminalReason, w.merges.length, mergesWhileHeld], ["merged", 1, 0]);
+    });
+    it(`forge:hold left on the ${where}: never merged, the PR stays open`, async () => {
+      const w = merging({ labels: (x) => (x.prs.length ? { [where]: ["forge:hold"] } : {}) });
+      const r = await run(w);
+      assert.deepEqual([r.terminalReason, r.pr, w.merges.length], ["ci-pending", 77, 0]);
+      assert.match(r.detail, /forge:hold is on/);
+    });
+  }
+  it("a hold set while the lane syncs its base is seen before the merge", async () => {
+    const w = merging({ labels: (x) => (x.calls.some((c) => c[1] === "merge" && c[2] === "--no-edit") ? { pr: ["forge:hold"] } : {}), o: { prView: [{ mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" }, { mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" }] } });
+    const r = await run(w);
+    assert.ok(w.calls.some((c) => c[1] === "merge" && c[2] === "--no-edit"), "the base was synced");
+    assert.deepEqual([r.terminalReason, w.merges.length], ["ci-pending", 0]);
+  });
+  it("an issue split from a pull request, directly or through another issue, is never merged", async () => {
+    for (const issues of [{ 7: { body: `${ISSUE_BODY}\n\n**Parent**: #3` }, 3: PULL }, { 7: { body: `${ISSUE_BODY}\n\n**Parent**: #5` }, 5: { body: '<!-- FORGE:ORIGIN {"v":1,"by":"pipeline","phase":"decompose","parent":3,"run":null} -->' }, 3: PULL }]) {
+      const w = merging({ issues });
+      const r = await run(w);
+      assert.deepEqual([r.terminalReason, r.code, r.pr, w.merges.length], ["needs-human", "merge.derived_from_pr", 77, 0]);
+      assert.match(r.detail, /#7 was split from pull request #3/);
+    }
+  });
+  it("an issue split from an issue merges as before", async () => {
+    const w = merging({ issues: { 7: { body: `${ISSUE_BODY}\n\n**Parent**: #3` } } });
+    assert.equal((await run(w)).terminalReason, "merged");
+  });
+  it("labels that cannot be read: not merged, deferred", async () => {
+    const w = merging(), gh = w.io.gh;
+    w.io.gh = async (a, opts) => { if (a[0] === "pr" && a[1] === "view" && a.at(-1) === "labels") throw new Error("HTTP 502"); return gh(a, opts); };
+    const r = await run(w);
+    assert.deepEqual([r.terminalReason, r.code, w.merges.length], ["deferred", "merge.transient", 0]);
+  });
+});
+
 describe("#6996 a hold placed after the claim stops the lane at its next step", () => {
   const live = () => ({ v: 1, lease: { by: "x", batch: "b1", until: Date.now() + 600000 } });
   /** The issue is held (by batch `by`) once `when(w)` is true. */

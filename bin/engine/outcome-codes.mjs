@@ -126,6 +126,7 @@ export const OUTCOME_CODES = Object.freeze({
   RECURRENCE_DESIGN_MISSING: "recurrence.design_missing", // forge#5751: a recurring issue's design lane contract lacks why_failed, delete/replace and a measurable outcome
   FOLLOWUP_UNAVAILABLE: "followup.unavailable",
   MERGE_HEAD_MISMATCH: "merge.head_mismatch",
+  MERGE_DERIVED_FROM_PR: "merge.derived_from_pr", // forge#7029: the lane's issue is, or was split from, a pull request; its PR is never auto-merged
   // refactor:split lane (forge#4211): deterministic refusals and the move proof; every one leaves no edit behind.
   SPLIT_UNSUPPORTED: "split.unsupported", // no codemod or index tool for the target language, or libcst or ts-morph missing; refused before any edit
   SPLIT_PLAN_INVALID: "split.plan_invalid", // missing target/test command, unparseable grouping reply, or a plan symbol-move refuses
@@ -233,7 +234,7 @@ export const ENV_VALIDATE_PLACEMENT = "env.validate_placement";
  */
 export const RECOVERABLE_CODES = Object.freeze([OUTCOME_CODES.CI_RED, OUTCOME_CODES.BASE_CONFLICT, OUTCOME_CODES.BUILDER_BLOCK_UNTYPED, OUTCOME_CODES.CONTRACT_INVALID, OUTCOME_CODES.CONTRACT_INVALID_COMMAND, OUTCOME_CODES.CONTRACT_POLICY_CONFLICT, OUTCOME_CODES.ENV_TOOL_MISSING, OUTCOME_CODES.ENV_REPRO_UNRUNNABLE, ENV_VALIDATE_TIMEOUT, ENV_VALIDATE_PLACEMENT, OUTCOME_CODES.ENV_CAPABILITY_REMOTE, OUTCOME_CODES.ENV_CAPABILITY_DOCKER, OUTCOME_CODES.BUDGET_EXCEEDED, OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED, OUTCOME_CODES.CONFORMANCE_OMISSION, OUTCOME_CODES.CONFORMANCE_UNJUSTIFIED_DEFERRAL, OUTCOME_CODES.CONFORMANCE_REGRESSION, OUTCOME_CODES.CONFORMANCE_SCOPE_CREEP, OUTCOME_CODES.REVIEW_COVERAGE_LOW]); // #5644: regression and scope creep are builder-fixable
 /** `builder.blocked` is only reached by a typed human block: credentials, spend, promotion, customer, product-decision. */
-export const HUMAN_CODES = Object.freeze([OUTCOME_CODES.BUILDER_BLOCKED, OUTCOME_CODES.NORTHSTAR_REVIEW]);
+export const HUMAN_CODES = Object.freeze([OUTCOME_CODES.BUILDER_BLOCKED, OUTCOME_CODES.NORTHSTAR_REVIEW, OUTCOME_CODES.MERGE_DERIVED_FROM_PR]);
 
 /**
  * `recoverable` | `human` | `terminal` for a lane result row ({outcome|terminalReason, code, issueEdited?, conflicting?}).
