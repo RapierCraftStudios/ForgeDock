@@ -303,7 +303,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
       const message = e?.message ?? String(e);
       if (e?.code === "batch.stopped") { log(`schedd: batch ${ent.id ?? argv.join(" ")} stopped (lanes keep running; resumed by the next daemon)`); if (!started) reject(new Error(message)); return; }
       if (!started) reject(new Error(message)); else { log(`schedd: batch ${ent.id} failed: ${message}`); emit({ type: "error", message }); }
-    }).finally(() => { if (ent.id && hosted.get(ent.id) === ent) hosted.delete(ent.id); ent.subs.clear(); runs.delete(run); touch(); if (ent.id && endedClean) rehostUnrun(ent.id); });
+    }).finally(() => { if (ent.id && hosted.get(ent.id) === ent) { hosted.delete(ent.id); try { openBatch(root, ent.id).store.releaseRunner(); } catch { /* best effort */ } } ent.subs.clear(); runs.delete(run); touch(); if (ent.id && endedClean) rehostUnrun(ent.id); });
     ent.run = run;
     runs.set(run, ac);
   });
@@ -484,6 +484,10 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
     }
     if (req.op === "attach") {
       if (req.resume) { const rb = openBatch(root, req.id); if (rb.exists()) rb.clearCancel(); } // #4592: the operator's resume continues a cancelled batch the daemon still hosts
+      if (req.resume && hosted.has(req.id) && !starting.has(req.id)) { // #7010: the operator's resume takes over from a dead runner
+        const rb = openBatch(root, req.id);
+        if (rb.store.runnerDead()) { log(`schedd: re-hosting batch ${req.id} (--resume; its runner claim names a dead process)`); await rehostBatch(req.id, deadRunner(rb), rb); }
+      }
       if (!hosted.has(req.id) && starting.has(req.id)) await bound(starting.get(req.id), `batch ${req.id}`).catch((e) => { if (/did not start within/.test(e?.message)) throw e; });
       const live = hosted.get(req.id);
       if (live) {
@@ -678,6 +682,7 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
     starting.set(id, started);
     started.catch((e) => { log(`schedd: re-host ${id} failed: ${e?.message ?? e}`); recordStallAlert(b, stall, { cause: `resume failed: ${String(e?.message ?? e).slice(0, 300)}` }); }).finally(() => starting.delete(id));
   };
+  const deadRunner = (b) => ({ ready: b.pendingIssues(), code: "runner-dead", detail: "the runner claim names a dead process" }); // #7010
   let watching = false;
   const watchBatches = async () => {
     if (closing || watching) return;
@@ -720,6 +725,13 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
         await efficiencyTick(b, plan, state, { now, reported, cancelled }); // #5987: advisory; never throws, never changes dispatch
         // #6197: an add/requeue left unconsumed past UNRUN_STALE_MS is a stall of its own: re-host an unhosted batch (reported ones too,
         // even when rehostUnrun's one-shot signature already fired; at most once per window), alert on a hosted one that is not draining.
+        // #7010: hosted here while the claim names a dead runner (the previous schedd was still exiting when this one resumed the batch)
+        if (!cancelled && hosted.has(id) && !starting.has(id) && b.store.runnerDead() && now - (rehostAt.get(id) ?? 0) >= stallMin * 60_000) {
+          rehostAt.set(id, now);
+          log(`schedd: re-hosting batch ${id} (its runner claim names a dead process)`);
+          await rehostBatch(id, deadRunner(b), b);
+          continue;
+        }
         const unrunAge = !cancelled ? b.unrunInputAgeMs(now) : null;
         let unrunAlerted = false; // #6696: an unconsumed-input alert standing this tick must not be cleared by the same tick's no-stall branch
         if (unrunAge !== null && unrunAge > unrunStaleMs) {

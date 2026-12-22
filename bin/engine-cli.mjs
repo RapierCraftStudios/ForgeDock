@@ -2105,6 +2105,7 @@ async function orchestrateClient(argv, deps = {}) {
   }
 }
 
+const bgSweeps = new Set(); // #7010: repos whose probe sweep runs behind a resumed batch (one per repo at a time)
 /**
  * One batch from start to report, in this process: the in-process `orchestrate` path and the schedd daemon's per-batch
  * runner (#4192). `cwd` and `env` are the submitting client's (`env` picks the lanes' account); output goes to `sink`
@@ -2301,6 +2302,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
     if (daemon && !plan.daemon) batch.writePlan({ ...plan, daemon: true }); // a daemon restart resumes it from now on
     batch.clearReport();
   }
+  if (!batch.store.runnerForeign()) batch.store.claimRunner(); // #7010: claimed before the slow start-up reads, so a dead (previous schedd's) pid never stands as the runner while the batch starts
   sink.batch?.(batch);
   sink.line(`batch: ${batch.id} (${batch.dir}); resume with: forgedock orchestrate --resume ${batch.id}`);
   // #5167: early batch health at T+15/T+60 after plan.created and at batch end; the first unhealthy result alerts once
@@ -2319,8 +2321,13 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   const leanIo = deps.leanIo ?? (await import("./lean/effects.mjs")).makeLeanIo({ repo });
   // #4399: declared acceptance probes of closed issues whose fix reached the default branch; never fails the batch
   const sweep = deps.sweepProbes !== undefined ? deps.sweepProbes : (await import("./lean/probe.mjs")).sweepProbes;
-  if (sweep && !argv.includes("--no-probes")) {
-    try { const s = (await import("./lean/probe.mjs")).formatProbeSummary(await sweep({ repo, cwd, io: leanIo, onResult: probeEventSink(repo) })); if (s) sink.line(s); } catch (e) { sink.line(`probes: sweep failed (${String(e?.message ?? e).slice(0, 160)})`); }
+  // #7010: housekeeping (probe sweep, preflight GC) takes minutes; a batch the daemon resumes dispatches without waiting for it
+  const background = Boolean(daemon && resumeId);
+  if (sweep && !argv.includes("--no-probes") && !(background && bgSweeps.has(repo))) {
+    const runSweep = async () => {
+      try { const s = (await import("./lean/probe.mjs")).formatProbeSummary(await sweep({ repo, cwd, io: leanIo, onResult: probeEventSink(repo) })); if (s) sink.line(s); } catch (e) { sink.line(`probes: sweep failed (${String(e?.message ?? e).slice(0, 160)})`); }
+    };
+    if (background) { bgSweeps.add(repo); runSweep().finally(() => bgSweeps.delete(repo)); } else await runSweep();
   }
   const { formatPrefilterSummary } = await import("./lean/prefilter.mjs");
   const { makeBlockedPoll } = await import("./lean/poll-batch.mjs");
@@ -2576,7 +2583,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       if (gcPending) console.log(`gc (${phase}): ${Number(r.deferred)} item(s) deferred to the next admission`);
     } catch (e) { console.log(`gc (${phase}) failed: ${String(e?.message ?? e).slice(0, 200)}`); }
   };
-  await runGcPhase("preflight");
+  if (background) runGcPhase("preflight"); else await runGcPhase("preflight"); // never rejects; `lastGcAt` is set at once, so the first admissions skip GC (#7010)
   const GC_ADMISSION_INTERVAL_MS = 5 * 60 * 1000;
   const beforeAdmit = !gcRun ? null : async () => {
     if (lastGcAt !== null && nowMs() - lastGcAt < GC_ADMISSION_INTERVAL_MS) return;
