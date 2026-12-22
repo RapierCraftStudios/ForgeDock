@@ -14,6 +14,8 @@ import { orchestrate, deferPolicy, DEFER_BACKOFF_S, formatOutcomeLists, CAPACITY
 import { selectArgs, parseSelected } from "./reconcile.mjs";
 import { coverage, openBatch, fsTypeOf, assertDiskPath, isLaneAlive, writeAtomic, launchLane, detachedLanes, stackedOnOf, keptSandboxes, foreignRunner } from "./batch.mjs";
 import { makeLedger } from "./ledger.mjs";
+import { makePoolProbe } from "./basered-pool.mjs";
+import { clearBaseVerdicts } from "./basered.mjs";
 import { placeLane } from "./execution.mjs";
 import { liveRemote } from "./live-execution.mjs";
 import { providerLanes } from "./execution.mjs";
@@ -2360,6 +2362,24 @@ describe("#5992: base.red is a batch hold, not a per-issue capped deferral", () 
     assert.ok(updates.some((u) => u.code === "base.red" && /FAIL x\.test/.test(u.outputs?.guard ?? "")));
     assert.ok(updates.some((u) => /base\.red cleared/.test(u.detail ?? "")));
     assert.ok(rows.every((r) => r.outcome === "merged"));
+  });
+
+  it("#7017: a base check that never answers is logged once, and dispatch passes slower than its retry delay still launch the lane", async () => {
+    clearBaseVerdicts();
+    const { c, now, sleep } = fakeClock();
+    const sha = "a".repeat(40), updates = [], launched = [];
+    let probes = 0, passes = 0;
+    const transport = { async launch() { probes++; throw new Error("clone failed"); }, async destroy() { return true; } };
+    const probe = makePoolProbe({ transport, sleep: async () => {}, now });
+    const rows = await orchestrate({ issues: [1], parallel: 1, maxDeferrals: 3, now, readBody: async () => "", pollMs: 10, onUpdate: (u) => updates.push(u),
+      baseProbe: () => { if (++passes > 40) throw new Error("no verdict"); return probe({ repo: "o/r", base: "staging", commands: ["guard"], readSha: async () => sha, git: async () => "", timeoutMs: 1000 }); },
+      sleep: async (ms) => { await sleep(ms); c.t += 90_000; await new Promise((r) => setImmediate(r)); }, // every pass takes 90 s
+      runOne: async (n) => { launched.push(passes); return { terminalReason: "merged", pr: 100 + n }; } });
+    assert.equal(rows[0].outcome, "merged");
+    assert.ok(launched[0] <= 3, `launched on pass ${launched[0]}`);
+    assert.ok(probes >= 1);
+    assert.equal(updates.filter((u) => u.code === "base.probe_pending").length, 1);
+    assert.ok(updates.some((u) => /launching without one/.test(u.detail ?? "")));
   });
 
   it("10 lanes + red base: 1 probe run, only the fixer launches, no 'gave up'; a sha move resumes admission in one pass", async () => {
