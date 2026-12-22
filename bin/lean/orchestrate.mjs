@@ -597,7 +597,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const save = () => {
     if (!store || halted) return;
     store.save({ v: 1, ...(setup ? { phase: "setup", setup: { ...setup } } : {}), engineVersion: version, order, deps: toObj(deps), ...(rtDeps.size ? { rtDeps: toObj(rtDeps) } : {}), lanes: toObj(lanes), crossSeen: [...crossSeen], results: toObj(results), running: toObj(runRecs), ...(keptBoxes.size ? { kept: toObj(keptBoxes) } : {}), ...(heldMarks.size ? { heldMarks: [...heldMarks.keys()] } : {}),
-      pending, notBefore: toObj(notBefore), requeues: toObj(requeues), deferrals: toObj(deferrals), engineErrors: toObj(engineErrors), ...(transients.size ? { transientRetries: toObj(transients) } : {}), ...(quota.size ? { quota: toObj(quota) } : {}), ...(limitedAccounts.size ? { limitedAccounts: toObj(limitedAccounts) } : {}), ...(capDefers.size ? { capDeferrals: toObj(capDefers) } : {}), ...(capReasons.size ? { capReasons: toObj(capReasons) } : {}), ...(ownedWaits.size ? { ownedWaits: toObj(ownedWaits) } : {}), ...(claimHeld.size ? { claimed: toObj(claimHeld) } : {}),
+      pending, ...(baseProbePending ? { admissionHold: { code: "base.probe_pending", detail: "waiting for the base check" } } : {}), notBefore: toObj(notBefore), requeues: toObj(requeues), deferrals: toObj(deferrals), engineErrors: toObj(engineErrors), ...(transients.size ? { transientRetries: toObj(transients) } : {}), ...(quota.size ? { quota: toObj(quota) } : {}), ...(limitedAccounts.size ? { limitedAccounts: toObj(limitedAccounts) } : {}), ...(capDefers.size ? { capDeferrals: toObj(capDefers) } : {}), ...(capReasons.size ? { capReasons: toObj(capReasons) } : {}), ...(ownedWaits.size ? { ownedWaits: toObj(ownedWaits) } : {}), ...(claimHeld.size ? { claimed: toObj(claimHeld) } : {}),
       prefilter: toObj(checked), errorTimes, breaker: tripped, ...(agentRestarts.length ? { agentRestarts, lostRequeued: [...lostOnce] } : {}), ...(budget ? { classes: toObj(classes), dispatch: { ...dispatch } } : {}),
       ...(reg ? { priorities: toObj(priorities) } : {}), ...(sandboxUse.size ? { sandbox: toObj(sandboxUse) } : {}),
       ...(recoveries.size || recovering.size ? { recoveries: toObj(recoveries), recovering: toObj(recovering), recoveryClasses: toObj(classUsed) } : {}),
@@ -2489,7 +2489,10 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if (baseProbe && !tripped && !cancelled && !holdUntil && pending.length) {
         let v = null;
         try { v = await baseProbe(); } catch { v = null; }
-        baseProbePending = v?.pending === true;
+        const probing = v?.pending === true; // #7017: the wait is logged and saved, so the stall alert can name it
+        if (probing && !baseProbePending) update({ issue: null, outcome: "preflight", code: "base.probe_pending", detail: `base.probe_pending: waiting for the base check of ${String(v.sha ?? "the base").slice(0, 12)}; admissions paused until it answers` });
+        else if (!probing && baseProbePending) update({ issue: null, outcome: "preflight", detail: `base.probe_pending cleared: ${v ? "the base check answered" : "the base check gave no verdict, launching without one"}` });
+        if (probing !== baseProbePending) { baseProbePending = probing; save(); }
         if (v?.red) {
           const issue = Number.isInteger(v.att?.issue) ? v.att.issue : null;
           const detail = `base.red: base ${String(v.sha).slice(0, 12)} is red on ${(v.commands ?? []).join(", ") || "a guard command"}${v.att ? `; last change ${String(v.att.sha).slice(0, 12)}${issue ? ` (#${issue})` : ""}` : ""}; admissions paused until the base moves`;

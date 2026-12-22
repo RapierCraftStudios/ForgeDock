@@ -350,7 +350,7 @@ export function evaluateDispatchStall(state, { held = [], parallel = null, hoste
   const idleMin = Math.floor((now - lastProgressMs) / 60000);
   if (!ready.length || running >= k || idleMin < windowMin) return null;
   const setup = state.phase === "setup" ? ` (stuck in setup, ${Number(state.setup?.read) || 0}/${Number(state.setup?.total) || ready.length} issues read)` : "";
-  const gated = (Array.isArray(gates) ? gates : []).filter((g) => g?.code);
+  const gated = [...(Array.isArray(gates) ? gates : []), state.admissionHold].filter((g) => g?.code); // #7017: the hold the runner itself saved
   const split = runningSplit(state, k), alive = Number.isFinite(lanesAliveMs) ? `; lanes alive ${Math.max(0, Math.floor((now - lanesAliveMs) / 60000))} min ago` : "";
   const capReason = ready.every((n) => state.capReasons?.[n]) ? String(state.capReasons[ready[0]]) : null; // #5938: every ready issue is held by the pool
   if (capReason) return { code: "pool-capacity", ready, idleMin, hosted, setup: !!setup, reason: capReason, ...(gated.length ? { gates: gated.map((g) => g.code) } : {}), detail: `${ready.length} ready issue${ready.length === 1 ? "" : "s"} (${list(ready.slice(0, 8))}${ready.length > 8 ? ", …" : ""}) waiting on pool capacity: ${capReason} (${split.text}); no dispatch for ${idleMin} min${alive}${holdGateDetail(gated)}` };

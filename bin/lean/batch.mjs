@@ -270,6 +270,8 @@ export function openBatch(root, id) {
       claimRunner: () => put(f("runner"), JSON.stringify({ pid: process.pid, host: hostname(), script: process.argv[1] ?? null, startedAt: Date.now() }) + "\n"),
       /** #6526: the claim of a live runner other than this process; null when none, dead, on another host or this process's own. */
       runnerForeign: () => foreignRunner(readJson(f("runner"))),
+      /** #7010: a claim is on file but its runner is gone: a dead pid of this host (a previous schedd's), never this process's own. */
+      runnerDead: () => { const c = readJson(f("runner")); return Number.isSafeInteger(c?.pid) && c.pid !== process.pid && (!c.host || c.host === hostname()) && !foreignRunner(c); },
       /** #6526: drop this process's own claim (a foreign one is left alone). */
       releaseRunner: () => { if (readJson(f("runner"))?.pid === process.pid) rmSync(f("runner"), { force: true }); },
       log: (row) => { try { appendFileSync(f("log.jsonl"), JSON.stringify({ at: new Date().toISOString(), ...row }) + "\n", { mode: 0o600 }); } catch { /* the log is advisory */ } },

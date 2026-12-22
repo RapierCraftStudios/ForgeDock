@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir, hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { openBatch, isLaneAlive, listBatches, SECRET_ENV, scanStats } from "./batch.mjs";
@@ -1300,6 +1300,66 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
     }
     await a;
   });
+});
+
+describe("#7010: a restarted schedd takes over a batch whose runner is dead", () => {
+  const DEAD = 2 ** 22 + 12345; // above pid_max: the previous schedd's pid, gone
+  const seed = (root, id, pid = DEAD) => {
+    const b = openBatch(root, id);
+    b.writePlan({ v: 1, id, daemon: true, repo: "o/r", cwd: root, argv: ["1", "--parallel", "1", "--repo", "o/r", "--no-prefilter"], created: new Date().toISOString() });
+    b.store.save({ v: 1, order: [1], deps: {}, results: {}, running: {}, pending: [1], parallel: 1 });
+    writeFileSync(join(b.dir, "runner"), JSON.stringify({ pid, host: hostname(), script: null, startedAt: 1 }));
+    return b;
+  };
+  const claimPid = (b) => { try { return JSON.parse(readFileSync(join(b.dir, "runner"), "utf8")).pid; } catch { return null; } };
+
+  it("claims the batch and dispatches at once, while the probe sweep and the preflight GC are still running", async () => {
+    const dir = tmpDir("schedd-7010-"), root = join(dir, "batches"), b = seed(root, "b20261222-000000-7010"), ran = [];
+    let endSweep, endGc, endLane;
+    const slow = { sweep: new Promise((r) => { endSweep = () => r([]); }), gc: new Promise((r) => { endGc = () => r({}); }), lane: new Promise((r) => { endLane = r; }) };
+    const deps = { allowTmpfs: true, batchRoot: root, dir: join(dir, "runs"), pollMs: 10, sched: null, orchestration: { breaker: null, maxDeferrals: 3 }, limits: null, io: { gh: async () => "o/r\n" },
+      sweepProbes: () => slow.sweep, gc: () => slow.gc, hygiene: { auto_gc: true, max_host_load_ratio: 0.8 },
+      leanModule: { runCore: async ({ issue }) => { ran.push(issue); await slow.lane; return { terminalReason: "merged", pr: 1, cost_usd: 0 }; } },
+      leanIo: { gh: async (a) => (a.includes("milestone") ? JSON.stringify({ milestone: null }) : a[0] === "repo" ? "main\n" : JSON.stringify({ body: "", labels: [] })), git: async (a) => (a[0] === "ls-remote" ? "abc\trefs/heads/staging\n" : "") } };
+    const d = await startDaemon({ dir, root, runBatch: (a) => runBatch({ ...a, daemon: true, deps }), log: () => {} });
+    try {
+      await until(() => ran.length === 1, 8000);
+      assert.equal(claimPid(b), process.pid, "the new daemon holds the claim");
+      endLane();
+      await until(() => b.readReport(), 8000);
+    } finally { endLane(); endSweep(); endGc(); await d.close(); }
+  });
+
+  // The runner this daemon hosts found a claim still alive (the old schedd was exiting) and left it; that process is dead now.
+  const stale = async (opts, act) => {
+    const dir = tmpDir("schedd-7010-"), root = join(dir, "batches"), id = "b20261222-000001-7010", b = seed(root, id), starts = [];
+    const runBatch = async ({ sink, signal }) => {
+      starts.push(id);
+      if (starts.length > 1) b.store.claimRunner();
+      sink.batch({ id, dir: b.dir });
+      return await new Promise((_, rej) => signal.addEventListener("abort", () => rej(Object.assign(new Error("stopped"), { code: "batch.stopped" }))));
+    };
+    const d = await startDaemon({ dir, root, runBatch, log: () => {}, ...opts });
+    try { await until(() => starts.length === 1); await act({ dir, id, b, starts }); } finally { await d.close(); }
+    assert.equal(claimPid(b), null, "a stopped daemon leaves no claim behind");
+  };
+
+  it("the watchdog re-hosts a hosted batch whose claim names a dead process, once", () => stale({ stallCheckMs: 30 }, async ({ b, starts }) => {
+    await until(() => starts.length === 2, 8000);
+    assert.equal(claimPid(b), process.pid);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(starts.length, 2);
+  }));
+
+  it("--resume takes the batch over from a dead runner", () => stale({ stallCheckMs: 600_000 }, async ({ dir, id, b, starts }) => {
+    const sock = await connectDaemon({ dir, spawnDaemon: null });
+    const got = [];
+    request(sock, { op: "attach", id, resume: true }, (m) => got.push(m)).catch(() => {});
+    await until(() => got.some((m) => m.type === "batch"), 8000);
+    assert.equal(starts.length, 2);
+    assert.equal(claimPid(b), process.pid);
+    sock.destroy();
+  }));
 });
 
 describe("schedd due timer (#4627)", () => {
