@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateForgeYaml, scanKeys, TOP_LEVEL, CLOSED } from "../config-schema.mjs";
@@ -56,6 +56,53 @@ describe("validateForgeYaml (#5315)", () => {
       for (const m of h[1].matchAll(/`([a-z_]+)(?:\.[a-z_.]+)?`/g)) if (!TOP_LEVEL.includes(m[1])) missing.add(m[1]);
     }
     assert.deepEqual([...missing], [], `documented sections missing from TOP_LEVEL: ${[...missing].join(", ")}`);
+  });
+});
+
+/** Index just past the ")" that closes the "(" at `open`. */
+function closeParen(src, open) {
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === "(") depth++;
+    else if (src[i] === ")" && --depth === 0) return i + 1;
+  }
+  return src.length;
+}
+
+/** Top-level forge.yaml keys a source text reads: `parseForgeYaml(...)?.key`, `v = parseForgeYaml(...)` then `v.key` in the same top-level block, `forgeYaml.key`, `readYamlMap|List(cwd, "key", ...)`. */
+function topLevelReads(src) {
+  const keys = new Set();
+  const collect = (text, re) => { for (const m of text.matchAll(re)) keys.add(m[1]); };
+  collect(src, /\breadYaml(?:Map|List)\(\s*\w+,\s*"([a-z_]+)"/g);
+  collect(src, /(?<![\w.$])forgeYaml\??\.([a-z_]+)\b(?!\()/g);
+  for (const call of src.matchAll(/\bparseForgeYaml\(/g)) {
+    const end = closeParen(src, call.index + call[0].length - 1);
+    const direct = /^\s*\??\.([a-z_]+)\b/.exec(src.slice(end, end + 80));
+    if (direct) { keys.add(direct[1]); continue; }
+    const name = /(\w+)\s*=\s*$/.exec(src.slice(Math.max(0, call.index - 60), call.index))?.[1];
+    if (!name) continue;
+    const stop = src.indexOf("\n}", end);
+    collect(src.slice(end, stop < 0 ? src.length : stop), new RegExp(`(?<![\\w.$])${name}\\??\\.([a-z_]+)\\b(?!\\()`, "g"));
+  }
+  return keys;
+}
+
+describe("engine reads vs TOP_LEVEL (#7016)", () => {
+  const reads = new Map(); // key -> first file that reads it
+  for (const f of readdirSync(join(root, "bin"), { recursive: true }).map(String).sort()) {
+    if (!f.endsWith(".mjs") || f.endsWith(".test.mjs") || /(^|[\\/])(tests|node_modules)[\\/]/.test(f)) continue;
+    for (const k of topLevelReads(readFileSync(join(root, "bin", f), "utf8"))) if (!reads.has(k)) reads.set(k, `bin/${f}`);
+  }
+  it("the scan sees each way the engine reads a section", () => {
+    for (const k of ["pages", "docs", "host", "freeze", "nightly", "milestone", "learned"]) assert.ok(reads.has(k), `scan no longer finds the read of "${k}"`);
+  });
+  it("every top-level key the engine reads is in TOP_LEVEL", () => {
+    const missing = [...reads].filter(([k]) => !TOP_LEVEL.includes(k)).map(([k, f]) => `${k} (${f})`);
+    assert.deepEqual(missing, [], `read by the engine but reported as unknown keys: ${missing.join(", ")}`);
+  });
+  it("accepts pages with design_only and capture, in block and flow form", () => {
+    assert.deepEqual(validateForgeYaml(BASE + 'pages:\n  design_only: ["web/app/**/page.tsx"]\n  capture: "npx forgedock capture-pages"\n'), []);
+    assert.deepEqual(validateForgeYaml(BASE + 'pages: { design_only: ["web/app/**/page.tsx"], capture: "npx forgedock capture-pages" }\n'), []);
   });
 });
 

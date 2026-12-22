@@ -3,7 +3,7 @@
 //
 // bin/config-schema.mjs — forge.yaml schema check (#5315). A setting nobody reads, or one the active engine path
 // ignores, must never be silent: `forgedock doctor` fails on it and a batch warns at start. Pure: text in, findings out.
-// The sections below mirror docs/CONFIG.md (bin/tests/config-schema.test.mjs fails when a documented section is missing here).
+// The sections below mirror docs/CONFIG.md (bin/tests/config-schema.test.mjs fails when a documented section, or one the engine source reads, is missing here).
 // Nested keys are only checked where a section is listed in CLOSED; elsewhere only the top level and typed keys are.
 
 import { parseForgeYaml } from "./forge-utils.mjs";
@@ -15,6 +15,9 @@ export const TOP_LEVEL = [
   "verification", "billing", "adaptive_scripts", "branding", "marketing", "acceptance_probe", "attribution", "autopilot",
   "deploy", "design", "gate", "experiment", "learned", "maintenance", "milestones", "pattern_feeds", "topology", "validate", "outcome_evidence", "northstar", "flow",
   "pages", // #7016: the page gate (parsePagesConfig, docs/CONFIG.md `pages.*`)
+  "docs", "launch_surfaces", "recurrence", "host", // readEnvConfig (#5419, #6280, #5751) and readHostFallback (#5652)
+  "nightly", "budget", "freeze", "plan", "classify", "risk", "forces", // managed release: bin/lean/release.mjs, release-status.mjs policyFromYaml
+  "milestone", // the active milestone line of bin/hooks/session-start.mjs
   "outcome_class", "outcome_escalation", "repeat_class", // #6920: post-merge repeat-class escalation (bin/lean/outcomeclass.mjs) and its aliases
 ];
 
