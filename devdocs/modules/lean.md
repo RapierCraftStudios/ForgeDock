@@ -4016,3 +4016,13 @@ Why: the #5986 budget did not stop AlterLab#44609 ($82.65, nothing merged). `app
 - Calibration, not a permanent shadow: owner decides after the report; until 2027-01-19. Exit metric: a rule is enforced only with 0 false positives over that window, else it is deleted.
 
 Tests: `attempts.test.mjs` "report-only wouldStop", `orchestrate-attempts.test.mjs` "report-only", `bin/stats/attempts.test.mjs` "report-only would-stop metrics".
+
+## Entry 2026-12-22 — a restarted schedd takes over a batch at once (#7010)
+
+Why: after the 1.88.0 upgrade restart the new schedd did resume the batch at once, but `runBatch` waited for the closed-issue probe sweep (~5 min) and the preflight GC (~4 min) before `orchestrate` wrote the `runner` claim and dispatched. For 10 minutes the claim named the dead schedd, the watchdog called the starting runner "alive but not dispatching", and `--resume` only attached to the same slow start.
+
+- `runBatch` claims the batch before those reads (unless a live foreign runner holds it). On a daemon resume the sweep (one per repo at a time) and the preflight GC run in the background; fresh starts and foreground runs still wait for them.
+- A hosted batch whose claim names a dead process (`store.runnerDead()`: the old schedd was still exiting when this one resumed) is re-hosted alone on the next watchdog tick, and at once by `--resume`.
+- schedd drops its own claim when a hosted run ends or is stopped, so a clean restart leaves no dead claim.
+
+Tests: `schedd.test.mjs` "#7010".

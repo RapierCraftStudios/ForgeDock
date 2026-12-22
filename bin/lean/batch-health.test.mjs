@@ -239,6 +239,12 @@ describe("#5314 dispatch stall and first-hour report", () => {
     assert.equal(stall(st(), { gates: [] }).detail, plain.detail);
   });
 
+  it("#7017: a hold the runner saved in the state is named in the stall", () => {
+    const r = stall({ ...st(), admissionHold: { code: "base.probe_pending", detail: "waiting for the base check" } }, { hosted: true });
+    assert.deepEqual(r.gates, ["base.probe_pending"]);
+    assert.match(r.detail, /admission held by base\.probe_pending: waiting for the base check/);
+  });
+
   it("ready pending issues, a free lane and no progress for the window: stalled, naming the batch's ready issues and who hosts", () => {
     const r = stall(st());
     assert.equal(r.code, "dispatch-stalled");
