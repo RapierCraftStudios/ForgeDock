@@ -6,15 +6,17 @@ import { classifyBaseRed, attribute, cachedBaseVerdict, recordBaseVerdict, probe
 
 const RESULT_FILE = "/result/baseprobe.json";
 const FAIL_RETRY_MS = 60_000;
+/** #7017: admissions wait at most this long without any verdict, across base moves; past it the probe runs behind them. */
+export const MAX_HOLD_MS = 10 * 60_000;
 
-/** The node program a probe sandbox runs: checks out `sha` in /work, runs each command, re-runs the red ones once (#6327), writes the runs to RESULT_FILE. */
+/** The node program a probe sandbox runs in its checkout (the start directory, #7017): checks out `sha`, runs each command, re-runs the red ones once (#6327), writes the runs to RESULT_FILE. */
 export const PROBE_PROGRAM = `
 const { execFileSync, spawnSync } = require("node:child_process"), fs = require("node:fs");
 const { sha, commands, timeoutMs, out } = JSON.parse(process.env.BASEPROBE_SPEC);
 // BASE_SHA / LANE_CHECK_BASE = the probed sha, as the host probe (runOnBase) sets them: diff-scoped guards then see an empty diff, not a false red
-const sh = (c) => spawnSync("sh", ["-c", c], { cwd: "/work", encoding: "utf8", timeout: timeoutMs, maxBuffer: 1 << 26, env: { ...process.env, BASE_SHA: sha, LANE_CHECK_BASE: sha } });
-try { execFileSync("git", ["checkout", "-q", "--detach", sha], { cwd: "/work" }); }
-catch { execFileSync("git", ["fetch", "-q", "origin", sha], { cwd: "/work" }); execFileSync("git", ["checkout", "-q", "--detach", sha], { cwd: "/work" }); }
+const sh = (c) => spawnSync("sh", ["-c", c], { encoding: "utf8", timeout: timeoutMs, maxBuffer: 1 << 26, env: { ...process.env, BASE_SHA: sha, LANE_CHECK_BASE: sha } });
+try { execFileSync("git", ["checkout", "-q", "--detach", sha]); }
+catch { execFileSync("git", ["fetch", "-q", "origin", sha]); execFileSync("git", ["checkout", "-q", "--detach", sha]); }
 const run = (command) => { const r = sh(command); const rc = r.error ? (r.error.code === "ETIMEDOUT" ? 124 : 127) : (r.status ?? 1); return { command, rc, output: String((r.stdout ?? "") + (r.stderr ?? "")).slice(-4000) }; };
 let runs = commands.map(run);
 const red = runs.filter((r) => r.rc !== 0).map((r) => r.command);
@@ -29,7 +31,7 @@ export function probeSpec({ repo, base, sha, commands, timeoutMs, env = {} }) {
   const spec = { sha, commands, timeoutMs, out: RESULT_FILE };
   return {
     id: probeJobId(repo, base, sha), batch: null, priority: "borrow", image: null,
-    repo: { slug: repo ?? null, url: repo ? `https://github.com/${repo}.git` : null, ref: sha },
+    repo: { slug: repo ?? null, url: repo ? `https://github.com/${repo}.git` : null, ref: base }, // #7017: the entrypoint clones with `--branch`, which takes no sha; the program checks out the exact sha
     cache: null, env: { ...env, BASEPROBE_SPEC: JSON.stringify(spec) },
     command: ["node", "-e", PROBE_PROGRAM], result_file: RESULT_FILE,
   };
@@ -58,11 +60,16 @@ const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Pool-backed counterpart of probeBase. Returns the verdict for the exact current base sha, `{pending: true, sha, red: false}` while the
- * sandbox job runs (admission waits, no stale verdict is served), or null when no evidence exists. Without a transport it is probeBase.
+ * sandbox job runs (admission waits, no stale verdict is served), or null when no evidence exists. #7017: once a probe of a sha failed,
+ * that sha stays null while retries run in the background, however slow the caller polls, and no wait without a verdict exceeds `maxHoldMs`. Without a transport it is probeBase.
  * Order: local cache, router cache, in-flight job, new job.
  */
-export function makePoolProbe({ transport = null, verdicts = null, fallback = {}, maxWaitMs = 30 * 60_000, pollMs = 5000, sleep = sleepMs, now = () => Date.now(), env = {} } = {}) {
+export function makePoolProbe({ transport = null, verdicts = null, fallback = {}, maxWaitMs = 30 * 60_000, pollMs = 5000, maxHoldMs = MAX_HOLD_MS, sleep = sleepMs, now = () => Date.now(), env = {} } = {}) {
   const jobs = new Map();
+  let heldSince = null; // first `pending` answer since the last verdict
+  const settle = (key, sha, job) => { if (jobs.get(key)?.sha === sha) jobs.set(key, { sha, ...job }); }; // a late job never replaces a newer sha's
+  const answered = (v) => { heldSince = null; return v; };
+  const hold = (sha) => { heldSince ??= now(); return now() - heldSince < maxHoldMs ? { pending: true, red: false, sha } : null; };
   async function work({ repo, base, commands, sha, git, timeoutMs }, key) {
     const spec = probeSpec({ repo, base, sha, commands, timeoutMs, env });
     try {
@@ -90,9 +97,9 @@ export function makePoolProbe({ transport = null, verdicts = null, fallback = {}
       const outputs = Object.fromEntries(baseRuns.filter((b) => cmds.includes(b.command)).map((b) => [b.command, b.output]));
       const verdict = recordBaseVerdict({ repo, base, sha, red: cmds.length > 0, att, commands: cmds, outputs, now: now() });
       await verdicts?.put({ repo, base, sha }, verdict);
-      jobs.set(key, { sha, verdict });
+      settle(key, sha, { verdict });
     } catch {
-      jobs.set(key, { sha, failedAt: now() }); // no evidence: not a red base
+      settle(key, sha, { failed: true, failedAt: now() }); // no evidence: not a red base
     } finally { transport.destroy?.(spec.id).catch?.(() => {}); }
   }
   return async function poolProbe({ repo, base, commands = [], readSha, git, timeoutMs } = {}) {
@@ -102,18 +109,19 @@ export function makePoolProbe({ transport = null, verdicts = null, fallback = {}
       const sha = String((await readSha()) ?? "").trim();
       if (!sha) return null;
       const local = cachedBaseVerdict({ repo, base, sha, now: now() });
-      if (local) return local;
+      if (local) return answered(local);
       const shared = verdicts ? await verdicts.get({ repo, base, sha }) : null;
-      if (shared) return recordBaseVerdict({ ...shared, repo, base, now: now() });
+      if (shared) return answered(recordBaseVerdict({ ...shared, repo, base, now: now() }));
       const key = `${repo ?? ""}\u0000${base}`, job = jobs.get(key);
       if (job?.sha === sha) {
-        if (job.verdict) return job.verdict;
-        if (job.pending) return { pending: true, red: false, sha };
+        if (job.verdict) return answered(job.verdict);
+        if (job.pending) return job.failed ? null : hold(sha);
         if (now() - job.failedAt < FAIL_RETRY_MS) return null;
       }
-      jobs.set(key, { sha, pending: true });
+      const failed = job?.sha === sha; // only a failed job of this sha gets here: its retry holds nothing
+      jobs.set(key, { sha, pending: true, failed });
       void work({ repo, base, commands, sha, git, timeoutMs }, key);
-      return { pending: true, red: false, sha };
+      return failed ? null : hold(sha);
     } catch { return null; }
   };
 }
