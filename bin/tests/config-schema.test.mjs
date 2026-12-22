@@ -19,6 +19,11 @@ describe("validateForgeYaml (#5315)", () => {
     assert.equal(f[0].level, "error");
     assert.match(f[0].message, /verifcation/);
   });
+  it("accepts the documented pages block (#7016), and still flags a section nothing reads", () => {
+    const pages = 'pages:\n  design_only:\n    - "web/src/app/**/page.tsx"\n  capture: "npx forgedock capture-pages"\n';
+    assert.deepEqual(validateForgeYaml(BASE + pages), []);
+    assert.deepEqual(codes(BASE + "community:\n  x: 1\n"), ["unknown-key:community"]);
+  });
   it("flags an unknown ci_local child (a typo'd extra_commands would be silent otherwise)", () => {
     assert.deepEqual(codes(BASE + "verification:\n  ci_local:\n    extra_command:\n      - x\n"), ["unknown-key:verification.ci_local.extra_command"]);
   });
