@@ -575,7 +575,7 @@ export function testPlanProblems(c, { required = false } = {}) {
 
 /** #5448: a requirement that starts as an imperative build verb is development work, not a prod-only measurement. */
 const DEV_WORK_RE = /^\W*(?:\w+\s+){0,2}?(?:find|fix|implement|develop|build|write|patch|add|change)\b/i;
-export function validateContract(c, issueText, { repro = false, pages = null, testPlan = false, readFile = null, baseFiles = null, reproRecipe = false, design = null } = {}) {
+export function validateContract(c, issueText, { repro = false, pages = null, testPlan = false, readFile = null, baseFiles = null, reproRecipe = false, design = null, probeGated = false } = {}) {
   const problems = [];
   if (!c || typeof c !== "object" || Array.isArray(c)) return { ok: false, problems: ["contract.json is missing or not a JSON object"] };
   linkTestPlanDeliverables(c); // #6266: a test_plan row's test file is linked to its requirement before the checks run
@@ -621,7 +621,7 @@ export function validateContract(c, issueText, { repro = false, pages = null, te
     else if (!DECISION_SOURCES.includes(k?.source)) problems.push(`${k.id}: decision source must be one of ${DECISION_SOURCES.join("|")}`);
   }
   for (const id of weakenedE2eDecisions(c)) problems.push(`${id}: a plan decision may not replace an e2e/integration check with mocked tests; run a real e2e check, or declare a \`forge-probe\` acceptance probe (#4399) that runs after promotion and reopens on failure`);
-  if (!Array.isArray(c.validate) || !c.validate.length) problems.push("the contract names no validate[] commands");
+  if (!Array.isArray(c.validate) || (!c.validate.length && !probeGated)) problems.push("the contract names no validate[] commands"); // probeGated (#6766): a thin lane's kept probes and declared checks gate it, so its contract may name none
   else for (const v of c.validate) {
     if (!v?.id || blank(v?.command)) { problems.push("validate entry without id or command"); continue; }
     const ref = movingBaseDiff(v.command);
