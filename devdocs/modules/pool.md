@@ -16,7 +16,7 @@ Rolling per-module knowledge log. Hard cap: 150 lines.
 - `free` is omitted (unknown: lanes launch as before) when an open agent has no ceiling or runs an engine behind the router's: `launch()` is what upgrades an idle stale agent, so a 0 there would hold its lanes for good.
 - A refusal while slots are free (image building, host busy) keeps its retry-in. Minutes queued on `free: 0` count toward `execution.capacity_fallback_after`.
 - Agent `/capacity` adds `host_disk_floor_gb` and `host_disk_reserved_gb`. A launch refused only because of a pending upgrade is `pool.upgrade_pending`, not `pool.host_lane_ceiling`; a host with lane limit 0 no longer hides another host's disk reason.
-- The floor is `host_disk_floor_gb` in the agent config or `forgedock pool policy` floors (default 25 GB); set it above any other disk guard on a shared host. Tests: `bin/tests/pool-lane-target.test.mjs`, `bin/lean/capwait.test.mjs`.
+- The floor is `host_disk_floor_gb` in the agent config, also settable live through router `PUT /agents/<name>/policy` `{floors: {host_disk_gb}}` (default 25 GB; the CLI has no flag for it); set it above any other disk guard on a shared host. Tests: `bin/tests/pool-lane-target.test.mjs`, `bin/lean/capwait.test.mjs`.
 
 ## Entry 2026-11-26 — project-deps image layer (#6038)
 `bin/pool/project-layer.mjs`. `deriveProjectDeps(worktree, fs)` returns `{ecosystems, lockfiles, node, python, files, hash}`: lockfiles come from depcache `detect`
