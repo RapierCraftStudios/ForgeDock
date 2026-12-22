@@ -383,6 +383,25 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
     return out;
   };
 
+  const rehostAt = new Map(); // #6471: in-memory floor between two re-hosts of one batch, held even when health.json cannot be written
+  // #6471: a wedged runner is stopped and resumed alone (its lanes keep running and are re-adopted); no other batch is interrupted.
+  const rehostBatch = async (id, stall, b) => {
+    const ent = hosted.get(id);
+    if (ent) {
+      ent.ac.abort();
+      let timer;
+      const settled = await Promise.race([ent.run?.then(() => true, () => true), new Promise((r) => { timer = setTimeout(() => r(false), stopMs); })]);
+      clearTimeout(timer);
+      if (!settled && runs.has(ent.run)) { log(`schedd: re-host ${id} deferred: the aborted runner did not stop within ${stopMs} ms (#6561)`); return; } // a successor beside a live runner would dispatch the batch twice
+      if (hosted.get(id) === ent) hosted.delete(id);
+    }
+    if (closing) return;
+    const started = host({ argv: ["--resume", id], cwd: process.cwd(), env: {}, keepBreaker: true });
+    starting.set(id, started);
+    started.catch((e) => { log(`schedd: re-host ${id} failed: ${e?.message ?? e}`); recordStallAlert(b, stall, { cause: `resume failed: ${String(e?.message ?? e).slice(0, 300)}` }); }).finally(() => starting.delete(id));
+  };
+  const deadRunner = (b) => ({ ready: b.pendingIssues(), code: "runner-dead", detail: "the runner claim names a dead process" }); // #7010
+
   const unhostedBatches = (now, minAgeMs = ORPHAN_AGE_MS) => findUnhostedAsync(root, { isHosted: (id) => hosted.has(id) || starting.has(id), now, minAgeMs });
 
   const handle = async (req, send) => {
@@ -665,24 +684,6 @@ export async function startDaemon({ dir = schedDir(), runBatch, idleMs = Number(
   // alert is recorded (health.json, status, sched show); every batch also gets its first-hour report once, without operator action.
   const rehostedStall = new Map();
   // #5806: a hosted batch whose runner is alive but makes no progress (a wedged setup read, a hung child) is recovered per batch (#6471).
-  const rehostAt = new Map(); // #6471: in-memory floor between two re-hosts of one batch, held even when health.json cannot be written
-  // #6471: a wedged runner is stopped and resumed alone (its lanes keep running and are re-adopted); no other batch is interrupted.
-  const rehostBatch = async (id, stall, b) => {
-    const ent = hosted.get(id);
-    if (ent) {
-      ent.ac.abort();
-      let timer;
-      const settled = await Promise.race([ent.run?.then(() => true, () => true), new Promise((r) => { timer = setTimeout(() => r(false), stopMs); })]);
-      clearTimeout(timer);
-      if (!settled && runs.has(ent.run)) { log(`schedd: re-host ${id} deferred: the aborted runner did not stop within ${stopMs} ms (#6561)`); return; } // a successor beside a live runner would dispatch the batch twice
-      if (hosted.get(id) === ent) hosted.delete(id);
-    }
-    if (closing) return;
-    const started = host({ argv: ["--resume", id], cwd: process.cwd(), env: {}, keepBreaker: true });
-    starting.set(id, started);
-    started.catch((e) => { log(`schedd: re-host ${id} failed: ${e?.message ?? e}`); recordStallAlert(b, stall, { cause: `resume failed: ${String(e?.message ?? e).slice(0, 300)}` }); }).finally(() => starting.delete(id));
-  };
-  const deadRunner = (b) => ({ ready: b.pendingIssues(), code: "runner-dead", detail: "the runner claim names a dead process" }); // #7010
   let watching = false;
   const watchBatches = async () => {
     if (closing || watching) return;
