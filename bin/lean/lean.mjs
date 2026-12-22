@@ -481,6 +481,7 @@ export async function runCore(o) {
   const sessionCosts = new Map(); // #4407: session id -> last reported cumulative cost
   let sessionId = null;
 
+  let issueCap = null, lastBlocker = null; // #7033: the issue's cost and reviewer cap (makeIssueCap), set at intake when the caller passes issueCaps
   let ciVerifies = 0, ciMergeFixRounds = 0; // #6203: counted off the run-log events for the MERGE_LEDGER record
   const ev = (e) => { if (e?.event !== "LANE_STAGE") stageRep?.touch(); if (e?.event === "CI_VERIFY") ciVerifies++; else if (e?.event === "CI_FIX_ROUND") { if (e.trigger === "merge") ciMergeFixRounds++; } if (e?.event === "CONFORMANCE" && e.failures?.length) lastBlocker = `review ${e.state} (${[...new Set(e.failures)].join(", ")})`; return appendEvent(dir, issue, e, { repo }); }; // #4432: the run log is keyed by repo + issue
   const fixTrunc = (t) => ev({ event: "FIX_PROMPT_TRUNCATED", ...t }); // #6734
@@ -492,7 +493,6 @@ export async function runCore(o) {
   };
   const expTag = armed.tag; // #4629: same arm for the whole run; #5206: plus the applied overrides
   let ctxKind; // #6423: issue kind of a contextual-router lane, carried on RUN_TERMINAL so later decisions can warm-start per context
-  let issueCap = null, lastBlocker = null; // #7033: the issue's cost and reviewer cap (makeIssueCap), set at intake when the caller passes issueCaps
   const decisionLog = []; // #6421: every DECISION_LOG of the lane, carried on RUN_TERMINAL and MERGE_LEDGER
   const emit = async (rec) => { try { await emitTelemetry?.({ ...rec, issue }); } catch { /* never fails a run */ } };
   if (expTag.arm && o.experiment) { try { const dec = experimentDecision(o.experiment, expTag.arm, o.issue); decisionLog.push(dec); ev(dec); await emit(dec); } catch { /* #6421 */ } }
