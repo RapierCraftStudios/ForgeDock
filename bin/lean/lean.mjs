@@ -3147,9 +3147,10 @@ export async function runCore(o) {
         let tc = null;
         if (!fallback) {
           const lightArgs = { title: iss.title, issueText, result: (await readResult()) ?? result, files: thinFiles, predictedFiles: null };
-          const ok = (c) => validateContract(c, issueText, { repro: false, pages: pagesConfig, design: designConfig, baseFiles: null, testPlan: false })?.ok;
+          const problemsOf = (c) => { const v = validateContract(c, issueText, { repro: false, pages: pagesConfig, design: designConfig, baseFiles: null, testPlan: false, probeGated: true }); return v?.ok ? [] : (v?.problems ?? ["not validated"]); };
           tc = thinContract({ probes: [], ...lightArgs }); // declared-check rows only: probe commands point into runTmp, which dies with the run, so a rerun of the posted contract would execute dead paths. thinRecheck runs the kept probes itself.
-          if (!ok(tc)) { tc = null; fallback = "contract_invalid"; }
+          const bad = problemsOf(tc);
+          if (bad.length) { ev({ event: "THIN_CONTRACT_INVALID", problems: bad }); tc = null; fallback = "contract_invalid"; } // the reason is logged: a silent fallback here hid that no live lane finished thin
         }
         if (fallback) {
           thinFallback = fallback; thinFell = true;

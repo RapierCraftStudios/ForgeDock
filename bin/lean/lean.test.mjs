@@ -18,7 +18,7 @@ import { join } from "node:path";
 import os from "node:os";
 import { syncBuiltinESMExports } from "node:module";
 import { diffTouchesGuard } from "./basered.mjs";
-import { parseManifest, readThinArtifact } from "./thin.mjs";
+import { parseManifest, readThinArtifact, thinBuildPrompt } from "./thin.mjs";
 import { runCore, contractHash, isProtectedLaneBranch, classifyBlock, builderFixable, poolFullReset } from "./lean.mjs";
 import { parseFactsComment, normaliseFacts, renderFactsRecord, FACTS_MARKER } from "./facts.mjs";
 import { makeLedger } from "./ledger.mjs";
@@ -11645,6 +11645,34 @@ describe("thin lane (#6766)", () => {
     const att = events(dir, "PHASE_ATTEMPT_USAGE");
     assert.ok(att.some((e) => e.phase === "tester" && e.trigger === "thin_tester"));
     assert.ok(att.some((e) => e.trigger === "thin_probe"), "the feedback round is costed as a thin_probe attempt of the same session");
+  });
+
+  describe("#6766 a thin lane finishes thin on the result its own prompt asks for", () => {
+    /** The result.json literal of thinBuildPrompt, never a hand-written one: a richer fixture hid that every live thin lane fell back (contract_invalid). */
+    const PROMPTED = JSON.parse(/Finally write \S+: (\{.*?\})\. /.exec(thinBuildPrompt(7))[1]);
+    for (const [name, extra] of [["local", {}], ["remote", { placement: { where: "remote", reason: "mode remote" } }]]) {
+      it(`${name}: probes pass, the contract is frozen as derived: thin, and no plan, build or review runs again`, async () => {
+        const w = tworld({ result: PROMPTED, probes: { p1: { base: 1, head: [0] } } }), dir = tmpDir("thin-");
+        const r = await run(w, { dir, ...THIN, ...extra });
+        assert.deepEqual(events(dir, "THIN_STOP").map((e) => e.reason), ["all_pass"]);
+        assert.deepEqual(events(dir, "CONTRACT_FROZEN").map((e) => e.derived), ["thin"]);
+        assert.deepEqual(events(dir, "LIGHT_UPGRADE"), [], "no upgrade to the full lane");
+        assert.equal(builders(w).length, 1, "the thin build is the only builder call");
+        assert.equal(reviewers(w).length, 0, "no reviewer call");
+        const log = readLog(dir, 7), after = log.slice(log.findIndex((e) => e.event === "THIN_STOP") + 1);
+        assert.deepEqual(after.filter((e) => e.event === "PHASE_ATTEMPT_USAGE"), [], "no model session after the probes passed");
+        assert.equal(r.terminalReason, "merged"); assert.equal(w.merges.length, 1);
+        const term = events(dir, "RUN_TERMINAL")[0];
+        assert.deepEqual([term.lane_mode, term.thin_fallback, term.thin_stop], ["thin", null, "all_pass"]);
+      });
+    }
+    it("a contract the thin gate cannot carry still falls back to today's gates", async () => {
+      const w = tworld({ result: PROMPTED, body: `${BODY}\n\n## Acceptance criteria\n- [ ] Error rate stays below 1% for 7 days after deploy`, probes: { p1: { base: 1, head: [0] } } }), dir = tmpDir("thin-");
+      await run(w, { dir, ...THIN });
+      assert.ok(!events(dir, "CONTRACT_FROZEN").some((e) => e.derived === "thin"));
+      assert.equal(events(dir, "RUN_TERMINAL")[0].thin_fallback, "contract_invalid");
+      assert.match(events(dir, "THIN_CONTRACT_INVALID")[0].problems.join("; "), /needs time or production to observe/, "the reason is on the run log");
+    });
   });
 
   it("an all-green first run needs no feedback round: one builder call, one THIN_ROUND", async () => {

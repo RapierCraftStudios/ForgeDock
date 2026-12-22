@@ -39,7 +39,7 @@ export const KINDS = {
 const READ_ONLY = ["smoke", "verify"];
 export const CANARY = { low: { steps: [100], wait_s: 0 }, medium: { steps: [10, 100], wait_s: 120 }, high: { steps: [10, 50, 100], wait_s: 300 } };
 export const STAGES_KEY = "deploy_stages";
-export const ENGINE_KEYS = ["enabled", "live_release_command", "stage_timeout_s", "colour", "services", "canary", "rollback", "stages"];
+export const ENGINE_KEYS = ["enabled", "live_release_command", "close_requires_check", "stage_timeout_s", "colour", "services", "canary", "rollback", "stages"];
 const STAGE_KEYS = ["id", "kind", "run", "workflow", "inputs", "needs", "services", "check", "outputs_command", "timeout_s"];
 const PART_NAMES = { def: "stage definition", paths: "files matching inputs", services: "service digests or config", needs: "an earlier stage it needs changed", base: "live baseline or colour" };
 

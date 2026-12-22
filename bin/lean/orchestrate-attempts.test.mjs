@@ -101,3 +101,36 @@ describe("#6334 contract-class failures are recorded", () => {
     assert.ok(JSON.stringify(ledger).includes("contract.invalid"), JSON.stringify(ledger).slice(0, 300));
   });
 });
+
+describe("report-only: would the recovery have been stopped", () => {
+  const REG = (d) => ({ terminalReason: "needs-human", code: "conformance.regression", detail: `does not conform after 3 builder resumes\n- ${d}`, cost_usd: 10 });
+  const go = (store, a, script, extra = {}) => {
+    const updates = []; let k = 0;
+    return orchestrate({ issues: [1], parallel: 1, pollMs: 5, store, readBody: async () => "", recovery: { maxAttempts: 1 }, attempts: a, onUpdate: (r) => updates.push(r), runOne: async () => script[k++], ...extra })
+      .then((rows) => ({ rows, ran: k, would: updates.filter((u) => u.event === "attempts.would_stop") }));
+  };
+  it("AlterLab#44609: 4 lanes in 2 recovery chains are all counted, every recovery still runs, enforcement still counts 2", async () => {
+    const store = memStore(), h = { v: "H1" }, a = seam(h);
+    const one = await go(store, a, [REG("a"), REG("b")]);
+    assert.equal(one.ran, 2);
+    assert.deepEqual(one.would.map((w) => w.rules), [["regression"]]);
+    h.v = "H2"; let reg = store.peek().attempts[1]; // a later batch knows only the register
+    const b2 = memStore(), two = await go(b2, { ...a, load: async () => reg }, [REG("c"), REG("d")]);
+    assert.equal(two.ran, 2, "report-only: the recovery ran");
+    assert.deepEqual(two.would.map((w) => [w.rules, w.lanes]), [[["repeat", "regression", "budget"], 3]]);
+    const l = b2.peek().attempts[1];
+    assert.equal(l.attempts, 2); assert.equal(l.signatures.length, 2);
+    assert.deepEqual(l.lanes.map((x) => !!x.recovered), [true, false, true, false]);
+  });
+  it("a recovery that merges writes no ledger, and a failed register read does not seed one", async () => {
+    const store = memStore(), a = seam({ v: "H1" }, { load: async () => null });
+    const r = await go(store, a, [REG("a"), MERGED]);
+    assert.equal(r.rows[0].outcome, "merged");
+    assert.equal(store.peek().attempts, undefined);
+    assert.equal(a.mirrored.length + a.notes.length, 0);
+  });
+  it("a throwing load never blocks the recovery", async () => {
+    const r = await go(memStore(), seam({ v: "H1" }, { load: async () => { throw new Error("gh down"); } }), [REG("a"), MERGED]);
+    assert.equal(r.rows[0].outcome, "merged");
+  });
+});

@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import { parseContractComment } from "./render.mjs";
 import { AMENDMENT_ERROR_RE } from "./amendment-schema.mjs";
+import { recoveryClassOf } from "../engine/outcome-codes.mjs";
 import { postUpsert, findLeading, engineCommentCount } from "./statuscomment.mjs";
 
 export const ATTEMPTS_MARKER = "FORGE:ATTEMPTS";
@@ -43,7 +44,7 @@ export const emptyLedger = () => ({ attempts: 0, signatures: [], lastInputHash: 
 export function normalizeLedger(x) {
   if (!x || typeof x !== "object") return emptyLedger();
   return { attempts: Number.isInteger(x.attempts) && x.attempts > 0 ? x.attempts : 0, signatures: Array.isArray(x.signatures) ? x.signatures.map((s) => ({ ...s, sig: String(s?.sig ?? "") })) : [],
-    lastInputHash: typeof x.lastInputHash === "string" ? x.lastInputHash : null, spend: Number(x.spend) > 0 ? Number(x.spend) : 0, ...(Number.isInteger(x.comments) && x.comments >= 0 ? { comments: x.comments } : {}), ...(x.escalated ? { escalated: x.escalated } : {}), ...(x.hostPin ? { hostPin: true } : {}) };
+    lastInputHash: typeof x.lastInputHash === "string" ? x.lastInputHash : null, spend: Number(x.spend) > 0 ? Number(x.spend) : 0, ...(Number.isInteger(x.comments) && x.comments >= 0 ? { comments: x.comments } : {}), ...(x.escalated ? { escalated: x.escalated } : {}), ...(x.hostPin ? { hostPin: true } : {}), ...(Array.isArray(x.lanes) ? { lanes: x.lanes.map((s) => ({ sig: String(s?.sig ?? ""), ...(s?.recovered ? { recovered: true } : {}) })) } : {}) };
 }
 
 /** `{maxAttempts, maxIdentical}` from the orchestration config (posint, else the defaults 4 and 2). */
@@ -59,13 +60,37 @@ export function blockerSignature({ code = null, detail = "", contractHash = null
 /** A credentials block naming ops_credentials is pinned to the host on readmit. */
 export const isCredentialsBlock = (detail) => /ops_credentials/i.test(String(detail ?? "")) && /credential/i.test(String(detail ?? ""));
 
+/**
+ * Report-only: every failed lane, including one an automatic recovery followed. `attempts` and `signatures` (which enforce) count only the
+ * final failure of a recovery chain, so AlterLab#44609 ran 4 full lanes and read as 2. A ledger written before `lanes` starts from its signatures.
+ */
+export const lanesOf = (ledger) => ledger?.lanes ?? (ledger?.signatures ?? []).map((s) => ({ sig: String(s?.sig ?? "") }));
 export function recordFailure(ledger, { signature, hash = null, spend = 0, run = null, blocker = null, output = null }) {
   const l = normalizeLedger(ledger);
   const changed = hash && l.lastInputHash && hash !== l.lastInputHash; // a new input starts a new escalation window, the lifetime counters stay
   const { escalated, ...rest } = l;
   const cls = failureClass(String(signature ?? "").split("|")[0], String(signature ?? "").split("|").slice(1).join("|"));
   const pin = l.hostPin || (blocker && isCredentialsBlock(blocker.detail)); // `comments` (the engine comment count seen at the last mirror) rides along
-  return { ...rest, ...(pin ? { hostPin: true } : {}), ...(escalated && !changed ? { escalated } : {}), attempts: l.attempts + 1, signatures: [...l.signatures, { sig: String(signature ?? ""), ...(cls ? { cls } : {}), ...(output ? { out: output } : {}), ...(hash ? { hash } : {}), ...(run ? { run } : {}), ...(blocker ? { blocker } : {}) }], lastInputHash: hash ?? l.lastInputHash, spend: Math.round((l.spend + (Number(spend) || 0)) * 1e6) / 1e6 };
+  return { ...rest, lanes: [...lanesOf(l), { sig: String(signature ?? "") }], ...(pin ? { hostPin: true } : {}), ...(escalated && !changed ? { escalated } : {}), attempts: l.attempts + 1, signatures: [...l.signatures, { sig: String(signature ?? ""), ...(cls ? { cls } : {}), ...(output ? { out: output } : {}), ...(hash ? { hash } : {}), ...(run ? { run } : {}), ...(blocker ? { blocker } : {}) }], lastInputHash: hash ?? l.lastInputHash, spend: Math.round((l.spend + (Number(spend) || 0)) * 1e6) / 1e6 };
+}
+
+/** The ledger with one failed lane that is about to be recovered (a new object); nothing that enforces changes. */
+export function recordRecovered(ledger, signature) {
+  const l = normalizeLedger(ledger);
+  return { ...l, lanes: [...lanesOf(l), { sig: String(signature ?? ""), recovered: true }] };
+}
+/**
+ * Report-only: the rules that would have stopped the automatic recovery about to start. Never consulted to stop a lane.
+ * `repeat`: the last two failed lanes ended on the same code, environment (mechanical) codes excepted. `regression`: the lane ended
+ * conformance.regression. `budget`: today's limits (`breach`), had they counted recovered lanes.
+ */
+export function wouldStop(ledger, cfg) {
+  const l = normalizeLedger(ledger), lanes = lanesOf(l), codeOf = (s) => (s ? s.sig.split("|")[0] : "");
+  const code = codeOf(lanes.at(-1)), rules = [];
+  if (code && code === codeOf(lanes.at(-2)) && recoveryClassOf({ code }) !== "mechanical") rules.push("repeat");
+  if (code === "conformance.regression") rules.push("regression");
+  if (breach({ attempts: lanes.length, signatures: lanes }, cfg)) rules.push("budget");
+  return rules;
 }
 
 /** The breach of the lifetime budget, or null: attempts reached the cap, or one signature reached `maxIdentical` failures. */

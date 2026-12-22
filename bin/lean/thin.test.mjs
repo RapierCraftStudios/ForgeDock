@@ -176,6 +176,13 @@ describe("thinContract", () => {
     assert.equal(v.ok, true, v.problems?.join("; "));
   });
   it("without probes it equals the light contract", () => assert.deepEqual(thinContract(base).validate, [{ id: "V1", command: "node --test a.test.mjs" }]));
+  it("#6766 a result with no test commands is valid only when the probes gate the lane", () => {
+    const c = thinContract({ ...base, result: { status: "fixed", summary: "one line" } });
+    assert.deepEqual(c.validate, []);
+    assert.deepEqual(validateContract(c, ISSUE, { repro: false }).problems, ["the contract names no validate[] commands"]);
+    assert.equal(validateContract(c, ISSUE, { repro: false, probeGated: true }).ok, true);
+    assert.equal(validateContract({ ...c, validate: undefined }, ISSUE, { repro: false, probeGated: true }).ok, false, "a missing validate[] is still malformed");
+  });
   it("probeCommand quotes odd paths", () => assert.equal(probeCommand({ file: "a'b.sh", dir: "/d/" }), `TREE="$PWD" bash '/d/a'\\''b.sh'`));
 });
 

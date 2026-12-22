@@ -18,6 +18,10 @@ export function makeCapWait({ now = Date.now } = {}) {
   return {
     /** A launch of `issue` was refused for capacity. */
     refused(issue, reason = null) { if (!since.has(issue)) since.set(issue, now()); if (reason) reasons.set(issue, reason); else reasons.delete(issue); },
+    /** True while `issue` waits for capacity. */
+    waiting: (issue) => since.has(issue),
+    /** Ms `issue` has waited since its refusal (0 when it is not waiting). */
+    waitedMs(issue) { return since.has(issue) ? Math.max(0, now() - since.get(issue)) : 0; },
     /** True while a refused `issue` must keep waiting: the sampled pool reports no free slot. */
     blocked(issue, cap) {
       if (!since.has(issue)) return false;
