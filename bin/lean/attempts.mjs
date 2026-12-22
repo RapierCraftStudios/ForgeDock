@@ -45,6 +45,7 @@ const sigClass = (s) => s.cls ?? (s.sig.includes("|") ? failureClass(s.sig.split
 /** Hash of a failure's whole output with numbers and hex ids normalised: two identical validate outputs hash alike. */
 export const outputHash = (d) => (String(d ?? "").trim() ? sha(String(d).replace(/\b[0-9a-f]{7,40}\b/g, "").replace(/\d+/g, "#").replace(/\s+/g, " ").trim()) : null);
 
+export const isCapCode = (code) => code === OUTCOME_CODES.BUDGET_ISSUE_USD || code === OUTCOME_CODES.BUDGET_ISSUE_REVIEWS;
 export const emptyLedger = () => ({ attempts: 0, signatures: [], lastInputHash: null, spend: 0 });
 export function normalizeLedger(x) {
   if (!x || typeof x !== "object") return emptyLedger();
@@ -54,11 +55,12 @@ export function normalizeLedger(x) {
 
 /** `{maxAttempts, maxIdentical}` from the orchestration config (posint, else the defaults 4 and 2). */
 export const budgets = (cfg) => ({ maxAttempts: Number(cfg?.maxAttempts) >= 1 ? Math.floor(cfg.maxAttempts) : DEFAULT_ISSUE_ATTEMPTS, maxIdentical: Number(cfg?.maxIdentical) >= 1 ? Math.floor(cfg.maxIdentical) : DEFAULT_MAX_IDENTICAL });
+/** #7033: `orchestration.max_usd_per_issue` / `max_reviews_per_issue` (defaults $10 and 20) as the lane and the attempts ledger take them. */
+export const issueCapsOf = (orch) => ({ maxUsd: orch.maxUsdPerIssue, maxReviews: orch.maxReviewsPerIssue });
 /** #7033: `{maxUsd, maxReviews}` (positive, else the defaults $10 and 20). */
 export const capsOf = (cfg) => ({ maxUsd: Number(cfg?.maxUsd) > 0 ? Number(cfg.maxUsd) : DEFAULT_MAX_USD, maxReviews: Number(cfg?.maxReviews) >= 1 ? Math.floor(cfg.maxReviews) : DEFAULT_MAX_REVIEWS });
 
 const micro = (x) => Math.round(x * 1e6) / 1e6;
-export const isCapCode = (code) => code === OUTCOME_CODES.BUDGET_ISSUE_USD || code === OUTCOME_CODES.BUDGET_ISSUE_REVIEWS;
 /** #7033: an issue's lifetime `{usd, reviews}`. A ledger written before `usd` existed starts from its failed lanes' `spend`. */
 export const lifetimeOf = (ledger) => { const l = normalizeLedger(ledger); return { usd: Math.max(l.usd ?? 0, l.spend), reviews: l.reviews ?? 0 }; };
 /** The ledger with its lifetime totals raised to `t` (they never go down, so a stale copy cannot erase spend). */

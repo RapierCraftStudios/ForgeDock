@@ -63,7 +63,7 @@ import { parseCiPrecheckConfig } from "./lean/ci-precheck.mjs";
 import { OUTCOME_CODES } from "./engine/outcome-codes.mjs";
 import { USER_ERRORS } from "./help-text.mjs";
 import * as batchHealth from "./lean/batch-health.mjs";
-import { makeAttemptsSeam, DEFAULT_MAX_USD, DEFAULT_MAX_REVIEWS } from "./lean/attempts.mjs";
+import { makeAttemptsSeam, issueCapsOf, DEFAULT_MAX_USD, DEFAULT_MAX_REVIEWS } from "./lean/attempts.mjs";
 import { cmpVersion } from "./pool/version.mjs";
 import { defaultMinLaneEngine, allStaleLine } from "./lean/engine-skew.mjs";
 import * as _autoChildren from "./lean/autochildren.mjs";
@@ -3605,8 +3605,6 @@ export function readAutoChildren(cwd = process.cwd()) {
   return { mode: _autoChildren.parseAutoMode(o.auto_add_children), pollS: _autoChildren.parsePollS(o.auto_add_children_poll_s) };
 }
 
-/** #7033: `orchestration.max_usd_per_issue` / `max_reviews_per_issue` (defaults $10 and 20) as the lane and the attempts ledger take them. */
-const issueCapsOf = (orch) => ({ maxUsd: orch.maxUsdPerIssue, maxReviews: orch.maxReviewsPerIssue });
 /**
  * forge.yaml `orchestration.breaker` ({errors, window_min}; default 3 engine-errors in 30 min; errors 0 turns it off),
  * `orchestration.max_deferrals` (default 3) and `orchestration.global_parallel` (#4191: host-wide lane cap; unset = none). The parser flattens one nested level, so the breaker keys arrive as
