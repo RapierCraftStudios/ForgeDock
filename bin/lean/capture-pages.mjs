@@ -15,13 +15,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { routeSlug } from "./page-capture.mjs";
 
-export const USAGE = `usage: forgedock capture-pages [--cwd <dir>] [--dev <command>] [--query <a=b&c=d>] [--param <name>=<value>]... [--allow <regex>]... [--timeout <s>]
+export const USAGE = `usage: forgedock capture-pages [--cwd <dir>] [--dev <command>] [--query <a=b&c=d>] [--param <name>=<value>]... [--allow <text>]... [--timeout <s>]
 Screenshots the changed pages for the page gate; set it as forge.yaml \`pages.capture\`. Runs only inside a lane sandbox.
   --cwd      the web app's directory (default: .)
   --dev      dev server command; {port} is replaced (default: npx next dev -p {port})
   --query    query string added to every route, e.g. a fixture switch (seed=busy)
   --param    value of a dynamic segment: keyId=key-1 fills /keys/[keyId]
-  --allow    text that is not an error or empty state although it reads like one (case-insensitive)
+  --allow    part of a text that is not an error or empty state although it reads like one (any case)
   --timeout  seconds for the whole run (default 600)
 Reads FORGE_PAGE_ROUTES, FORGE_PAGE_VIEWPORTS and FORGE_CAPTURE_DIR, which the engine sets.`;
 
@@ -40,9 +40,8 @@ export function parseCaptureArgs(argv, env = {}) {
       const eq = v.indexOf("=");
       if (eq < 1 || eq === v.length - 1) throw new Error(`--param needs name=value, got ${v}`);
       o.params[v.slice(0, eq)] = v.slice(eq + 1);
-    } else if (m[1] === "allow") {
-      try { o.allow.push(new RegExp(v, "i")); } catch { throw new Error(`--allow is not a valid regex: ${v}`); }
-    } else if (m[1] === "timeout") {
+    } else if (m[1] === "allow") o.allow.push(v);
+    else if (m[1] === "timeout") {
       o.timeoutS = Number(v);
       if (!(o.timeoutS > 0)) throw new Error("--timeout needs a number of seconds");
     } else o[m[1]] = m[1] === "query" ? v.replace(/^\?/, "") : v;
@@ -110,10 +109,11 @@ const ERROR_TEXT = [
 const EMPTY_TEXT = [/^no .{1,50} (?:yet|found|available|to (?:show|display))\b/i, /^nothing (?:here|to show|to see|yet)\b/i, /^you (?:have no|haven't|don't have any)\b/i];
 /**
  * Why the rendered content is not the real page, or null: an error, empty or loading state is a valid 200 page but no visual evidence.
- * `seen` is what PROBE returns: {alerts, texts, main: the main region's texts, blank, busy}. `allow`: regexes of text that is fine. Pure.
+ * `seen` is what PROBE returns: {alerts, texts, main: the main region's texts, blank, busy}. `allow`: parts of texts that are fine (plain text, any case). Pure.
  */
 export function stateProblem(seen, allow = []) {
-  const clean = (l) => (l ?? []).map((t) => t.replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, " ").trim()).filter((t) => t && !allow.some((a) => a.test(t)));
+  const norm = (t) => t.replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, " ").trim(), fine = allow.map((a) => norm(a).toLowerCase()).filter(Boolean);
+  const clean = (l) => (l ?? []).map(norm).filter((t) => t && !fine.some((a) => t.toLowerCase().includes(a)));
   const quote = (t) => `"${t.slice(0, 100)}"`, hit = (l, res) => l.find((t) => t.length <= 160 && res.some((x) => x.test(t)));
   const err = clean(seen.alerts)[0] ?? hit(clean(seen.texts), ERROR_TEXT);
   if (err) return `shows an error state: ${quote(err)}`;
