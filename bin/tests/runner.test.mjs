@@ -2852,6 +2852,11 @@ describe("runCliBackend attaches resetAt to CLI_BACKEND_FAILED on a session-limi
 // ---------------------------------------------------------------------------
 
 describe("parseSessionLimitResetEpochMs (forge#2524)", () => {
+  it("extracts the pool relay's `resets at <ISO>` as the instant alone, so a message built from it never reads `resets at at`", () => {
+    assert.equal(extractSessionLimitResetTime("usage limit hit; resets at 2026-12-15T08:00:00.000Z\n"), "2026-12-15T08:00:00.000Z");
+    assert.equal(extractSessionLimitResetTime("You've hit your session limit · resets 12:50am (Asia/Calcutta)"), "12:50am (Asia/Calcutta)");
+    assert.equal(extractSessionLimitResetTime("usage limit hit; resets at unknown\n"), "at unknown", "only an ISO instant loses its `at`");
+  });
   it("reads the pool relay's exact UTC instant (`resets at <ISO>`), extracted as `at <ISO>`", () => {
     assert.equal(parseSessionLimitResetEpochMs("at 2026-12-15T08:00:00.000Z"), Date.parse("2026-12-15T08:00:00.000Z"));
     assert.equal(parseSessionLimitResetEpochMs("2026-12-15T08:00Z"), Date.parse("2026-12-15T08:00Z"));
