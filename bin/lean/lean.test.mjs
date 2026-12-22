@@ -12297,3 +12297,69 @@ describe("thin lane (#6766)", () => {
     assert.ok(w.comments.some((c) => /verify\.probes and lean\.lane_mode thin are both on/.test(c)));
   });
 });
+
+describe("#7033 hard cap on cost and reviewer sessions per issue", () => {
+  /** The world plus a register that keeps the FORGE:ATTEMPTS comment (and its edits) across lanes. */
+  const register = (o = {}) => {
+    const w = world({ viewComments: [], ...o }), view = w.io.gh, reg = o.viewComments ?? [];
+    w.reg = reg;
+    w.io.gh = async (a, opts) => {
+      if (a[0] === "issue" && a[1] === "view" && a.at(-1).includes("comments")) return JSON.stringify({ ...JSON.parse(await view(a, opts)), comments: reg });
+      const at = a.findIndex((x) => /^(body=)?<!-- FORGE:ATTEMPTS/.test(x));
+      if (at < 0) return view(a, opts);
+      const body = a[at].replace(/^body=/, "");
+      if (a[0] === "api") { reg.find((c) => c.url.endsWith("-8000")).body = body; return "{}"; }
+      reg.push({ body, url: "https://github.com/o/r/issues/7#issuecomment-8000", authorAssociation: "MEMBER", author: { login: "forge" } });
+      return "https://github.com/o/r/issues/7#issuecomment-8000\n";
+    };
+    return w;
+  };
+  const ledger = (w) => JSON.parse(/FORGE:ATTEMPTS (\{.*\})/.exec(w.reg.find((c) => /FORGE:ATTEMPTS/.test(c.body)).body)[1]);
+  const seeded = (l) => [{ body: `<!-- FORGE:ATTEMPTS ${JSON.stringify(l)} -->`, url: "https://github.com/o/r/issues/7#issuecomment-8000", authorAssociation: "MEMBER", author: { login: "forge" } }];
+  const human = (w) => w.comments.filter((c) => c.includes("<!-- FORGE:NEEDS_HUMAN -->"));
+  const sessions = (w) => w.calls.filter((c) => c[0] === "runner").length;
+  const labelled = (w) => w.edits.some((a) => a.includes("needs-human"));
+
+  it("cost: stops before the next session, pushes the branch, labels and comments once with the totals", async () => {
+    const w = register(); // plan $0.10 + implement $0.10, then the reviewer would start
+    const r = await run(w, { issueCaps: { maxUsd: 0.2, maxReviews: 20 } });
+    assert.equal(r.terminalReason, "needs-human"); assert.equal(r.code, "budget.issue_usd");
+    assert.equal(builders(w).length, 2); assert.equal(reviewers(w).length, 0);
+    assert.equal(human(w).length, 1);
+    assert.match(human(w)[0], /cost limit \(`orchestration\.max_usd_per_issue`\)[\s\S]*\$0\.20 of \$0\.20, 0 of 20 reviewer sessions[\s\S]*feat\/issue-7-lean/);
+    assert.ok(labelled(w)); assert.ok(w.pushes > 0, "the work is pushed"); assert.equal(w.merges.length, 0);
+    assert.deepEqual([ledger(w).usd, ledger(w).capped], [0.2, "budget.issue_usd"]);
+  });
+  it("reviews: N reviewer sessions run and N+1 is refused, and the comment names the last blocker", async () => {
+    const w = register({ reviews: [genericPass(), genericPass(), genericPass()] });
+    const r = await run(w, { issueCaps: { maxUsd: 10, maxReviews: 1 } });
+    assert.equal(r.code, "budget.issue_reviews");
+    assert.equal(reviewers(w).length, 1);
+    assert.match(human(w)[0], /reviewer-session limit[\s\S]*1 of 1 reviewer sessions[\s\S]*Last blocker\*\*: review /);
+    assert.equal(ledger(w).reviews, 1);
+  });
+  it("whichever comes first: the cost limit trips before a review limit that is still open, and the other way round", async () => {
+    const reviews = () => [genericPass(), genericPass(), genericPass()];
+    assert.equal((await run(register({ reviews: reviews() }), { issueCaps: { maxUsd: 0.25, maxReviews: 2 } })).code, "budget.issue_usd");
+    assert.equal((await run(register({ reviews: reviews() }), { issueCaps: { maxUsd: 0.3, maxReviews: 1 } })).code, "budget.issue_reviews");
+  });
+  it("totals of earlier attempts count: a new lane on a capped issue starts no session and adds no comment", async () => {
+    const w = register({ viewComments: seeded({ attempts: 2, signatures: [], lastInputHash: null, spend: 0, usd: 10.2, reviews: 7, capped: "budget.issue_usd" }) });
+    const r = await run(w, { issueCaps: { maxUsd: 10, maxReviews: 20 } });
+    assert.equal(r.code, "budget.issue_usd"); assert.equal(sessions(w), 0);
+    assert.equal(human(w).length, 0); assert.ok(labelled(w), "the label is put back");
+  });
+  it("a higher limit or a person's grant lets it continue, and the totals keep adding up", async () => {
+    const l = { attempts: 0, signatures: [], lastInputHash: null, spend: 0, usd: 10, reviews: 7, capped: "budget.issue_usd" };
+    const raised = register({ viewComments: seeded(l) });
+    assert.equal((await run(raised, { issueCaps: { maxUsd: 12, maxReviews: 20 } })).terminalReason, "merged");
+    assert.deepEqual([ledger(raised).usd, ledger(raised).reviews, ledger(raised).capped], [10.25, 8, undefined]);
+    const granted = register({ viewComments: [...seeded(l), { body: "<!-- FORGE:BUDGET_GRANT usd=5 -->", url: "u#issuecomment-1", authorAssociation: "OWNER", author: { login: "ann" } }] });
+    assert.equal((await run(granted, { issueCaps: { maxUsd: 10, maxReviews: 20 } })).terminalReason, "merged");
+  });
+  it("a lane whose last review passed exactly at the cap still merges", async () => {
+    const r = await run(register(), { issueCaps: { maxUsd: 0.25, maxReviews: 1 } });
+    assert.equal(r.terminalReason, "merged");
+    assert.deepEqual(r.issueBudget, { usd: 0.25, reviews: 1, maxUsd: 0.25, maxReviews: 1 });
+  });
+});

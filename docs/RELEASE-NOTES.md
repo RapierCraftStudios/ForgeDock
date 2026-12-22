@@ -2,6 +2,12 @@
 
 Operator-facing notes for behavior changes that need action or awareness. Newest first.
 
+## Unreleased: hard cap on cost and reviewer sessions per issue
+
+- **On by default (#7033):** an issue stops at **$10 of model spend or 20 reviewer sessions**, whichever comes first, counted over all its attempts, recoveries and requeues. The lane pushes its work, the issue gets `needs-human` and one comment with the limit that tripped, the totals and the last blocker, and nothing requeues it. Codes: `budget.issue_usd`, `budget.issue_reviews`.
+- **Change it:** `orchestration.max_usd_per_issue` and `orchestration.max_reviews_per_issue` in forge.yaml. For one issue, a person with write access posts a comment starting with `<!-- FORGE:BUDGET_GRANT usd=5 reviews=10 -->`. Removing `needs-human` alone does not restart it.
+- **After upgrading:** spend already recorded in an issue's `FORGE:ATTEMPTS` comment counts, so an open issue that has cost $10 or more stops at its next attempt. Not applied by the legacy `--path full` pipeline. See [CONFIG.md](CONFIG.md#orchestration-optional).
+
 ## Unreleased: `forgedock selftest`, opt-in release gate and nightly run; gate-marker check ignored
 
 - **Pre-deploy check, needs-human decision stage (#4793):** `decisions.mode: live` in forge.yaml now turns on the issue-watch decision stage in every watch of the repo, not only watches that set `sweep_needs_human`. Before upgrading, confirm each watch's selectors should settle `needs-human` issues, or leave `decisions.mode` at `shadow` (shadow only comments). Escalations are read only from OWNER/MEMBER/COLLABORATOR or the engine's own logins, with at most 20 judge calls per round. See [DECISIONS.md](DECISIONS.md).

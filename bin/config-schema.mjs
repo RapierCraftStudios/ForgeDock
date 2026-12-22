@@ -59,6 +59,8 @@ export const TYPES = {
   "orchestration.merge_train_batch": "posint", // #5837: up to N green PRs of one base validated together on a candidate ref (default 4)
   "orchestration.max_attempts_per_issue": "posint", // #5986: lifetime lanes per issue before one FORGE:ESCALATION (default 4)
   "orchestration.max_identical_signature": "posint", // #5986: identical failure signatures at which an issue breaches (default 2: the 2nd breaches)
+  "orchestration.max_usd_per_issue": "posnum", // #7033: lifetime model spend per issue, in dollars, before the lane stops needs-human (default 10)
+  "orchestration.max_reviews_per_issue": "posint", // #7033: lifetime reviewer sessions per issue before the lane stops needs-human (default 20)
   "env.snapshots.enabled": "bool",
   "env.snapshots.store": { enum: ["local", "oci"] },
   "env.snapshots.keep": "number",
@@ -164,6 +166,7 @@ function typeError(spec, { kind, value }) {
   if (spec === "list") return kind === "list" ? "" : "a list";
   if (kind !== "scalar") return "a scalar value";
   if (spec === "number") return /^-?\d+(\.\d+)?$/.test(bare) ? "" : "a number";
+  if (spec === "posnum") return /^\d+(\.\d+)?$/.test(bare) && Number(bare) > 0 ? "" : "a number above 0";
   if (spec === "posint") return /^\d+$/.test(bare) && Number(bare) >= 1 ? "" : "an integer >= 1";
   if (spec === "bool") return /^(true|false)$/.test(bare) ? "" : "true or false";
   if (spec && spec.enum) return spec.enum.includes(bare) ? "" : `one of ${spec.enum.join("|")}`;

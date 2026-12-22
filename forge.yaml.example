@@ -429,6 +429,11 @@ branches:
 #   blocked_label: blocked
 #   max_engine_filed: 3   # #6299: engine-filed env issues one batch admits as work
 #
+#   # Hard cap per issue over all its attempts and requeues (#7033): whichever is reached first stops the
+#   # lane and marks the issue needs-human. Defaults: $10 and 20 reviewer sessions.
+#   max_usd_per_issue: 10
+#   max_reviews_per_issue: 20
+#
 #   # In-batch recovery (#4267): recovery lanes per issue for a mechanical
 #   # needs-human (ci.red, base.conflict, ...). A recovery that does not merge
 #   # is labelled needs-human again with its evidence. Default 1; 0 disables.
