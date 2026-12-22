@@ -100,6 +100,10 @@ describe("engine reads vs TOP_LEVEL (#7016)", () => {
     const missing = [...reads].filter(([k]) => !TOP_LEVEL.includes(k)).map(([k, f]) => `${k} (${f})`);
     assert.deepEqual(missing, [], `read by the engine but reported as unknown keys: ${missing.join(", ")}`);
   });
+  it("TOP_LEVEL keeps main's pages key and staging's keys once each after the main sync (#7039)", () => {
+    for (const k of ["pages", "outcome_class", "docs", "launch_surfaces", "recurrence", "host", "nightly", "budget", "freeze", "plan", "classify", "risk", "forces", "milestone"]) assert.equal(TOP_LEVEL.filter((x) => x === k).length, 1, `${k} must appear exactly once in TOP_LEVEL`);
+    assert.equal(new Set(TOP_LEVEL).size, TOP_LEVEL.length, "TOP_LEVEL has a duplicate key");
+  });
   it("accepts pages with design_only and capture, in block and flow form", () => {
     assert.deepEqual(validateForgeYaml(BASE + 'pages:\n  design_only: ["web/app/**/page.tsx"]\n  capture: "npx forgedock capture-pages"\n'), []);
     assert.deepEqual(validateForgeYaml(BASE + 'pages: { design_only: ["web/app/**/page.tsx"], capture: "npx forgedock capture-pages" }\n'), []);
