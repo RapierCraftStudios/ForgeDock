@@ -314,13 +314,13 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   const inAccount = (c, spec) => typeof spec?.account !== "string" || own(agents(), c.name)?.account === spec.account;
   /** #6041: per-repo placement. `repos.<slug>.agents` (honoured only when a non-empty string array) is an allowlist; `exclude_agents` subtracts from it. Unset = any agent, as before. */
   const names = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
-  const placeable = (c, spec) => allowed(c, spec) && !c.draining && c.accepting !== false; // #6061: a draining worker takes no new lanes
   /** The account and per-repo allowlist half of `placeable`: the agents a repo may ever use, draining or not. */
   const allowed = (c, spec) => {
     if (!inAccount(c, spec)) return false;
     const rc = repoCfg(spec), allow = names(rc.agents);
     return (!allow.length || allow.includes(c.name)) && !names(rc.exclude_agents).includes(c.name);
   };
+  const placeable = (c, spec) => allowed(c, spec) && !c.draining && c.accepting !== false; // #6061: a draining worker takes no new lanes
   /** Lane-engine version: the agent's /capacity version against the router's own target. Unknown (older agent) never skews or refuses. */
   const targetVersion = () => { try { return versionOf(cfg.repo_root).version; } catch { return undefined; } };
   const engineOf = (c) => (typeof c?.version === "string" ? c.version : undefined);
