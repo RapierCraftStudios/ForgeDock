@@ -4041,7 +4041,7 @@ async function watch() {
 const SPLASH_COMMANDS = new Set(["run", "bootstrap", "run-issue", "orchestrate", "triage", "probe", "gc", "resume-stalled", "demo", "first-run", "doctor", "watch", "help", "--help", "-h"]);
 const KNOWN_COMMANDS = new Set([
   "install", "init", "enable", "disable", "status", "uninstall", "update",
-  "run", "bootstrap", "backend-check", "run-issue", "orchestrate", "milestone", "milestone-sync", "fix-close-reasons", "guards", "triage", "probe", "close", "acceptance", "interfaces", "docs", "review-staging", "release", "intake", "gc", "env", "sandbox", "resume-stalled", "demo", "first-run", "doctor", "auth", "watch", "issue-watch", "prod-watch", "selftest", "labels", "config", "stats", "audit", "scorecard", "limits", "decisions", "audits", "sched", "schedd", "followups", "pool", "check", "conformance", "guide", "help", "--help", "-h",
+  "run", "bootstrap", "backend-check", "run-issue", "capture-pages", "orchestrate", "milestone", "milestone-sync", "fix-close-reasons", "guards", "triage", "probe", "close", "acceptance", "interfaces", "docs", "review-staging", "release", "intake", "gc", "env", "sandbox", "resume-stalled", "demo", "first-run", "doctor", "auth", "watch", "issue-watch", "prod-watch", "selftest", "labels", "config", "stats", "audit", "scorecard", "limits", "decisions", "audits", "sched", "schedd", "followups", "pool", "check", "conformance", "guide", "help", "--help", "-h",
   "ci-step", "ci-hook", "tests",
   "version", "--version", "-v",
 ]);
@@ -4290,6 +4290,12 @@ switch (command) {
     // Environment library: per-repo dependency snapshots keyed by lockfiles + toolchain + lane_tools (bin/env)
     const { envFromCli } = await import("./env/cli.mjs");
     exitCode = await envFromCli(restArgs);
+    break;
+  }
+  case "capture-pages": {
+    // #6995: a ready-made forge.yaml pages.capture: screenshots of the changed routes, inside a lane sandbox only
+    const { capturePagesFromCli } = await import("./lean/capture-pages.mjs");
+    exitCode = await capturePagesFromCli(restArgs);
     break;
   }
   case "sandbox": {
