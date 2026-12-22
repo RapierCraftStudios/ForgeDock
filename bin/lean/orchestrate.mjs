@@ -204,6 +204,8 @@ export const AUTH_PROBE_MS = 5 * 60000;
 export const AUTH_ESCALATE_MS = 30 * 60000;
 export const HOLD_RAMP_STEP_MS = 30000; // #5988: hold-expiry release ramp: one more lane per step
 export const HELD_REMARK_MS = 5 * 60000; // #6996: how often the held marker of a still-running lane is written again
+export const HOLD_CLEAR_RETRY_MS = 30000; // #7005: first wait after a failed clear of the held marker; doubles per failure
+export const HOLD_CLEAR_MAX = 5; // #7005: failed clears in a row before the issue is parked (held) instead of relaunched
 /** #5988: a cause that belongs to one placement host: errors are counted per (signature, agent), not batch-wide. */
 const hostSignature = (r, detail) => { const text = `${r?.code ?? ""} ${detail ?? ""}`; return /\bsandbox\.exited\b/.test(text) ? "sandbox.exited" : /credential fetch failed/.test(text) ? "credential" : null; }; // #6517: a credential-fetch failure is the agent's, not the batch's
 export const HOST_BUSY_RETRY_S = 60;
@@ -384,7 +386,7 @@ const toMap = (o) => new Map(Object.entries(o ?? {}).map(([k, v]) => [Number(k),
 export async function orchestrate({ issues, parallel = 3, runOne, readBody, prefilter = null, sandboxPrefilter = false, resolveLane = null, now = () => Date.now(), blockedRefreshMs = 60000, onUpdate = () => {}, onCrossLane = () => {},
   store = null, adopt = null, getParallel = null, usageRows = null, repoSlug = null, repoOf = null, getAdded = null, getRequeued = null, reconcile = null, select = null, breaker = null, maxDeferrals = DEFAULT_MAX_DEFERRALS, sleep = cancellableSleep, pollMs = 5000, getClearBreaker = null, consumeClearBreaker = null, ackClearBreaker = null,
   classify = null, maintenance = null, limits = null, identity = () => "default", batchId = null, drift = null, integration = null, sched = null, priorityOf = null, remote = null, beforeAdmit = null, stagingRedHold = null, preflight = null, baseProbe = null, stagingRed = null,
-  recovery = null, decide = () => {}, conflicting = null, relabelNeedsHuman = null, markRecovering = null, onExit = null, issueLabels = null, heldFacts = null, issueState = null, getCancelled = null, getHeld = null, expireHolds = null, getPause = null, expirePause = null, getHoldInfo = null, authProbe = null, onEscalate = null, quarantineAgent = null, reseedCache = null, suspendLane = null, getBlocked = null, trusted = null, getGates = null, stopLane = null, releaseLease = null, leaseHolderOf = null, stopRetryMs = STOP_RETRY_MS, stopTimeoutMs = STOP_TIMEOUT_MS,
+  recovery = null, decide = () => {}, conflicting = null, relabelNeedsHuman = null, markRecovering = null, onExit = null, issueLabels = null, heldFacts = null, issueState = null, pullState = null, getCancelled = null, getHeld = null, expireHolds = null, getPause = null, expirePause = null, getHoldInfo = null, authProbe = null, onEscalate = null, quarantineAgent = null, reseedCache = null, suspendLane = null, getBlocked = null, trusted = null, getGates = null, stopLane = null, releaseLease = null, leaseHolderOf = null, stopRetryMs = STOP_RETRY_MS, stopTimeoutMs = STOP_TIMEOUT_MS,
   estimate = null, starveMs = DEFAULT_STARVE_MS, setupConcurrency = DEFAULT_SETUP_CONCURRENCY, signal = null, dispatchCheck = null, claimCheck = null, claimEveryMs = 60000, syncParked = null, syncEveryMs = DEFAULT_SYNC_EVERY_MS, lifecycle = null,
   getChildren = null, autoChildren = null, baseWait = null, rotator = null, stacking = "off", readPrReady = null, transientRetries = DEFAULT_TRANSIENT_RETRIES, overload = null, ghRate = null, version = null, onInterrupted = null, envHold = null, envIssue = null, logicalDeps = null, engineFiledCap = DEFAULT_ENGINE_FILED_CAP, isEngineFiledIssue = null, takeEdgeReleases = null, trackerLineTicked: lineTicked = null, satisfiedDeps = null, rtPollMs = 60000,
   train = null, trainEveryMs = DEFAULT_TRAIN_EVERY_MS, attempts = null }) {
@@ -400,6 +402,9 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const running = new Map(); // issue -> promise
   const keptBoxes = toMap(saved?.kept); // #6008: issue -> {issue, since, phase}: sandboxes kept for adopt (no dispatcher lease)
   const heldMarks = new Map((saved?.heldMarks ?? []).map((n) => [n, -Infinity])); // #6996: issue -> when its "held" suspend marker was last written; cleared on release or at the next launch
+  const clearFails = new Map(); // #7005: issue -> {count, error}: released, but its held marker is still on FORGE:STATE; HOLD_CLEAR_MAX parks it until it is held and released again, or a --resume
+  const clearStuck = (n) => (clearFails.get(n)?.count ?? 0) >= HOLD_CLEAR_MAX;
+  const clearStuckText = (n) => `released, but its hold marker could not be cleared on GitHub after ${HOLD_CLEAR_MAX} attempts (${clearFails.get(n)?.error}); not relaunched: --hold and --release #${n} again, or --resume the batch`;
   const runRecs = toMap(saved?.running); // issue -> {startedAt, lane, pid?}: persisted so a restart can adopt the lane
   const pending = [...(saved?.pending ?? [])];
   const selMatched = new Set(saved?.selMatched ?? []); // #6029: issues the selector has matched (persisted: a resumed runner keeps the leave provenance)
@@ -769,7 +774,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const pullPrerequisites = async (ns) => {
     for (const n of ns) {
       if (results.has(n)) continue;
-      const { pull } = await openPrerequisites({ deps: deps.get(n) ?? [], inBatch: (d) => set.has(d), results, issueState, issueLabels });
+      const { pull } = await openPrerequisites({ deps: deps.get(n) ?? [], inBatch: (d) => set.has(d), results, issueState, issueLabels, pullState,
+        onPull: (d) => decided({ issue: n, what: `prerequisite #${d} is a pull request: not queued`, why: "a lane works on an issue, never on a pull request (#7029)", alternative: `run a lane on PR #${d}` }) });
       if (pull.length) { await addIssues(pull); decided({ issue: n, what: `prerequisite ${pull.map((d) => `#${d}`).join(", ")} is open: pulled into the batch ahead of it`, why: "declared Depends on, outside the batch", alternative: "start the run and end dependency-open" }); }
     }
   };
@@ -1258,6 +1264,33 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         row.detail = `${OUTCOME_CODES.ENV_ENGINE_SKEW} repeated after a re-admit pinned to engine ${skewPin(curVersion())}; stale agent(s): ${staleText(staleNow)}. Upgrade the agent, then --requeue.\n${String(row.detail ?? "")}`;
       } else if (ehOn) return holdEnv({ kind: "env", sig: skewSig, why: `sandbox engine v${ranVersion} differs from the host v${curVersion()}` });
     }
+    // #7029: a pull request is never queued as a dependency. Only open issues stay in depList; a dependent with nothing else to wait on
+    // ends `skipped: dependency #N is a pull request`, which watchBlockers re-admits once the PR merges.
+    if (row.outcome === "dependency-open" && depList.length && typeof pullState === "function") {
+      const pulls = [], unread = [];
+      for (const d of [...depList]) {
+        let st = null;
+        try { st = await pullState(d); } catch { unread.push(d); }
+        if (st !== null) pulls.push({ d, st });
+        if (st !== null || unread.includes(d)) depList.splice(depList.indexOf(d), 1);
+      }
+      const names = pulls.map((p) => `#${p.d}`).join(", ");
+      if (pulls.length) decided({ issue: n, what: `dependency ${names} not queued: a pull request, not an issue`, why: firstLine(row.detail) || "the lane reported an open dependency", alternative: `run a lane on ${names}` });
+      const wait = pulls.find((p) => p.st === "CLOSED") ?? pulls.find((p) => p.st !== "MERGED");
+      if (!depList.length && wait && !unread.length) {
+        const shut = wait.st === "CLOSED";
+        const final = { ...row, outcome: "skipped", detail: `dependency #${wait.d} is a pull request ${shut ? "closed without merging" : "that has not merged"}`, ...(dispatchCheck && !shut ? { waiting: true } : {}) };
+        done(); results.set(n, final); save();
+        update({ ...final, trigger: wait.d });
+        return;
+      }
+      if (!depList.length && (requeues.get(n) ?? 0) < MAX_REQUEUES) { // every PR merged meanwhile, or a type could not be read: look again later
+        requeues.set(n, (requeues.get(n) ?? 0) + 1);
+        requeue(n, DEP_REQUEUE_DELAY_S * 1000); done(); save();
+        update({ ...row, detail: unread.length ? `requeued: could not read whether ${unread.map((d) => `#${d}`).join(", ")} is an issue or a pull request` : `requeued: pull request ${names} merged` });
+        return;
+      }
+    }
     if (row.outcome === "dependency-open" && depList.length) {
       // #4387: a parked dependency is not pulled in again (fail-open on an unreadable label).
       let parked;
@@ -1318,10 +1351,14 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     }
     // #6996: a running lane that stopped at its next step because of an operator hold: a hold row, no deferral spent; pending until --release (which may already have come)
     if (row.outcome === "deferred" && r?.code === "lane.suspended" && (refreshHeld(), opHeld.has(n) || /the issue is held by/.test(String(r?.detail ?? "")))) {
-      requeue(n, 0); done(); save();
-      update({ ...row, outcome: "hold", detail: `#${n} stopped by operator hold: ${firstLine(r?.detail)}` });
+      // #7005: not held now, not held during this run, no clear outstanding: the lane met a marker an earlier clear left behind
+      const stale = !opHeld.has(n) && !rec?.heldSeen && !heldMarks.has(n);
+      if (stale) { heldMarks.set(n, -Infinity); clearFailed(n, "the lane still found the marker"); } else requeue(n, 0);
+      done(); save();
+      update({ ...row, outcome: "hold", detail: `#${n} stopped by ${stale ? "a leftover hold marker" : "operator hold"}: ${firstLine(r?.detail)}` });
       return;
     }
+    clearFails.delete(n); // #7005: the lane got past the marker
     if (row.outcome === "deferred") {
       // #6572: another live batch owning the issue is an uncapped wait (re-checked every OWNED_RETRY_S), recorded so the stall evaluator skips it
       const ownedNow = r?.code === "batch.owned" || r?.code === "lease.held";
@@ -1680,7 +1717,11 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       }
       // #5526: a hold placed since the pass read is honoured at launch: the issue goes back to pending, no lane
       if (!cancelled && !halted) { refreshHeld(); refreshPause(); if (opHeld.has(n) || opPause) { await null; /* #6081: track() registers this promise after the sync prefix; delete after it, or the entry leaks and the runner never ends */ running.delete(n); runRecs.delete(n); releaseSlot(n); endRemote(n); requeue(n, 0); save(); return; } }
-      if (heldMarks.has(n) && !halted && !cancelled) { await markHeld(n, false); heldMarks.delete(n); save(); } // #6996: the hold was lifted: its marker must not stop the relaunch
+      if (heldMarks.has(n) && !halted && !cancelled) { // #6996: the hold was lifted: its marker must not stop the relaunch
+        const c = await markHeld(n, false);
+        if (!c.ok) { running.delete(n); runRecs.delete(n); releaseSlot(n); endRemote(n); clearFailed(n, c.error); save(); return; } // #7005: the lane would only stop at the marker again
+        heldMarks.delete(n); save();
+      }
       if (halted) return; // #4454: stopped before launch; no pid, so a resume queues it again
       let r;
       if (cancelled) r = { terminalReason: "deferred", code: "run.interrupted", cost_usd: 0, detail: "cancelled before launch" }; // #4376
@@ -1771,7 +1812,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
 
   // #5469: a final held row names the owner and since when the hold recorded them (`forgedock orchestrate --hold ... --for`)
   const heldByOperator = (n) => { let e = null; try { e = getHoldInfo?.()?.[n] ?? null; } catch { e = null; } return e ? `held by operator (${e.owner}, since ${e.since})` : "held by operator"; };
-  const heldDetail = (n) => cancelled ? "cancelled by operator" : opHeld.has(n) ? heldByOperator(n) : opPause ? pauseText() : baseHeld.has(n) ? baseHeld.get(n) : redHeld.has(n) ? redHeld.get(n) : claimHeld.has(n) ? `claimed.open_pr: open PR #${claimHeld.get(n).pr} links this issue` : tripped?.detail ?? (integHeld.has(n) ? `integration: ${integHeld.get(n)}` : (driftHeld.has(n) ? `drift: ${driftHeld.get(n)} flagged` : budgetStop ? `execution budget: ${budgetStop}` : budgetHeld ? "maintenance share" : "not run"));
+  const heldDetail = (n) => cancelled ? "cancelled by operator" : opHeld.has(n) ? heldByOperator(n) : clearStuck(n) ? clearStuckText(n) : opPause ? pauseText() : baseHeld.has(n) ? baseHeld.get(n) : redHeld.has(n) ? redHeld.get(n) : claimHeld.has(n) ? `claimed.open_pr: open PR #${claimHeld.get(n).pr} links this issue` : tripped?.detail ?? (integHeld.has(n) ? `integration: ${integHeld.get(n)}` : (driftHeld.has(n) ? `drift: ${driftHeld.get(n)} flagged` : budgetStop ? `execution budget: ${budgetStop}` : budgetHeld ? "maintenance share" : "not run"));
   // #4315: a recovery queued but never launched (the batch stopped: breaker, budget, hold; or a resume that did not relaunch a
   // lost run) left the issue without needs-human, since a non-final attempt does not relabel. Relabel it once, with the full reason.
   // #4318: also on a throw out of the loop and on a signal (`onExit`); `cause` overrides the held reason. Runs once per process.
@@ -1864,6 +1905,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     }
     if (requeue.length || parked.length) save();
   };
+  const refusedPulls = new Set(), unreadAdds = new Map(), ADD_READS = 5; // #7029: refused adds (reported once); added numbers whose type could not be read yet -> reads so far
   const drainAdds = async () => {
     const kids = await drainChildren();
     await reconcileTick();
@@ -1871,6 +1913,18 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     let got = [], viaSel = new Set(); // #6676: selector joins are logged apart from an operator --add
     try { const sel = selFresh.splice(0); viaSel = new Set(sel); got = [...(getAdded?.() ?? []), ...sel]; } catch { got = []; }
     const fresh = [...new Set((Array.isArray(got) ? got : []).filter((n) => Number.isSafeInteger(n) && n > 0 && !set.has(n)))];
+    if (typeof pullState === "function") for (const n of [...fresh]) { // #7029: an operator --add of a pull request is refused; an unreadable type is retried on the next pass (the add list is re-read)
+      if (viaSel.has(n)) continue; // `gh issue list` returns no pull requests
+      let pull = refusedPulls.has(n), known = true;
+      if (!pull) try { pull = (await pullState(n)) !== null; } catch (e) {
+        known = false;
+        const k = (unreadAdds.get(n) ?? 0) + 1; unreadAdds.set(n, k);
+        if (k === ADD_READS) decided({ issue: null, what: `#${n} not added yet: could not read whether it is an issue or a pull request (${firstLine(e?.message ?? e)})`, why: "an unreadable number is never queued", alternative: "add it again once GitHub answers" });
+      }
+      if (known) unreadAdds.delete(n);
+      if (pull && !refusedPulls.has(n)) { refusedPulls.add(n); decided({ issue: null, what: `#${n} not added: it is a pull request, not an issue`, why: "a lane works on an issue, never on a pull request", alternative: `add the issue PR #${n} fixes` }); }
+      if (pull || !known) fresh.splice(fresh.indexOf(n), 1);
+    }
     if (!fresh.length) return kids;
     // An edge an operator wrote into a pending issue after the batch started (it waits on an added issue) holds too.
     for (const n of pending) {
@@ -2014,10 +2068,20 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   // #6996: a hold also binds a claimed or running lane: the marker stops it at its next step. Writes are ordered per issue, so a quick release never loses to its hold.
   const markChain = new Map();
   function markHeld(n, on) {
-    if (!suspendLane) return Promise.resolve();
-    const p = (markChain.get(n) ?? Promise.resolve()).then(() => suspendLane(n, on, "held")).catch(() => {}); // best effort; a lost hold write is repeated by refreshHeld
+    if (!suspendLane) return Promise.resolve({ ok: true });
+    // resolves {ok, error?}, never rejects: a lost hold write is repeated by refreshHeld, a failed clear keeps its heldMarks entry (#7005)
+    const p = (markChain.get(n) ?? Promise.resolve()).then(() => suspendLane(n, on, "held")).then(() => ({ ok: true }), (e) => ({ ok: false, error: firstLine(e?.message ?? e) || "unknown error" }));
     markChain.set(n, p);
     return p;
+  }
+  /** #7005: a released issue whose held marker is still set goes back to pending with a growing wait; after HOLD_CLEAR_MAX failures it is parked (`isReady`). */
+  function clearFailed(n, error) {
+    const count = (clearFails.get(n)?.count ?? 0) + 1;
+    clearFails.set(n, { count, error });
+    const delayMs = clearStuck(n) ? 0 : HOLD_CLEAR_RETRY_MS * 2 ** (count - 1);
+    requeue(n, delayMs);
+    if (clearStuck(n)) decided({ issue: n, what: `parked #${n}: its hold marker could not be cleared`, why: error, alternative: "hold and release it again, or resume the batch" });
+    update({ issue: n, outcome: "hold-alert", detail: clearStuck(n) ? `#${n} ${clearStuckText(n)}` : `#${n}: clearing its hold marker on GitHub failed (attempt ${count} of ${HOLD_CLEAR_MAX}: ${error}); retry in ${Math.round(delayMs / 1000)}s, no relaunch before` });
   }
   // #5975: the batch pause. `paused (reason, until …)`, the one text every surface shows.
   function pauseText(p = opPause) { return `paused (${p?.reason ?? "no reason given"}, until ${p?.expiresAt ?? "unpause"})`; }
@@ -2075,10 +2139,12 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     const fmt = (ns) => ns.map((n) => `#${n}`).join(", ");
     const held = [...next].filter((n) => !opHeld.has(n)), freed = [...opHeld].filter((n) => !next.has(n));
     opHeld = next;
+    for (const n of opHeld) if (runRecs.has(n)) runRecs.get(n).heldSeen = true; // #7005: this run's stop at the marker is a real hold
+    for (const n of freed) clearFails.delete(n); // #7005: a new release starts over
     markKept(held.filter((n) => keptBoxes.has(n)), true, "held");
     markKept(freed.filter((n) => keptBoxes.has(n) && !opPause), false, "held");
     for (const n of opHeld) if (suspendLane && running.has(n) && now() - (heldMarks.get(n) ?? -Infinity) >= HELD_REMARK_MS) { heldMarks.set(n, now()); markHeld(n, true); } // #6996: repeated while the lane runs: a concurrent FORGE:STATE write can drop the marker
-    for (const n of freed) if (heldMarks.has(n) && !keptBoxes.has(n)) markHeld(n, false).then(() => { if (!opHeld.has(n)) heldMarks.delete(n); });
+    for (const n of freed) if (heldMarks.has(n) && !keptBoxes.has(n)) markHeld(n, false).then((c) => { if (c.ok && !opHeld.has(n)) heldMarks.delete(n); }); // #7005: a failed clear is retried at the launch
     for (const n of held) if (running.has(n)) update({ issue: n, outcome: "hold", detail: `#${n} held after launch: lane still running${suspendLane ? "; it stops at its next step" : ""}` }); // #5526
     // #6658: `--stop` holds with a "stop lane" reason: the running lane (a remote sandbox too) is stopped, not left to run
     let stopInfo = null; try { stopInfo = held.some((n) => running.has(n)) ? getHoldInfo?.() ?? null : null; } catch { stopInfo = null; }
@@ -2330,7 +2396,10 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     const roots = new Set([...results.keys()].filter((n) => !readmitted.has(`${n}:${blockerOf(n)}`)).map(blockerOf).filter((b) => b !== null && blockerOf(b) === null && !settled.has(b)));
     for (const b of roots) {
       let g = null;
-      try { g = (await dispatchCheck(b)) ?? null; } catch { g = null; }
+      const viaPull = typeof pullState === "function" && [...results.keys()].some((n) => blockerOf(n) === b && /^dependency #\d+ is a pull request /.test(results.get(n).detail));
+      if (viaPull) { // #7029: a PR blocker is judged by its merge, not by the issue check
+        try { const st = await pullState(b); g = st === "MERGED" ? { outcome: "merged", pr: b } : st === "CLOSED" ? { final: true } : null; } catch { g = null; }
+      } else try { g = (await dispatchCheck(b)) ?? null; } catch { g = null; }
       if (g?.final) { // #4687: closed as not planned: terminal for its dependents
         settled.add(b);
         for (const n of results.keys()) {
@@ -2418,6 +2487,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if (!pending.length && !running.size && !train?.size()) {
         if (closeRetries.size && !signal?.aborted) { await nap(Math.max(1000, Math.min(pollMs * 6, Math.min(...[...closeRetries.values()].map((e) => e.due)) - now()))); continue; } // a close is still being retried
         if (envWaiting() && !signal?.aborted) { await nap(ehWatchMs); continue; } // #5805: only engine/env holds remain: keep re-checking them
+        if ([...unreadAdds.values()].some((k) => k < ADD_READS) && !signal?.aborted && !cancelled) { await nap(Math.max(1000, pollMs)); continue; } // #7029: an operator's add is not lost to one failed read
         if (reconcile && !signal?.aborted && !cancelled) { await nap(reconcile.everyMs ?? RECONCILE_MS); continue; } // #5978: a standing order stays open (#6517: even with a tripped breaker, which may clear): the next reconcile may bring issues
         break;
       }
@@ -2467,7 +2537,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       queueClock.tick(pending, (n) => { // #6203: why each pending issue waits right now (the order is the precedence)
         if (opPause) return "pause";
         if (tripped) return "breaker";
-        if (opHeld.has(n)) return "hold";
+        if (opHeld.has(n) || clearFails.has(n)) return "hold";
         if (blocked.has(n) || edges(n).some((d) => !(results.has(d) && SATISFIED.has(results.get(d).outcome)))) return "dependency";
         if (poolDown && isRemote(n)) return "host_offline";
         if (running.size >= K() || (notBefore.get(n) ?? 0) > t || capReasons.has(n) || baseHeld.has(n) || pfAll) return "capacity";
@@ -2537,7 +2607,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         if (claimHeld.has(n)) return false; // #6742
         if (redTracker && n !== redTracker.number && (!lanes.get(n)?.lane || lanes.get(n).lane === stagingRedHold.staging) && !redExempt({ number: redTracker.number, prBody: bodies.get(n) ?? "" })) { redHeld.set(n, `staging red: tracker #${redTracker.number} is open (${redTracker.url})`); return false; } // #6525
         if (opPause) { pauseHit = true; return false; } // #5975: every admission path (dependency merge, env/engine re-admit, requeue, add, recovery) ends here
-        if (opHeld.has(n)) { opHeldHit.add(n); return false; }
+        if (opHeld.has(n) || clearStuck(n)) { opHeldHit.add(n); return false; } // #7005: a marker that cannot be cleared waits like a hold
         if (blocked.has(n)) { blockedHit.add(n); return false; } // #4773
         if (baseHeld.has(n)) { baseHit.add(n); return false; } // #5031
         if (!((notBefore.get(n) ?? 0) <= t && (planPass || edges(n).every((d) => results.has(d) && SATISFIED.has(results.get(d).outcome))))) return false;

@@ -8,9 +8,11 @@
 // lane). #5837 batches PRs onto one candidate; #5838 bisects a red candidate to its culprit (rerun once, bare-base-tip probe,
 // FIFO halves, at most ceil(log2 N)+1 CI runs, then serial). All I/O goes through the injected `gh`; state is plain JSON (batch state.json `train`).
 
+import { OUTCOME_CODES } from "../engine/outcome-codes.mjs";
 import { closeMergedIssue } from "./lean.mjs";
 import { bindDeclared } from "./outcomestate.mjs"; // #6739
 import { shipGuard } from "./acceptance.mjs";
+import { mergeRefusal } from "./merge-refusal.mjs"; // #7029
 
 const CONFLICT_RE = /not mergeable|merge conflict|conflict/i;
 const HEAD_RE = /head branch was modified|match-head-commit|expected head|does not match/i;
@@ -107,10 +109,21 @@ export function createMergeTrain({ gh, repo, now = () => Date.now(), saved = nul
     if (b.state === "validating" || b.state === "bisecting" || !b.prs.length) await endBatch(b);
   };
 
-  /** Merge one PR at its reviewed head: "merged" | "handed" | "kept" (transient or protection refusal: retried next poll). */
+  /** #7029: "handed" (split from a pull request: never merged here) | "held" (forge:hold on the PR or its issue) | "kept" (unreadable: never merged on a guess) | null. */
+  async function refuse(e, events) {
+    let r;
+    try { r = await mergeRefusal({ gh, repo, issue: e.issue, pr: e.pr }); } catch { return "kept"; }
+    if (r?.kind !== "derived") return r ? "held" : null;
+    events.push(handBack(e, OUTCOME_CODES.MERGE_DERIVED_FROM_PR, `PR #${e.pr} is not merged automatically: ${r.reason}, so it may duplicate that pull request. Merge or close PR #${e.pr} by hand.`));
+    return "handed";
+  }
+
+  /** Merge one PR at its reviewed head: "merged" | "handed" | "kept" (transient or protection refusal: retried next poll) | "held" (#7029: forge:hold; it stays queued and the PRs behind it go on). */
   async function mergeOne(e, events) {
     const acc = await shipGuard({ io: { gh }, repo, pr: e.pr, headRef: e.branch }); // #6493: a milestone PR never merges past the feature-acceptance gate
     if (!acc.ok) { events.push(handBack(e, "merge.acceptance", `feature acceptance blocked PR #${e.pr}: ${acc.reasons.join("; ")}`)); return "handed"; }
+    const refused = await refuse(e, events); // read again right before the merge
+    if (refused) return refused;
     try {
       await gh(["pr", "merge", String(e.pr), "-R", repo, "--merge", "--match-head-commit", e.head]);
     } catch (err) {
@@ -294,6 +307,8 @@ export function createMergeTrain({ gh, repo, now = () => Date.now(), saved = nul
         continue;
       }
       if (!green) continue;
+      const refused = await refuse(e, events); // #7029: before any branch update or candidate build, so a held PR costs no CI and blocks nobody
+      if (refused) { if (refused !== "kept") await leaveBatch(e.issue); continue; }
       ready.push({ e, v, base: v.baseRefName ?? e.lane ?? "" });
     }
     for (const b of [...batches]) { // batches first: they own their base for this poll
@@ -333,7 +348,7 @@ export function createMergeTrain({ gh, repo, now = () => Date.now(), saved = nul
         continue;
       }
       baseBusy.add(base);
-      await mergeOne(e, events);
+      if (await mergeOne(e, events) === "held") baseBusy.delete(base);
     }
     return events;
   }

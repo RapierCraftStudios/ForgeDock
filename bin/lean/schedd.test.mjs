@@ -58,7 +58,7 @@ process.once("SIGTERM", () => { writeFileSync(rf + ".tmp", JSON.stringify({ term
   writeFileSync(h.daemonScript, `import { startDaemon, exitOnSignals } from ${JSON.stringify(new URL("./schedd.mjs", import.meta.url).href)};
 import { runBatch } from ${JSON.stringify(new URL("../engine-cli.mjs", import.meta.url).href)};
 const deps = { allowTmpfs: true, laneScript: ${JSON.stringify(stub)}, pollMs: 30, orchestration: { breaker: null, maxDeferrals: 3 }, io: { gh: async () => "o/r\\n" },
-  leanIo: { gh: async (a) => a.includes("milestone") ? JSON.stringify({ milestone: null }) : a[0] === "repo" ? "main\\n" : JSON.stringify({ body: a[2] === "3" ? "Depends on #1" : "", labels: [] }),
+  leanIo: { gh: async (a) => a.includes("milestone") ? JSON.stringify({ milestone: null }) : a[0] === "repo" ? "main\\n" : JSON.stringify({ url: "https://github.com/o/r/issues/" + a[2], state: "OPEN", body: a[2] === "3" ? "Depends on #1" : "", labels: [] }),
     git: async (a) => (a[0] === "ls-remote" ? "abc\\trefs/heads/staging\\n" : "") } };
 const d = await startDaemon({ runBatch: (a) => runBatch({ ...a, daemon: true, deps }), idleMs: 600000 });
 if (!d.running) process.exit(3);

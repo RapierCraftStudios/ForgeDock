@@ -54,6 +54,31 @@ describe("mergetrain (#5836)", () => {
     assert.ok(!f.calls.some((a) => a[1] === "merge"), "no gh pr merge");
     assert.ok(ev.some((e) => /feature acceptance blocked PR #5/.test(JSON.stringify(e))));
   });
+  const labelled = (f, { pr = {}, issue = {} }) => async (a) => {
+    if (a[0] === "pr" && a[1] === "view" && a.at(-1) === "labels") return JSON.stringify({ labels: (pr[a[2]] ?? []).map((name) => ({ name })) });
+    if (a[0] === "issue" && a[1] === "view") return JSON.stringify({ url: `https://github.com/o/r/issues/${a[2]}`, labels: [], ...issue[a[2]] });
+    return f.gh(a);
+  };
+  it("#7029 forge:hold on the PR or its issue: not merged or synced, the PR behind it goes on; merged once the label is gone", async () => {
+    for (const where of ["pr", "issue"]) {
+      const f = fake({ 5: { head: H, mergeState: "BEHIND", checks: [ok("build")] }, 6: { head: H, checks: [ok("build")] } });
+      const marks = where === "pr" ? { pr: { 5: ["forge:hold"] } } : { issue: { 1: { labels: [{ name: "forge:hold" }] } } };
+      const t = createMergeTrain({ gh: labelled(f, marks), repo: "o/r" }); t.add(entry(1, 5)); t.add(entry(2, 6));
+      assert.deepEqual((await t.tick()).map((e) => [e.kind, e.issue]), [["merged", 2]], where);
+      assert.deepEqual([t.size(), f.calls.filter((a) => a[1] === "update-branch").length], [1, 0]);
+      delete marks.pr?.[5]; delete marks.issue?.[1];
+      await t.tick();
+      assert.deepEqual((await t.tick()).map((e) => [e.kind, e.issue]), [["merged", 1]], where);
+    }
+  });
+  it("#7029 a PR whose issue was split from a pull request is handed back, never merged; unreadable labels keep it queued", async () => {
+    const f = fake({ 5: { head: H, checks: [ok("build")] } });
+    const t = createMergeTrain({ gh: labelled(f, { issue: { 1: { body: "**Parent**: #3" }, 3: { url: "https://github.com/o/r/pull/3" } } }), repo: "o/r" }); t.add(entry(1, 5));
+    assert.deepEqual((await t.tick()).map((e) => [e.kind, e.code]), [["handback", "merge.derived_from_pr"]]);
+    const t2 = createMergeTrain({ gh: async (a) => { if (a.at(-1) === "labels") throw new Error("502"); return f.gh(a); }, repo: "o/r" }); t2.add(entry(1, 5));
+    assert.deepEqual([await t2.tick(), t2.size()], [[], 1]);
+    assert.ok(!f.calls.some((a) => a[1] === "merge"));
+  });
   it("keeps a pending PR waiting and does not merge it", async () => {
     const f = fake({ 5: { head: H, checks: [{ name: "build", status: "IN_PROGRESS", conclusion: "" }] } });
     const t = createMergeTrain({ gh: f.gh, repo: "o/r" }); t.add(entry(1, 5));

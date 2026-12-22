@@ -3,7 +3,7 @@
 // #6081: relaunch, recovery and requeue honour holds and pauses like fresh admission; an operator-stopped held lane is a hold, not an engine-error.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { orchestrate } from "./orchestrate.mjs";
+import { orchestrate, HOLD_CLEAR_MAX, HOLD_CLEAR_RETRY_MS } from "./orchestrate.mjs";
 
 const memStore = () => { let st = null; return { load: () => (st ? JSON.parse(JSON.stringify(st)) : null), save: (s) => { st = JSON.parse(JSON.stringify(s)); }, log: () => {} }; };
 const EE = (detail) => ({ terminalReason: "engine-error", detail });
@@ -85,5 +85,53 @@ describe("#6996: a hold reaches a lane that already claimed the issue", () => {
       suspendLane: async (n, on) => { marks.push(on); marker.v = on; }, onUpdate: () => {},
       runOne: async () => { k++; held.v = [1]; for (let i = 0; i < 200 && !marks.includes(true); i++) await new Promise((x) => setTimeout(x, 2)); held.v = []; for (let i = 0; i < 200 && !marks.includes(false); i++) await new Promise((x) => setTimeout(x, 2)); return marker.v ? HELD : MERGED; } });
     assert.deepEqual([r[0].outcome, k, marks], ["merged", 1, [true, false]]);
+  });
+});
+
+describe("#7005: a failed clear of the held marker never loops", () => {
+  const HELD = { terminalReason: "deferred", code: "lane.suspended", detail: "stopped before start a builder session: the issue is held by the operator (b1)" };
+  // Held while its first lane runs, released once that lane has stopped. `clear(k, marker)` is the k-th clear. A runaway loop ends at launch 50.
+  const go = async (clear) => {
+    const store = memStore(), held = { v: [] }, marker = { v: false }, clock = { t: 1_000_000 }, updates = [];
+    let launches = 0, clears = 0;
+    const batch = () => orchestrate({ issues: [1], parallel: 1, pollMs: 1000, readBody: async () => "", trusted: () => true, store, getHeld: () => held.v, now: () => clock.t,
+      sleep: async (ms) => { clock.t += Math.max(1, Number(ms) || 0); await new Promise((r) => setImmediate(r)); }, onUpdate: (r) => updates.push(r),
+      suspendLane: async (n, on) => { if (on) marker.v = true; else await clear(++clears, marker); },
+      runOne: async () => {
+        if (++launches === 1) { held.v = [1]; for (let i = 0; i < 500 && !marker.v; i++) await new Promise((r) => setImmediate(r)); }
+        if (launches >= 50) return MERGED;
+        return marker.v ? HELD : MERGED;
+      } });
+    await batch();
+    held.v = [];
+    const [row] = await batch();
+    return { row, launches, clears, marker, waited: clock.t - 1_000_000, alerts: updates.filter((u) => u.outcome === "hold-alert").map((u) => u.detail), batch };
+  };
+  const fail = () => { throw new Error("gh: HTTP 502"); };
+
+  it("a clear that always fails: no relaunch, bounded retries with a wait, parked with the reason; a resume recovers it", async () => {
+    let broken = true;
+    const r = await go((k, m) => { if (broken) fail(); m.v = false; });
+    assert.equal(r.launches, 1, "a lane is never launched into a marker that is still set");
+    assert.equal(r.clears, HOLD_CLEAR_MAX);
+    assert.ok(r.waited >= HOLD_CLEAR_RETRY_MS * 15, "the retries back off");
+    assert.equal(r.row.outcome, "held");
+    assert.match(r.row.detail, /hold marker could not be cleared on GitHub after 5 attempts \(gh: HTTP 502\)/);
+    assert.equal(r.alerts.length, HOLD_CLEAR_MAX);
+    assert.match(r.alerts[0], /attempt 1 of 5: gh: HTTP 502\); retry in 30s/);
+    broken = false;
+    assert.equal((await r.batch())[0].outcome, "merged");
+  });
+
+  it("one failed clear: retried before the relaunch, then merged", async () => {
+    const r = await go((k, m) => { if (k === 1) fail(); m.v = false; });
+    assert.deepEqual([r.row.outcome, r.launches, r.clears, r.alerts.length], ["merged", 2, 2, 1]);
+  });
+
+  it("a clear that reports success but leaves the marker (unreadable FORGE:STATE) is bounded too", async () => {
+    const r = await go(() => {});
+    assert.equal(r.row.outcome, "held");
+    assert.equal(r.launches, 1 + HOLD_CLEAR_MAX);
+    assert.match(r.row.detail, /the lane still found the marker/);
   });
 });

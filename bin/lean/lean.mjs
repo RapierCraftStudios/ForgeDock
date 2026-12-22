@@ -173,6 +173,7 @@ import { runLightStep, runLightTests, lightBuildPrompt, upgradeNote, renderLiteR
 import { parseThinConfig, runThinStep, thinBuildPrompt, thinContract, probeCommand, snapshotProbeDir, sealProbeDir, issueClass, testerPrompt, parseManifest, trustedIssueText, THIN_TESTER_SYSTEM, runThinGate, readThinArtifact, renderThinArtifactParts, adjudicatePrompt, parseRuling, makeStuckDetector, chargeChecks } from "./thin.mjs"; // #6767: lean.lane_mode / thin_*; #6768: the thin lane step; #6769: merge gate, adjudicator, FORGE:THIN_PROBES
 
 import { stampBody } from "./origin-stamp.mjs";
+import { mergeRefusal } from "./merge-refusal.mjs"; // #7029
 import { bindOutcome, bindDeclared } from "./outcomestate.mjs"; // #6654
 import { issueAssociation } from "./gh-assoc.mjs"; // #6756
 import { parseOutcomeSection, darkMerge, diagnosticsOnly } from "./outcomecheck.mjs"; // #6739
@@ -5292,6 +5293,7 @@ export async function runCore(o) {
       return m === "CONFLICTING" || st === "DIRTY" ? "conflict" : m === "MERGEABLE" ? "mergeable" : null;
     };
     let blockStartedAt = null, blockPollIndex = 0;
+    let holdSince = null; // #7029: when the forge:hold wait of the merge step began
     const conflictFiles = async () => (await gitOut(["diff", "--name-only", "--diff-filter=U"])).split("\n").map((x) => x.trim()).filter(Boolean);
     /** #5583 follow-up: the builder resolved a base-sync whose conflicts were all documentation files, and the lane's non-doc
      * diff against the new base equals its non-doc diff against the old fork point (so no code changed in the resolution). */
@@ -5818,6 +5820,27 @@ export async function runCore(o) {
       { // #6493 engine guard merge.acceptance: a milestone/* head never merges past a red or undeclared feature-acceptance journey
         const acc = await shipGuard({ io: { gh: ghc }, repo, pr, headRef: branch, pattern: branches?.featurePattern ?? undefined });
         if (!acc.ok) { T.merge = [policyText, "merge.acceptance"]; T.decisions.push(`merge.acceptance: ${acc.reasons.join("; ")}; PR #${pr} not merged`); return await finish("deferred", `feature acceptance blocked PR #${pr}: ${acc.reasons.join("; ")}`, { pr, code: "merge.acceptance" }); }
+      }
+      { // #7029: the last read before the merge, on every pass of this loop (so after a base sync too)
+        let refusal;
+        try { refusal = await retrying(() => mergeRefusal({ gh: ghc, repo, issue, pr }), { transient: GH_TRANSIENT_RE, attempts: 4, sleep: sleepFn, random }); } catch (e) {
+          return await finish("deferred", `PR #${pr} not merged: its hold and source could not be read: ${String(e?.message ?? e).slice(0, 300)}`, { pr, code: OUTCOME_CODES.MERGE_TRANSIENT }, OUTCOME_CODES.MERGE_TRANSIENT);
+        }
+        if (refusal?.kind === "derived") {
+          T.merge = [policyText, OUTCOME_CODES.MERGE_DERIVED_FROM_PR]; ev({ event: "MERGE_REFUSED_DERIVED", pr, reason: refusal.reason });
+          return await needsHuman(`PR #${pr} is not merged automatically: ${refusal.reason}, so it may duplicate that pull request. Merge or close PR #${pr} by hand.`, OUTCOME_CODES.MERGE_DERIVED_FROM_PR, { pr });
+        }
+        if (refusal) {
+          try { seqLease?.release(); } catch { /* fail-open */ } // other lanes must not wait on an operator hold
+          seqLease = null;
+          if (holdSince === null) { holdSince = now(); T.merge = [policyText, "merge.hold"]; T.decisions.push(`merge.hold: ${refusal.reason}; PR #${pr} stays open`); ev({ event: "MERGE_HELD_LABEL", pr, reason: refusal.reason }); }
+          if (now() - holdSince >= ciMaxMinutes * 60000) return await finish("ci-pending", `PR #${pr} merge held ${ciMaxMinutes} min (${refusal.reason}); remove the label and rerun to resume the PR`, { pr });
+          onProgress({ event: "phase_paused", phase: "merge", detail: `merge.hold: ${refusal.reason}` });
+          await sleep(30000);
+          await renew();
+          continue; // the head, CI and base are judged again after a wait
+        }
+        holdSince = null;
       }
       try {
         phaseLedger.enter("merge");

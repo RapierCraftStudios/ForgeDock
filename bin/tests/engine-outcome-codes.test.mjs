@@ -72,7 +72,7 @@ const COVERAGE = {
   "lane.mismatch": "lean", "lane.default_branch": "lean", "lane.branch_missing": "lean", "lane.unresolved": "lean",
   "invalid": "engine", "decomposed": "investigate.detectOutcome", "completed": "engine",
   "builder.blocked": "lean", "builder.block_untyped": "lean", "builder.no_evidence": "lean", "builder.no_commit": "lean",
-  "review.failed": "lean", "review.no_verdict": "lean", "merge.head_mismatch": "lean",
+  "review.failed": "lean", "review.no_verdict": "lean", "merge.head_mismatch": "lean", "merge.derived_from_pr": "lean",
   "split.unsupported": "lean", "split.plan_invalid": "lean", "split.verify_failed": "lean",
   "contract.invalid": "lean", "review.incomplete": "lean", "review.inconsistent": "lean", "review.coverage_low": "lean", "conformance.omission": "lean",
   "conformance.unimplemented": "lean", "thin.probe_red": "lean", "thin.disputed": "lean", "conformance.scope_creep": "lean", "failure.repeated": "lean", "conformance.untracked_deferral": "lean", "conformance.e2e_unverified": "lean", "conformance.unjustified_deferral": "lean",
