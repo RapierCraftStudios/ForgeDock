@@ -314,11 +314,13 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   const inAccount = (c, spec) => typeof spec?.account !== "string" || own(agents(), c.name)?.account === spec.account;
   /** #6041: per-repo placement. `repos.<slug>.agents` (honoured only when a non-empty string array) is an allowlist; `exclude_agents` subtracts from it. Unset = any agent, as before. */
   const names = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
-  const placeable = (c, spec) => {
-    if (!inAccount(c, spec) || c.draining || c.accepting === false) return false; // #6061: a draining worker takes no new lanes
+  /** The account and per-repo allowlist half of `placeable`: the agents a repo may ever use, draining or not. */
+  const allowed = (c, spec) => {
+    if (!inAccount(c, spec)) return false;
     const rc = repoCfg(spec), allow = names(rc.agents);
     return (!allow.length || allow.includes(c.name)) && !names(rc.exclude_agents).includes(c.name);
   };
+  const placeable = (c, spec) => allowed(c, spec) && !c.draining && c.accepting !== false; // #6061: a draining worker takes no new lanes
   /** Lane-engine version: the agent's /capacity version against the router's own target. Unknown (older agent) never skews or refuses. */
   const targetVersion = () => { try { return versionOf(cfg.repo_root).version; } catch { return undefined; } };
   const engineOf = (c) => (typeof c?.version === "string" ? c.version : undefined);
@@ -355,9 +357,10 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   const engineOld = (spec, below) => ({ status: 503, body: { error: `no host runs lane engine ${minEngine(spec)} or newer`, code: "pool.engine_old", min_lane_engine: minEngine(spec), agents: below.map((c) => ({ name: c.name, version: engineOf(c) })) }, retryAfter: cfg.engine_old_retry_after_s ?? cfg.retry_after_s ?? 60 });
   /** Agent liveness for the scheduler (#4547): an agent is online when it answers and is not paused. */
   async function status(repo) {
-    const caps = (await capacities()).filter((c) => placeable(c, repo ? { repo: { slug: repo } } : null));
+    const spec = repo ? { repo: { slug: repo } } : null, mine = (await capacities()).filter((c) => allowed(c, spec));
+    const caps = mine.filter((c) => placeable(c, spec));
     const agentsView = caps.map((c) => ({ name: c.name, ok: c.ok, paused: Boolean(c.paused), transport: c.transport ?? "direct", ...(engineOf(c) ? { engine_version: engineOf(c), engine_skew: engineBelow(c, targetVersion()) } : {}), ...imageOf(c), ...(typeof c.upgrading === "string" ? { upgrading: c.upgrading } : {}), ...(typeof c.upgrade_error === "string" ? { upgrade_error: c.upgrade_error } : {}), ...diskReport(c), ...memReport(c) }));
-    return { online: agentsView.filter((a) => a.ok && !a.paused).length, total: agentsView.length, agents: agentsView };
+    return { online: agentsView.filter((a) => a.ok && !a.paused).length, total: agentsView.length, ...laneSlots(mine), agents: agentsView };
   }
 
   /** Per-repo extras: the gitignored forge.yaml, and a private Docker daemon (with a bigger reservation) when enabled. */
@@ -401,13 +404,42 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
   }
   const lanesOn = (name) => {
     const ids = new Set(pending.get(name) ?? []);
-    for (const [id, s] of Object.entries(sbx())) if (s?.agent === name && !s.fenced && isLane(id)) ids.add(id);
+    for (const [id, s] of Object.entries(sbx() ?? {})) if (s?.agent === name && !s.fenced && isLane(id)) ids.add(id);
     return ids.size;
   };
   const atCeiling = (name) => { const c = ceilingOf(name); return c !== null && lanesOn(name) >= c; };
   const reserve = (name, id) => { if (!pending.has(name)) pending.set(name, new Set()); pending.get(name).add(id); };
   const release = (name, id) => { const s = pending.get(name); s?.delete(id); if (s && !s.size) pending.delete(name); };
   const laneView = (name) => ({ used: lanesOn(name), ceiling: ceilingOf(name) });
+  const diskText = (c) => `disk low (${c.host_disk_free_gb ?? "?"} GB free${Number.isFinite(c.host_disk_floor_gb) ? `, floor ${c.host_disk_floor_gb} GB${Number.isFinite(c.host_disk_reserved_gb) ? ` plus ${c.host_disk_reserved_gb} GB reserved for lanes` : ""}` : ""})`;
+  const slotText = (name) => { const l = laneView(name); return upgradeHold.has(name) ? `draining for an upgrade (${l.used} running)` : l.ceiling === 0 ? "lane limit 0" : `${l.used}/${l.ceiling} lanes used`; };
+  /** #6954: why agent `c` refuses every new lane right now, in words an operator can act on; null when it may take one. */
+  const laneBlock = (c) => {
+    if (!c.ok) return "not answering";
+    if (upgradeHold.has(c.name)) return slotText(c.name);
+    if (c.paused) return "paused";
+    if (c.draining || c.accepting === false) return `draining${c.draining_reason ? ` (${c.draining_reason})` : ""}`;
+    if (c.host_disk_low === true) return diskText(c);
+    if (c.disk_capped === true) return `lane disk at its cap (${c.lane_disk_used_gb ?? "?"}/${c.lane_disk_cap_gb ?? "?"} GB)`;
+    if (c.host_mem_low === true) return `memory low (${c.host_mem_free_gb ?? "?"} GB free)`;
+    return atCeiling(c.name) ? slotText(c.name) : null;
+  };
+  /**
+   * #6954: `{free, free_reason?}` for `GET /status`: lane slots left on the agents a repo may use, so the dispatcher queues a lane instead of
+   * launching it to be refused (#4540, #4909). Returns {} (unknown: the dispatcher launches, as before) when an open agent has no ceiling, or runs
+   * an old engine: launch() is what upgrades an idle stale agent, so a 0 there would hold its lanes for good.
+   */
+  function laneSlots(caps) {
+    let free = 0; const why = [];
+    for (const c of caps) {
+      const block = laneBlock(c);
+      if (block) { why.push(`${c.name}: ${block}`); continue; }
+      const l = laneView(c.name);
+      if (l.ceiling === null || windowHeld(c) || engineBelow(c, minEngine(null))) return {};
+      free += l.ceiling - l.used;
+    }
+    return caps.length ? { free, ...(free === 0 ? { free_reason: why.join("; ") } : {}) } : {};
+  }
   function setLimit(name, body) {
     const a = own(agents(), name);
     if (!a) return { status: 404, body: { error: "unknown agent" } };
@@ -534,12 +566,17 @@ export function createRouter(cfg, { fetchFn = globalThis.fetch, now = () => Date
         return { status: r.status, body: { ...agentBody(r, c.name), agent: c.name, ...(engineOf(c) ? { engine_version: engineOf(c) } : {}), ...imageOf(c) } };
       } finally { if (laneId) release(c.name, spec.id); }
     }
-    if (laneCapped.length && !busy) return { status: 503, body: { error: "pool.host_lane_ceiling", code: "pool.host_lane_ceiling", agents: laneCapped }, retryAfter: cfg.retry_after_s ?? 60 };
+    // #6954: a host that never takes lanes (limit 0) is not why this one waits: it must not hide another host's disk, memory or engine reason
+    const full = laneCapped.filter((a) => a.ceiling !== 0 || upgradeHold.has(a.name)), otherReason = diskLow.length || capped.length || memLow.length || tooOld.length;
+    if (!busy && (full.length || (laneCapped.length && !otherReason))) { // #6949: a host held for an upgrade is not a full host: say which one it is
+      const code = full.length && full.every((a) => upgradeHold.has(a.name)) ? "pool.upgrade_pending" : "pool.host_lane_ceiling";
+      return { status: 503, body: { error: `${code}: ${laneCapped.map((a) => `${a.name} ${slotText(a.name)}`).join("; ")}`, code, agents: laneCapped }, retryAfter: cfg.retry_after_s ?? 60 };
+    }
     // #6265: a lane waiting only on an image build retries soon (another host or the finished build), not after the agent's 300 s capacity hint
     if (busy) return { status: 503, body: { ...agentBody(busy.r, busy.name), agent: busy.name }, retryAfter: busy.r.data?.code === "lane_tools.building" ? (cfg.lane_build_retry_after_s ?? 30) : busy.r.retryAfter ?? cfg.retry_after_s ?? 60 };
     if (buildFailed) return { status: buildFailed.r.status, body: { ...agentBody(buildFailed.r, buildFailed.name), agent: buildFailed.name } };
     if (tooOld.length) return engineOld(spec, tooOld); // a deferral: the lane waits for an upgraded host
-    if (diskLow.length) return { status: 503, body: { error: "no host has free disk", code: "pool.disk_low", agents: diskLow }, retryAfter: cfg.disk_low_retry_after_s ?? 300 }; // a capacity deferral, not a failure
+    if (diskLow.length) return { status: 503, body: { error: `no host has free disk: ${sized.filter((c) => c.host_disk_low === true).map((c) => `${c.name} ${diskText(c)}`).join("; ")}`, code: "pool.disk_low", agents: diskLow }, retryAfter: cfg.disk_low_retry_after_s ?? 300 }; // a capacity deferral, not a failure
     if (capped.length) return { status: 503, body: { error: "no host has lane disk below its cap", code: "pool.disk_cap", agents: capped }, retryAfter: cfg.disk_low_retry_after_s ?? 300 };
     if (memLow.length) return { status: 503, body: { error: "no host has free memory", code: "pool.host_mem", reason: "host_mem", agents: memLow }, retryAfter: cfg.host_mem_retry_after_s ?? 60 }; // a capacity deferral, not a failure
     return { status: 503, body: { error: "no host has a free reservation", lane: size }, retryAfter: cfg.retry_after_s ?? 60 };

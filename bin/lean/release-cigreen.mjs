@@ -257,7 +257,7 @@ async function waitGreen(ctx, pr, seam) {
       const row = checks.find((k) => k.name === name && (k.bucket === "fail" || k.bucket === "cancel"));
       const id = runIdOf(row?.link);
       if (!id) continue;
-      if (row.bucket === "fail") {
+      if (row.bucket === "fail" && !checks.some((k) => k.bucket === "cancel" && runIdOf(k.link) === id)) { // #6993: a gate job that is red because its run was cancelled is not a flaky test
         const log = await seam.failedLog(id);
         rec.firstFail[name] = { test: flakyTestName(log), signature: classifyFailure(log).signature ?? null, tail: log.slice(-1200) };
       }

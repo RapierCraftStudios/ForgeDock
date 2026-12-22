@@ -204,9 +204,9 @@ export function httpTransport({ endpoint, token = null, fetchFn = globalThis.fet
       try {
         const r = await call("GET", `/status${q}`);
         reached = true;
-        if (r.ok) { const { free, online, total } = r.data ?? {}; const agents = (Array.isArray(r.data?.agents) ? r.data.agents : []).filter((a) => typeof a?.engine_version === "string").map((a) => ({ name: a.name, ok: a.ok === true, paused: a.paused === true, engine_version: a.engine_version, ...(typeof a.upgrading === "string" ? { upgrading: a.upgrading } : {}), ...(typeof a.upgrade_error === "string" ? { upgrade_error: a.upgrade_error } : {}) })); // R6, #6399: per-agent lane engines
+        if (r.ok) { const { free, free_reason, online, total } = r.data ?? {}; const agents = (Array.isArray(r.data?.agents) ? r.data.agents : []).filter((a) => typeof a?.engine_version === "string").map((a) => ({ name: a.name, ok: a.ok === true, paused: a.paused === true, engine_version: a.engine_version, ...(typeof a.upgrading === "string" ? { upgrading: a.upgrading } : {}), ...(typeof a.upgrade_error === "string" ? { upgrade_error: a.upgrade_error } : {}) })); // R6, #6399: per-agent lane engines
           const hosts = (Array.isArray(r.data?.agents) ? r.data.agents : []).filter((a) => typeof a?.name === "string").map((a) => ({ name: a.name, ok: a.ok === true, paused: a.paused === true, at_limit: a.host_mem_low === true || a.host_disk_low === true || a.disk_capped === true })); // #6267: per-host limits
-          out = { ...(ok(free) ? { free } : {}), ...(ok(online) ? { online } : {}), ...(ok(total) ? { total } : {}), ...(agents.length ? { agents } : {}), ...(hosts.length ? { hosts } : {}) }; }
+          out = { ...(ok(free) ? { free } : {}), ...(free === 0 && typeof free_reason === "string" && free_reason ? { free_reason } : {}), ...(ok(online) ? { online } : {}), ...(ok(total) ? { total } : {}), ...(agents.length ? { agents } : {}), ...(hosts.length ? { hosts } : {}) }; }
       } catch (e) { out = {}; lastErr = e; }
       if (out.online === undefined || out.load_per_core === undefined) {
         // #4788: a router without /status liveness: online = agents answering and not paused, as bin/pool/router.mjs status() does.

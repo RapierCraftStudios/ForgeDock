@@ -853,7 +853,7 @@ test("lane ceiling: two batches x 6 concurrent fdrsbx launches with max_lanes 2 
   assert.equal(refused.length, 10);
   for (const r of refused) {
     assert.equal(r.body.code, "pool.host_lane_ceiling");
-    assert.equal(r.body.error, "pool.host_lane_ceiling");
+    assert.equal(r.body.error, "pool.host_lane_ceiling: legion 2/2 lanes used");
     assert.ok(r.retryAfter > 0);
     assert.equal(r.body.agents[0].name, "legion");
     assert.equal(r.body.agents[0].ceiling, 2);
