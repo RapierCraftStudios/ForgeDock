@@ -106,7 +106,7 @@ import { recordGateVerdict } from "./gate-stats.mjs"; // #6208
 import { pageFailures, designSpecApproved, designLabelApproved, pageFiles, designOnlyFiles } from "./pagegate.mjs"; // #5428
 import { changedRoutes, captureVisualCheck, publishToRef, visualMarkdown } from "./page-capture.mjs"; // #5770
 import { uiBuildRule, uiIssue, uiChanged } from "./ui-quality.mjs"; // #5330
-import { designGate, designGateNote, designFailures, specRouteRows, bindingNote, specApproved as designSpecOk, inheritedApproval, designFiles } from "./design-gate.mjs"; // #5330
+import { designGate, designGateNote, designFailures, visualParkNote, specRouteRows, bindingNote, specApproved as designSpecOk, inheritedApproval, designFiles } from "./design-gate.mjs"; // #5330
 import { parseCoupled, coupledFailures } from "./coupled.mjs";
 import { analyzeRelaxations, relaxationFailures } from "./relaxation.mjs";
 import { startSpeculative } from "./overlap.mjs";
@@ -5038,6 +5038,7 @@ export async function runCore(o) {
         if (outcome.state === "conforms") { await gatePassed("conformance"); firstRounds.length > 1 ? gateRec("conformance", "block", true) : gateRec("conformance", "pass"); break; } // #6208: a fix round that ended conforming means the block caught a real gap
         const explained = explainFailures(outcome.failures, effective); // #4265: name the unmet requirement, not only the code
         const list = explained.slice(0, 15).map((f) => `- ${f.code}: ${f.detail}`).join("\n");
+        const visualNote = visualParkNote({ failures: outcome.failures, capture: pagesConfig?.capture, captureErrors: pageVisual?.errors, remote: o.placement?.where === "remote", branch, viewports: designConfig?.viewports }); // #6995
         if (outcome.state === "environment") return await envNeedsHuman(outcome.failures);
         // #5371: a remote sandbox is a different environment from the host: its failed frozen validate is rerun once in a local recovery lane before it counts
         // #5732: so is a repro head failure whose output carries no assertion text (an env error of the sandbox, not a red test)
@@ -5070,7 +5071,7 @@ export async function runCore(o) {
           if (fr.futile) {
             ev({ event: "CONFORMANCE_NO_PROGRESS", round: resumes, ids: fr.ids, kinds: fr.kinds, codes: [...new Set((outcome.failures ?? []).map((f) => f.code))] });
             T.decisions.push(`Conformance round ${resumes} made no progress: ${fr.reason}; parked instead of spending another round`);
-            return await needsHuman(`The conformance fix round made no progress: ${fr.reason}. Another round would see the same input, so none was spent; nothing merged:\n${list}`, outcome.failures?.[0]?.code, { kind: "conformance_no_progress", requirements: fr.ids });
+            return await needsHuman(`The conformance fix round made no progress: ${fr.reason}. Another round would see the same input, so none was spent; nothing merged:\n${list}${visualNote}`, outcome.failures?.[0]?.code, { kind: "conformance_no_progress", requirements: fr.ids });
           }
         }
         let failKey = JSON.stringify((outcome.failures ?? []).map((f) => `${f.code}|${f.detail}`).sort()); // #5644: a round that leaves the failure set unchanged ends the rounds
@@ -5078,7 +5079,7 @@ export async function runCore(o) {
           // #6058: a requirement with no status row was skipped after the targeted resume, not failed: a distinct park (kind requirement_no_status)
           const skippedIds = [...new Set((outcome.failures ?? []).filter((f) => f?.kind === "requirement_no_status" && f.reqId).map((f) => f.reqId))];
           if (skippedIds.length) return await needsHuman(`The builder did not address ${skippedIds.join(", ")}: no status row in ${RESULT_FILE}${resumes ? ` after ${resumes === 1 ? "a targeted resume" : `${resumes} targeted resumes`} naming ${skippedIds.length === 1 ? "it" : "them"}` : " (no session to resume)"} (skipped, not a failing check); nothing merged:\n${list}`, outcome.failures?.[0]?.code, { kind: "requirement_no_status", requirements: skippedIds });
-          return await needsHuman(`The change does not conform to the issue and its frozen contract after ${resumes ? (resumes === 1 ? "one builder resume" : `${resumes} builder resumes`) : "the build (no session to resume)"} (${outcome.by}); nothing merged:\n${list}`, outcome.failures?.[0]?.code);
+          return await needsHuman(`The change does not conform to the issue and its frozen contract after ${resumes ? (resumes === 1 ? "one builder resume" : `${resumes} builder resumes`) : "the build (no session to resume)"} (${outcome.by}); nothing merged:\n${list}${visualNote}`, outcome.failures?.[0]?.code);
         }
         lastFailKey = failKey;
         lastRound = { signature: roundSignature(outcome.failures), head: String(await git(["rev-parse", "HEAD"]).catch(() => "")).trim() };
