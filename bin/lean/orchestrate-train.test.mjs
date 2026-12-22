@@ -15,6 +15,7 @@ function world(checks) {
   const merged = new Set(), calls = [];
   const gh = async (a) => {
     calls.push(a);
+    if (a.at(-1) === "labels" || (a[0] === "issue" && a[1] === "view")) return "{}"; // #7029: the hold and source reads before a merge
     if (a[0] === "pr" && a[1] === "view") {
       const pr = Number(a[2]); const seq = checks[pr]; const c = seq.length > 1 ? seq.shift() : seq[0];
       return JSON.stringify({ state: merged.has(pr) ? "MERGED" : "OPEN", headRefOid: H, headRefName: `b${pr}`, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", baseRefName: "staging", statusCheckRollup: [{ name: "build", status: c === "pending" ? "IN_PROGRESS" : "COMPLETED", conclusion: c === "pending" ? "" : c === "red" ? "FAILURE" : "SUCCESS", detailsUrl: `https://ci/${pr}` }] });

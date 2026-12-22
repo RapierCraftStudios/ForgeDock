@@ -14,6 +14,12 @@ describe("openPrerequisites (#5340)", () => {
     const r = await openPrerequisites({ deps: [2, 3, 4, 5, 6, 7, 2], inBatch: (d) => d === 5, results: new Map([[7, {}]]), issueState, issueLabels });
     assert.deepEqual(r, { pull: [2], parked: [4] });
   });
+  it("#7029: an open pull request is reported, never pulled in; an unreadable type adds nothing", async () => {
+    const pulls = [];
+    const pullState = async (n) => { if (n === 9) throw new Error("gh down"); return n === 20 ? "OPEN" : null; };
+    const r = await openPrerequisites({ deps: [20, 9, 2], inBatch: () => false, issueState: async () => "OPEN", issueLabels: async () => [], pullState, onPull: (d) => pulls.push(d) });
+    assert.deepEqual([r, pulls], [{ pull: [2], parked: [] }, [20]]);
+  });
   it("without a state probe nothing is known to be open", async () => {
     assert.deepEqual(await openPrerequisites({ deps: [2], inBatch: () => false }), { pull: [], parked: [] });
   });

@@ -386,7 +386,7 @@ const toMap = (o) => new Map(Object.entries(o ?? {}).map(([k, v]) => [Number(k),
 export async function orchestrate({ issues, parallel = 3, runOne, readBody, prefilter = null, sandboxPrefilter = false, resolveLane = null, now = () => Date.now(), blockedRefreshMs = 60000, onUpdate = () => {}, onCrossLane = () => {},
   store = null, adopt = null, getParallel = null, usageRows = null, repoSlug = null, repoOf = null, getAdded = null, getRequeued = null, reconcile = null, select = null, breaker = null, maxDeferrals = DEFAULT_MAX_DEFERRALS, sleep = cancellableSleep, pollMs = 5000, getClearBreaker = null, consumeClearBreaker = null, ackClearBreaker = null,
   classify = null, maintenance = null, limits = null, identity = () => "default", batchId = null, drift = null, integration = null, sched = null, priorityOf = null, remote = null, beforeAdmit = null, stagingRedHold = null, preflight = null, baseProbe = null, stagingRed = null,
-  recovery = null, decide = () => {}, conflicting = null, relabelNeedsHuman = null, markRecovering = null, onExit = null, issueLabels = null, heldFacts = null, issueState = null, getCancelled = null, getHeld = null, expireHolds = null, getPause = null, expirePause = null, getHoldInfo = null, authProbe = null, onEscalate = null, quarantineAgent = null, reseedCache = null, suspendLane = null, getBlocked = null, trusted = null, getGates = null, stopLane = null, releaseLease = null, leaseHolderOf = null, stopRetryMs = STOP_RETRY_MS, stopTimeoutMs = STOP_TIMEOUT_MS,
+  recovery = null, decide = () => {}, conflicting = null, relabelNeedsHuman = null, markRecovering = null, onExit = null, issueLabels = null, heldFacts = null, issueState = null, pullState = null, getCancelled = null, getHeld = null, expireHolds = null, getPause = null, expirePause = null, getHoldInfo = null, authProbe = null, onEscalate = null, quarantineAgent = null, reseedCache = null, suspendLane = null, getBlocked = null, trusted = null, getGates = null, stopLane = null, releaseLease = null, leaseHolderOf = null, stopRetryMs = STOP_RETRY_MS, stopTimeoutMs = STOP_TIMEOUT_MS,
   estimate = null, starveMs = DEFAULT_STARVE_MS, setupConcurrency = DEFAULT_SETUP_CONCURRENCY, signal = null, dispatchCheck = null, claimCheck = null, claimEveryMs = 60000, syncParked = null, syncEveryMs = DEFAULT_SYNC_EVERY_MS, lifecycle = null,
   getChildren = null, autoChildren = null, baseWait = null, rotator = null, stacking = "off", readPrReady = null, transientRetries = DEFAULT_TRANSIENT_RETRIES, overload = null, ghRate = null, version = null, onInterrupted = null, envHold = null, envIssue = null, logicalDeps = null, engineFiledCap = DEFAULT_ENGINE_FILED_CAP, isEngineFiledIssue = null, takeEdgeReleases = null, trackerLineTicked: lineTicked = null, satisfiedDeps = null, rtPollMs = 60000,
   train = null, trainEveryMs = DEFAULT_TRAIN_EVERY_MS, attempts = null }) {
@@ -774,7 +774,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const pullPrerequisites = async (ns) => {
     for (const n of ns) {
       if (results.has(n)) continue;
-      const { pull } = await openPrerequisites({ deps: deps.get(n) ?? [], inBatch: (d) => set.has(d), results, issueState, issueLabels });
+      const { pull } = await openPrerequisites({ deps: deps.get(n) ?? [], inBatch: (d) => set.has(d), results, issueState, issueLabels, pullState,
+        onPull: (d) => decided({ issue: n, what: `prerequisite #${d} is a pull request: not queued`, why: "a lane works on an issue, never on a pull request (#7029)", alternative: `run a lane on PR #${d}` }) });
       if (pull.length) { await addIssues(pull); decided({ issue: n, what: `prerequisite ${pull.map((d) => `#${d}`).join(", ")} is open: pulled into the batch ahead of it`, why: "declared Depends on, outside the batch", alternative: "start the run and end dependency-open" }); }
     }
   };
@@ -1262,6 +1263,33 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         skewReadmits.delete(n); skewPins.delete(n);
         row.detail = `${OUTCOME_CODES.ENV_ENGINE_SKEW} repeated after a re-admit pinned to engine ${skewPin(curVersion())}; stale agent(s): ${staleText(staleNow)}. Upgrade the agent, then --requeue.\n${String(row.detail ?? "")}`;
       } else if (ehOn) return holdEnv({ kind: "env", sig: skewSig, why: `sandbox engine v${ranVersion} differs from the host v${curVersion()}` });
+    }
+    // #7029: a pull request is never queued as a dependency. Only open issues stay in depList; a dependent with nothing else to wait on
+    // ends `skipped: dependency #N is a pull request`, which watchBlockers re-admits once the PR merges.
+    if (row.outcome === "dependency-open" && depList.length && typeof pullState === "function") {
+      const pulls = [], unread = [];
+      for (const d of [...depList]) {
+        let st = null;
+        try { st = await pullState(d); } catch { unread.push(d); }
+        if (st !== null) pulls.push({ d, st });
+        if (st !== null || unread.includes(d)) depList.splice(depList.indexOf(d), 1);
+      }
+      const names = pulls.map((p) => `#${p.d}`).join(", ");
+      if (pulls.length) decided({ issue: n, what: `dependency ${names} not queued: a pull request, not an issue`, why: firstLine(row.detail) || "the lane reported an open dependency", alternative: `run a lane on ${names}` });
+      const wait = pulls.find((p) => p.st === "CLOSED") ?? pulls.find((p) => p.st !== "MERGED");
+      if (!depList.length && wait && !unread.length) {
+        const shut = wait.st === "CLOSED";
+        const final = { ...row, outcome: "skipped", detail: `dependency #${wait.d} is a pull request ${shut ? "closed without merging" : "that has not merged"}`, ...(dispatchCheck && !shut ? { waiting: true } : {}) };
+        done(); results.set(n, final); save();
+        update({ ...final, trigger: wait.d });
+        return;
+      }
+      if (!depList.length && (requeues.get(n) ?? 0) < MAX_REQUEUES) { // every PR merged meanwhile, or a type could not be read: look again later
+        requeues.set(n, (requeues.get(n) ?? 0) + 1);
+        requeue(n, DEP_REQUEUE_DELAY_S * 1000); done(); save();
+        update({ ...row, detail: unread.length ? `requeued: could not read whether ${unread.map((d) => `#${d}`).join(", ")} is an issue or a pull request` : `requeued: pull request ${names} merged` });
+        return;
+      }
     }
     if (row.outcome === "dependency-open" && depList.length) {
       // #4387: a parked dependency is not pulled in again (fail-open on an unreadable label).
@@ -1877,6 +1905,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     }
     if (requeue.length || parked.length) save();
   };
+  const refusedPulls = new Set(); // #7029: reported once
   const drainAdds = async () => {
     const kids = await drainChildren();
     await reconcileTick();
@@ -1884,6 +1913,13 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     let got = [], viaSel = new Set(); // #6676: selector joins are logged apart from an operator --add
     try { const sel = selFresh.splice(0); viaSel = new Set(sel); got = [...(getAdded?.() ?? []), ...sel]; } catch { got = []; }
     const fresh = [...new Set((Array.isArray(got) ? got : []).filter((n) => Number.isSafeInteger(n) && n > 0 && !set.has(n)))];
+    if (typeof pullState === "function") for (const n of [...fresh]) { // #7029: an operator --add of a pull request is refused; an unreadable type is retried on the next pass (the add list is re-read)
+      if (viaSel.has(n)) continue; // `gh issue list` returns no pull requests
+      let pull = refusedPulls.has(n), known = true;
+      if (!pull) try { pull = (await pullState(n)) !== null; } catch { known = false; }
+      if (pull && !refusedPulls.has(n)) { refusedPulls.add(n); decided({ issue: null, what: `#${n} not added: it is a pull request, not an issue`, why: "a lane works on an issue, never on a pull request", alternative: `add the issue PR #${n} fixes` }); }
+      if (pull || !known) fresh.splice(fresh.indexOf(n), 1);
+    }
     if (!fresh.length) return kids;
     // An edge an operator wrote into a pending issue after the batch started (it waits on an added issue) holds too.
     for (const n of pending) {
@@ -2355,7 +2391,10 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     const roots = new Set([...results.keys()].filter((n) => !readmitted.has(`${n}:${blockerOf(n)}`)).map(blockerOf).filter((b) => b !== null && blockerOf(b) === null && !settled.has(b)));
     for (const b of roots) {
       let g = null;
-      try { g = (await dispatchCheck(b)) ?? null; } catch { g = null; }
+      const viaPull = typeof pullState === "function" && [...results.keys()].some((n) => blockerOf(n) === b && /^dependency #\d+ is a pull request /.test(results.get(n).detail));
+      if (viaPull) { // #7029: a PR blocker is judged by its merge, not by the issue check
+        try { const st = await pullState(b); g = st === "MERGED" ? { outcome: "merged", pr: b } : st === "CLOSED" ? { final: true } : null; } catch { g = null; }
+      } else try { g = (await dispatchCheck(b)) ?? null; } catch { g = null; }
       if (g?.final) { // #4687: closed as not planned: terminal for its dependents
         settled.add(b);
         for (const n of results.keys()) {
