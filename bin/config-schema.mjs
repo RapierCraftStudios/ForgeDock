@@ -30,7 +30,7 @@ export const CLOSED = {
   // #5760 CI budget gate (bin/lean/ci-gate.mjs). Flattened under `ci` too: monthly_minutes is the same key as #5278's ci.monthly_minutes.
   "ci.budget": ["max_workflows", "max_ci_jobs", "monthly_minutes", "shared_regression_job", "pre_merge_minutes", "post_merge_minutes", "release_minutes", "nightly_minutes", "auto_approve_minutes"], // #6377: per-tier runner-minute ceilings (flat names: the parser flattens `ci`)
   // #5712: the deploy stage engine (bin/lean/deploy-stages.mjs); the stage entries themselves are checked by validateEngine
-  "deploy.engine": ["enabled", "live_release_command", "stage_timeout_s", "colour", "services", "canary", "rollback", "stages"],
+  "deploy.engine": ["enabled", "live_release_command", "close_requires_check", "stage_timeout_s", "colour", "services", "canary", "rollback", "stages"],
   "deploy.engine.colour": ["active_command", "names"],
   "deploy.engine.services": ["mode", "desired_command", "live_command"],
   "deploy.engine.canary": ["health_command", "low", "medium", "high"],

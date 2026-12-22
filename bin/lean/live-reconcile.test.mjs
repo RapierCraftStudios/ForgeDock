@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { reconcileLive, formatReconcileSummary, liveReleaseCommand, checkIdsOf, hasHandOff, DEFAULT_MAX_CLOSE } from "./live-reconcile.mjs";
+import { reconcileLive, formatReconcileSummary, liveReleaseCommand, requiresCheck, checkIdsOf, hasHandOff, DEFAULT_MAX_CLOSE, UNVERIFIED_LABEL, UNVERIFIED_MARKER } from "./live-reconcile.mjs";
 import { REMEDIATION_TRACKED_MARKER } from "./issuewatch-reconcile.mjs";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -312,5 +312,116 @@ describe("#6973 a lane-merged issue left open closes once live and verified", ()
     assert.equal(hasHandOff([doneNote]), false);
     assert.equal(hasHandOff([{ body: "<!-- FORGE:TRACKED -->\n## Closed as partial\nClosed as completed by PR #5; carried forward in #9." }]), false);
     assert.equal(hasHandOff([{ body: "<!-- FORGE:TRACKED -->\n## Left open: partial\nMerged by PR #5" }]), true);
+  });
+});
+
+describe("deploy.close_requires_check: no close without a passing check", () => {
+  const ON = `${RELEASE_YAML}  close_requires_check: true\n`;
+  const writes = (w) => w.calls.filter((c) => c[0] === "label" || (c[0] === "issue" && ["comment", "close", "edit"].includes(c[1])));
+
+  it("live fix, no check: never closed; workflow:merged-unverified and one comment, workflow:merged kept; a second pass writes nothing", async () => {
+    const w = world({ releaseYaml: ON });
+    const r = await reconcile(w);
+    assert.deepEqual(r.rows.map((x) => x.outcome), ["unverified"]);
+    assert.deepEqual(w.closed, []);
+    assert.deepEqual(w.labels, ["workflow:merged", UNVERIFIED_LABEL]);
+    assert.equal(w.comments.length, 1);
+    assert.ok(w.comments[0].startsWith(`<!-- ${UNVERIFIED_MARKER} ${FIX} -->`));
+    assert.ok(!w.comments[0].includes("FORGE:VERIFIED"));
+    assert.match(formatReconcileSummary(r), /live, not verified \(left open\) 1/);
+    const before = writes(w).length;
+    assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["unverified"]);
+    assert.equal(writes(w).length, before);
+    w.labels = ["workflow:merged"]; // a person took the label off: the note for this fix stops a re-mark, and it still does not close
+    assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["unverified"]);
+    assert.equal(writes(w).length, before);
+    assert.deepEqual(w.closed, []);
+  });
+
+  it("off (absent or false): the same issue closes as before and is never marked", async () => {
+    for (const releaseYaml of [RELEASE_YAML, `${RELEASE_YAML}  close_requires_check: false\n`]) {
+      const w = world({ releaseYaml });
+      assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["verified"]);
+      assert.deepEqual(w.closed, ["7"]);
+      assert.ok(!w.labels.includes(UNVERIFIED_LABEL));
+    }
+  });
+
+  it("a FORGE:VERIFIED note left by an ungated pass is not a check", async () => {
+    const old = { ...BOT, body: `<!-- FORGE:VERIFIED ${LIVE} -->\n## Live and verified\nNo post-deploy checks and no hand-off: closed once the fix is live.` };
+    const w = world({ releaseYaml: ON, comments: [traj, old] });
+    assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["unverified"]);
+    const failing = world({ releaseYaml: ON, comments: [traj, old], checks: { smoke: "./smoke.sh" }, runs: { "./smoke.sh": 1 }, body: "[check:smoke]" });
+    assert.deepEqual((await reconcile(failing)).rows.map((x) => x.outcome), ["failed"]);
+    assert.deepEqual([w.closed, failing.closed], [[], []]);
+  });
+
+  it("only a passing check closes: failing, missing, windowed, handed-off, held and not-yet-live issues stay open", async () => {
+    const cases = [
+      [{ body: "[check:smoke]", checks: { smoke: "./smoke.sh" }, runs: { "./smoke.sh": 1 } }, "failed"],
+      [{ body: "[check:ghost]", checks: { smoke: "./smoke.sh" } }, "missing-check"],
+      [{ body: "[check:soak]", checks: { soak: { run: "./soak.sh", for: "7d" } } }, "monitoring"],
+      [{ comments: [traj, { ...BOT, body: "<!-- FORGE:TRACKED -->\n## Left open: partial" }] }, "tracked"],
+      [{ labels: ["workflow:merged", "forge:hold"] }, "held"],
+      [{ ancestor: false }, "awaiting-promotion"],
+    ];
+    for (const [opts, outcome] of cases) {
+      const w = world({ releaseYaml: ON, ...opts });
+      assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), [outcome]);
+      assert.deepEqual(w.closed, [], outcome);
+      assert.ok(!w.labels.includes(UNVERIFIED_LABEL), outcome);
+    }
+  });
+
+  it("a marked issue that later names a passing check closes with the check on record and loses the label", async () => {
+    const w = world({ releaseYaml: ON, labels: ["workflow:merged", UNVERIFIED_LABEL], checks: { smoke: "./smoke.sh" }, body: "[check:smoke]" });
+    assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["verified"]);
+    assert.deepEqual(w.closed, ["7"]);
+    assert.ok(w.ran.includes("./smoke.sh"));
+    assert.match(w.comments[0], /`smoke` passed against the live release/);
+    assert.ok(!w.labels.includes(UNVERIFIED_LABEL));
+    w.state = "open"; // the close failed after its comment: the check runs again, the comment is not repeated
+    w.ran.length = 0;
+    await reconcile(w);
+    assert.ok(w.ran.includes("./smoke.sh"));
+    assert.equal(w.comments.length, 1);
+  });
+
+  it("a label that cannot be added is an error row with no comment, retried next pass; it is created when missing", async () => {
+    const w = world({ releaseYaml: ON });
+    const gh = w.io.gh;
+    let created = false, allow = false;
+    w.io.gh = async (a) => {
+      if (a[0] === "label") { created = allow; return ""; }
+      if (a.includes("--add-label") && a.includes(UNVERIFIED_LABEL) && !created) throw new Error("label not found");
+      return gh(a);
+    };
+    assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["error"]);
+    assert.deepEqual([w.closed, w.comments], [[], []]);
+    allow = true;
+    assert.deepEqual((await reconcile(w)).rows.map((x) => x.outcome), ["unverified"]);
+    assert.ok(w.labels.includes(UNVERIFIED_LABEL));
+  });
+
+  it("dry run writes nothing; new marks are capped per run and none of them closes", async () => {
+    const d = world({ releaseYaml: ON });
+    assert.deepEqual((await reconcile(d, { dryRun: true })).rows.map((x) => x.outcome), ["unverified"]);
+    assert.deepEqual(writes(d), []);
+    const w = world({ releaseYaml: ON, numbers: [7, 8, 9] });
+    assert.deepEqual((await reconcile(w, { maxClose: 2, dryRun: true })).rows.map((x) => x.outcome), ["unverified", "unverified", "capped"]);
+    assert.deepEqual(w.closed, []);
+  });
+
+  it("requiresCheck: release.yaml or forge.yaml turns it on; a mistyped value or broken YAML that sets it is on", async () => {
+    const dir = tmpDir("fd-closecheck-");
+    const read = (releaseYaml, forge = "branches:\n  default: main\n") => { writeFileSync(join(dir, "forge.yaml"), forge); return requiresCheck({ io: world({ releaseYaml }).io, cwd: dir, defaultBranch: "main" }); };
+    assert.equal(await read(RELEASE_YAML), false);
+    assert.equal(await read(null), false);
+    assert.equal(await read(ON), true);
+    assert.equal(await read(`${RELEASE_YAML}  close_requires_check: yes\n`), true);
+    assert.equal(await read(RELEASE_YAML, "deploy:\n  close_requires_check: true\n"), true);
+    assert.equal(await read(RELEASE_YAML, "deploy:\n  engine:\n    close_requires_check: true\n"), true);
+    assert.equal(await read(RELEASE_YAML, "deploy:\n  close_requires_check: false\n"), false);
+    assert.equal(await read(RELEASE_YAML, "a: [\ndeploy:\n  close_requires_check: true\n"), true);
   });
 });
