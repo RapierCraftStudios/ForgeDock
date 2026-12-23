@@ -14,6 +14,8 @@ export function isNetworkError(e) {
 export const READER_TTL_MS = 30_000;
 export const READER_CHUNK = 100;
 export const READER_PASS_BUDGET = 60;
+/** #7046: `beginPass` runs once per batch run, so a spent budget also renews with time; else `get` would serve frozen entries for the rest of the run. */
+export const READER_BUDGET_WINDOW_MS = 60_000;
 
 const FIELDS = "number state stateReason updatedAt milestone{title} labels(first:100){nodes{name}} comments{totalCount}";
 export const buildQuery = (numbers) => `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){${numbers.map((n) => `i${n}:issue(number:${n}){${FIELDS}}`).join(" ")}}}`;
@@ -22,7 +24,7 @@ export function makeGhReader({ gh, repo, ttlMs = READER_TTL_MS, chunk = READER_C
   const [owner, name] = String(repo).split("/");
   const cache = new Map(); // n -> { at, state, stateReason, labels, milestone, comments, updatedAt }
   const tracked = new Set();
-  let inflight = null, failedAt = -Infinity, failure = null, spawns = 0, passSpawns = 0, graphql = 0;
+  let inflight = null, failedAt = -Infinity, failure = null, spawns = 0, passSpawns = 0, passAt = now(), graphql = 0;
   /** Every gh spawn of the read path goes through here (counted). */
   const spawn = (args, opts) => { spawns++; passSpawns++; return gh(args, opts); };
   const store = (n, v) => cache.set(Number(n), { ...v, at: now() });
@@ -49,6 +51,7 @@ export function makeGhReader({ gh, repo, ttlMs = READER_TTL_MS, chunk = READER_C
     n = Number(n);
     tracked.add(n);
     if (fresh(cache.get(n))) return cache.get(n);
+    if (now() - passAt >= READER_BUDGET_WINDOW_MS) { passSpawns = 0; passAt = now(); }
     if (passSpawns >= passBudget && cache.has(n)) { log(`gh-reader: spawn budget ${passBudget} reached; serving cache for #${n}`); return cache.get(n); }
     try {
       if (now() - failedAt < ttlMs) throw failure; // negative cache: one failed batch is not retried per read
@@ -78,7 +81,7 @@ export function makeGhReader({ gh, repo, ttlMs = READER_TTL_MS, chunk = READER_C
     refresh, get, spawn, withLabel, trackedIssues: () => [...tracked],
     labels: async (n) => (await get(n)).labels,
     milestone: async (n) => (await get(n)).milestone,
-    beginPass() { passSpawns = 0; },
+    beginPass() { passSpawns = 0; passAt = now(); },
     endPass(label = "pass") { log(`gh-reader: ${label} spawns=${passSpawns} budget=${passBudget} graphql=${graphql} cached=${cache.size}`); },
     stats: () => ({ spawns, passSpawns, graphql, cached: cache.size }),
   };

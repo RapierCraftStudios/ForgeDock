@@ -35,14 +35,17 @@ async function reevaluateHold({ issue, repo, cwd, io, def, dryRun, row }) {
 
 /**
  * Re-evaluate every parked follow-up of the repo. Sequential; an error is an `error` row, never a throw.
+ * #7046: `pollRead(gh, updatedAt)` (the daemon's) wraps `io.gh` so an issue whose `updatedAt` (from the label lists) did not move is judged
+ * again from its last read: the gate also depends on dates and promotions, so it always runs, but starts no `gh issue view`.
  * Outcomes: released | closed | still-parked | skipped | error.
  */
-export async function sweepParked({ repo, cwd = process.cwd(), io, defaultBranch = null, preconditionCmd = null, minAge = null, dryRun = false, onResult = null } = {}) {
-  const found = new Set();
+export async function sweepParked({ repo, cwd = process.cwd(), io, defaultBranch = null, preconditionCmd = null, minAge = null, dryRun = false, onResult = null, pollRead = null } = {}) {
+  const found = new Set(), stamps = new Map(), listGh = io.gh; // the lists carry the change stamps: always read live
+  if (pollRead) io = { ...io, gh: pollRead(io.gh, (n) => stamps.get(n) ?? null) };
   for (const label of PARKED_LABELS) {
     try {
-      const list = JSON.parse(String(await io.gh(["issue", "list", "-R", repo, "--state", "open", "--label", label, "--limit", "100", "--json", "number"])));
-      for (const i of Array.isArray(list) ? list : []) if (Number.isInteger(i?.number)) found.add(i.number);
+      const list = JSON.parse(String(await listGh(["issue", "list", "-R", repo, "--state", "open", "--label", label, "--limit", "100", "--json", "number,updatedAt"])));
+      for (const i of Array.isArray(list) ? list : []) if (Number.isInteger(i?.number)) { found.add(i.number); if (i.updatedAt) stamps.set(i.number, i.updatedAt); }
     } catch { /* one unreadable label list: the others still run */ }
   }
   const resolve = defaultBranch ?? lazyDefaultBranch({ io, repo, cwd });

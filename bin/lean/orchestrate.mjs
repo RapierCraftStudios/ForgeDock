@@ -187,6 +187,7 @@ export function cyclicNodes(nodes, edgesOf) {
   return out;
 }
 const WATCH_EVERY_MS = 60_000; // #4595
+const PAUSED_POLL_FACTOR = 5; // #7046: a paused batch admits nothing, so its admission-only polls run this much less often
 // Times one issue may be requeued behind a dependency before its dependency-open row is final.
 export const MAX_REQUEUES = 2;
 // Deferrals other than a wait (UNCAPPED_DEFERRALS, usage limit) one issue may take before its deferred row is final.
@@ -2119,6 +2120,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     else if (!next && opPause) markKept([...keptBoxes.keys()].filter((n) => !opHeld.has(n)), false, "paused");
     // #6447: a stale marker also sits on pending issues that are not (or no longer) in keptBoxes
     if (!next && opPause) markKept(pending.filter((n) => !keptBoxes.has(n) && !running.has(n) && !opHeld.has(n)), false, "paused");
+    if (!next && opPause) claimAt = -Infinity; // #7046: the claim check slowed down with the pause; admission resumes on a fresh one
     opPause = next;
   }
   const holdReason = (n) => { try { return getHoldInfo?.()?.[n]?.reason; } catch { return null; } };
@@ -2614,7 +2616,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       }
       let planPass = false; // #5831: the plan pass evaluates every other gate but the in-batch dependencies
       await gateEnvSigs(); // #5755
-      if (claimCheck && pending.length && now() - claimAt >= claimEveryMs) { // #6742: an open PR from outside the pipeline that links the issue holds it; fail-open
+      if (claimCheck && pending.length && now() - claimAt >= claimEveryMs * (opPause ? PAUSED_POLL_FACTOR : 1)) { // #6742: an open PR from outside the pipeline that links the issue holds it; fail-open
         claimAt = now();
         let got = null; try { got = await claimCheck([...pending]); } catch { got = null; }
         if (got) {
