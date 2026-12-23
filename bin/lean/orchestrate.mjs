@@ -149,6 +149,7 @@ import { joinsDecomposed, addsEpicChildren, selectChildren, edgeText, DEFAULT_PO
 import { formatOverload } from "./hostload.mjs";
 import { normalizeStacking, planAdmissible, stackAdmissible } from "./stacking.mjs";
 import { lackedTools } from "./toolplace.mjs";
+import { timeoutText } from "./basered-pool.mjs";
 import { openPrerequisites } from "./prereq.mjs";
 import { makeController, classifyRepo, formatConcurrency } from "./concurrency.mjs";
 import { GH_TRANSIENT_RE } from "./retry.mjs";
@@ -381,12 +382,20 @@ export const trackerLineTicked = (body, line, n) => {
 export const satisfiedDepsOf = (comments) => [...new Set((comments ?? []).filter((c) => /FORGE:DEPENDENCY/.test(String(c?.body ?? "")) && /##\s*Dependency satisfied/i.test(String(c.body))).flatMap((c) => [...String(c.body).split(/##\s*Dependency satisfied/i)[1].matchAll(/#(\d+)/g)].map((m) => Number(m[1]))))];
 const toMap = (o) => new Map(Object.entries(o ?? {}).map(([k, v]) => [Number(k), v]));
 
+/** #7048: how a wait for the base check ended: a verdict (naming any command that hung before its retry), a check still running, or one that ended without a verdict. */
+export function baseCheckOutcome(v) {
+  if (v?.noVerdict?.state === "running") return `launching without waiting longer: ${v.noVerdict.detail}`;
+  if (v?.noVerdict) return `the base check gave no verdict, launching without one: ${v.noVerdict.detail}${v.noVerdict.error ? `: ${v.noVerdict.error}` : ""}`;
+  if (!v) return "the base check gave no verdict, launching without one";
+  return `the base check answered${v.timeouts?.length ? `; ${timeoutText(v.timeouts)}${v.red ? "" : ", and the retry finished"}` : ""}`;
+}
+
 /**
  * @returns {Promise<Array<{issue:number, outcome:string, pr:?number, cost_usd:number, minutes:number, detail?:string}>>}
  */
 export async function orchestrate({ issues, parallel = 3, runOne, readBody, prefilter = null, sandboxPrefilter = false, resolveLane = null, now = () => Date.now(), blockedRefreshMs = 60000, onUpdate = () => {}, onCrossLane = () => {},
   store = null, adopt = null, getParallel = null, usageRows = null, repoSlug = null, repoOf = null, getAdded = null, getRequeued = null, reconcile = null, select = null, breaker = null, maxDeferrals = DEFAULT_MAX_DEFERRALS, sleep = cancellableSleep, pollMs = 5000, getClearBreaker = null, consumeClearBreaker = null, ackClearBreaker = null,
-  classify = null, maintenance = null, limits = null, identity = () => "default", batchId = null, drift = null, integration = null, sched = null, priorityOf = null, remote = null, beforeAdmit = null, stagingRedHold = null, preflight = null, baseProbe = null, stagingRed = null,
+  classify = null, maintenance = null, limits = null, identity = () => "default", batchId = null, drift = null, integration = null, sched = null, priorityOf = null, remote = null, beforeAdmit = null, stagingRedHold = null, preflight = null, baseProbe = null, onUncheckedBase = null, stagingRed = null,
   recovery = null, decide = () => {}, conflicting = null, relabelNeedsHuman = null, markRecovering = null, onExit = null, issueLabels = null, heldFacts = null, issueState = null, pullState = null, getCancelled = null, getHeld = null, expireHolds = null, getPause = null, expirePause = null, getHoldInfo = null, authProbe = null, onEscalate = null, quarantineAgent = null, reseedCache = null, suspendLane = null, getBlocked = null, trusted = null, getGates = null, stopLane = null, releaseLease = null, leaseHolderOf = null, stopRetryMs = STOP_RETRY_MS, stopTimeoutMs = STOP_TIMEOUT_MS,
   estimate = null, starveMs = DEFAULT_STARVE_MS, setupConcurrency = DEFAULT_SETUP_CONCURRENCY, signal = null, dispatchCheck = null, claimCheck = null, claimEveryMs = 60000, syncParked = null, syncEveryMs = DEFAULT_SYNC_EVERY_MS, lifecycle = null,
   getChildren = null, autoChildren = null, baseWait = null, rotator = null, stacking = "off", readPrReady = null, transientRetries = DEFAULT_TRANSIENT_RETRIES, overload = null, ghRate = null, version = null, onInterrupted = null, envHold = null, envIssue = null, logicalDeps = null, engineFiledCap = DEFAULT_ENGINE_FILED_CAP, isEngineFiledIssue = null, takeEdgeReleases = null, trackerLineTicked: lineTicked = null, satisfiedDeps = null, rtPollMs = 60000,
@@ -485,6 +494,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const claimLogged = new Set(); // `${issue}:${pr}` already logged as claimed.open_pr
   let claimAt = -Infinity;
   let stagingRedAt = -Infinity; // #6482: last staging-red read (throttled to STAGING_RED_POLL_MS)
+  let baseUnchecked = null; // #7048: {sha, detail} while the last base check gave no verdict
+  const uncheckedNoted = new Set(); // `issue@sha` already logged and commented
   let baseProbePending = false; // #6528: the pool probe job for the current base sha is still running: admissions wait for its exact-sha verdict (no stale verdict is used)
   let baseRedHold = null; // #5992: {sha, issue, detail}: the base is red; only the attributed fixer is admitted until the sha moves or the guard passes
   let opHeld = new Set(); // #4592: operator-held issues this pass (the batch `hold` file is the authority)
@@ -1744,6 +1755,11 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       else if (pf?.parked && pf.kind === "northstar-review") r = { terminalReason: "needs-human", code: OUTCOME_CODES.NORTHSTAR_REVIEW, cost_usd: 0, detail: `${pf.detail}; label northstar:approved (or rescope the issue) releases it`, ...(pf.northstar ? { northstar: pf.northstar } : {}) }; // #6368: no builder spent; asked once in the escalation list
       else if (pf?.parked) r = { terminalReason: pf.kind, cost_usd: 0, detail: `pre-filter: ${pf.detail}` };
       else {
+        if (baseUnchecked && !uncheckedNoted.has(`${n}@${baseUnchecked.sha}`)) { // #7048
+          uncheckedNoted.add(`${n}@${baseUnchecked.sha}`);
+          try { store?.log?.({ event: "base.unchecked", issue: n, batch: batchId ?? null, sha: baseUnchecked.sha, detail: baseUnchecked.detail }); } catch { /* best effort */ }
+          Promise.resolve(onUncheckedBase?.({ issue: n, ...baseUnchecked })).catch(() => {}); // the comment never delays or fails a launch
+        }
         try {
           r = await runOne(n, lane, { ...(signal ? { signal } : {}), remote: !!rec.remote, ...(skewPins.has(n) ? { minLaneEngine: skewPins.get(n) } : {}), ...(rec.placement ? { placement: rec.placement } : {}), ...(plan ? { plan: true } : planned.has(n) ? { planned: planned.get(n) } : {}), ...(rec.stackedOn ? { stackedOn: rec.stackedOn } : {}), ...(recovering.has(n) ? { recover: { code: recovering.get(n).code, attempt: recovering.get(n).attempt, final: recovering.get(n).attempt >= (recovering.get(n).max ?? recoveryMax) } } : {}), onStart: (info) => {
             Object.assign(rec, info ?? {}); save(); noteLeaseHolder(n, rec);
@@ -2588,7 +2604,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         try { v = await baseProbe(); } catch { v = null; }
         const probing = v?.pending === true; // #7017: the wait is logged and saved, so the stall alert can name it
         if (probing && !baseProbePending) update({ issue: null, outcome: "preflight", code: "base.probe_pending", detail: `base.probe_pending: waiting for the base check of ${String(v.sha ?? "the base").slice(0, 12)}; admissions paused until it answers` });
-        else if (!probing && baseProbePending) update({ issue: null, outcome: "preflight", detail: `base.probe_pending cleared: ${v ? "the base check answered" : "the base check gave no verdict, launching without one"}` });
+        else if (!probing && baseProbePending) update({ issue: null, outcome: "preflight", detail: `base.probe_pending cleared: ${baseCheckOutcome(v)}`, ...(v?.timeouts?.length ? { outputs: Object.fromEntries(v.timeouts.map((x) => [x.command, x.output ?? ""])) } : {}) });
+        baseUnchecked = v?.noVerdict ? { sha: v.sha, detail: v.noVerdict.detail } : null;
         if (probing !== baseProbePending) { baseProbePending = probing; save(); }
         if (v?.red) {
           const issue = Number.isInteger(v.att?.issue) ? v.att.issue : null;

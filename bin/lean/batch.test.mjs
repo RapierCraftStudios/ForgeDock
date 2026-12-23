@@ -2382,6 +2382,26 @@ describe("#5992: base.red is a batch hold, not a per-issue capped deferral", () 
     assert.ok(updates.some((u) => /launching without one/.test(u.detail ?? "")));
   });
 
+  it("#7048: lanes launched without a base verdict record the command and its duration in the log and on the issue; a running check reads differently", async () => {
+    for (const [noVerdict, row] of [
+      [{ state: "ended", detail: "`guard` timed out after 270 s", error: "http://pool.internal" }, /gave no verdict, launching without one: `guard` timed out after 270 s: http:\/\/pool\.internal/],
+      [{ state: "running", detail: "the check of aaa is still running, 600 s after the wait began: `guard`" }, /launching without waiting longer: .*still running, 600 s/],
+    ]) {
+      const { now, sleep } = fakeClock();
+      const sha = "a".repeat(40), updates = [], logged = [], notes = [];
+      let probes = 0;
+      const rows = await orchestrate({ issues: [1, 2], parallel: 2, maxDeferrals: 3, now, sleep, readBody: async () => "", pollMs: 10, onUpdate: (u) => updates.push(u), store: { load: () => null, save: () => {}, log: (e) => logged.push(e) },
+        baseProbe: async () => (++probes < 3 ? { pending: true, red: false, sha } : { red: false, sha, noVerdict, timeouts: [{ command: "guard", ms: 270_000, output: "tail" }] }),
+        onUncheckedBase: async (x) => { notes.push(x); throw new Error("gh down"); },
+        runOne: async (n) => ({ terminalReason: "merged", pr: 100 + n }) });
+      assert.ok(rows.every((r) => r.outcome === "merged"), "a failing comment never fails the lane");
+      const cleared = updates.filter((u) => /probe_pending cleared/.test(u.detail ?? ""));
+      assert.equal(cleared.length, 1); assert.match(cleared[0].detail, row); assert.equal(cleared[0].outputs.guard, "tail");
+      assert.deepEqual(notes.map((x) => [x.issue, x.detail]), [[1, noVerdict.detail], [2, noVerdict.detail]]);
+      assert.deepEqual(logged.filter((e) => e.event === "base.unchecked").map((e) => [e.issue, e.detail]), [[1, noVerdict.detail], [2, noVerdict.detail]]);
+    }
+  });
+
   it("10 lanes + red base: 1 probe run, only the fixer launches, no 'gave up'; a sha move resumes admission in one pass", async () => {
     const { c, now, sleep } = fakeClock();
     const issues = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];

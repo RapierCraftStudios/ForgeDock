@@ -4057,3 +4057,15 @@ Why: a 10-minute trace of the daemon (one active batch, paused) showed 391 `gh` 
 - Not changed: `autochildren.mjs readChildList` (`--limit 1000`; children are found by body text) and the claim list (closing keywords in a title or body cannot be filtered on the server).
 
 Tests: `gh-poll.test.mjs` (with a replay of the trace), "#7046" in `stagingred`, `parked-sweep`, `orchestrate-pause` and `gc.test.mjs`.
+
+## Entry 2026-12-23 — the base check's limits fit inside the launch wait (#7048)
+
+Why: launches waited 10 min for the base check while one command in it could run 15, so one hang always meant no verdict in time.
+
+- `basered-pool.mjs probeLimits` derives everything from the wait (`verify.base_check_wait_seconds`, default 600): 60 s reserve, then half the rest per attempt (270 s). **Never pass the pool job a limit that did not come from it.**
+- `PROBE_PROGRAM` runs each command in its own process group and kills the group (TERM, then KILL after 2 s). Timed-out attempts are listed in the result's `timeouts` with duration and output tail. A descendant that starts its own session escapes the kill and lives until the sandbox is destroyed.
+- The pool probe returns `{noVerdict: {state, detail, error?}}` instead of a bare null: `running` (the job outlasted the wait) or `ended`. `detail` is posted on issues; `error` (transport text, may name hosts) goes to the batch log only.
+- `orchestrate` logs one `base.unchecked` event per launched issue and base sha, and `onUncheckedBase` posts the `FORGE:BASE_UNCHECKED` comment.
+- Not changed: the host probe (no pool router) blocks the pass and has no wait; it still uses `precheck_timeout_seconds`.
+
+Tests: "#7048" in `basered-pool.test.mjs`, `batch.test.mjs`, `verify.test.mjs`.

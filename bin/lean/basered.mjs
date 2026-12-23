@@ -260,9 +260,9 @@ export function cachedBaseVerdict({ repo, base, sha, now = Date.now(), ttlMs = B
 }
 
 /** Record a verdict for (repo, base) at `sha` (a lane's guardRed shares its red result so later lanes and the dispatcher skip the probe). */
-export function recordBaseVerdict({ repo, base, sha, red, att = null, commands = [], outputs = {}, now = Date.now() } = {}) {
+export function recordBaseVerdict({ repo, base, sha, red, att = null, commands = [], outputs = {}, timeouts = [], now = Date.now() } = {}) {
   if (!sha) return null;
-  const verdict = { red: !!red, sha, att, commands, outputs };
+  const verdict = { red: !!red, sha, att, commands, outputs, ...(timeouts?.length ? { timeouts } : {}) }; // #7048: attempts that hung before the retry answered
   probeCache.set(probeKey(repo, base), { sha, at: now, verdict });
   return verdict;
 }
