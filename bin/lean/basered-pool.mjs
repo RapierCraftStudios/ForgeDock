@@ -43,7 +43,7 @@ const run = (command) => new Promise((resolve) => {
   };
   if (limit < 1000 && limit < timeoutMs) { timedOut = true; text = "(not run: no time left)"; return finish(124); }
   // BASE_SHA / LANE_CHECK_BASE = the probed sha, as the host probe (runOnBase) sets them: diff-scoped guards then see an empty diff, not a false red
-  const child = spawn("sh", ["-c", command], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, BASE_SHA: sha, LANE_CHECK_BASE: sha } });
+  const child = spawn("sh", ["-c", command], { detached: true, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, BASE_SHA: sha, LANE_CHECK_BASE: sha } });
   const add = (b) => { text = (text + b).slice(-65536); };
   child.stdout.on("data", add); child.stderr.on("data", add);
   child.on("error", (e) => { add(String(e.message)); finish(127); });
