@@ -2342,7 +2342,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   // #7046: the loop's repeated reads (never a launch, merge, lease or label decision): one store for every batch this daemon hosts
   const { makePollGh, makePollStore, makeBaseSha, readerStamp } = await import("./lean/gh-poll.mjs");
   const pollOpts = { gh: (a, o) => leanIo.gh(a, o), repo, updatedAt: readerStamp(reader), admission: leanIo.ghRate?.admission ?? null, ...(deps.leanIo ? { store: makePollStore() } : {}) };
-  const pollGh = makePollGh(pollOpts), claimGh = makePollGh({ ...pollOpts, backoffCapMs: 60_000 }); // a missed claim lets a lane start: its failed reads are retried every minute, as before
+  const pollGh = makePollGh(pollOpts), claimGh = makePollGh({ ...pollOpts, backoffCapMs: 50_000 }); // a missed claim lets a lane start: a failed read is retried at the next 60 s check, as before
   const laneCache = makeLaneCache(), milestoneOf = new Map(); // #4963: shared default-branch / ls-remote reads; the milestone readBody already fetched
   const laneOf = async (n) => {
     const known = milestoneOf.get(n); milestoneOf.delete(n); // used once: a later retry re-reads the live milestone

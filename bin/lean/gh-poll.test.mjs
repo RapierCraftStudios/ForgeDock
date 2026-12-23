@@ -181,6 +181,14 @@ describe("replay of the traced 10 minutes (#7046)", () => {
     console.log(`replay: gh starts ${before.w.calls.length} -> ${after.w.calls.length}`);
     assert.ok(after.w.calls.length * 4 < before.w.calls.length, `${before.w.calls.length} -> ${after.w.calls.length}`);
   });
+  it("the saving lasts: 5 hours of polls 40 s after the blocked poll read an unchanged issue only at the maximum age", async () => {
+    let t = T0, views = 0; const now = () => t;
+    const raw = async (a) => (a[1] === "graphql" ? JSON.stringify({ data: { repository: { i7: { state: "OPEN", updatedAt: OLD } } } }) : (views++, "{}"));
+    const reader = makeGhReader({ gh: raw, repo: "o/r", now }), gh = makePollGh({ gh: raw, repo: "o/r", updatedAt: readerStamp(reader, { now }), store: makePollStore(), now });
+    reader.beginPass();
+    for (let m = 0; m < 300; m++) { await reader.withLabel("blocked", [7]); t += 40_000; await gh(VIEW); t += 20_000; }
+    assert.equal(views, 10);
+  });
   it("a dependency satisfied in the middle is seen in the same pass as before", async () => {
     const change = (p, w) => { if (p === 5) { w.satisfied = true; w.updated[1] = NEW; } };
     const before = await replay(false, change), after = await replay(true, change);

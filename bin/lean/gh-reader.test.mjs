@@ -59,11 +59,13 @@ describe("gh reader (#5990)", () => {
     const r = makeGhReader({ gh: f.gh, repo: "o/r", now: () => t, passBudget: 1, log: (m) => logs.push(m) });
     r.beginPass();
     await r.refresh([1]);
-    t += 60_000;
+    t += 45_000; // past the TTL, inside the budget window
     assert.equal(await r.milestone(1), "M1");
     assert.equal(f.calls.length, 1, "no spawn beyond the budget");
     assert.ok(logs.some((l) => /spawn budget 1 reached/.test(l)));
     r.endPass("test");
     assert.ok(logs.some((l) => /gh-reader: test spawns=1 budget=1/.test(l)));
+    t += 15_000; await r.milestone(1);
+    assert.equal(f.calls.length, 2, "#7046: the budget renews after a minute, so entries never freeze for the rest of the run");
   });
 });
