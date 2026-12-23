@@ -9,9 +9,12 @@
  * Every effect goes through the injected `gh` (argv -> string).
  */
 import { ensureFiledIssueDetailed } from "./filed-issue.mjs";
+import { backoff } from "./gh-poll.mjs";
 
 export const STAGING_RED_LABEL = "staging-red";
 export const DEFAULT_CAP = 3, DEFAULT_WINDOW = 10;
+/** #7046: a green commit can still turn red (a late workflow), so it is re-read, 1 min to 5 min apart. */
+export const GREEN_RECHECK = { baseMs: 60_000, capMs: 5 * 60_000 };
 const BAD = new Set(["failure", "timed_out", "startup_failure", "action_required"]);
 const sha12 = (s) => String(s ?? "").slice(0, 12);
 
@@ -58,22 +61,30 @@ export function stagingRedBody({ staging, att, pr, repo }) {
 /**
  * One dispatcher pass: read the staging window, attribute, and file one fix issue for a new red sha.
  * `state` (the caller's per-batch record) carries `{filed: [sha12], issues: n}` so a sha is handled once and `cap` bounds the batch.
+ * `read` (default `gh`) serves the polling reads; the filing and its dedupe always use `gh`. #7046: the checks of a green commit are
+ * re-read at growing intervals (`GREEN_RECHECK`) while it stays the green bound; a new head, a pending or a red one is read every pass.
  * Never throws: an unreadable staging is no evidence.
  * @returns {Promise<{red: boolean, sha?: string, pr?: number|null, issue?: number|null, created?: boolean, skipped?: string}>}
  */
-export async function stagingRedPass({ gh, repo, staging, state = {}, cap = DEFAULT_CAP, window = DEFAULT_WINDOW }) {
+export async function stagingRedPass({ gh, read = gh, repo, staging, state = {}, cap = DEFAULT_CAP, window = DEFAULT_WINDOW, now = Date.now }) {
   try {
     const parse = (t) => String(t ?? "").split("\n").flatMap((l) => { try { return l.trim() ? [JSON.parse(l)] : []; } catch { return []; } });
-    const commits = parse(await gh(["api", `repos/${repo}/commits?sha=${staging}&per_page=${window}`, "--jq", ".[] | {sha, subject: (.commit.message | split(\"\\n\")[0])}"]));
+    const commits = parse(await read(["api", `repos/${repo}/commits?sha=${staging}&per_page=${window}`, "--jq", ".[] | {sha, subject: (.commit.message | split(\"\\n\")[0])}"]));
     const seen = [];
     for (const c of commits) {
+      if (state.green?.sha === c.sha && now() < state.green.until) { seen.push({ ...c, state: "green", failing: [] }); break; } // #7046
       // Only the staging push's checks count: a release PR cut at this sha attaches its own suite (head_branch = the release branch) and `forge/*` gate contexts to the same commit.
-      const suites = parse(await gh(["api", "--paginate", `repos/${repo}/commits/${c.sha}/check-suites?per_page=100`, "--jq", ".check_suites[] | {id, head_branch}"]));
+      const suites = parse(await read(["api", "--paginate", `repos/${repo}/commits/${c.sha}/check-suites?per_page=100`, "--jq", ".check_suites[] | {id, head_branch}"]));
       const pushSuites = new Set(suites.filter((x) => x.head_branch === staging).map((x) => x.id));
-      const checks = parse(await gh(["api", "--paginate", `repos/${repo}/commits/${c.sha}/check-runs?per_page=100`, "--jq", ".check_runs[] | {name, status, conclusion, suite: .check_suite.id}"]))
+      const checks = parse(await read(["api", "--paginate", `repos/${repo}/commits/${c.sha}/check-runs?per_page=100`, "--jq", ".check_runs[] | {name, status, conclusion, suite: .check_suite.id}"]))
         .filter((k) => !String(k.name).startsWith("forge/") && (!pushSuites.size || pushSuites.has(k.suite)));
       seen.push({ ...c, ...commitState(checks) });
-      if (seen[seen.length - 1].state === "green") break; // the last green bounds the look-back
+      if (seen[seen.length - 1].state === "green") { // the last green bounds the look-back
+        const n = state.green?.sha === c.sha ? state.green.n + 1 : 1;
+        state.green = { sha: c.sha, n, until: now() + backoff(n, GREEN_RECHECK) };
+        break;
+      }
+      if (state.green?.sha === c.sha) state.green = null; // a green commit that turned: read every pass again
     }
     const att = attributeRed(seen);
     if (!att) return { red: false };

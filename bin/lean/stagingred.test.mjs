@@ -114,3 +114,27 @@ test("release-PR checks on the staging sha (forge/release-gate, PR suite) are no
   const noSuites = [{ sha: "e2".padEnd(40, "2"), subject: "feat: y (#6)", checks: [run("forge/release-gate", "failure")] }];
   assert.equal((await stagingRedPass({ gh: fake(noSuites).gh, repo: "o/r", staging: "staging" })).red, false);
 });
+
+test("#7046: a green head's checks are re-read with backoff; a new, pending or turned head at once", async () => {
+  const G = { sha: "d1".padEnd(40, "1"), subject: "chore: ok (#1)", checks: [run("Unit tests", "success")] }, log = [G];
+  const f = fake(log), state = {}; let t = 0;
+  const pass = () => stagingRedPass({ gh: f.gh, repo: "o/r", staging: "staging", state, now: () => t });
+  const reads = () => f.calls.filter((c) => /check-runs/.test(c)).length;
+  const at = [];
+  for (; t <= 900_000; t += 60_000) { const n = reads(); assert.deepEqual(await pass(), { red: false }); if (reads() > n) at.push(t / 60_000); }
+  assert.deepEqual(at, [0, 1, 3, 7, 12]);
+  log.unshift({ sha: "d2".padEnd(40, "2"), subject: "fix: x (#2)", checks: [run("Unit tests", null, "in_progress")] });
+  for (let i = 0; i < 3; i++) { const n = f.calls.filter((c) => c.includes(log[0].sha) && /check-runs/.test(c)).length; await pass(); assert.equal(f.calls.filter((c) => c.includes(log[0].sha) && /check-runs/.test(c)).length, n + 1); t += 60_000; }
+  log[0].checks = [run("Unit tests", "failure")];
+  const r = await pass(); assert.equal(r.red, true); assert.equal(r.pr, 2); assert.equal(f.created.length, 1);
+});
+
+test("#7046: a green commit that turns red is reported at its next re-read, and the filing never uses the polling reader", async () => {
+  const c = { sha: "e1".padEnd(40, "1"), subject: "fix: y (#3)", checks: [run("Unit tests", "success")] };
+  const f = fake([c]), p = fake([c]), state = {}; let t = 0;
+  const pass = () => stagingRedPass({ gh: f.gh, read: p.gh, repo: "o/r", staging: "staging", state, now: () => t });
+  await pass(); c.checks = [run("late suite", "failure")];
+  t = 59_999; assert.equal((await pass()).red, false);
+  t = 60_000; assert.equal((await pass()).red, true);
+  assert.equal(f.created.length, 1); assert.ok(f.calls.every((x) => x.startsWith("issue"))); assert.ok(p.calls.every((x) => x.startsWith("api")));
+});

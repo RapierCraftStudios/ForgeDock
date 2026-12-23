@@ -1612,16 +1612,16 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   return { ok: true, batch: id, coverage: c, unscheduled: c.unscheduled, kept, drained, eligibility: elig };
 }
 /** #5978: the runner's reconcile seam for a `--select` batch: the gh search, the agent/lane-image version, the base sha, the lane-merge step (#6973: labels workflow:merged, never closes). */
-export async function makeReconcile({ select, repo, leanIo, orch, lane, argv }) {
+export async function makeReconcile({ select, repo, leanIo, orch, lane, argv, pollGh = leanIo.gh }) {
   const { selectArgs, parseSelected, RECONCILE_MS } = await import("./lean/reconcile.mjs");
   const rollup = Number.parseInt(process.env.FORGE_POSTDEPLOY_ROLLUP ?? "", 10) > 0 ? Number.parseInt(process.env.FORGE_POSTDEPLOY_ROLLUP, 10) : null;
   return {
     everyMs: RECONCILE_MS,
     repo, // #6843: hold records are checked against the forge:hold label time (gh api path)
-    list: async () => parseSelected(await leanIo.gh(selectArgs(repo, select))),
+    list: async () => parseSelected(await pollGh(selectArgs(repo, select))),
     gh: (args) => execFileSync("gh", args[0] === "api" ? args : [...args, "-R", repo], { encoding: "utf-8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }), // #6682: sync gh for releasing expired holds
     version: () => `${ENGINE_VERSION}|${process.env.FORGE_LANE_IMAGE ?? ""}`,
-    base: async () => { try { return String(await leanIo.gh(["api", `repos/${repo}/commits/${lane || flag(argv, "--lane") || "staging"}`, "--jq", ".sha"])).trim() || null; } catch { return null; } },
+    base: async () => { try { return String(await pollGh(["api", `repos/${repo}/commits/${lane || flag(argv, "--lane") || "staging"}`, "--jq", ".sha"])).trim() || null; } catch { return null; } },
     closeIssue: async (n, { lane: l, row }) => {
       const acc = await (await import("./lean/acceptance.mjs")).closeGuard({ io: leanIo, repo, issue: n }); // #6493
       if (!acc.ok) throw new Error(`feature acceptance holds epic #${n} open: ${acc.reasons.join("; ")}`);
@@ -2339,6 +2339,9 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   const fetched = new Set();
   const { makeGhReader } = await import("./lean/gh-reader.mjs");
   const reader = makeGhReader({ gh: leanIo.readGh ?? leanIo.gh, repo, log: (m) => process.stderr.write(`${m}\n`) }); // #5990: one read client per schedd
+  // #7046: the loop's repeated reads (never a launch, merge, lease or label decision): one store for every batch this daemon hosts
+  const { makePollGh, makePollStore, makeBaseSha } = await import("./lean/gh-poll.mjs");
+  const pollGh = makePollGh({ gh: (a, o) => leanIo.gh(a, o), repo, updatedAt: async (n) => (await reader.get(n)).updatedAt, admission: leanIo.ghRate?.admission ?? null, ...(deps.leanIo ? { store: makePollStore() } : {}) });
   const laneCache = makeLaneCache(), milestoneOf = new Map(); // #4963: shared default-branch / ls-remote reads; the milestone readBody already fetched
   const laneOf = async (n) => {
     const known = milestoneOf.get(n); milestoneOf.delete(n); // used once: a later retry re-reads the live milestone
@@ -2628,10 +2631,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
     const { probeBase } = await import("./lean/basered.mjs"), { runCheckCommand } = await import("./lean/effects.mjs");
     const baseRef = readBranches(cwd).staging ?? readBranches(cwd).default ?? "main", vcfg = readVerify(cwd) ?? {};
     const gitIn = (a) => leanIo.git(a, { cwd });
-    const readSha = async () => {
-      try { const m = String(await gitIn(["ls-remote", "origin", `refs/heads/${baseRef}`])).trim().split(/\s+/)[0]; if (/^[0-9a-f]{40}$/.test(m)) { await gitIn(["fetch", "origin", baseRef]).catch(() => ""); return m; } } catch { /* offline: the local ref */ }
-      return gitIn(["rev-parse", `origin/${baseRef}`]);
-    };
+    const readSha = makeBaseSha({ git: gitIn, cwd, ref: baseRef }); // #7046: one ls-remote a minute, a fetch only for a new sha
     const hostProbe = () => probeBase({ repo, base: baseRef, commands: guardCmds, readSha, git: gitIn, runCommand: runCheckCommand, cwd, env, timeoutMs: (vcfg.precheckTimeoutSeconds ?? 300) * 1000 });
     baseProbe = hostProbe;
     // #6528: with a pool router the probe runs as a sandbox job and its verdict is cached per base sha in the router; no router keeps the host probe.
@@ -2650,7 +2650,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   let stagingRed = deps.stagingRed === undefined ? null : deps.stagingRed;
   if (deps.stagingRed === undefined && !testDeps && readBranches(cwd).staging) {
     const { stagingRedPass } = await import("./lean/stagingred.mjs"), stagingRef = readBranches(cwd).staging, stagingState = {};
-    stagingRed = () => stagingRedPass({ gh: (a) => leanIo.gh(a), repo, staging: stagingRef, state: stagingState });
+    stagingRed = () => stagingRedPass({ gh: (a) => leanIo.gh(a), read: pollGh, repo, staging: stagingRef, state: stagingState });
   }
   // #6525: with forge.yaml branches.staging_red_label set, an open tracker holds admission of staging lanes (the lane's merge gate re-checks it)
   let stagingRedGate = deps.stagingRedHold === undefined ? null : deps.stagingRedHold;
@@ -2736,11 +2736,11 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       trusted: (n) => trustedOf.get(n) === true,
       autoChildren,
       ...(autoMod.addsEpicChildren(autoChildren.mode) ? { getChildren: async () => ({ list: await autoMod.readChildList({ gh: (a) => leanIo.gh(a), repo, fields: childFields ??= await autoMod.hostListFields((a) => leanIo.gh(a)) }), elsewhere: autoMod.liveElsewhere({ batchMod, root, self: batch.id, repo }) }) } : {}),
-      ...(select ? { select, reconcile: await makeReconcile({ select, repo, leanIo, orch, lane, argv }) } : {}),
+      ...(select ? { select, reconcile: await makeReconcile({ select, repo, leanIo, orch, lane, argv, pollGh }) } : {}),
       issues, parallel, prefilter, sandboxPrefilter: Boolean(prefilter), resolveLane: laneOf, store: batch.store, getParallel: batch.readParallel, getClearBreaker: batch.peekClearBreaker, consumeClearBreaker: batch.readClearBreaker, ackClearBreaker: batch.ackClearBreaker, getAdded: batch.readAdded, getRequeued: batch.readRequeued, getCancelled: batch.readCancel, getHeld: batch.readHeld, takeEdgeReleases: batch.takeEdgeReleases,
       // #6568: a runtime edge on a host-task tracker clears when its checkbox line is ticked or a "Dependency satisfied" FORGE:DEPENDENCY comment names it
-      trackerLineTicked: deps.trackerLineTicked ?? (async (d, line, n) => trackerLineTicked(JSON.parse(await leanIo.gh(["issue", "view", String(d), "-R", repo, "--json", "body"])).body ?? "", line, n)),
-      satisfiedDeps: deps.satisfiedDeps ?? (async (n) => satisfiedDepsOf(JSON.parse(await leanIo.gh(["issue", "view", String(n), "-R", repo, "--json", "comments"])).comments ?? [])), expireHolds: batch.expireHolds, getPause: batch.readPause, expirePause: batch.expirePause, getHoldInfo: batch.readHoldInfo, authProbe: authProbeOf(), onEscalate: async ({ detail, issues: affected }) => { // #5988: the 30 min backend.auth escalation: notify + one issue comment
+      trackerLineTicked: deps.trackerLineTicked ?? (async (d, line, n) => trackerLineTicked(JSON.parse(await pollGh(["issue", "view", String(d), "-R", repo, "--json", "body"])).body ?? "", line, n)),
+      satisfiedDeps: deps.satisfiedDeps ?? (async (n) => satisfiedDepsOf(JSON.parse(await pollGh(["issue", "view", String(n), "-R", repo, "--json", "comments"])).comments ?? [])), expireHolds: batch.expireHolds, getPause: batch.readPause, expirePause: batch.expirePause, getHoldInfo: batch.readHoldInfo, authProbe: authProbeOf(), onEscalate: async ({ detail, issues: affected }) => { // #5988: the 30 min backend.auth escalation: notify + one issue comment
         const text = `BATCH AUTH OUTAGE ${batch.id}\n  ${detail}\n  recovery: forgedock orchestrate --resume ${batch.id}`;
         await batchHealth.deliverAlert({ text, batchId: batch.id, health: null, sink, gh: (a) => leanIo.gh(a), repo, config: { ...healthConf, issue: null }, epics: [], ...(deps.notify ? { notify: deps.notify } : {}) });
         const n = [...affected].sort((x, y) => x - y)[0];
@@ -2766,7 +2766,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       relabelNeedsHuman: deps.relabelNeedsHuman ?? makeRelabelNeedsHuman({ gh: (a) => leanIo.gh(a), repo }),
       markRecovering: deps.markRecovering ?? makeMarkRecovering({ gh: (a) => leanIo.gh(a), repo }), // #5647
       // #4481: a requeued or resumed issue that was closed or whose lane PR merged meanwhile is not run again
-      ...(plan?.forced || deps.claimCheck === null ? {} : { claimCheck: deps.claimCheck ?? makeClaimCheck({ gh: (a) => leanIo.gh(a), repo }) }), // #6742: an open PR from outside the pipeline holds the issue (--force at start lifts it)
+      ...(plan?.forced || deps.claimCheck === null ? {} : { claimCheck: deps.claimCheck ?? makeClaimCheck({ gh: pollGh, repo }) }), // #6742: an open PR from outside the pipeline holds the issue (--force at start lifts it)
       dispatchCheck: deps.dispatchCheck !== undefined ? deps.dispatchCheck : makeDispatchCheck({ gh: (a) => leanIo.gh(a), reader, repo, batchId: batch.id, owner: plan?.forced ? null : (n) => batchMod.dispatchOwner(root, repo, n, batch.id) }),
       // #5204: the engine version is saved with the batch state, so a resume after an upgrade names it on each interrupted lane
       version: ENGINE_VERSION,
@@ -3131,7 +3131,8 @@ async function scheddDue() {
   const { sweepDue } = await import("./lean/postdeploy-monitor.mjs");
   const leanIo = (await import("./lean/effects.mjs")).makeLeanIo({ repo });
   await sweepDue({ repo, cwd: process.cwd(), io: leanIo, onResult: probeEventSink(repo) });
-  await sweepParkedFollowups({ repo, io: leanIo }); // #4689: re-queue parked post-deploy follow-ups on the same pass
+  const { makePollGh } = await import("./lean/gh-poll.mjs"); // #7046: an unchanged parked issue is not read again on every 15 min pass
+  await sweepParkedFollowups({ repo, io: leanIo, pollRead: (gh, updatedAt) => makePollGh({ gh, repo, updatedAt, admission: leanIo.ghRate?.admission ?? null, maxAgeMs: 2 * 3600_000 }) }); // #4689: re-queue parked post-deploy follow-ups on the same pass
   await sweepOrphanPrFollowups({ repo, io: leanIo }); // #5505: close open PRs whose issue is closed
   try { const rr = await import("./lean/rollup-runner.mjs"); await rr.sweepRollups({ repo, cwd: process.cwd(), io: leanIo, minIntervalMs: rr.DAILY_MS }); } catch { /* best effort (#6716): daily rollup measurement */ }
   // #6973/#6975: the close-once-live pass (live-due.mjs: reopen repair, closing-keyword sweep of hand merges, capped live reconcile),
@@ -3169,11 +3170,11 @@ async function sweepOrphanPrFollowups({ repo, io, dryRun = false }) {
 }
 
 /** #4689: re-evaluate the parked post-deploy follow-ups of the repo (promotion, due date, check now defined); never throws. */
-async function sweepParkedFollowups({ repo, io, dryRun = false }) {
+async function sweepParkedFollowups({ repo, io, dryRun = false, pollRead = null }) {
   try {
     const { sweepParked } = await import("./lean/parked-sweep.mjs");
     const branches = readBranches();
-    return await sweepParked({ repo, cwd: process.cwd(), io, dryRun, defaultBranch: (await import("./lean/prefilter.mjs")).lazyDefaultBranch({ io, repo, cwd: process.cwd(), configured: branches.default }), preconditionCmd: readPreconditionCmd(), minAge: await readPostDeployMinAge() });
+    return await sweepParked({ repo, cwd: process.cwd(), io, dryRun, pollRead, defaultBranch: (await import("./lean/prefilter.mjs")).lazyDefaultBranch({ io, repo, cwd: process.cwd(), configured: branches.default }), preconditionCmd: readPreconditionCmd(), minAge: await readPostDeployMinAge() });
   } catch { return []; }
 }
 

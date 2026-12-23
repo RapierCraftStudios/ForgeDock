@@ -54,6 +54,20 @@ describe("#5975: batch pause", () => {
     assert.ok(r.decisions.some((d) => /pause expired/.test(d.what)));
   });
 
+  for (const how of ["expiry", "unpause"]) it(`#7046: a paused batch checks open-PR claims every 5 min, and again before the first launch after the ${how}`, async () => {
+    const clock = { t: 1_000_000 }, t0 = clock.t, asked = [], end = t0 + 1_030_000;
+    const pause = { v: { ...REC, expiresAt: new Date(how === "expiry" ? end : end + 3600_000).toISOString() } };
+    const r = await run({ script: {}, issues: [1], pause, clock, extra: {
+      getPause: () => { if (how === "unpause" && clock.t >= end) pause.v = null; return pause.v; },
+      expirePause: () => { const p = pause.v; if (p && Date.parse(p.expiresAt) <= clock.t) { pause.v = null; return { ...p, ownerGone: false }; } return null; },
+      claimCheck: async () => { asked.push(clock.t - t0); return clock.t >= end && clock.t < end + 60_000 ? new Map([[1, { pr: 50 }]]) : new Map(); } } });
+    const during = asked.filter((x) => x < 1_030_000);
+    assert.equal(during.length, 4, `asked at ${asked}`); assert.ok(during.every((x, i) => !i || x - during[i - 1] >= 300_000));
+    assert.ok(asked[4] < 1_032_000, "asked at once when the pause ended, not 5 min after the last check");
+    assert.deepEqual(r.calls, [1]); assert.ok(r.updates.some((u) => u.code === "claimed.open_pr"), "the PR opened during the pause held the issue");
+    assert.ok(asked[5] - asked[4] < 70_000, "back to one check a minute");
+  });
+
   it("without getPause (or with no pause set) admission is unchanged", async () => {
     const r = await run({ script: {}, issues: [2, 1], extra: { getPause: null } });
     assert.deepEqual(r.calls, [1, 2]);

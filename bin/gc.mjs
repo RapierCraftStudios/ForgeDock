@@ -188,12 +188,27 @@ export async function planGc({ probes, scopes = new Set(GC_SCOPES), olderThanMs 
   }
 
   // ---- open PR heads and issue states (branches) ----
-  let openHeads = null;
-  const openPrHeads = async () => {
-    if (openHeads) return openHeads;
-    try { openHeads = new Set(JSON.parse(String(await P.gh(["pr", "list", "--state", "open", "--limit", "1000", "--json", "headRefName"]))).map((p) => p.headRefName)); }
-    catch (e) { openHeads = false; notes.push(`gh pr list failed: ${errText(e)}`); }
-    return openHeads;
+  // #7046: asked by exact head name, 50 per GraphQL call, instead of listing every open PR. Never the search index: it lags, and this deletes branches.
+  const openHeads = new Map(); // head -> has an open PR
+  let headsFailed = false;
+  /** Has `b` an open PR? null when unreadable. `also`: names the caller will ask next, read in the same call. Only LANE_BRANCH_RE names enter the query. */
+  const hasOpenPr = async (b, also = []) => {
+    if (openHeads.has(b)) return openHeads.get(b);
+    if (headsFailed) return null;
+    const names = [...new Set([b, ...also])].filter((x) => LANE_BRANCH_RE.test(x) && !openHeads.has(x));
+    try {
+      for (let i = 0; i < names.length; i += 50) {
+        const part = names.slice(i, i + 50);
+        const q = `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){${part.map((h, k) => `h${k}:pullRequests(headRefName:${JSON.stringify(h)},states:OPEN,first:1){totalCount}`).join(" ")}}}`;
+        const r = JSON.parse(String(await P.gh(["api", "graphql", "-f", `query=${q}`, "-F", "owner={owner}", "-F", "name={repo}"])))?.data?.repository;
+        part.forEach((h, k) => {
+          const c = r?.[`h${k}`]?.totalCount;
+          if (!Number.isInteger(c)) throw new Error(`no answer for ${h}`);
+          openHeads.set(h, c > 0);
+        });
+      }
+    } catch (e) { headsFailed = true; notes.push(`open PR lookup failed: ${errText(e)}`); }
+    return openHeads.get(b) ?? null;
   };
   const issueStates = new Map();
   const issueState = async (n) => {
@@ -206,11 +221,11 @@ export async function planGc({ probes, scopes = new Set(GC_SCOPES), olderThanMs 
   };
   const isProtected = (b) => (P.protectedBranches ?? ["main", "master", "staging"]).includes(b) || /^milestone\//.test(b) || !LANE_BRANCH_RE.test(b);
   /** Shared branch safety: never protected, never with an open PR, never with local-only commits. Returns a report reason or "". */
-  const branchBlock = async (b, { local }) => {
+  const branchBlock = async (b, { local, also = [] }) => {
     if (isProtected(b)) return "protected branch";
-    const heads = await openPrHeads();
-    if (heads === false) return "cannot verify open PRs";
-    if (heads.has(b)) return "open PR";
+    const open = await hasOpenPr(b, also);
+    if (open === null) return "cannot verify open PRs";
+    if (open) return "open PR";
     if (local) {
       if (checkedOut.has(b)) return "checked out in a worktree";
       try { if (String(await git(["rev-list", `refs/heads/${b}`, "--not", "--remotes"])).trim()) return "unpushed work"; }
@@ -397,7 +412,9 @@ export async function planGc({ probes, scopes = new Set(GC_SCOPES), olderThanMs 
       let out = "";
       try { out = String(await git(["for-each-ref", "--format=%(refname:short)%09%(committerdate:unix)", ref])); }
       catch (e) { notes.push(`git for-each-ref ${ref} failed: ${errText(e)}`); return; }
-      for (const line of out.split("\n").filter(Boolean)) {
+      const lines = out.split("\n").filter(Boolean);
+      const also = lines.map((l) => l.split("\t")[0]).map((x) => (local ? x : x.replace(/^origin\//, ""))).filter((x) => local || originHeads?.has(x));
+      for (const line of lines) {
         let [name, ts] = line.split("\t");
         if (!local) { if (!name.startsWith("origin/")) continue; name = name.slice(7); }
         const m = LANE_BRANCH_RE.exec(name);
@@ -408,7 +425,7 @@ export async function planGc({ probes, scopes = new Set(GC_SCOPES), olderThanMs 
         // #4361: a tracking ref is not origin. Missing on origin = a stale ref, pruned locally (no push, no gh lookups).
         if (!local && originHeads === null) { it.reason = "cannot verify origin"; add(it); continue; }
         if (!local && !originHeads.has(name)) { it.gone = true; it.action = "reclaim"; it.reason = "already gone on origin (stale tracking ref)"; add(it); continue; }
-        const why = await branchBlock(name, { local });
+        const why = await branchBlock(name, { local, also });
         if (why) it.reason = why;
         else if (!(it.ageMs >= ttl("branch"))) it.reason = "younger than TTL";
         else {

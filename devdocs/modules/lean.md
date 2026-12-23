@@ -4039,3 +4039,18 @@ Why: AlterLab#44609 cost $82.60 over 129 reviewer sessions and merged nothing; i
 - The #7008 rules stay report-only.
 
 Tests: "#7033" in `attempts.test.mjs`, `orchestrate-attempts.test.mjs`, `lean.test.mjs`, `config-schema.test.mjs`.
+
+## Entry 2026-12-23 — polling reads are shared, checked for change and backed off (#7046)
+
+Why: a 10-minute trace of the daemon (one active batch, paused) showed 391 `gh` starts and 154 credential helpers started by its git polls, nearly all re-reading unchanged issues and an unchanged base. A 304 is free on quota, not on CPU (about 0.12 s per start).
+
+- `gh-poll.mjs makePollGh` wraps `gh` for **polling call sites only**: runtime dependency checks, the open-PR claim check, the staging-red reads, the selector list and its base sha, and the daemon's parked sweep. One store per process, so batches hosted together share it. Identical reads: 30 s TTL, one process for concurrent callers. `issue view N -R repo --json ...`: repeated only when `updatedAt` moved (from `gh-reader`'s batch, or the sweep's label lists) or after 30 min (parked sweep: 2 h). A comment edit moves `updatedAt`; a deleted comment does not, hence the maximum age. Any write through it drops the store.
+- **Never route a launch, merge, lease or label decision through it.** `makeDispatchCheck`, the merge train, `heldFacts`, `attempts` and issue filing with its dedupe keep `leanIo.gh`.
+- Backoff: while the shared rate state holds, the last value (up to 70 min old) is served, unless the issue is known to have changed; a failing read is retried after 30 s, doubling to 5 min. A failed claim list therefore keeps the last claims instead of reading as "no claims".
+- `makeBaseSha`: one `git ls-remote` a minute per (cwd, branch), one `git fetch` per new sha. A base move is seen up to 60 s later.
+- `stagingRedPass({ read })`: a green commit's checks are re-read 1, 2, 4, then 5 min apart; a new, pending or red head on every pass. A late failure on a green head is seen up to 5 min later.
+- The claim check runs every 5 min while the batch is paused, and at once when the pause ends.
+- `gc.mjs hasOpenPr` asks for open PRs by exact head name, 50 per GraphQL call, instead of `gh pr list --limit 1000`. Any missing answer blocks deletion.
+- Not changed: `autochildren.mjs readChildList` (`--limit 1000`; children are found by body text) and the claim list (closing keywords in a title or body cannot be filtered on the server).
+
+Tests: `gh-poll.test.mjs` (with a replay of the trace), "#7046" in `stagingred`, `parked-sweep`, `orchestrate-pause` and `gc.test.mjs`.

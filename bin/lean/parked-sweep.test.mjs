@@ -3,6 +3,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { sweepParked, formatParkedSweepSummary } from "./parked-sweep.mjs";
+import { makePollGh, makePollStore } from "./gh-poll.mjs";
 
 const MERGE = "a".repeat(40);
 const item = (extra = "") => `- [ ] \`R2: the window shows a row\` — post-deploy: [check:smoke] ${extra} after promotion`;
@@ -67,5 +68,29 @@ describe("parked follow-up sweep (#4689)", () => {
     const w2 = world({ parked: { 61: { labels: ["awaiting-promotion"], body: bodyOf() } }, promoted: true });
     await sweep(w2, { dryRun: true });
     assert.deepEqual(w2.edits, []); assert.deepEqual(w2.closed, []);
+  });
+});
+
+describe("#7046: the daemon's sweep re-reads only parked issues that changed", () => {
+  it("an unchanged issue is judged again without an issue view, so a promotion still releases it; a changed one is read", async () => {
+    const parked = { 41: { labels: ["awaiting-promotion"], body: bodyOf(), updatedAt: "2026-11-03T00:00:00Z" }, 42: { labels: ["awaiting-promotion"], body: bodyOf(), updatedAt: "2026-11-03T00:00:00Z" } };
+    let t = Date.parse("2026-11-04T00:00:00Z"); const store = makePollStore();
+    const pass = async (promoted) => {
+      const w = world({ parked, promoted }), gh = w.io.gh, views = [];
+      w.io.gh = async (a) => {
+        if (a[1] === "view") views.push(Number(a[2]));
+        const out = await gh(a);
+        return a[1] === "list" && a[0] === "issue" ? JSON.stringify(JSON.parse(out).map((i) => ({ ...i, updatedAt: parked[i.number].updatedAt }))) : out;
+      };
+      const rows = await sweep(w, { dryRun: !promoted, pollRead: (g, updatedAt) => makePollGh({ gh: g, repo: "o/r", updatedAt, store, now: () => t, maxAgeMs: 2 * 3600_000 }) });
+      t += 15 * 60_000;
+      return { rows, views: [...new Set(views)], w };
+    };
+    const first = await pass(false); assert.deepEqual(first.views, [41, 42]);
+    const second = await pass(false); assert.deepEqual(second.views, []); assert.deepEqual(second.rows, first.rows);
+    parked[42].updatedAt = "2026-11-04T00:16:00Z"; assert.deepEqual((await pass(false)).views, [42]);
+    const last = await pass(true);
+    assert.ok(last.w.edits.some((a) => a[2] === "41" && a.includes("--remove-label")), "released from the cached read");
+    assert.notEqual(last.rows[0].outcome, "still-parked");
   });
 });
