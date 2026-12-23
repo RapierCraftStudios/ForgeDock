@@ -11,6 +11,7 @@
  * A read that decides a launch, a merge, a lease or a label never comes through here: it asks GitHub.
  */
 import { classifyGh } from "./gh-budget.mjs";
+import { READER_TTL_MS } from "./gh-reader.mjs";
 
 export const POLL_TTL_MS = 30_000;
 /** Safety net under the `updatedAt` check: a deleted comment does not move it. */
@@ -43,7 +44,7 @@ function issueOf(args, repo) {
  * @param {{gh: Function, repo: string, updatedAt?: (n:number)=>(string|null|Promise<string|null>), admission?: ()=>{held:boolean}, store?: object}} o
  *   `updatedAt` answers from a batched read; null or a throw means unknown, and the plain TTL applies.
  */
-export function makePollGh({ gh, repo, updatedAt = null, admission = null, store = sharedPollStore, ttlMs = POLL_TTL_MS, maxAgeMs = POLL_MAX_AGE_MS, now = () => Date.now() }) {
+export function makePollGh({ gh, repo, updatedAt = null, admission = null, store = sharedPollStore, ttlMs = POLL_TTL_MS, maxAgeMs = POLL_MAX_AGE_MS, backoffCapMs = BACKOFF_CAP_MS, now = () => Date.now() }) {
   const stats = { calls: 0, served: 0, stale: 0, spawned: 0 };
   const drop = () => { store.gen++; store.entries.clear(); store.inflight.clear(); };
   const held = () => { try { return admission?.()?.held === true; } catch { return false; } };
@@ -63,7 +64,7 @@ export function makePollGh({ gh, repo, updatedAt = null, admission = null, store
     } catch (error) {
       const n = (store.fails.get(key)?.n ?? 0) + 1;
       if (store.fails.size > MAX_ENTRIES) store.fails.clear();
-      store.fails.set(key, { n, until: now() + backoff(n), error });
+      store.fails.set(key, { n, until: now() + backoff(n, { capMs: backoffCapMs }), error });
       throw error;
     }
   }
@@ -91,6 +92,12 @@ export function makePollGh({ gh, repo, updatedAt = null, admission = null, store
   pollGh.stats = () => ({ ...stats });
   return pollGh;
 }
+
+/** `updatedAt` from a gh-reader. The reader serves an old entry when its refresh fails or its budget is spent: that is unknown, not unchanged. */
+export const readerStamp = (reader, { now = () => Date.now(), ttlMs = READER_TTL_MS } = {}) => async (n) => {
+  const e = await reader.get(n);
+  return now() - e.at < ttlMs ? e.updatedAt ?? null : null;
+};
 
 // ---------------------------------------------------------------- base sha
 

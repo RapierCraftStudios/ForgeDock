@@ -82,12 +82,12 @@ describe("#7046: the daemon's sweep re-reads only parked issues that changed", (
         const out = await gh(a);
         return a[1] === "list" && a[0] === "issue" ? JSON.stringify(JSON.parse(out).map((i) => ({ ...i, updatedAt: parked[i.number].updatedAt }))) : out;
       };
-      const rows = await sweep(w, { dryRun: !promoted, pollRead: (g, updatedAt) => makePollGh({ gh: g, repo: "o/r", updatedAt, store, now: () => t, maxAgeMs: 2 * 3600_000 }) });
+      const rows = await sweep(w, { pollRead: (g, updatedAt) => makePollGh({ gh: g, repo: "o/r", updatedAt, store, now: () => t, maxAgeMs: 2 * 3600_000 }) });
       t += 15 * 60_000;
       return { rows, views: [...new Set(views)], w };
     };
     const first = await pass(false); assert.deepEqual(first.views, [41, 42]);
-    const second = await pass(false); assert.deepEqual(second.views, []); assert.deepEqual(second.rows, first.rows);
+    const second = await pass(false); assert.deepEqual(second.views, []); assert.deepEqual(second.rows, first.rows); assert.deepEqual(second.w.edits, [], "a label already there is not written again");
     parked[42].updatedAt = "2026-11-04T00:16:00Z"; assert.deepEqual((await pass(false)).views, [42]);
     const last = await pass(true);
     assert.ok(last.w.edits.some((a) => a[2] === "41" && a.includes("--remove-label")), "released from the cached read");

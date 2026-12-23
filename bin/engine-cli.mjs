@@ -2340,8 +2340,9 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
   const { makeGhReader } = await import("./lean/gh-reader.mjs");
   const reader = makeGhReader({ gh: leanIo.readGh ?? leanIo.gh, repo, log: (m) => process.stderr.write(`${m}\n`) }); // #5990: one read client per schedd
   // #7046: the loop's repeated reads (never a launch, merge, lease or label decision): one store for every batch this daemon hosts
-  const { makePollGh, makePollStore, makeBaseSha } = await import("./lean/gh-poll.mjs");
-  const pollGh = makePollGh({ gh: (a, o) => leanIo.gh(a, o), repo, updatedAt: async (n) => (await reader.get(n)).updatedAt, admission: leanIo.ghRate?.admission ?? null, ...(deps.leanIo ? { store: makePollStore() } : {}) });
+  const { makePollGh, makePollStore, makeBaseSha, readerStamp } = await import("./lean/gh-poll.mjs");
+  const pollOpts = { gh: (a, o) => leanIo.gh(a, o), repo, updatedAt: readerStamp(reader), admission: leanIo.ghRate?.admission ?? null, ...(deps.leanIo ? { store: makePollStore() } : {}) };
+  const pollGh = makePollGh(pollOpts), claimGh = makePollGh({ ...pollOpts, backoffCapMs: 60_000 }); // a missed claim lets a lane start: its failed reads are retried every minute, as before
   const laneCache = makeLaneCache(), milestoneOf = new Map(); // #4963: shared default-branch / ls-remote reads; the milestone readBody already fetched
   const laneOf = async (n) => {
     const known = milestoneOf.get(n); milestoneOf.delete(n); // used once: a later retry re-reads the live milestone
@@ -2766,7 +2767,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       relabelNeedsHuman: deps.relabelNeedsHuman ?? makeRelabelNeedsHuman({ gh: (a) => leanIo.gh(a), repo }),
       markRecovering: deps.markRecovering ?? makeMarkRecovering({ gh: (a) => leanIo.gh(a), repo }), // #5647
       // #4481: a requeued or resumed issue that was closed or whose lane PR merged meanwhile is not run again
-      ...(plan?.forced || deps.claimCheck === null ? {} : { claimCheck: deps.claimCheck ?? makeClaimCheck({ gh: pollGh, repo }) }), // #6742: an open PR from outside the pipeline holds the issue (--force at start lifts it)
+      ...(plan?.forced || deps.claimCheck === null ? {} : { claimCheck: deps.claimCheck ?? makeClaimCheck({ gh: claimGh, repo }) }), // #6742: an open PR from outside the pipeline holds the issue (--force at start lifts it)
       dispatchCheck: deps.dispatchCheck !== undefined ? deps.dispatchCheck : makeDispatchCheck({ gh: (a) => leanIo.gh(a), reader, repo, batchId: batch.id, owner: plan?.forced ? null : (n) => batchMod.dispatchOwner(root, repo, n, batch.id) }),
       // #5204: the engine version is saved with the batch state, so a resume after an upgrade names it on each interrupted lane
       version: ENGINE_VERSION,
@@ -3122,6 +3123,8 @@ export function formatReclaimed(r) {
 
 /** #6975: schedd's live-SHA gate for the close-once-live pass (one per daemon process). */
 let scheddDueGate = null;
+/** #7046: the parked sweep's own read store, so its label edits never drop what the hosted batches cached. */
+let scheddSweepStore = null;
 
 /** #4627: the daemon's timer callback: re-run the due windowed post-deploy checks of the cwd repo. No repo, no work. */
 async function scheddDue() {
@@ -3131,8 +3134,9 @@ async function scheddDue() {
   const { sweepDue } = await import("./lean/postdeploy-monitor.mjs");
   const leanIo = (await import("./lean/effects.mjs")).makeLeanIo({ repo });
   await sweepDue({ repo, cwd: process.cwd(), io: leanIo, onResult: probeEventSink(repo) });
-  const { makePollGh } = await import("./lean/gh-poll.mjs"); // #7046: an unchanged parked issue is not read again on every 15 min pass
-  await sweepParkedFollowups({ repo, io: leanIo, pollRead: (gh, updatedAt) => makePollGh({ gh, repo, updatedAt, admission: leanIo.ghRate?.admission ?? null, maxAgeMs: 2 * 3600_000 }) }); // #4689: re-queue parked post-deploy follow-ups on the same pass
+  const { makePollGh, makePollStore } = await import("./lean/gh-poll.mjs");
+  scheddSweepStore ??= makePollStore(); // #7046: an unchanged parked issue is not read again on every 15 min pass
+  await sweepParkedFollowups({ repo, io: leanIo, pollRead: (gh, updatedAt) => makePollGh({ gh, repo, updatedAt, store: scheddSweepStore, admission: leanIo.ghRate?.admission ?? null, maxAgeMs: 2 * 3600_000 }) }); // #4689: re-queue parked post-deploy follow-ups on the same pass
   await sweepOrphanPrFollowups({ repo, io: leanIo }); // #5505: close open PRs whose issue is closed
   try { const rr = await import("./lean/rollup-runner.mjs"); await rr.sweepRollups({ repo, cwd: process.cwd(), io: leanIo, minIntervalMs: rr.DAILY_MS }); } catch { /* best effort (#6716): daily rollup measurement */ }
   // #6973/#6975: the close-once-live pass (live-due.mjs: reopen repair, closing-keyword sweep of hand merges, capped live reconcile),

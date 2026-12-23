@@ -3,7 +3,7 @@
 // #7046: the scheduler's polling reads: shared cache, updatedAt check, backoff, base sha, and a replay of the traced 10 minutes.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { makePollGh, makePollStore, makeBaseSha, backoff, POLL_TTL_MS, POLL_MAX_AGE_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, STALE_MAX_MS, BASE_SHA_TTL_MS } from "./gh-poll.mjs";
+import { makePollGh, makePollStore, makeBaseSha, readerStamp, backoff, POLL_TTL_MS, POLL_MAX_AGE_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, STALE_MAX_MS, BASE_SHA_TTL_MS } from "./gh-poll.mjs";
 import { makeBudgetedGh } from "./gh-budget.mjs";
 import { makeGhReader } from "./gh-reader.mjs";
 import { makeClaimCheck } from "./claimed.mjs";
@@ -65,6 +65,12 @@ describe("polling reads: an issue is read again only when it changed (#7046)", (
     const w = setup(), gh = w.make();
     w.stamp = new Date(w.t - 1000).toISOString(); await gh(VIEW); w.t += 10_000; await gh(VIEW); await gh(VIEW);
     assert.equal(w.calls.length, 2);
+  });
+  it("an old reader entry (failed refresh, spent budget) is unknown, not unchanged", async () => {
+    let t = 0, down = false;
+    const raw = async (a) => { if (down) throw new Error("graphql down"); return JSON.stringify({ data: { repository: Object.fromEntries([...a.join(" ").matchAll(/i(\d+):issue/g)].map((m) => [`i${m[1]}`, { state: "OPEN", updatedAt: OLD }])) } }); };
+    const stamp = readerStamp(makeGhReader({ gh: raw, repo: "o/r", now: () => t }), { now: () => t });
+    assert.equal(await stamp(7), OLD); down = true; t = 29_999; assert.equal(await stamp(7), OLD); t = 30_000; assert.equal(await stamp(7), null);
   });
   it("an unknown updatedAt falls back to the TTL; jq views and other repos are plain reads", async () => {
     const w = setup(), gh = w.make({ updatedAt: async () => { throw new Error("offline"); } });
@@ -154,7 +160,7 @@ describe("replay of the traced 10 minutes (#7046)", () => {
       return JSON.stringify({ comments: CLAIMED.includes(n) ? [{ body: `<!-- FORGE:CLAIMED pr=${100 + n} -->` }] : w.satisfied && n === 1 ? [{ body: "<!-- FORGE:DEPENDENCY -->\n## Dependency satisfied\n#11" }] : [] });
     };
     const now = () => w.t, budgeted = makeBudgetedGh(raw, { now }), reader = makeGhReader({ gh: raw, repo: "o/r", now });
-    const gh = shared ? makePollGh({ gh: budgeted, repo: "o/r", updatedAt: async (n) => (await reader.get(n)).updatedAt, store: makePollStore(), now }) : budgeted;
+    const gh = shared ? makePollGh({ gh: budgeted, repo: "o/r", updatedAt: readerStamp(reader, { now }), store: makePollStore(), now }) : budgeted;
     const claims = makeClaimCheck({ gh, repo: "o/r" }), held = [];
     for (let p = 0; p < 9; p++, w.t += 67_000) {
       onPass(p, w);
