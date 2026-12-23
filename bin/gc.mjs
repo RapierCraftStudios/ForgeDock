@@ -408,12 +408,12 @@ export async function planGc({ probes, scopes = new Set(GC_SCOPES), olderThanMs 
 
   // ---- 4. branches: feat/issue-<n>-lean, local and origin, abandoned (closed or invalid issue) and older than TTL ----
   if (want("branch")) {
-    const scan = async (ref, local) => {
+    const scan = async (ref, local, onOrigin = null) => {
       let out = "";
       try { out = String(await git(["for-each-ref", "--format=%(refname:short)%09%(committerdate:unix)", ref])); }
       catch (e) { notes.push(`git for-each-ref ${ref} failed: ${errText(e)}`); return; }
       const lines = out.split("\n").filter(Boolean);
-      const also = lines.map((l) => l.split("\t")[0]).map((x) => (local ? x : x.replace(/^origin\//, ""))).filter((x) => local || originHeads?.has(x));
+      const also = lines.map((l) => l.split("\t")[0]).map((x) => (local ? x : x.replace(/^origin\//, ""))).filter((x) => local || onOrigin?.has(x));
       for (const line of lines) {
         let [name, ts] = line.split("\t");
         if (!local) { if (!name.startsWith("origin/")) continue; name = name.slice(7); }
@@ -443,7 +443,7 @@ export async function planGc({ probes, scopes = new Set(GC_SCOPES), olderThanMs 
       originHeads = new Set();
       for (const l of String(await git(["ls-remote", "--heads", "origin"])).split("\n")) { const r = l.split("\t")[1]?.trim(); if (r?.startsWith("refs/heads/")) originHeads.add(r.slice(11)); }
     } catch (e) { originHeads = null; notes.push(`git ls-remote origin failed: ${errText(e)}`); }
-    await scan("refs/remotes/origin/", false);
+    await scan("refs/remotes/origin/", false, originHeads);
   }
 
   // ---- 5. tmp: ~/.forge/tmp/runs (#4104 rule) and runner scratch ~/.forge/tmp/<repoKey>/<issue> ----
