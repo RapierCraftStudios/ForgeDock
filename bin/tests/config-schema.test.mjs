@@ -4,6 +4,9 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateForgeYaml, scanKeys, TOP_LEVEL, CLOSED } from "../config-schema.mjs";
+import { parseForgeYaml } from "../forge-utils.mjs";
+import { parseDesignConfig, designOn } from "../lean/design-gate.mjs";
+import { parsePagesConfig } from "../lean/pagegate.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const BASE = 'project:\n  owner: "o"\n  repo: "r"\npaths:\n  root: "/x"\nbranches:\n  default: "main"\n';
@@ -32,6 +35,10 @@ describe("validateForgeYaml (#5315)", () => {
     assert.deepEqual(codes(t), ["ignored-on-path:verify"]);
     assert.deepEqual(codes(t, { path: "core" }), []);
     assert.deepEqual(codes(BASE + "verify:\n  mode: ci\n"), []);
+  });
+  it("accepts the per-issue cap (#7033) and flags a limit that is not above zero", () => {
+    assert.deepEqual(validateForgeYaml(BASE + "orchestration:\n  max_usd_per_issue: 12.5\n  max_reviews_per_issue: 30\n"), []);
+    assert.deepEqual(codes(BASE + "orchestration:\n  max_usd_per_issue: 0\n  max_reviews_per_issue: 2.5\n").sort(), ["wrong-type:orchestration.max_reviews_per_issue", "wrong-type:orchestration.max_usd_per_issue"]);
   });
   it("flags wrong types", () => {
     const t = BASE + "verification:\n  ci_local:\n    extra_commands: make lint\n    max_parallel: many\n    mode: sometimes\n";
@@ -203,5 +210,36 @@ describe("flow.mode (#6721)", () => {
     assert.deepEqual(validateForgeYaml(BASE + "flow:\n  mode: shadow\n"), []);
     assert.ok(codes(BASE + "flow:\n  mode: maybe\n").length > 0);
     assert.ok(codes(BASE + "flow:\n  bogus: 1\n").length > 0);
+  });
+});
+
+describe("design.require_visual_check without a capture command (#6995)", () => {
+  const DESIGN = 'design:\n  routes:\n    - "web/app/**/page.tsx"\n', CAPTURE = '  capture: "forgedock capture-pages --cwd web"\n';
+  const found = (yaml) => validateForgeYaml(BASE + yaml).map((f) => `${f.level}:${f.code}:${f.key}`);
+  const WARN = ["warn:visual-check-without-capture:pages.capture"];
+  it("warns when screenshots are required and no capture command is in effect", () => {
+    assert.deepEqual(found(DESIGN), WARN, "require_visual_check defaults to true");
+    assert.deepEqual(found(DESIGN + "  require_visual_check: true\n"), WARN);
+    assert.deepEqual(found(DESIGN + 'pages:\n  design_only: ["web/app/**/page.tsx"]\n'), WARN, "a pages block without capture");
+    assert.deepEqual(found(DESIGN + "pages:\n  enabled: false\n" + CAPTURE), WARN, "the engine ignores capture when pages is off");
+  });
+  it("is silent with a capture command, with the check off, or without gated routes", () => {
+    assert.deepEqual(found(DESIGN + "pages:\n" + CAPTURE), []);
+    assert.deepEqual(found(DESIGN + "  require_visual_check: false\n"), []);
+    assert.deepEqual(found("design:\n  gate: advisory\n"), []);
+    assert.deepEqual(found(""), []);
+  });
+  it("agrees with the parsers the lane uses, for every way to write the keys", () => {
+    const routes = ["", "  routes: []\n", '  routes: ["web/app/**/page.tsx"]\n', '  routes:\n    - "web/app/**/page.tsx"\n', '  routes: "web/app/**/page.tsx"\n'];
+    const checks = ["", ...["true", "false", "yes", "no", "on", "off", "1", "0", '""', '"true"', "false # by hand"].map((v) => `  require_visual_check: ${v}\n`)];
+    const pages = ["", ...["", "  enabled: false\n", "  enabled: true\n"].flatMap((e) => ["", '  capture: ""\n', CAPTURE].map((c) => `pages:\n  viewports: [390]\n${e}${c}`))];
+    let warned = 0, silent = 0;
+    for (const r of routes) for (const c of checks) for (const p of pages) {
+      const yaml = `design:\n  gate: blocking\n${r}${c}${p}`, y = parseForgeYaml(BASE + yaml), d = parseDesignConfig(y.design);
+      const want = designOn(d) && d.requireVisual && !parsePagesConfig(y.pages, { hasAppPages: true })?.capture;
+      assert.equal(found(yaml).includes(WARN[0]), Boolean(want), yaml);
+      want ? warned++ : silent++;
+    }
+    assert.ok(warned > 20 && silent > 20);
   });
 });

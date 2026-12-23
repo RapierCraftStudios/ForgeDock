@@ -65,7 +65,10 @@ function world(over = {}) {
     },
     async gh(args) {
       w.calls.gh.push(args.join(" "));
-      if (args[0] === "pr") return JSON.stringify(w.openPrs.map((h) => ({ headRefName: h })));
+      if (args[1] === "graphql") { // #7046: open PRs by exact head name
+        const heads = [...args.join(" ").matchAll(/(h\d+):pullRequests\(headRefName:"([^"]+)",states:OPEN/g)];
+        return JSON.stringify({ data: { repository: Object.fromEntries(heads.map(([, k, h]) => [k, { totalCount: w.openPrs.filter((o) => o === h).length }])) } });
+      }
       if (args[0] === "issue") { const st = w.issues[args[2]]; if (!st || st === "INVALID") throw new Error("GraphQL: Could not resolve to an issue"); return JSON.stringify({ state: st }); }
       return "";
     },
@@ -380,6 +383,29 @@ describe("forgedock gc branches (#4180)", () => {
   it("when open PRs cannot be listed nothing is deleted", async () => {
     const w = world({ branches: { local: [], remote: [["feat/issue-1-lean", old()]] }, issues: { 1: "CLOSED" } });
     w.probes.gh = async () => { throw new Error("gh: not logged in"); };
+    const r = await run(w, ["--apply", "--branches"]);
+    assert.deepEqual(destructive(w), []); assert.match(r.out, /cannot verify open PRs/);
+  });
+});
+
+describe("forgedock gc open PR lookup by head (#7046)", () => {
+  const lane = (n) => `feat/issue-${n}-lean`;
+  const fixture = () => world({
+    branches: { local: [["main", old()], ...[1, 2, 3].map((n) => [lane(n), old()])], remote: Array.from({ length: 120 }, (_, i) => [lane(i + 1), old()]) },
+    issues: Object.fromEntries(Array.from({ length: 120 }, (_, i) => [i + 1, "CLOSED"])), openPrs: [lane(2), lane(60), lane(119), "someone/else"],
+  });
+  it("gives the plan that listing every open PR gave, in batched calls that name only lane branches", async () => {
+    const w = fixture(), plan = await planGc({ probes: w.probes, scopes: new Set(["branches"]), now: NOW });
+    const listed = new Set(w.openPrs); // the replaced query: every open PR's head name
+    for (const it of plan.items.filter((i) => i.type === "branch")) assert.equal(it.reason === "open PR", listed.has(it.branch), it.id);
+    assert.equal(plan.items.filter((i) => i.reason === "open PR").length, 4); // 2 local and remote, 60, 119
+    const q = w.calls.gh.filter((c) => c.startsWith("api graphql"));
+    assert.equal(q.length, 4, "3 local names in one call, 117 more in three"); assert.ok(q.every((c) => !/main|someone/.test(c)));
+    assert.ok(!w.calls.gh.some((c) => c.startsWith("pr ")));
+  });
+  it("a missing answer for one head blocks every unanswered branch", async () => {
+    const w = fixture(), gh = w.probes.gh;
+    w.probes.gh = async (a) => (a[1] === "graphql" ? (await gh(a)).replace(/"h0":\{"totalCount":\d+\},?/, "") : gh(a));
     const r = await run(w, ["--apply", "--branches"]);
     assert.deepEqual(destructive(w), []); assert.match(r.out, /cannot verify open PRs/);
   });

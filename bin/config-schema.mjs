@@ -59,6 +59,8 @@ export const TYPES = {
   "orchestration.merge_train_batch": "posint", // #5837: up to N green PRs of one base validated together on a candidate ref (default 4)
   "orchestration.max_attempts_per_issue": "posint", // #5986: lifetime lanes per issue before one FORGE:ESCALATION (default 4)
   "orchestration.max_identical_signature": "posint", // #5986: identical failure signatures at which an issue breaches (default 2: the 2nd breaches)
+  "orchestration.max_usd_per_issue": "posnum", // #7033: lifetime model spend per issue, in dollars, before the lane stops needs-human (default 10)
+  "orchestration.max_reviews_per_issue": "posint", // #7033: lifetime reviewer sessions per issue before the lane stops needs-human (default 20)
   "env.snapshots.enabled": "bool",
   "env.snapshots.store": { enum: ["local", "oci"] },
   "env.snapshots.keep": "number",
@@ -107,6 +109,7 @@ export const TYPES = {
   "billing.enabled": "bool",
   "gate.required_checks": "list",
   "verify.settle": { enum: ["fixed", "shadow", "condition"] }, // #5718
+  "verify.base_check_wait_seconds": "posint", // #7048: how long launches wait for the base check (default 600)
   "verify.cancel_superseded": { enum: ["off", "own", "all", "true", "false"] },
   "stats.ledger_ci_workflows": "list",
   "stats.escapes.min_blamed_lines": "number", // #6408: blame-based escape attribution, default 6
@@ -164,11 +167,22 @@ function typeError(spec, { kind, value }) {
   if (spec === "list") return kind === "list" ? "" : "a list";
   if (kind !== "scalar") return "a scalar value";
   if (spec === "number") return /^-?\d+(\.\d+)?$/.test(bare) ? "" : "a number";
+  if (spec === "posnum") return /^\d+(\.\d+)?$/.test(bare) && Number(bare) > 0 ? "" : "a number above 0";
   if (spec === "posint") return /^\d+$/.test(bare) && Number(bare) >= 1 ? "" : "an integer >= 1";
   if (spec === "bool") return /^(true|false)$/.test(bare) ? "" : "true or false";
   if (spec && spec.enum) return spec.enum.includes(bare) ? "" : `one of ${spec.enum.join("|")}`;
   return "";
 }
+
+// The two reads of the visual-check warning. They mirror parseDesignConfig and parsePagesConfig without importing them: the CLI loads this file, and
+// those modules reach outside bin/. bin/tests/config-schema.test.mjs compares both against the real parsers.
+const block = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
+const needsScreenshots = (raw) => {
+  const { routes, require_visual_check: need } = block(raw);
+  const any = (Array.isArray(routes) ? routes : [String(routes ?? "").replace(/^\s*\[|\]\s*$/g, "")]).some((x) => String(x ?? "").replace(/[\s,"']/g, ""));
+  return any && (need === undefined || need === null || /^(?:|true|yes|on|1)$/i.test(String(need).trim()));
+};
+const captureInEffect = (raw) => { const { enabled, capture } = block(raw); return String(enabled).toLowerCase() !== "false" && typeof capture === "string" && Boolean(capture.trim()); };
 
 /**
  * @param {string} text forge.yaml content
@@ -202,6 +216,10 @@ export function validateForgeYaml(text, { path } = {}) {
       const want = typeError(TYPES[key], node);
       if (want) add("error", "wrong-type", key, `"${key}" must be ${want} (got ${node.kind === "scalar" ? JSON.stringify(node.value) : node.kind})`);
     }
+  }
+  // #6995: screenshots are required but the engine has no command to take them: a remote lane would do all its work, then park.
+  if (needsScreenshots(parsed.design) && !captureInEffect(parsed.pages)) {
+    add("warn", "visual-check-without-capture", "pages.capture", `"design.routes" needs a screenshot of every changed page, but no "pages.capture" command is in effect, so a remote lane that changes one stops before merge; set pages.capture (for example \`forgedock capture-pages\`), or design.require_visual_check: false`);
   }
   return findings;
 }

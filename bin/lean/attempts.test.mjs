@@ -186,3 +186,37 @@ describe("report-only wouldStop", () => {
     assert.deepEqual(parseAttempts(renderAttempts(l)).lanes, [{ sig: "ci.red|x" }, { sig: "ci.red|y", recovered: true }]);
   });
 });
+
+describe("#7033 issue cap: cost and reviewer sessions", async () => {
+  it("forge.yaml overrides the $10 and 20 defaults", async () => {
+    const { readOrchestration } = await import("../engine-cli.mjs"), { tmpDir } = await import("../tests/_tmp.mjs"), { writeFileSync } = await import("node:fs");
+    const read = (yaml) => { const d = tmpDir("issue-cap-"); writeFileSync(`${d}/forge.yaml`, yaml); const o = readOrchestration(d); return [o.maxUsdPerIssue, o.maxReviewsPerIssue]; };
+    assert.deepEqual(read("project:\n  repo: r\n"), [10, 20]);
+    assert.deepEqual(read("orchestration:\n  max_usd_per_issue: 12.5\n  max_reviews_per_issue: 30\n"), [12.5, 30]);
+    assert.deepEqual(read("orchestration:\n  max_usd_per_issue: 0\n  max_reviews_per_issue: 0\n"), [10, 20], "0 does not turn the cap off");
+  });
+  const { capBreach, withGrants, lifetimeOf, mergeTotals, capsOf } = await import("./attempts.mjs");
+  it("trips on cost, on reviewer sessions, and on whichever comes first", () => {
+    assert.deepEqual(capsOf(undefined), { maxUsd: 10, maxReviews: 20 });
+    assert.equal(capBreach({ usd: 9.99, reviews: 19 }), null);
+    assert.equal(capBreach({ usd: 10, reviews: 3 }).code, "budget.issue_usd");
+    assert.equal(capBreach({ usd: 2, reviews: 20 }).code, "budget.issue_reviews");
+    assert.match(capBreach({ usd: 2, reviews: 20 }).totals, /\$2\.00 of \$10\.00, 20 of 20 reviewer sessions/);
+    assert.equal(capBreach({ usd: 12, reviews: 25 }, { maxUsd: 50, maxReviews: 60 }), null, "config overrides the defaults");
+  });
+  it("totals survive the comment round trip, never go down, and start from an old ledger's spend", () => {
+    const l = parseAttempts(renderAttempts(mergeTotals({ attempts: 1, spend: 1 }, { usd: 4.5, reviews: 6 })));
+    assert.deepEqual(lifetimeOf(l), { usd: 4.5, reviews: 6 });
+    assert.deepEqual(lifetimeOf(mergeTotals(l, { usd: 1, reviews: 1 })), { usd: 4.5, reviews: 6 });
+    assert.deepEqual(lifetimeOf(recordFailure(l, { signature: "s", spend: 0 })), { usd: 4.5, reviews: 6 });
+    assert.deepEqual(lifetimeOf({ spend: 7 }), { usd: 7, reviews: 0 });
+  });
+  it("a grant counts only from a person with write access, at the start of the comment", () => {
+    const g = (authorAssociation, login, body = "<!-- FORGE:BUDGET_GRANT usd=5 reviews=10 -->\ngo on") => ({ authorAssociation, author: { login }, body });
+    const caps = (c) => { const { maxUsd, maxReviews } = withGrants({}, [c]); return [maxUsd, maxReviews]; };
+    assert.deepEqual(caps(g("MEMBER", "ann")), [15, 30]);
+    assert.deepEqual(caps(g("NONE", "eve")), [10, 20]);
+    assert.deepEqual(caps(g("MEMBER", "forge[bot]")), [10, 20]);
+    assert.deepEqual(caps(g("MEMBER", "ann", "try `<!-- FORGE:BUDGET_GRANT usd=5 -->`")), [10, 20]);
+  });
+});

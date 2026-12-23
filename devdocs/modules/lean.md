@@ -3365,6 +3365,8 @@ R3/R5/R7 follow-up (#5450): image sandboxes join a per-lane network `forge-sbx-<
 
 `orphan-pr.mjs` (0 LLM calls) closes lane PRs whose issue is closed. A `staging` PR has no GitHub closing link, so the issue → PR link is the lane branch `feat/issue-<n>-lean` or the `FORGE:ISSUE_PR` marker `lean.mjs` appends to the PR body (`parseIssueLink`). `sweepOrphanPrs` runs from the schedd timer (`scheddDue`) and `probe --due` (`engine-cli.mjs`, `--dry-run` writes nothing) and classifies each: `backport-pending` (kept) > `not_planned` > `duplicate` (a sibling PR merged or newer) > `superseded` (`git cherry` shows nothing left to land; closed citing the base commit) > `undelivered` (an idempotent follow-up issue `FORGE:ORPHAN_PR pr=N` is filed first; the PR is closed only once it exists). A git failure never classifies as superseded. `supersedeOlderPrs` runs at PR creation (one live PR per issue; not for a resumed or adopted PR) and `openPrBlockingClose` gates the `lean.mjs` completed-close sites (fail open). A `backport-pending` issue is unlabelled and closed once its `hotfix/*`/`backport/*` PR merges. `orphanTelemetry` counts orphans and alerts past 24h; kept `backport-pending` and the `backport-merged` cleanup row `clearBackportPending` returns are not orphans (#5517); `/pipeline-status` Phase 2 reports it.
 
+**Holds, supersession and doubt (#7049).** The sweep reads each candidate PR's labels and comments first (`keepReason`), after `backport-pending` and before every closing kind. `held`: `forge:hold` on the PR or its issue, or an unexpired trusted `FORGE:HOLD` comment. `keep-open`: a comment by anyone asking to keep it open, or a PR open again after ForgeDock closed it. Both stay open, get no comment and are not orphans. `forge:hold` on the PR is the reliable marker; the wording match is a safety net whose false match only leaves a PR open. Before `undelivered`, `findSuperseding` looks for a delivery by another PR: a trusted "superseded by #N" comment whose PR is merged into the base, or a PR merged into the base after this one was opened that closes the same issue. Either is `superseded`: closed, no follow-up. `unsure` (git failed, merged PRs unreadable, or a claim it cannot confirm) comments once (`FORGE:ORPHAN_PR pr=N left-open`) and leaves the PR open. A PR or follow-up search that cannot be read is an `error` row and nothing is closed. `supersedeOlderPrs` applies `keepReason` too.
+
 ### Hold honoured at recovery and launch (#5526)
 
 `orchestrate.mjs` re-reads the operator hold (`refreshHeld`) in the lane-finish path and just before `runOne`: a held issue's `needs-human`/`ci-pending`/`budget-exceeded` outcome starts no recovery lane (a `decision` row says why), and an issue held since the pass read goes back to pending with no lane. A hold that arrives while the lane runs does not stop it; it is reported as a `hold` row `#N held after launch: lane still running`. `--hold` on an already-held issue prints `batch X: already held #N` (not `held (none)`); `schedd.mjs`'s hold/release reply carries `held: b.readHeld()` for it.
@@ -4026,3 +4028,44 @@ Why: after the 1.88.0 upgrade restart the new schedd did resume the batch at onc
 - schedd drops its own claim when a hosted run ends or is stopped, so a clean restart leaves no dead claim.
 
 Tests: `schedd.test.mjs` "#7010".
+
+## Entry 2026-12-22 — hard cap on cost and reviewer sessions per issue (#7033)
+
+Why: AlterLab#44609 cost $82.60 over 129 reviewer sessions and merged nothing; its first lane alone cost $33.72, so a check between lanes is not enough. Owner defaults (2026-12-22): $10 or 20 reviewer sessions per issue, whichever comes first.
+
+- `attempts.mjs makeIssueCap` lives inside the lane. `callRunner` calls `take(role)` before every model session: it throws once a limit is reached and reserves a `reviewer`/`verifier` slot synchronously, so parallel reviewers cannot overrun. Builder cost is added in `attempt()` (its session cost is cumulative), every other session in `callRunner`, so a discarded speculative review still counts.
+- One register: `usd`, `reviews` and `capped` are fields of the #5986 ledger (`FORGE:ATTEMPTS`). The lane reads them at intake and writes them after each session, so a recovery, a requeue, another batch and a remote lane all continue the same totals. Merges take the maximum, so a stale batch copy cannot erase spend. A ledger without `usd` starts from `spend`.
+- The stop ends `needs-human` with `budget.issue_usd` / `budget.issue_reviews`, both in `HUMAN_CODES`: no recovery, no remediation queue. `orchestrate` also refuses to start a recovery at the cap, and `gateAdmit` refuses a readmission whatever else changed, until the limit is raised or a person posts `FORGE:BUDGET_GRANT` (bots are ignored, so a lane cannot raise its own cap).
+- Steps without a model session are never blocked: a lane whose last review passed at the limit merges. A shadow verifier is skipped at the cap; an enforcing one stops the lane.
+- Not covered: the small classifier calls outside `callRunner` (flow type, lane audit) and `--path full`.
+- The #7008 rules stay report-only.
+
+Tests: "#7033" in `attempts.test.mjs`, `orchestrate-attempts.test.mjs`, `lean.test.mjs`, `config-schema.test.mjs`.
+
+## Entry 2026-12-23 — polling reads are shared, checked for change and backed off (#7046)
+
+Why: a 10-minute trace of the daemon (one active batch, paused) showed 391 `gh` starts and 154 credential helpers started by its git polls, nearly all re-reading unchanged issues and an unchanged base. A 304 is free on quota, not on CPU (about 0.12 s per start).
+
+- `gh-poll.mjs makePollGh` wraps `gh` for **polling call sites only**: runtime dependency checks, the open-PR claim check, the staging-red reads, the selector list and its base sha, and the daemon's parked sweep. One store per process, so batches hosted together share it (the parked sweep has its own). An old `gh-reader` entry counts as unknown (`readerStamp`), and the 30 s TTL applies. The reader's spawn budget renews every minute; `beginPass` runs only once per batch run. Identical reads: 30 s TTL, one process for concurrent callers. `issue view N -R repo --json ...`: repeated only when `updatedAt` moved (from `gh-reader`'s batch, or the sweep's label lists) or after 30 min (parked sweep: 2 h). A comment edit moves `updatedAt`; a deleted comment does not, hence the maximum age. Any write through it drops the store.
+- `prefilter.mjs markParked` no longer re-adds labels that are there: every write drops the sweep's store.
+- **Never route a launch, merge, lease or label decision through it.** The one exception is the parked sweep, whose `updatedAt` comes from the label list read in the same pass. `makeDispatchCheck`, the merge train, `heldFacts`, `attempts` and issue filing with its dedupe keep `leanIo.gh`.
+- Backoff: while the shared rate state holds, the last value (up to 70 min old) is served, unless the issue is known to have changed; a failing read is retried after 30 s, doubling to 5 min (claim check: 50 s, so its next check retries). A failed claim list therefore keeps the last claims instead of reading as "no claims".
+- `makeBaseSha`: one `git ls-remote` a minute per (cwd, branch), one `git fetch` per new sha. A base move is seen up to 60 s later.
+- `stagingRedPass({ read })`: a green commit's checks are re-read 1, 2, 4, then 5 min apart; a new, pending or red head on every pass. A late failure on a green head is seen up to 5 min later.
+- The claim check runs every 5 min while the batch is paused, and at once when the pause ends.
+- `gc.mjs hasOpenPr` asks for open PRs by exact head name, 50 per GraphQL call, instead of `gh pr list --limit 1000`. Any missing answer blocks deletion.
+- Not changed: `autochildren.mjs readChildList` (`--limit 1000`; children are found by body text) and the claim list (closing keywords in a title or body cannot be filtered on the server).
+
+Tests: `gh-poll.test.mjs` (with a replay of the trace), "#7046" in `stagingred`, `parked-sweep`, `orchestrate-pause` and `gc.test.mjs`.
+
+## Entry 2026-12-23 — the base check's limits fit inside the launch wait (#7048)
+
+Why: launches waited 10 min for the base check while one command in it could run 15, so one hang always meant no verdict in time.
+
+- `basered-pool.mjs probeLimits` derives everything from the wait (`verify.base_check_wait_seconds`, default 600): 60 s reserve, then half the rest per attempt (270 s). **Never pass the pool job a limit that did not come from it.**
+- `PROBE_PROGRAM` runs each command in its own process group and kills the group (TERM, then KILL after 2 s). Timed-out attempts are listed in the result's `timeouts` with duration and output tail. A descendant that starts its own session escapes the kill and lives until the sandbox is destroyed.
+- The pool probe returns `{noVerdict: {state, detail, error?}}` instead of a bare null: `running` (the job outlasted the wait) or `ended`. `detail` is posted on issues; `error` (transport text, may name hosts) goes to the batch log only.
+- `orchestrate` logs one `base.unchecked` event per launched issue and base sha, and `onUncheckedBase` posts the `FORGE:BASE_UNCHECKED` comment.
+- Not changed: the host probe (no pool router) blocks the pass and has no wait; it still uses `precheck_timeout_seconds`.
+
+Tests: "#7048" in `basered-pool.test.mjs`, `batch.test.mjs`, `verify.test.mjs`.

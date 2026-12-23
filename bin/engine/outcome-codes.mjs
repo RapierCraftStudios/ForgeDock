@@ -98,6 +98,8 @@ export const OUTCOME_CODES = Object.freeze({
   BUILDER_NO_EVIDENCE: "builder.no_evidence",
   BUILDER_NO_COMMIT: "builder.no_commit",
   BUDGET_EXCEEDED: "budget.exceeded", // forge#4392: the implement turn budget for the lane's size was spent and the wrap-up did not finish; digest in detail
+  BUDGET_ISSUE_USD: "budget.issue_usd", // forge#7033: the issue's lifetime spend reached orchestration.max_usd_per_issue; never recovered
+  BUDGET_ISSUE_REVIEWS: "budget.issue_reviews", // forge#7033: the issue's lifetime reviewer sessions reached orchestration.max_reviews_per_issue; never recovered
   REVIEW_FAILED: "review.failed",
   REVIEW_NO_VERDICT: "review.no_verdict",
   // Core work-on conformance gate (bin/lean/conformance.mjs).
@@ -233,8 +235,8 @@ export const ENV_VALIDATE_PLACEMENT = "env.validate_placement";
  * (`orchestration.recovery.max_attempts`) and re-queues them; only `human` rows are escalations.
  */
 export const RECOVERABLE_CODES = Object.freeze([OUTCOME_CODES.CI_RED, OUTCOME_CODES.BASE_CONFLICT, OUTCOME_CODES.BUILDER_BLOCK_UNTYPED, OUTCOME_CODES.CONTRACT_INVALID, OUTCOME_CODES.CONTRACT_INVALID_COMMAND, OUTCOME_CODES.CONTRACT_POLICY_CONFLICT, OUTCOME_CODES.ENV_TOOL_MISSING, OUTCOME_CODES.ENV_REPRO_UNRUNNABLE, ENV_VALIDATE_TIMEOUT, ENV_VALIDATE_PLACEMENT, OUTCOME_CODES.ENV_CAPABILITY_REMOTE, OUTCOME_CODES.ENV_CAPABILITY_DOCKER, OUTCOME_CODES.BUDGET_EXCEEDED, OUTCOME_CODES.CONFORMANCE_UNIMPLEMENTED, OUTCOME_CODES.CONFORMANCE_OMISSION, OUTCOME_CODES.CONFORMANCE_UNJUSTIFIED_DEFERRAL, OUTCOME_CODES.CONFORMANCE_REGRESSION, OUTCOME_CODES.CONFORMANCE_SCOPE_CREEP, OUTCOME_CODES.REVIEW_COVERAGE_LOW]); // #5644: regression and scope creep are builder-fixable
-/** `builder.blocked` is only reached by a typed human block: credentials, spend, promotion, customer, product-decision. */
-export const HUMAN_CODES = Object.freeze([OUTCOME_CODES.BUILDER_BLOCKED, OUTCOME_CODES.NORTHSTAR_REVIEW, OUTCOME_CODES.MERGE_DERIVED_FROM_PR]);
+/** `builder.blocked` is only reached by a typed human block: credentials, spend, promotion, customer, product-decision. `budget.issue_*` (forge#7033): only a person grants more. */
+export const HUMAN_CODES = Object.freeze([OUTCOME_CODES.BUILDER_BLOCKED, OUTCOME_CODES.NORTHSTAR_REVIEW, OUTCOME_CODES.MERGE_DERIVED_FROM_PR, OUTCOME_CODES.BUDGET_ISSUE_USD, OUTCOME_CODES.BUDGET_ISSUE_REVIEWS]);
 
 /**
  * `recoverable` | `human` | `terminal` for a lane result row ({outcome|terminalReason, code, issueEdited?, conflicting?}).

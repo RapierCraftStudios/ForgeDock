@@ -312,9 +312,9 @@ await orchestrateFromCli(["1", "2", "3", "--parallel", "2", "--repo", "o/r", "--
     assert.equal(isLaneAlive(42, "lane", { kill: () => true, procDir: proc }), false);
     assert.deepEqual(stackedOnOf({ stacked: { 7: { dependency: 6, branch: "b", sha: "abcdef1" } } }, 7), { dependency: 6, branch: "b", sha: "abcdef1" }, "#5832: stackedOn read from batch state");
     assert.equal(stackedOnOf({}, 7), null);
-    assert.deepEqual(readOrchestration(root), { breaker: { errors: 3, window_min: 30 }, maxDeferrals: 3, maxEngineFiled: 3, transientRetries: 4, blockedLabel: "blocked", globalParallel: null, stacking: "off", recovery: { maxAttempts: 1, mechanicalMaxAttempts: 2 }, baseSync: { enabled: true, unionGlobs: [] }, mergeTrain: "off", mergeTrainBatch: 4, maxAttemptsPerIssue: 4, maxIdenticalSignature: 2 });
+    assert.deepEqual(readOrchestration(root), { breaker: { errors: 3, window_min: 30 }, maxDeferrals: 3, maxEngineFiled: 3, transientRetries: 4, blockedLabel: "blocked", globalParallel: null, stacking: "off", recovery: { maxAttempts: 1, mechanicalMaxAttempts: 2 }, baseSync: { enabled: true, unionGlobs: [] }, mergeTrain: "off", mergeTrainBatch: 4, maxAttemptsPerIssue: 4, maxIdenticalSignature: 2, maxUsdPerIssue: 10, maxReviewsPerIssue: 20 });
     writeFileSync(join(root, "forge.yaml"), "orchestration:\n  breaker:\n    errors: 5\n    window_min: 10\n  max_deferrals: 2\n  global_parallel: 4\n  transient_retries: 2\n");
-    assert.deepEqual(readOrchestration(root), { breaker: { errors: 5, window_min: 10 }, maxDeferrals: 2, maxEngineFiled: 3, transientRetries: 2, blockedLabel: "blocked", globalParallel: 4, stacking: "off", recovery: { maxAttempts: 1, mechanicalMaxAttempts: 2 }, baseSync: { enabled: true, unionGlobs: [] }, mergeTrain: "off", mergeTrainBatch: 4, maxAttemptsPerIssue: 4, maxIdenticalSignature: 2 });
+    assert.deepEqual(readOrchestration(root), { breaker: { errors: 5, window_min: 10 }, maxDeferrals: 2, maxEngineFiled: 3, transientRetries: 2, blockedLabel: "blocked", globalParallel: 4, stacking: "off", recovery: { maxAttempts: 1, mechanicalMaxAttempts: 2 }, baseSync: { enabled: true, unionGlobs: [] }, mergeTrain: "off", mergeTrainBatch: 4, maxAttemptsPerIssue: 4, maxIdenticalSignature: 2, maxUsdPerIssue: 10, maxReviewsPerIssue: 20 });
   });
 
   it("run-issue --result-file writes the lane result, also when the run throws", async () => {
@@ -2380,6 +2380,26 @@ describe("#5992: base.red is a batch hold, not a per-issue capped deferral", () 
     assert.ok(probes >= 1);
     assert.equal(updates.filter((u) => u.code === "base.probe_pending").length, 1);
     assert.ok(updates.some((u) => /launching without one/.test(u.detail ?? "")));
+  });
+
+  it("#7048: lanes launched without a base verdict record the command and its duration in the log and on the issue; a running check reads differently", async () => {
+    for (const [noVerdict, row] of [
+      [{ state: "ended", detail: "`guard` timed out after 270 s", error: "http://pool.internal" }, /gave no verdict, launching without one: `guard` timed out after 270 s: http:\/\/pool\.internal/],
+      [{ state: "running", detail: "the check of aaa is still running, 600 s after the wait began: `guard`" }, /launching without waiting longer: .*still running, 600 s/],
+    ]) {
+      const { now, sleep } = fakeClock();
+      const sha = "a".repeat(40), updates = [], logged = [], notes = [];
+      let probes = 0;
+      const rows = await orchestrate({ issues: [1, 2], parallel: 2, maxDeferrals: 3, now, sleep, readBody: async () => "", pollMs: 10, onUpdate: (u) => updates.push(u), store: { load: () => null, save: () => {}, log: (e) => logged.push(e) },
+        baseProbe: async () => (++probes < 3 ? { pending: true, red: false, sha } : { red: false, sha, noVerdict, timeouts: [{ command: "guard", ms: 270_000, output: "tail" }] }),
+        onUncheckedBase: async (x) => { notes.push(x); throw new Error("gh down"); },
+        runOne: async (n) => ({ terminalReason: "merged", pr: 100 + n }) });
+      assert.ok(rows.every((r) => r.outcome === "merged"), "a failing comment never fails the lane");
+      const cleared = updates.filter((u) => /probe_pending cleared/.test(u.detail ?? ""));
+      assert.equal(cleared.length, 1); assert.match(cleared[0].detail, row); assert.equal(cleared[0].outputs.guard, "tail");
+      assert.deepEqual(notes.map((x) => [x.issue, x.detail]), [[1, noVerdict.detail], [2, noVerdict.detail]]);
+      assert.deepEqual(logged.filter((e) => e.event === "base.unchecked").map((e) => [e.issue, e.detail]), [[1, noVerdict.detail], [2, noVerdict.detail]]);
+    }
   });
 
   it("10 lanes + red base: 1 probe run, only the fixer launches, no 'gave up'; a sha move resumes admission in one pass", async () => {

@@ -134,3 +134,42 @@ describe("report-only: would the recovery have been stopped", () => {
     assert.equal(r.rows[0].outcome, "merged");
   });
 });
+
+describe("#7033 a capped issue is not requeued", () => {
+  const caps = { maxUsd: 10, maxReviews: 20 };
+  const CAPPED = { terminalReason: "needs-human", code: "budget.issue_usd", detail: "Stopped", issueBudget: { usd: 10.4, reviews: 9, ...caps } };
+  const go = (a, runOne, extra = {}) => orchestrate({ issues: [1], parallel: 1, pollMs: 5, store: memStore(), attempts: a, recovery: { maxAttempts: 2 }, runOne, ...extra });
+  it("a lane stopped by the cap gets no recovery, no second comment and no remediation-queue label", async () => {
+    const a = seam({ v: "H1" }), relabels = []; let ran = 0;
+    const rows = await go(a, async () => { ran++; return CAPPED; }, { relabelNeedsHuman: async (x) => { relabels.push(x); } });
+    assert.equal(ran, 1);
+    assert.equal(rows[0].code, "budget.issue_usd");
+    assert.equal(a.notes.length, 0); assert.equal(relabels.length, 0);
+    const l = a.mirrored.at(-1)[1];
+    assert.deepEqual([l.usd, l.reviews, l.capped], [10.4, 9, "budget.issue_usd"]);
+  });
+  it("a recoverable failure of an issue at the cap ends needs-human instead of starting a recovery", async () => {
+    const a = seam({ v: "H1" }); let ran = 0;
+    const rows = await go(a, async () => { ran++; return { ...FAIL, issueBudget: { usd: 3, reviews: 20, ...caps } }; });
+    assert.equal(ran, 1);
+    assert.equal(rows[0].outcome, "needs-human"); assert.equal(rows[0].code, "budget.issue_reviews");
+    assert.equal(a.notes.length, 1);
+    assert.match(a.notes[0].reason, /reviewer-session limit[\s\S]*20 of 20 reviewer sessions[\s\S]*ci\.red/);
+  });
+  it("under the cap the recovery still runs", async () => {
+    let ran = 0;
+    const rows = await go(seam({ v: "H1" }), async () => (ran++ ? MERGED : { ...FAIL, issueBudget: { usd: 3, reviews: 4, ...caps } }));
+    assert.equal(ran, 2); assert.equal(rows[0].outcome, "merged");
+  });
+  it("removing needs-human does not restart it, even with new input; a higher limit does", async () => {
+    const store = memStore(), h = { v: "H1" }, a = seam(h, { cfg: { ...caps } });
+    await run(store, a, async () => CAPPED);
+    h.v = "H2"; let ran = 0;
+    const again = await run(store, a, async () => { ran++; return MERGED; });
+    assert.equal(ran, 0);
+    assert.ok(again.updates.some((u) => u.code === "budget.issue_usd"));
+    assert.deepEqual(a.notes.map((x) => [x.code, x.reason]), [["budget.issue_usd", null]], "the label goes back, no new comment");
+    a.cfg.maxUsd = 20;
+    assert.equal((await run(store, a, async () => MERGED)).rows[0].outcome, "merged");
+  });
+});

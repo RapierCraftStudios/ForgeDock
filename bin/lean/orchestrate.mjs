@@ -149,13 +149,14 @@ import { joinsDecomposed, addsEpicChildren, selectChildren, edgeText, DEFAULT_PO
 import { formatOverload } from "./hostload.mjs";
 import { normalizeStacking, planAdmissible, stackAdmissible } from "./stacking.mjs";
 import { lackedTools } from "./toolplace.mjs";
+import { timeoutText } from "./basered-pool.mjs";
 import { openPrerequisites } from "./prereq.mjs";
 import { makeController, classifyRepo, formatConcurrency } from "./concurrency.mjs";
 import { GH_TRANSIENT_RE } from "./retry.mjs";
 import { withParked } from "./parked.mjs";
 import { isSkewSig, skewPin, staleAgents, staleText, skewRepeats } from "./engine-skew.mjs";
 import { exempt as redExempt } from "./staging-red-hold.mjs";
-import { admitInput, breach, recordFailure, recordRecovered, wouldStop, lanesOf, outputHash, blockerSignature, markEscalated, NO_NEW_INPUT } from "./attempts.mjs";
+import { admitInput, breach, capBreach, isCapCode, lifetimeOf, mergeTotals, renderCapStop, recordFailure, recordRecovered, wouldStop, lanesOf, outputHash, blockerSignature, markEscalated, NO_NEW_INPUT } from "./attempts.mjs";
 const STAGING_RED_POLL_MS = 60_000; // #6482: the staging-red read runs at most once a minute
 
 // A dependency that finished like this no longer blocks its dependents.
@@ -187,6 +188,7 @@ export function cyclicNodes(nodes, edgesOf) {
   return out;
 }
 const WATCH_EVERY_MS = 60_000; // #4595
+const PAUSED_POLL_FACTOR = 5; // #7046: a paused batch admits nothing, so its admission-only polls run this much less often
 // Times one issue may be requeued behind a dependency before its dependency-open row is final.
 export const MAX_REQUEUES = 2;
 // Deferrals other than a wait (UNCAPPED_DEFERRALS, usage limit) one issue may take before its deferred row is final.
@@ -380,12 +382,20 @@ export const trackerLineTicked = (body, line, n) => {
 export const satisfiedDepsOf = (comments) => [...new Set((comments ?? []).filter((c) => /FORGE:DEPENDENCY/.test(String(c?.body ?? "")) && /##\s*Dependency satisfied/i.test(String(c.body))).flatMap((c) => [...String(c.body).split(/##\s*Dependency satisfied/i)[1].matchAll(/#(\d+)/g)].map((m) => Number(m[1]))))];
 const toMap = (o) => new Map(Object.entries(o ?? {}).map(([k, v]) => [Number(k), v]));
 
+/** #7048: how a wait for the base check ended: a verdict (naming any command that hung before its retry), a check still running, or one that ended without a verdict. */
+export function baseCheckOutcome(v) {
+  if (v?.noVerdict?.state === "running") return `launching without waiting longer: ${v.noVerdict.detail}`;
+  if (v?.noVerdict) return `the base check gave no verdict, launching without one: ${v.noVerdict.detail}${v.noVerdict.error ? `: ${v.noVerdict.error}` : ""}`;
+  if (!v) return "the base check gave no verdict, launching without one";
+  return `the base check answered${v.timeouts?.length ? `; ${timeoutText(v.timeouts)}${v.red ? "" : ", and the retry finished"}` : ""}`;
+}
+
 /**
  * @returns {Promise<Array<{issue:number, outcome:string, pr:?number, cost_usd:number, minutes:number, detail?:string}>>}
  */
 export async function orchestrate({ issues, parallel = 3, runOne, readBody, prefilter = null, sandboxPrefilter = false, resolveLane = null, now = () => Date.now(), blockedRefreshMs = 60000, onUpdate = () => {}, onCrossLane = () => {},
   store = null, adopt = null, getParallel = null, usageRows = null, repoSlug = null, repoOf = null, getAdded = null, getRequeued = null, reconcile = null, select = null, breaker = null, maxDeferrals = DEFAULT_MAX_DEFERRALS, sleep = cancellableSleep, pollMs = 5000, getClearBreaker = null, consumeClearBreaker = null, ackClearBreaker = null,
-  classify = null, maintenance = null, limits = null, identity = () => "default", batchId = null, drift = null, integration = null, sched = null, priorityOf = null, remote = null, beforeAdmit = null, stagingRedHold = null, preflight = null, baseProbe = null, stagingRed = null,
+  classify = null, maintenance = null, limits = null, identity = () => "default", batchId = null, drift = null, integration = null, sched = null, priorityOf = null, remote = null, beforeAdmit = null, stagingRedHold = null, preflight = null, baseProbe = null, onUncheckedBase = null, stagingRed = null,
   recovery = null, decide = () => {}, conflicting = null, relabelNeedsHuman = null, markRecovering = null, onExit = null, issueLabels = null, heldFacts = null, issueState = null, pullState = null, getCancelled = null, getHeld = null, expireHolds = null, getPause = null, expirePause = null, getHoldInfo = null, authProbe = null, onEscalate = null, quarantineAgent = null, reseedCache = null, suspendLane = null, getBlocked = null, trusted = null, getGates = null, stopLane = null, releaseLease = null, leaseHolderOf = null, stopRetryMs = STOP_RETRY_MS, stopTimeoutMs = STOP_TIMEOUT_MS,
   estimate = null, starveMs = DEFAULT_STARVE_MS, setupConcurrency = DEFAULT_SETUP_CONCURRENCY, signal = null, dispatchCheck = null, claimCheck = null, claimEveryMs = 60000, syncParked = null, syncEveryMs = DEFAULT_SYNC_EVERY_MS, lifecycle = null,
   getChildren = null, autoChildren = null, baseWait = null, rotator = null, stacking = "off", readPrReady = null, transientRetries = DEFAULT_TRANSIENT_RETRIES, overload = null, ghRate = null, version = null, onInterrupted = null, envHold = null, envIssue = null, logicalDeps = null, engineFiledCap = DEFAULT_ENGINE_FILED_CAP, isEngineFiledIssue = null, takeEdgeReleases = null, trackerLineTicked: lineTicked = null, satisfiedDeps = null, rtPollMs = 60000,
@@ -484,6 +494,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   const claimLogged = new Set(); // `${issue}:${pr}` already logged as claimed.open_pr
   let claimAt = -Infinity;
   let stagingRedAt = -Infinity; // #6482: last staging-red read (throttled to STAGING_RED_POLL_MS)
+  let baseUnchecked = null; // #7048: {sha, detail} while the last base check gave no verdict
+  const uncheckedNoted = new Set(); // `issue@sha` already logged and commented
   let baseProbePending = false; // #6528: the pool probe job for the current base sha is still running: admissions wait for its exact-sha verdict (no stale verdict is used)
   let baseRedHold = null; // #5992: {sha, issue, detail}: the base is red; only the attributed fixer is admitted until the sha moves or the guard passes
   let opHeld = new Set(); // #4592: operator-held issues this pass (the batch `hold` file is the authority)
@@ -1120,6 +1132,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       const hash = (await attempts.hash?.(n)) ?? null;
       let l = ledgers.get(n) ?? (await attempts.load?.(n)) ?? null;
       if (laneLog.has(n)) l = { ...l, lanes: laneLog.get(n) };
+      if (r?.issueBudget) l = mergeTotals(l, r.issueBudget); // #7033
+      if (isCapCode(row.code)) { l = { ...mergeTotals(l, null), capped: row.code }; ledgers.set(n, l); await attempts.mirror?.(n, l); return; } // already told: no second escalation
       l = recordFailure(l, { signature: failureSignature(row.code ?? r?.code, row.detail), hash, spend: Number(row.cost_usd) || 0, run: r?.runUrl ?? null, output: outputHash(row.detail),
         blocker: blockerSignature({ code: row.code ?? r?.code, detail: row.detail, contractHash: r?.contractHash ?? null, engineVersion: r?.engineVersion ?? (row.placement?.where === "remote" ? null : curVersion()), placement: row.placement?.where ?? null, env: curEnvValues() }) });
       laneLog.set(n, l.lanes);
@@ -1569,6 +1583,15 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       const facts = { ...row, issueEdited: r?.issueEdited === true, quoteMismatch: r?.quoteMismatch === true, conflicting: isConflicting };
       if (prior) { const pk = `${n}:${recoveryClassOf({ code: prior.code })}`; classUsed.set(pk, Math.max(classUsed.get(pk) ?? 0, prior.free ? prior.attempt - 1 : prior.attempt)); } // #5727: a free recovery spent no attempt // state saved before #4725 has no class counts
       const cls = recoveryClassOf(facts), max = maxFor(cls), used = classUsed.get(`${n}:${cls}`) ?? 0;
+      // #7033: no recovery starts on an issue that has reached its cost or reviewer cap
+      const capHit = r?.issueBudget && !isCapCode(row.code) && classifyNeedsHuman(facts) === "recoverable" && used < max ? capBreach(r.issueBudget, r.issueBudget) : null;
+      if (capHit) {
+        const blocker = `${row.code ?? row.outcome}: ${firstLine(row.detail)}`;
+        row.detail = renderCapStop(capHit, { blocker, branch: r?.branch ?? null }); row.code = capHit.code; row.outcome = "needs-human";
+        Object.assign(facts, { code: row.code, outcome: row.outcome, detail: row.detail });
+        try { await attempts?.notify?.({ issue: n, code: capHit.code, ledger: null, reason: row.detail }); } catch { /* best effort: the row keeps the reason */ }
+        decided({ issue: n, what: `no recovery lane for #${n}: ${capHit.limit} reached (${capHit.totals})`, why: blocker, alternative: "raise the limit or grant this issue more" });
+      }
       // #5232: a deterministic env defect of the frozen command that a recovery attempt repeated verbatim is not rebuilt again
       const repeatEnv = prior && REPEAT_ENV_CODES.includes(row.code) && prior.code === row.code && envSig(row.code, prior.detail) === envSig(row.code, row.detail);
       // #5592: a first env.tool_missing that ran on this host (not a remote sandbox) would be replayed with the identical frozen contract on the same host and fail identically: not launched as-is
@@ -1628,7 +1651,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       }
     }
     // #4302: a non-final recovery attempt left needs-human/ci-pending unlabelled for its successor; none is launched, so relabel once.
-    if (prior && prior.attempt < (prior.max ?? recoveryMax) && ["needs-human", "ci-pending", "budget-exceeded"].includes(row.outcome) && typeof relabelNeedsHuman === "function") {
+    if (prior && !isCapCode(row.code) && prior.attempt < (prior.max ?? recoveryMax) && ["needs-human", "ci-pending", "budget-exceeded"].includes(row.outcome) && typeof relabelNeedsHuman === "function") {
       try { await relabelNeedsHuman({ issue: n, evidence: evidence() }); } catch { /* best effort */ }
     }
     // #4505: a first-run turn overrun is unlabelled by its lane; no recovery follows (off or cap used), so the runner labels it once.
@@ -1732,6 +1755,11 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       else if (pf?.parked && pf.kind === "northstar-review") r = { terminalReason: "needs-human", code: OUTCOME_CODES.NORTHSTAR_REVIEW, cost_usd: 0, detail: `${pf.detail}; label northstar:approved (or rescope the issue) releases it`, ...(pf.northstar ? { northstar: pf.northstar } : {}) }; // #6368: no builder spent; asked once in the escalation list
       else if (pf?.parked) r = { terminalReason: pf.kind, cost_usd: 0, detail: `pre-filter: ${pf.detail}` };
       else {
+        if (baseUnchecked && !uncheckedNoted.has(`${n}@${baseUnchecked.sha}`)) { // #7048
+          uncheckedNoted.add(`${n}@${baseUnchecked.sha}`);
+          try { store?.log?.({ event: "base.unchecked", issue: n, batch: batchId ?? null, sha: baseUnchecked.sha, detail: baseUnchecked.detail }); } catch { /* best effort */ }
+          Promise.resolve(onUncheckedBase?.({ issue: n, ...baseUnchecked })).catch(() => {}); // the comment never delays or fails a launch
+        }
         try {
           r = await runOne(n, lane, { ...(signal ? { signal } : {}), remote: !!rec.remote, ...(skewPins.has(n) ? { minLaneEngine: skewPins.get(n) } : {}), ...(rec.placement ? { placement: rec.placement } : {}), ...(plan ? { plan: true } : planned.has(n) ? { planned: planned.get(n) } : {}), ...(rec.stackedOn ? { stackedOn: rec.stackedOn } : {}), ...(recovering.has(n) ? { recover: { code: recovering.get(n).code, attempt: recovering.get(n).attempt, final: recovering.get(n).attempt >= (recovering.get(n).max ?? recoveryMax) } } : {}), onStart: (info) => {
             Object.assign(rec, info ?? {}); save(); noteLeaseHolder(n, rec);
@@ -2108,6 +2136,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     else if (!next && opPause) markKept([...keptBoxes.keys()].filter((n) => !opHeld.has(n)), false, "paused");
     // #6447: a stale marker also sits on pending issues that are not (or no longer) in keptBoxes
     if (!next && opPause) markKept(pending.filter((n) => !keptBoxes.has(n) && !running.has(n) && !opHeld.has(n)), false, "paused");
+    if (!next && opPause) claimAt = -Infinity; // #7046: the claim check slowed down with the pause; admission resumes on a fresh one
     opPause = next;
   }
   const holdReason = (n) => { try { return getHoldInfo?.()?.[n]?.reason; } catch { return null; } };
@@ -2262,6 +2291,20 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       let l = ledgers.get(n) ?? null;
       if (!l) { l = (await attempts.load?.(n)) ?? null; if (l) ledgers.set(n, l); }
       if (!l) return true;
+      let over = capBreach(lifetimeOf(l), attempts.cfg); // #7033: a capped issue waits for a higher limit or a grant, whatever else changed
+      if (over && attempts.caps) over = capBreach(lifetimeOf(l), await attempts.caps(n));
+      if (over) {
+        const key = `${n}|${over.code}`;
+        if (!refusedNoted.has(key)) {
+          refusedNoted.add(key);
+          const told = isCapCode(l.capped); // spend from before the cap existed: no lane has explained the stop yet
+          if (!told) { l = { ...l, capped: over.code }; ledgers.set(n, l); save(); await attempts.mirror?.(n, l); }
+          if (relabel || !told) await attempts.notify?.({ issue: n, code: over.code, ledger: l, reason: told ? null : renderCapStop(over) });
+          update({ issue: n, event: over.code, code: over.code, detail: `not readmitted: ${over.limit} reached (${over.totals})`, batch: batchId ?? null });
+        }
+        return false;
+      }
+      if (l.capped) return true; // the limit that stopped it was raised: that is the new input
       const hash = (await attempts.hash?.(n)) ?? null, a = admitInput(l, hash, attempts.cfg, { engineVersion: curVersion(), placement: placeOf(n)?.where ?? null, env: curEnvValues() });
       if (a.ok) { if (a.reason) update({ issue: n, event: "readmit.signature_changed", detail: `readmitted: ${a.reason}`, batch: batchId ?? null }); return true; }
       const key = `${n}|${hash}|${a.code}`;
@@ -2561,7 +2604,8 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         try { v = await baseProbe(); } catch { v = null; }
         const probing = v?.pending === true; // #7017: the wait is logged and saved, so the stall alert can name it
         if (probing && !baseProbePending) update({ issue: null, outcome: "preflight", code: "base.probe_pending", detail: `base.probe_pending: waiting for the base check of ${String(v.sha ?? "the base").slice(0, 12)}; admissions paused until it answers` });
-        else if (!probing && baseProbePending) update({ issue: null, outcome: "preflight", detail: `base.probe_pending cleared: ${v ? "the base check answered" : "the base check gave no verdict, launching without one"}` });
+        else if (!probing && baseProbePending) update({ issue: null, outcome: "preflight", detail: `base.probe_pending cleared: ${baseCheckOutcome(v)}`, ...(v?.timeouts?.length ? { outputs: Object.fromEntries(v.timeouts.map((x) => [x.command, x.output ?? ""])) } : {}) });
+        baseUnchecked = v?.noVerdict ? { sha: v.sha, detail: v.noVerdict.detail } : null;
         if (probing !== baseProbePending) { baseProbePending = probing; save(); }
         if (v?.red) {
           const issue = Number.isInteger(v.att?.issue) ? v.att.issue : null;
@@ -2589,7 +2633,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       }
       let planPass = false; // #5831: the plan pass evaluates every other gate but the in-batch dependencies
       await gateEnvSigs(); // #5755
-      if (claimCheck && pending.length && now() - claimAt >= claimEveryMs) { // #6742: an open PR from outside the pipeline that links the issue holds it; fail-open
+      if (claimCheck && pending.length && now() - claimAt >= claimEveryMs * (opPause ? PAUSED_POLL_FACTOR : 1)) { // #6742: an open PR from outside the pipeline that links the issue holds it; fail-open
         claimAt = now();
         let got = null; try { got = await claimCheck([...pending]); } catch { got = null; }
         if (got) {
