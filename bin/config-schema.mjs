@@ -109,6 +109,7 @@ export const TYPES = {
   "billing.enabled": "bool",
   "gate.required_checks": "list",
   "verify.settle": { enum: ["fixed", "shadow", "condition"] }, // #5718
+  "verify.base_check_wait_seconds": "posint", // #7048: how long launches wait for the base check (default 600)
   "verify.cancel_superseded": { enum: ["off", "own", "all", "true", "false"] },
   "stats.ledger_ci_workflows": "list",
   "stats.escapes.min_blamed_lines": "number", // #6408: blame-based escape attribution, default 6

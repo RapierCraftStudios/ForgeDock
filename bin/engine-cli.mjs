@@ -2641,7 +2641,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
         const { poolRouterConfig } = await import("./lean/execution.mjs"), rt = poolRouterConfig({ env });
         if (rt?.endpoint) {
           const { httpTransport } = await import("./lean/sandbox-remote.mjs"), { makePoolProbe, routerVerdicts, routerHttp } = await import("./lean/basered-pool.mjs");
-          const poolProbe = makePoolProbe({ transport: httpTransport({ endpoint: rt.endpoint, token: rt.token }), verdicts: routerVerdicts(routerHttp(rt)) });
+          const poolProbe = makePoolProbe({ transport: httpTransport({ endpoint: rt.endpoint, token: rt.token }), verdicts: routerVerdicts(routerHttp(rt)), ...(vcfg.baseCheckWaitSeconds ? { maxHoldMs: vcfg.baseCheckWaitSeconds * 1000 } : {}) });
           baseProbe = () => poolProbe({ repo, base: baseRef, commands: guardCmds, readSha, git: gitIn, timeoutMs: (vcfg.precheckTimeoutSeconds ?? 300) * 1000 });
         }
       } catch { baseProbe = hostProbe; }
@@ -2746,6 +2746,9 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
         await batchHealth.deliverAlert({ text, batchId: batch.id, health: null, sink, gh: (a) => leanIo.gh(a), repo, config: { ...healthConf, issue: null }, epics: [], ...(deps.notify ? { notify: deps.notify } : {}) });
         const n = [...affected].sort((x, y) => x - y)[0];
         if (Number.isInteger(n) && repo) { try { await leanIo.gh(["issue", "comment", String(n), "-R", repo, "--body", `<!-- FORGE:AUTH-OUTAGE batch=${batch.id} -->\n${text}`]); } catch { /* best effort */ } }
+      },
+      onUncheckedBase: async ({ issue: n, sha, detail }) => { // #7048: the issue says why its lane started on an unchecked base
+        if (repo) await leanIo.gh(["issue", "comment", String(n), "-R", repo, "--body", `<!-- FORGE:BASE_UNCHECKED ${String(sha ?? "").slice(0, 12)} -->\nThis lane was launched without a base check verdict: ${detail}.\n\nIf a repo-wide guard fails in this lane, the base may already have been red.`]);
       },
       ...(typeof remote?.quarantineAgent === "function" ? { quarantineAgent: (q) => remote.quarantineAgent(q) } : {}), ...(typeof remote?.reseedCache === "function" ? { reseedCache: (q) => remote.reseedCache(q) } : {}), getGates: batch.readGates, baseWait: baseWaits.size ? baseWaitOf(baseWaits, { io, leanIo, cwd }) : null, ...lanes,
       breaker: orch.breaker, maxDeferrals: orch.maxDeferrals, engineFiledCap: orch.maxEngineFiled, ...(Number.isInteger(orch.transientRetries) ? { transientRetries: orch.transientRetries } : {}), ...(deps.pollMs ? { pollMs: deps.pollMs } : {}), ...budget, limits, identity, rotator, batchId: batch.id, drift, lifecycle, integration,

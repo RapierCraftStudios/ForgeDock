@@ -2,6 +2,11 @@
 
 Operator-facing notes for behavior changes that need action or awareness. Newest first.
 
+## Unreleased: base check limits fit inside the launch wait
+
+- **Shorter limit per command (#7048):** when the base check runs as a pool job, one command now gets 270 s instead of the full `verify.precheck_timeout_seconds`, so a hung command and its one retry end inside the 10-minute launch wait. A command that times out twice counts as no verdict; it was recorded as green.
+- **Before upgrading:** if a healthy base check command needs more than 270 s on your slowest pool host, set `verify.base_check_wait_seconds` (1200 gives 570 s per command). Otherwise launches on that host go ahead without a verdict, with a comment on each launched issue.
+
 ## Unreleased: hard cap on cost and reviewer sessions per issue
 
 - **On by default (#7033):** an issue stops at **$10 of model spend or 20 reviewer sessions**, whichever comes first, counted over all its attempts, recoveries and requeues. The lane pushes its work, the issue gets `needs-human` and one comment with the limit that tripped, the totals and the last blocker, and nothing requeues it. Codes: `budget.issue_usd`, `budget.issue_reviews`.

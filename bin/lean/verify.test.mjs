@@ -220,6 +220,10 @@ describe("merge-time fix rounds and declared check commands (#4240)", () => {
     assert.deepEqual(await collectFailedLogs({ failedLogs: async () => { throw new Error("gone"); } }, [{ name: "a", url: "https://x/actions/runs/1" }]), [{ job: "a", url: "https://x/actions/runs/1", log: "" }]);
   });
 
+  it("#7048: base_check_wait_seconds is 120-3600 and absent at the default", () => {
+    assert.equal(parseVerify({ base_check_wait_seconds: "1200" }).baseCheckWaitSeconds, 1200);
+    for (const d of [undefined, "600", "0", "119", "3601", "abc"]) assert.equal("baseCheckWaitSeconds" in parseVerify({ base_check_wait_seconds: d }), false, String(d));
+  });
   it("parseVerify precheck_timeout_seconds: default 300, integer 1-3600 accepted, others fall back", () => {
     assert.equal(parseVerify({}).precheckTimeoutSeconds, 300);
     assert.equal(parseVerify({ precheck_timeout_seconds: "60" }).precheckTimeoutSeconds, 60);

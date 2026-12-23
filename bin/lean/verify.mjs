@@ -19,6 +19,8 @@ export const DEFAULT_SKIP_PATHS = Object.freeze(["*.md", "*.mdx", "*.rst", "*.tx
 export const DEFAULT_MAX_ROUNDS = 2;
 /** Per-command timeout of the pre-PR declared check commands (#4240, `verify.precheck_timeout_seconds`). */
 export const DEFAULT_PRECHECK_TIMEOUT_SECONDS = 300;
+/** #7048: how long launches wait for the base check (`verify.base_check_wait_seconds`); its per-command limit is derived from this (basered-pool.mjs probeLimits). */
+export const DEFAULT_BASE_CHECK_WAIT_SECONDS = 600;
 /** Total budget of one round of pre-PR check commands (#4318, `verify.precheck_total_seconds`; 10 min since #4331, and
  * forge.yaml `lean.precheck.max_minutes` overrides it). The rest of the round is deferred to CI. */
 export const DEFAULT_PRECHECK_TOTAL_SECONDS = 600;
@@ -79,6 +81,7 @@ export function parseVerify(sec = {}) {
   const precheckTimeoutSeconds = str(s.precheck_timeout_seconds) !== "" && Number.isInteger(t) && t >= 1 && t <= 3600 ? t : DEFAULT_PRECHECK_TIMEOUT_SECONDS;
   const tt = Number(str(s.precheck_total_seconds));
   const precheckTotalSeconds = str(s.precheck_total_seconds) !== "" && Number.isInteger(tt) && tt >= 1 && tt <= 7200 ? tt : DEFAULT_PRECHECK_TOTAL_SECONDS;
+  const bw = Number(str(s.base_check_wait_seconds)), baseCheckWaitSeconds = Number.isInteger(bw) && bw >= 120 && bw <= 3600 ? bw : DEFAULT_BASE_CHECK_WAIT_SECONDS; // omitted from the result at the default
   const checkRun = str(s.check_run).toLowerCase() === "true";
   const rawChecks = Array.isArray(s.checks) ? s.checks : str(s.checks).split(",");
   const names = rawChecks.map((x) => String(x ?? "").trim()).filter(Boolean);
@@ -109,7 +112,7 @@ export function parseVerify(sec = {}) {
   const testPolicy = parseTestPolicy(s.test_policy); // #6715: verify.test_policy off|shadow|enforce; omitted at the default
   const testPolicyPatterns = s.test_policy_patterns == null ? null : parsePatterns(s.test_policy_patterns);
   const budget = s.budget && typeof s.budget === "object" ? parseBudget(s.budget) : null; // #6714: verify.budget {probes,turns,seconds,rounds}; omitted at the defaults
-  return { ...(probes !== "off" ? { probes } : {}), ...(testPolicy !== "off" ? { testPolicy } : {}), ...(testPolicyPatterns ? { testPolicyPatterns } : {}), ...(budget && JSON.stringify(budget) !== JSON.stringify(DEFAULT_BUDGET) ? { budget } : {}), ...(settle !== "fixed" ? { settle } : {}), ...(parseCancelSuperseded(s.cancel_superseded) !== "off" ? { cancelSuperseded: parseCancelSuperseded(s.cancel_superseded) } : {}), mode, workflow, pathsInput, skipPaths, maxRounds, precheckTimeoutSeconds, precheckTotalSeconds, checkRun, checks, postMerge, flaky, duplicateExports, ...(execBits ? {} : { execBits: false }), enumeratingMechanical, invariants, ...(precheckBlock ? { precheckBlock } : {}), ...(guardBlock ? {} : { guardBlock: false }), ...(Object.keys(guardCommand).length ? { guardCommand } : {}), ...(baselines.length ? { baselines } : {}), ...(Object.keys(sandboxes).length ? { sandboxes } : {}), e2e: parseE2e(s), ...(guardBypass ? { guardBypass } : {}) };
+  return { ...(probes !== "off" ? { probes } : {}), ...(testPolicy !== "off" ? { testPolicy } : {}), ...(testPolicyPatterns ? { testPolicyPatterns } : {}), ...(budget && JSON.stringify(budget) !== JSON.stringify(DEFAULT_BUDGET) ? { budget } : {}), ...(settle !== "fixed" ? { settle } : {}), ...(parseCancelSuperseded(s.cancel_superseded) !== "off" ? { cancelSuperseded: parseCancelSuperseded(s.cancel_superseded) } : {}), mode, workflow, pathsInput, skipPaths, maxRounds, precheckTimeoutSeconds, precheckTotalSeconds, ...(baseCheckWaitSeconds !== DEFAULT_BASE_CHECK_WAIT_SECONDS ? { baseCheckWaitSeconds } : {}), checkRun, checks, postMerge, flaky, duplicateExports, ...(execBits ? {} : { execBits: false }), enumeratingMechanical, invariants, ...(precheckBlock ? { precheckBlock } : {}), ...(guardBlock ? {} : { guardBlock: false }), ...(Object.keys(guardCommand).length ? { guardCommand } : {}), ...(baselines.length ? { baselines } : {}), ...(Object.keys(sandboxes).length ? { sandboxes } : {}), e2e: parseE2e(s), ...(guardBypass ? { guardBypass } : {}) };
 }
 
 const globRe = (g) => new RegExp(`^${g.split("**").map((p) => p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]")).join(".*")}$`);
