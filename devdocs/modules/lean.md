@@ -4082,4 +4082,6 @@ Why: `pages.capture` rendered only changed `page.*` files, while `design.routes`
 - Never silent: one `PAGE_CAPTURE_ROUTES` event and one decision line per head (also for "no route"), a `PAGE_CAPTURE` event with the result, a Why column in the PR's Visual check, and the same line in the park note.
 - Known limit: routes come from Next app-router files only; every other framework gets the fallback set.
 
+- #7064: a capture is evidence only for the files it shows. `captureRoutes` returns `shows` (gated file without a route of its own -> routes that render it) and `deleted`; `pagegate.mjs unshownFiles` judges each file for both gates. A non-Next page whose route is unknown needs `page_gate.screenshots`: the fallback `/` or another page's capture never passes it. A deleted page needs no screenshot (posted in the capture note). One page per such file is picked past `capture_max`. `routeless` files (app-router wrappers, stylesheets, data, media, stories) still accept any engine capture.
+
 Tests: `capture-routes.test.mjs`; "#7055" in `page-capture`, `capture-pages`, `pagegate`, `design-gate` and `lean.test.mjs`. Cost: 0 LLM calls; about 0.6 s for the graph on a 16k-file repo.

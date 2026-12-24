@@ -190,6 +190,29 @@ export const isShotRef = (s, exists = null) => SHOT_RE.test(s) && (/^https?:/i.t
 /** The configured viewports no valid screenshot entry names. */
 export const viewportsMissing = (shots, viewports, exists = null) => viewports.filter((v) => !shots.some((s) => isShotRef(s, exists) && new RegExp(`(?:^|\\D)${v}(?:\\D|$)`).test(s)));
 
+/** App-router files that wrap or stand in for every page in their directory and below: [1] directory, [2] name. */
+export const SCOPE_RE = /^((?:.*\/)?app(?:\/.*)?)\/(layout|template|default|loading|error|not-found)\.[cm]?[jt]sx?$/;
+/** #7064: gated files that can never be a page themselves: data, media, stylesheets, stories, mocks, a README. Other Markdown/MDX can be a page. */
+const NOT_PAGE_RE = /\.(?:json|ya?ml|svg|png|jpe?g|webp|gif|avif|ico|woff2?|[ot]tf|eot|mp4|webm|txt|csv|css|scss|sass|less)$|\.stories\.[^/]+$|(?:^|\/)(?:__mocks__|e2e)\/|(?:^|\/)readme\.mdx?$/i;
+/** #7064: a gated file with no route of its own to check: an app-router wrapper, or a file that is never a page. Any engine capture counts for it (#7055). */
+export const routeless = (f) => SCOPE_RE.test(f) || NOT_PAGE_RE.test(f);
+/**
+ * #7064: the files with no screenshot at every viewport, `[{file, missing: [viewport], why}]`. `shots` (the builder's) count for every file. An engine
+ * capture counts for a file only when it rendered a route that shows it: a page's own route, or one of `captures.shows[file]` (capture-routes.mjs).
+ * So the fallback "/" never stands in for another page. A `routeless` file (layout, stylesheet, data) takes any engine capture.
+ * Files in `captures.deleted` have nothing to render and are left out; the capture note says so.
+ */
+export function unshownFiles({ files, shots = [], captures = null, viewports, exists = null }) {
+  const rows = captures?.rows ?? [];
+  return files.filter((f) => !captures?.deleted?.includes(f)).flatMap((file) => {
+    const own = pageRouteOf(file), routes = own ? [own] : captures?.shows?.[file] ?? [];
+    const engine = routeless(file) ? captures?.screenshots ?? [] : rows.filter((r) => routes.includes(r.route)).flatMap((r) => Object.values(r.urls));
+    const missing = viewportsMissing([...shots, ...engine], viewports, exists);
+    const why = rows.length && !engine.length ? `the engine captured ${rows.map((r) => r.route).join(", ")}, which does not show ${file}${routes.length ? "" : " (its route could not be determined)"}, so that does not count` : "";
+    return missing.length ? [{ file, missing, why }] : [];
+  });
+}
+
 /** URL path served by a Next page file, or null. */
 export function pageRouteOf(file) {
   const m = /(?:^|\/)app\/(?:(.*)\/)?page\.[cm]?[jt]sx?$/.exec(String(file ?? ""));
@@ -212,11 +235,11 @@ export async function pageFailures({ cfg, files = [], diff = "", result = null, 
   const row = (kind, detail) => out.push({ code: C, kind, detail });
   if (cfg.require.includes("design")) {
     if (designApproved === false && specFiles.length) row("page_design_missing", `${specFiles.slice(0, 3).join(", ")} is a public page but the issue has no approved FORGE:DESIGN_SPEC: run /design before building`);
-    // #5770: the engine's capture (screenshots it produced and uploaded) counts like builder evidence; entries must be links or existing paths
-    const vps = cfg.viewports?.length ? cfg.viewports : [390, 1440], shots = [...list(j.screenshots), ...list(captures?.screenshots)];
-    if (captures?.errors?.length && !(captures.sampled && !viewportsMissing(shots, vps, exists).length)) row("page_visual_failed", `${uiFiles.slice(0, 3).join(", ")}: the engine's visual capture failed: ${captures.errors.slice(0, 5).map((e) => `${e.route ?? "?"}${e.viewport ? `@${e.viewport}` : ""}: ${e.error}`).join("; ")}`);
+    // #5770: the engine's capture (screenshots it produced and uploaded) counts like builder evidence for the pages it shows (#7064); entries must be links or existing paths
+    const vps = cfg.viewports?.length ? cfg.viewports : [390, 1440], unshown = unshownFiles({ files: uiFiles, shots: list(j.screenshots), captures, viewports: vps, exists });
+    if (captures?.errors?.length && !(captures.sampled && !unshown.length)) row("page_visual_failed", `${uiFiles.slice(0, 3).join(", ")}: the engine's visual capture failed: ${captures.errors.slice(0, 5).map((e) => `${e.route ?? "?"}${e.viewport ? `@${e.viewport}` : ""}: ${e.error}`).join("; ")}`);
     // #5729: a remote sandbox with no engine capture cannot render (builders may not install browsers): the shots are the CI/staging render's (`ci` evidence), not a builder claim
-    else if (viewportsMissing(shots, vps, exists).length && !(remoteNoCapture && !captures)) row("page_visual_missing", `${uiFiles.slice(0, 3).join(", ")}: page_gate.screenshots must be links or existing paths to a ${vps.join("px and a ")}px visual check attached to the PR (free text does not count)`);
+    else if (unshown.length && !(remoteNoCapture && !captures)) row("page_visual_missing", `${unshown.slice(0, 3).map((u) => u.file).join(", ")}: page_gate.screenshots must be links or existing paths to a ${vps.join("px and a ")}px visual check attached to the PR (free text does not count)${unshown.find((u) => u.why) ? `; ${unshown.find((u) => u.why).why}` : ""}`);
   }
   const all = [...new Set([...(tracked ?? []), ...files].map(norm))];
   if (briefPages.length && cfg.require.includes("seo_intent")) {
