@@ -12388,6 +12388,49 @@ describe("#7033 hard cap on cost and reviewer sessions per issue", () => {
     const granted = register({ viewComments: [...seeded(l), { body: "<!-- FORGE:BUDGET_GRANT usd=5 -->", url: "u#issuecomment-1", authorAssociation: "OWNER", author: { login: "ann" } }] });
     assert.equal((await run(granted, { issueCaps: { maxUsd: 10, maxReviews: 20 } })).terminalReason, "merged");
   });
+  // ---- #7056: a session the engine stops reports no cost; its estimate counts ----
+  const STREAMED = { input_tokens: 0, output_tokens: 100000, cache_read_input_tokens: 40e6, cache_creation_input_tokens: 500000 }; // Sonnet: 1.5 + 12 + 2 = $15.50
+  const stop = (code, usage = STREAMED, more = {}) => Object.assign(new Error(code), { code, usage, turns: 9, context: 130000, streamModel: "claude-sonnet-5-5", ...more });
+  /** `on(c, nthBuilderCall)` may throw a stop or return a result; undefined = the normal fake. Call 0 is the plan ($0.10). */
+  const stopping = (on) => { const w = register({ dirty: true }), orig = w.io.runner; let n = 0; w.io.runner = async (c) => (c.role === "builder" ? (await on(c, n++, orig)) ?? orig(c) : orig(c)); return w; };
+  const LIMITS = { turnBudgets: { S: 25, M: 60, L: 100 }, contextCeilingTokens: 120000 };
+  const costs = (dir) => readLog(dir, 7).filter((e) => e.event === "PHASE_ATTEMPT_USAGE" && e.phase === "implement").map((e) => e.cost_usd_delta);
+
+  it("#7056: a build stopped at the turn or context limit counts, and the issue stops at the cap before another session", async () => {
+    for (const code of ["CLI_TURNS", "CLI_CONTEXT"]) {
+      let calls = 0; const dir = tmpDir("core-stopcap-");
+      const w = stopping((c, n) => { calls++; if (n === 1) throw stop(code); });
+      const r = await run(w, { dir, ...LIMITS, issueCaps: { maxUsd: 10, maxReviews: 20 } });
+      assert.equal(r.terminalReason, "needs-human", code); assert.equal(r.code, "budget.issue_usd", code);
+      assert.equal(calls, 2, `${code}: no wrap-up, restart or reviewer after the cap`); assert.equal(reviewers(w).length, 0);
+      assert.deepEqual([ledger(w).usd, ledger(w).capped, r.issueBudget.usd], [15.6, "budget.issue_usd", 15.6], code);
+      const a = readLog(dir, 7).find((e) => e.cost_estimated); assert.deepEqual([a.cost_usd_delta, a.model], [15.5, "claude-sonnet-5-5"]);
+    }
+  });
+  it("#7056: a wrap-up session stopped at its own turn limit counts too", async () => {
+    const small = { ...STREAMED, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }; // $1.50 each
+    const w = stopping((c, n) => { if (n >= 1) throw stop("CLI_TURNS", small); });
+    const r = await run(w, { ...LIMITS, issueCaps: { maxUsd: 10, maxReviews: 20 } });
+    assert.equal(r.code, OUTCOME_CODES.BUDGET_EXCEEDED); assert.equal(r.issueBudget.usd, 3.1);
+  });
+  it("#7056: many stops add up to the cap; spend passes it by at most the session in flight", async () => {
+    const one = { ...STREAMED, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }; // $1.50
+    let calls = 0; const w = stopping((c, n) => { calls++; if (n >= 1) throw stop("CLI_CONTEXT", one); });
+    const r = await run(w, { ...LIMITS, turnBudgets: null, issueCaps: { maxUsd: 4, maxReviews: 20 } });
+    assert.equal(r.code, "budget.issue_usd"); assert.equal(calls, 4); assert.equal(r.issueBudget.usd, 4.6);
+  });
+  it("#7056: a stopped session resumed for /compact is not counted twice", async () => {
+    const half = { ...STREAMED, output_tokens: 20000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }; // $0.30
+    const dir = tmpDir("core-stopcompact-");
+    const w = stopping(async (c, n, orig) => {
+      if (n === 1) throw stop("CLI_CONTEXT", half, { sessionId: "sess-build" });
+      if (c.resume === "sess-build") return { ...(await orig(c)), sessionId: "sess-build", costUsd: c.prompt === "/compact" ? 0.35 : 0.5, endTokens: 30000 };
+    });
+    const r = await run(w, { dir, ...LIMITS, issueCaps: { maxUsd: 10, maxReviews: 20 } });
+    assert.equal(r.terminalReason, "merged");
+    assert.deepEqual(costs(dir), [0.1, 0.3, 0.05, 0.15], "plan, stopped build, /compact, the continued build: the session adds up to its $0.50");
+    assert.equal(r.issueBudget.usd, 0.65, "plus one review");
+  });
   it("a lane whose last review passed exactly at the cap still merges", async () => {
     const r = await run(register(), { issueCaps: { maxUsd: 0.25, maxReviews: 1 } });
     assert.equal(r.terminalReason, "merged");

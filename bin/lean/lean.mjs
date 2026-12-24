@@ -480,6 +480,7 @@ export async function runCore(o) {
   const phaseLedger = createLedger(now, "sandbox_start", t0, (p) => stageRep?.enter(p)); // #4908: where the lane wall time goes
   const usage = { cost_usd: 0, input: 0, output: 0, cache: 0 };
   const sessionCosts = new Map(); // #4407: session id -> last reported cumulative cost
+  const stoppedCosts = new Map(); // #7056: session id -> estimated cost counted for stopped attempts the CLI has not reported yet
   let sessionId = null;
 
   let issueCap = null, lastBlocker = null; // #7033: the issue's cost and reviewer cap (makeIssueCap), set at intake when the caller passes issueCaps
@@ -538,7 +539,7 @@ export async function runCore(o) {
   async function attempt(phase, n, r, mode = null, trigger = null, restartOf = null, resume = null) {
     const killed = r?.killed === true; // #5334: a session cut off before its result line: cost estimated from the streamed tokens, unknown when none streamed
     const est = killed && num(r?.costUsd) == null ? estimateCostUsd(r?.usage, r?.model) : null;
-    const c = sessionCostDelta(sessionCosts, { resume, sessionId: r?.sessionId ?? null, cost: est ?? num(r?.costUsd) });
+    const c = sessionCostDelta(sessionCosts, { resume, sessionId: r?.sessionId ?? null, cost: est ?? num(r?.costUsd), estimated: est != null, pending: stoppedCosts });
     if (killed && !r?.usage) usageUnknown = true;
     if (issueCap && !r?.capCounted) { issueCap.spend(c.delta); issueCap.save(); } // #7033: other sessions are counted in callRunner
     if (trigger === "plan") planAttempts++; // plan_sessions: planning attempts this run (one for a typical lane)
@@ -1174,7 +1175,7 @@ export async function runCore(o) {
     if (args.role === "builder") return runSession(args); // its session cost is cumulative over resumes: attempt() adds the delta
     let cost = null;
     try { const res = await runSession(args); cost = num(res?.costUsd); return res && typeof res === "object" ? { ...res, capCounted: true } : res; }
-    catch (e) { cost = e?.usage ? estimateCostUsd(e.usage, args.model) : null; throw e; }
+    catch (e) { cost = e?.usage ? estimateCostUsd(e.usage, e.streamModel ?? args.model) : null; throw e; }
     finally { issueCap.spend(cost); issueCap.save(); }
   }
   async function runSession(args) {
@@ -1409,8 +1410,11 @@ export async function runCore(o) {
   let uiOn = false; // #5330: the lane changes user-visible frontend (issue text, then contract deliverables): the design-system and visual self-check rules join its prompts
   const probesBlock = () => (probesState && parseProbesMode(o.verify?.probes) === "enforce" ? probesBuildBlock(probesState.probes) : "");
   const implementRestart = () => builderImplementPrompt(vcfg.mode, tcOpts()) + probesBlock() + seqBuildNote + hotspotBuildRule(hotFacts) + enumeratingBuildRule(enumList) + invariantsBuildRule(vcfg.invariants) + exploreBuildRule(exploreCfg) + uiBuildRule(uiOn, designConfig) + CONTINUE_NOTE.replace("BASE", lane) + resumeNote;
-  /** #5334: records a builder session that ended without its result line (kill, signal) as one attempt; `at` = its start. */
-  const killedAttempt = (n, e, opts, at) => attempt("implement", n, { killed: true, usage: e.usage ?? null, turns: e.turns ?? null, tools: toolStats(e.toolUses), costUsd: null, durationMs: now() - at, model: opts.model ?? laneModel() ?? null }, opts.mode, opts.trigger, opts.restartOf);
+  /**
+   * #5334: records a builder session that ended without its result line (kill, signal; #7056: a turn or context stop) as one attempt with an
+   * estimated cost. `at` = its start; `resume` = the session it resumed, whose next reported total includes this attempt.
+   */
+  const killedAttempt = (n, e, opts, at, resume = null) => attempt("implement", n, { killed: true, sessionId: e.sessionId ?? e.cliSessionId ?? resume, usage: e.usage ?? null, turns: e.turns ?? null, tools: toolStats(e.toolUses), costUsd: null, durationMs: now() - at, model: e.streamModel ?? opts.model ?? laneModel() ?? null }, opts.mode, opts.trigger, opts.restartOf);
   async function flushInflight() {
     const cur = inflight;
     if (!cur || cur.flushed) return;
@@ -1446,7 +1450,7 @@ export async function runCore(o) {
       }
       try { const r = await builderOnce(n, p, resume, live, opts); if (continued && num(r?.endTokens) > continued.before) ev({ event: "CONTEXT_CONTINUED", tokens_before: continued.before, tokens_after: num(r.endTokens), limit: continued.limit }); return r; } catch (e) {
         if (e?.code === "CLI_TURNS") {
-          await attempt("implement", n, { usage: e.usage ?? null, turns: e.turns ?? null, tools: toolStats(e.toolUses), costUsd: null, model: opts.model ?? builderModel ?? null }, opts.mode, opts.trigger, opts.restartOf);
+          await killedAttempt(n, e, opts, e.sessionAt ?? now(), resume); // #7056
           return await budgetWrapup(n, opts);
         }
         if (e?.apiError === true) { // #6105: the API ended the session after real work: resume the same session (worktree and commits kept) with backoff, never relaunch the lane
@@ -1466,7 +1470,7 @@ export async function runCore(o) {
         if (e?.code === "CLI_CONTEXT") {
           contextRestarts++; ctxStats.restarts++;
           ev({ event: "CONTEXT_CEILING", context_tokens: e.context ?? null, ceiling: e.contextMax ?? laneCeiling, ceiling_source: ceilingMeta.source, window: ceilingMeta.window, window_share: ceilingMeta.share, real_limit: Boolean(continued), turns: e.turns ?? null, trigger: opts.trigger ?? null, restart: contextRestarts, last_tool: e.lastTool?.name ?? null });
-          await attempt("implement", n, { usage: e.usage ?? null, turns: e.turns ?? null, tools: toolStats(e.toolUses), costUsd: null, model: opts.model ?? laneModel() ?? null }, opts.mode, opts.trigger, opts.restartOf);
+          await killedAttempt(n, e, opts, e.sessionAt ?? now(), resume); // #7056
           await checkpoint("context ceiling");
           // #5829: compact the stopped session in place (the CLI's /compact on a resume) and continue it; any failure falls through to the digest restart
           if (e.sessionId && ctxStats.compactions < CONTEXT_COMPACT_MAX) {
@@ -1487,7 +1491,7 @@ export async function runCore(o) {
           continue;
         }
         if (["CLI_LANE_LIMIT", "CLI_IDLE", "CLI_TIMEOUT"].includes(e?.code) || isExternalKill(e)) { // #5334: a kill still spent tokens: record them before the checkpoint and retry
-          if (!e.usageRecorded) await killedAttempt(n, e, opts, e.sessionAt ?? now());
+          if (!e.usageRecorded) await killedAttempt(n, e, opts, e.sessionAt ?? now(), resume);
         }
         if (e?.code === "CLI_LANE_LIMIT") { // #4690: the lane hit its own scope limit: a rerun hits it again, so typed needs-human (env.lane_limit), never engine-error
           ev({ event: "CLI_LANE_LIMIT", limit: e.limit ?? null, unit: e.unit ?? null });
@@ -1622,7 +1626,7 @@ export async function runCore(o) {
     try { r = await builderOnce(n, implementRestart() + turnBudgetWrapupPrompt({ size, budget, used, grant, ...facts }), null, false, wopts); } catch (e) {
       if (e?.code !== "CLI_TURNS") throw e;
       overran = true;
-      await attempt("implement", n, { usage: e.usage ?? null, turns: e.turns ?? null, tools: toolStats(e.toolUses), costUsd: null, model: opts.model ?? builderModel ?? null }, opts.mode, wopts.trigger, wopts.restartOf);
+      await killedAttempt(n, e, wopts, e.sessionAt ?? now()); // #7056
       await checkpoint("turn budget wrap-up");
     }
     const res = await readResult();

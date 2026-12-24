@@ -85,6 +85,26 @@ describe("#4362 attempt triggers and first pass", () => {
   });
 });
 
+describe("#7056 sessionCostDelta: an attempt stopped before the CLI reported", () => {
+  const stopThen = (est, total, prev = null) => {
+    const last = new Map(prev == null ? [] : [["s", prev]]), pending = new Map();
+    const stop = sessionCostDelta(last, { sessionId: "s", cost: est, estimated: true, pending });
+    return [stop.delta, sessionCostDelta(last, { resume: "s", sessionId: "s", cost: total, pending }).delta, sessionCostDelta(last, { resume: "s", sessionId: "s", cost: total + 1, pending }).delta];
+  };
+  it("counts the larger of the estimate and the later report, once, and then plain deltas again", () => {
+    assert.deepEqual(stopThen(0.5, 0.8), [0.5, 0.3, 1], "the report includes the stopped turns");
+    assert.deepEqual(stopThen(0.5, 0.3), [0.5, 0, 1], "a high estimate stays");
+    assert.deepEqual(stopThen(0.5, 2.8, 2), [0.5, 0.3, 1], "a session that had reported before");
+    assert.deepEqual(stopThen(0.5, 1, 2), [0.5, 1, 1], "a total that restarted does not include them");
+  });
+  it("several stops of one session add up, and another session is not touched", () => {
+    const last = new Map(), pending = new Map(), stop = () => sessionCostDelta(last, { sessionId: "s", cost: 0.5, estimated: true, pending });
+    stop(); stop();
+    assert.equal(sessionCostDelta(last, { resume: "x", sessionId: "x", cost: 1, pending }).delta, 1);
+    assert.equal(sessionCostDelta(last, { resume: "s", sessionId: "s", cost: 1.25, pending }).delta, 0.25);
+  });
+});
+
 describe("#4407 sessionCostDelta: per-attempt cost from a resumed session's running total", () => {
   it("a session of N attempts: the deltas sum to the final session total", () => {
     const last = new Map(), totals = [2.33, 2.41, 15.25, 16.31];

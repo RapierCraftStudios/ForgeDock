@@ -128,12 +128,18 @@ export function formatFirstPassSummary(rows) {
  * `last` maps a session id to its last reported total (updated in place). A resumed attempt costs its total minus the
  * session's previous total; a fresh call, an unknown session or a total below the previous one counts in full, so the
  * deltas of a session's attempts sum to its final total. A non-finite cost yields nulls and leaves `last` alone.
+ * #7056: `estimated` = the attempt was stopped before the CLI reported: `cost` covers that attempt alone, is counted now and kept in
+ * `pending`. The total a resume then reports includes the stopped turns, so only what exceeds the estimate is added: the larger of the
+ * two counts, never both. A total below the previous one does not include them, and counts in full.
  */
-export function sessionCostDelta(last, { resume = null, sessionId = null, cost = null } = {}) {
+export function sessionCostDelta(last, { resume = null, sessionId = null, cost = null, estimated = false, pending = null } = {}) {
   if (!Number.isFinite(cost)) return { delta: null, session: null };
+  const key = sessionId ?? resume, r9 = (x) => Math.round(x * 1e9) / 1e9;
+  if (estimated) { if (key) pending?.set(key, (pending.get(key) ?? 0) + cost); return { delta: cost, session: null }; }
   const prev = resume ? last.get(resume) : undefined;
-  const delta = Number.isFinite(prev) && cost >= prev ? Math.round((cost - prev) * 1e9) / 1e9 : cost;
-  const key = sessionId ?? resume;
+  let delta = Number.isFinite(prev) && cost >= prev ? r9(cost - prev) : cost;
+  const counted = resume ? pending?.get(resume) : undefined;
+  if (counted !== undefined) { pending.delete(resume); if (!(cost < prev)) delta = Math.max(0, r9(delta - counted)); }
   if (key) last.set(key, cost);
   return { delta, session: cost };
 }

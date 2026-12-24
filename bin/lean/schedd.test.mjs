@@ -1267,7 +1267,7 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
       process.env.PATH = [keep, session, wrapper].join(":");
       process.env.TMPDIR = work;
       process.env.CLAUDE_CODE_MESSAGING_TOKEN = "msg-token";
-      process.env.CLAUDE_CODE_SESSION_ID = "sess";
+      process.env.CLAUDE_CODE_SESSION_ID = "session-id-never-pinned"; // not a short "sess": a branch name in GITHUB_HEAD_REF can hold that
       await withRoot(h, async () => {
         a = capture(() => orchestrateFromCli(["1", "--repo", "o/r", "--no-prefilter"], { ...h.client, reconnectMs: 0 })).catch((e) => e);
         await until(() => h.stubPids().length === 1 && h.lanePids().length === 1);
@@ -1276,7 +1276,7 @@ await orchestrateFromCli(["1", "2", "--parallel", "2", "--repo", "o/r", "--no-pr
       const raw = readFileSync(join(h.root, id, "plan.json"), "utf8");
       const env = JSON.parse(raw).env;
       assert.equal(env.PATH, keep);
-      for (const bad of ["msg-token", "sess", "CLAUDE_CODE_", session, wrapper]) assert.equal(raw.includes(bad), false, `${bad} not pinned`);
+      for (const bad of ["msg-token", "session-id-never-pinned", "CLAUDE_CODE_", session, wrapper]) assert.equal(raw.includes(bad), false, `${bad} not pinned`);
       await withRoot(h, async () => {
         await capture(() => orchestrateFromCli(["--set-env", id, "MY_VAR=1"], h.client));
         // A value no env var can hold by chance: "abc" matched GITHUB_SHA on a CI push run (8b70782b...068abc...).
