@@ -18,6 +18,7 @@ export const TOP_LEVEL = [
   "pages", // #7016: the page gate (parsePagesConfig, docs/CONFIG.md `pages.*`)
   "docs", "launch_surfaces", "recurrence", "host", // readEnvConfig (#5419, #6280, #5751) and readHostFallback (#5652)
   "nightly", "budget", "freeze", "plan", "classify", "risk", "forces", // managed release: bin/lean/release.mjs, release-status.mjs policyFromYaml
+  "holds", // #7073: forge:hold expiry (bin/lean/hold.mjs holdsAutoExpire)
   "milestone", // the active milestone line of bin/hooks/session-start.mjs
   "outcome_class", "outcome_escalation", "repeat_class", // #6920: post-merge repeat-class escalation (bin/lean/outcomeclass.mjs) and its aliases
 ];
@@ -26,6 +27,7 @@ export const TOP_LEVEL = [
 export const CLOSED = {
   "verification.ci_local": ["mode", "exclude_jobs", "include_jobs", "accepted_parity_gaps", "release_only_checks", "extra_commands", "services", "budget_minutes", "max_parallel"],
   "env.snapshots": ["enabled", "store", "keep", "max_age_days", "ready", "base_image", "image"],
+  "holds": ["auto_expire"],
   "env.proxies": ["npm", "pypi", "apt", "git"],
   // #5710 test engine. The one-level parser flattens these under `ci`, so every name is unique within `ci`.
   "ci.tests": ["selection", "suites", "run_all", "ignore", "test_globs", "full_branches", "graduate_after", "graduate_min_failing", "shards", "shard_target_s", "quarantine", "quarantine_after", "quarantine_window_days", "recall_ledger"],
@@ -63,6 +65,7 @@ export const TYPES = {
   "orchestration.max_identical_signature": "posint", // #5986: identical failure signatures at which an issue breaches (default 2: the 2nd breaches)
   "orchestration.max_usd_per_issue": "posnum", // #7033: lifetime model spend per issue, in dollars, before the lane stops needs-human (default 10)
   "orchestration.max_reviews_per_issue": "posint", // #7033: lifetime reviewer sessions per issue before the lane stops needs-human (default 20)
+  "holds.auto_expire": "bool", // #7073
   "env.snapshots.enabled": "bool",
   "env.snapshots.store": { enum: ["local", "oci"] },
   "env.snapshots.keep": "number",
@@ -149,7 +152,7 @@ export function scanKeys(text) {
     if (!m) continue;
     while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
     const path = [...stack.map((s) => s.key), m[2]].join(".");
-    const value = (m[3] ?? "").replace(/\s+#.*$/, "").trim();
+    const value = (m[3] ?? "").replace(/(^|\s+)#.*$/, "").trim();
     let kind = "scalar";
     if (value === "" || value === "|" || value === ">" || /^[|>][+-]?$/.test(value)) {
       if (/^[|>]/.test(value)) { skipAbove = indent; kind = "scalar"; }
@@ -219,6 +222,7 @@ export function validateForgeYaml(text, { path } = {}) {
       if (want) add("error", "wrong-type", key, `"${key}" must be ${want} (got ${node.kind === "scalar" ? JSON.stringify(node.value) : node.kind})`);
     }
   }
+  if (keys.get("holds")?.kind === "scalar") add("error", "wrong-type", "holds", `"holds" must be a block with auto_expire on its own line`); // #7073: its value is not checked otherwise
   // #6995: screenshots are required but the engine has no command to take them: a remote lane would do all its work, then park.
   if (needsScreenshots(parsed.design) && !captureInEffect(parsed.pages)) {
     add("warn", "visual-check-without-capture", "pages.capture", `"design.routes" needs a screenshot of every changed page, but no "pages.capture" command is in effect, so a remote lane that changes one stops before merge; set pages.capture (for example \`forgedock capture-pages\`), or design.require_visual_check: false`);
