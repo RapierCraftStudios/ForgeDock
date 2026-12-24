@@ -2214,9 +2214,13 @@ export async function runCliBackendAsync(opts) {
   let streamSessionId = null;
   const msgUsage = new Map(); // #4390: assistant message id -> its usage (a message spans several stream lines)
   const toolUses = new Map(); // #4410: tool_use id -> {msg, name, path, cmd}
+  const msgChars = new Map(); // #7056: assistant message id -> its streamed content blocks (block key -> characters)
+  let streamModel = null; // #7056: the model that answered: a stopped session has no result line, and the lane may not have named one
   const sum = (k) => [...msgUsage.values()].reduce((a, u) => a + toFiniteUsageNumber(u[k]), 0);
-  const streamUsage = () => (msgUsage.size ? { input_tokens: sum("input_tokens"), output_tokens: sum("output_tokens"), cache_creation_input_tokens: sum("cache_creation_input_tokens"), cache_read_input_tokens: sum("cache_read_input_tokens") } : null);
-  if (session) session.snapshot = () => ({ usage: streamUsage(), turns: msgUsage.size, toolUses: [...toolUses.values()] }); // #5334
+  // #7056: a stream line carries the output count from the START of its message (about 10 tokens), so the content streamed sets the floor
+  const outputTokens = () => [...msgUsage].reduce((a, [id, u]) => a + Math.max(toFiniteUsageNumber(u.output_tokens), Math.ceil([...(msgChars.get(id)?.values() ?? [])].reduce((x, y) => x + y, 0) / OUTPUT_CHARS_PER_TOKEN)), 0);
+  const streamUsage = () => (msgUsage.size ? { input_tokens: sum("input_tokens"), output_tokens: outputTokens(), cache_creation_input_tokens: sum("cache_creation_input_tokens"), cache_read_input_tokens: sum("cache_read_input_tokens") } : null);
+  if (session) session.snapshot = () => ({ usage: streamUsage(), turns: msgUsage.size, toolUses: [...toolUses.values()], streamModel }); // #5334
   try {
     collected = await new Promise((resolveP) => {
       let stdout = "", stderr = "", settled = false, timedOut = false, paused = false;
@@ -2293,7 +2297,11 @@ export async function runCliBackendAsync(opts) {
           }
           const u = j.message.usage;
           if (u && typeof u === "object") {
-            msgUsage.set(j.message.id ?? `#${msgUsage.size}`, u);
+            const mid = j.message.id ?? `#${msgUsage.size}`;
+            msgUsage.set(mid, u);
+            if (!j.parent_tool_use_id && typeof j.message.model === "string" && j.message.model.startsWith("claude-")) streamModel = j.message.model;
+            const chars = msgChars.get(mid) ?? new Map(); msgChars.set(mid, chars);
+            for (const c of j.message.content) { const t = streamedText(c); chars.set(c?.id ?? `${c?.type}:${t.length}:${t.slice(0, 64)}`, t.length); } // keyed: a repeated line counts once
             const ctx = toFiniteUsageNumber(u.input_tokens) + toFiniteUsageNumber(u.cache_read_input_tokens) + toFiniteUsageNumber(u.cache_creation_input_tokens);
             if (contextMax > 0 && ctx >= contextMax && !ctxInfo && !turnInfo && !idleInfo && !timedOut) {
               // #5346: never restart mid-edit: wait for the pending edit's tool_result, unless the hard cap (1.25x) is reached
@@ -2324,17 +2332,17 @@ export async function runCliBackendAsync(opts) {
   } finally { if (sysDir) rmSync(sysDir, { recursive: true, force: true }); }
   if (limitInfo) {
     const err = new Error(`claude CLI lane hit its scope ${limitInfo.limit} limit (${limitInfo.unit}) and was stopped`);
-    err.code = "CLI_LANE_LIMIT"; err.limit = limitInfo.limit; err.unit = limitInfo.unit; err.events = limitInfo.events; err.toolUses = [...toolUses.values()];
+    err.code = "CLI_LANE_LIMIT"; err.limit = limitInfo.limit; err.unit = limitInfo.unit; err.events = limitInfo.events; err.usage = streamUsage(); err.turns = msgUsage.size; err.streamModel = streamModel; err.toolUses = [...toolUses.values()];
     throw err;
   }
   if (turnInfo) {
     const err = new Error(`claude CLI session reached its turn budget (${turnMax} turns) and was stopped`);
-    err.code = "CLI_TURNS"; err.turns = msgUsage.size; err.turnMax = turnMax; err.lastTool = turnInfo.lastTool; err.usage = streamUsage(); err.toolUses = [...toolUses.values()];
+    err.code = "CLI_TURNS"; err.turns = msgUsage.size; err.turnMax = turnMax; err.lastTool = turnInfo.lastTool; err.sessionId = streamSessionId; err.streamModel = streamModel; err.usage = streamUsage(); err.toolUses = [...toolUses.values()];
     throw err;
   }
   if (ctxInfo) {
     const err = new Error(`claude CLI session reached ${ctxInfo.context} context tokens (ceiling ${contextMax}) after ${msgUsage.size} turn(s) and was stopped`);
-    err.code = "CLI_CONTEXT"; err.sessionId = streamSessionId; err.context = ctxInfo.context; err.contextMax = contextMax; err.turns = msgUsage.size; err.lastTool = ctxInfo.lastTool;
+    err.code = "CLI_CONTEXT"; err.sessionId = streamSessionId; err.context = ctxInfo.context; err.contextMax = contextMax; err.turns = msgUsage.size; err.lastTool = ctxInfo.lastTool; err.streamModel = streamModel;
     err.usage = streamUsage(); err.toolUses = [...toolUses.values()];
     throw err;
   }
@@ -2343,13 +2351,13 @@ export async function runCliBackendAsync(opts) {
     const err = new Error(`claude CLI had no stream activity for ${mins} min and was killed (idle${idleInfo.extended ? ", after the busy extension" : ""}). Last tool: ${idleInfo.lastTool ? `${idleInfo.lastTool.name} ${idleInfo.lastTool.input}` : "none"}. Live children: ${idleInfo.children.map((c) => `${c.pid}:${c.cmd}`).join("; ") || "none"}`);
     err.code = "CLI_IDLE"; err.lastTool = idleInfo.lastTool; err.children = idleInfo.children; err.idleMs = idleInfo.idleMs;
     err.extended = idleInfo.extended; err.heavyQueue = idleInfo.heavyQueue;
-    err.usage = streamUsage(); err.turns = msgUsage.size; err.toolUses = [...toolUses.values()]; // #5334
+    err.usage = streamUsage(); err.turns = msgUsage.size; err.streamModel = streamModel; err.toolUses = [...toolUses.values()]; // #5334
     throw err;
   }
   let r;
   try { r = runCliBackend({ ...rest, spawnFn: () => collected }); } catch (err) {
     // #5334: a killed stream (CLI_TIMEOUT, host kill) never reached its result line: keep what the stream showed
-    if (stream && msgUsage.size && err && typeof err === "object") { err.usage ??= streamUsage(); err.turns ??= msgUsage.size; err.toolUses ??= [...toolUses.values()]; }
+    if (stream && msgUsage.size && err && typeof err === "object") { err.usage ??= streamUsage(); err.turns ??= msgUsage.size; err.streamModel ??= streamModel; err.toolUses ??= [...toolUses.values()]; }
     throw err;
   }
   // #4395: the session baseline is the first assistant turn's context (system prompt, tools, instructions, first prompt).
@@ -3421,12 +3429,17 @@ export async function runCommand(opts = {}) {
 
 /**
  * #5334: USD per million tokens by model family [input, output, cache read, cache write], for sessions killed before the
- * CLI's `result` line (the only place it reports a cost). An estimate: callers flag it `cost_estimated`.
+ * CLI's `result` line (the only place it reports a cost). An estimate: callers flag it `cost_estimated`. #7056: it counts toward a
+ * hard cap, so each row is at or above the list price of every 5.x model of the family, with the 1 h cache-write rate.
  */
-const TOKEN_PRICES = { opus: [15, 75, 1.5, 18.75], sonnet: [3, 15, 0.3, 3.75], haiku: [1, 5, 0.1, 1.25] };
+const TOKEN_PRICES = { opus: [5, 25, 0.5, 10], opusOld: [15, 75, 1.5, 30], fable: [10, 50, 1, 20], sonnet: [3, 15, 0.3, 4], haiku: [1, 5, 0.1, 2] };
+/** #7056: streamed characters (text, tool input, thinking with its signature) per output token. Measured 3.0 on real sessions; 2.5 rounds up. */
+const OUTPUT_CHARS_PER_TOKEN = 2.5;
+const streamedText = (c) => (c?.type === "tool_use" ? JSON.stringify(c.input ?? {}) : `${c?.text ?? ""}${c?.thinking ?? ""}${c?.signature ?? ""}`);
 export function estimateCostUsd(usage, model = null) {
   if (!usage || typeof usage !== "object") return null;
-  const fam = /opus|haiku|sonnet/i.exec(String(model ?? ""))?.[0]?.toLowerCase() ?? "sonnet"; // unnamed/"default" model: the middle tier
+  let fam = /opus|haiku|sonnet|fable/i.exec(String(model ?? ""))?.[0]?.toLowerCase() ?? "sonnet"; // unnamed/"default" model: the middle tier
+  if (/3-opus|opus-4(?!-[5-9])/i.test(String(model))) fam = "opusOld"; // up to Opus 4.1
   const [i, o, cr, cw] = TOKEN_PRICES[fam];
   const t = (k) => toFiniteUsageNumber(usage[k]);
   return Math.round(((t("input_tokens") * i + t("output_tokens") * o + t("cache_read_input_tokens") * cr + t("cache_creation_input_tokens") * cw) / 1e6) * 1e6) / 1e6;

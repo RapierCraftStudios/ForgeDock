@@ -82,12 +82,12 @@ describe("#4392 turn budget", () => {
   it("runCliBackendAsync turnMax stops a stream session at that many assistant turns (deduped by message id)", async () => {
     const { runCliBackendAsync } = await import("../runner.mjs");
     const d = tmpDir("core-turns-");
-    const line = (id) => JSON.stringify({ type: "assistant", message: { id, content: [{ type: "tool_use", name: "Edit", input: { file: "a" } }], usage: { input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 5, cache_creation_input_tokens: 0 } } });
+    const line = (id) => JSON.stringify({ type: "assistant", message: { id, content: [{ type: "tool_use", name: "Edit", input: { file: "a" } }], usage: { input_tokens: 10, output_tokens: 6, cache_read_input_tokens: 5, cache_creation_input_tokens: 0 } } });
     writeFileSync(`${d}/fake`, `#!/bin/sh\necho '${line("m1")}'\necho '${line("m1")}'\necho '${line("m2")}'\necho '${line("m3")}'\nexec sleep 30\n`); chmodSync(`${d}/fake`, 0o755);
     const t0 = Date.now();
     await assert.rejects(runCliBackendAsync({ spec: { name: "t" }, userMessage: "go", args: ["1"], cwd: d, bin: `${d}/fake`, logger: { log() {} }, stream: true, turnMax: 3 }), (e) => {
       assert.equal(e.code, "CLI_TURNS"); assert.equal(e.turns, 3); assert.equal(e.turnMax, 3);
-      assert.deepEqual(e.usage, { input_tokens: 30, output_tokens: 9, cache_creation_input_tokens: 0, cache_read_input_tokens: 15 });
+      assert.deepEqual(e.usage, { input_tokens: 30, output_tokens: 18, cache_creation_input_tokens: 0, cache_read_input_tokens: 15 });
       assert.equal(e.lastTool.name, "Edit");
       return true;
     });
