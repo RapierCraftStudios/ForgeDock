@@ -4066,6 +4066,7 @@ Why: launches waited 10 min for the base check while one command in it could run
 - `PROBE_PROGRAM` runs each command in its own process group and kills the group (TERM, then KILL after 2 s). Timed-out attempts are listed in the result's `timeouts` with duration and output tail. A descendant that starts its own session escapes the kill and lives until the sandbox is destroyed.
 - The pool probe returns `{noVerdict: {state, detail, error?}}` instead of a bare null: `running` (the job outlasted the wait) or `ended`. `detail` is posted on issues; `error` (transport text, may name hosts) goes to the batch log only.
 - `orchestrate` logs one `base.unchecked` event per launched issue and base sha, and `onUncheckedBase` posts the `FORGE:BASE_UNCHECKED` comment.
+- #7053: a check that ends without a verdict also ends the wait (`heldSince`), so the next base sha is held in full and the posted time is its own. Base moves during one unbroken wait still share its limit (#7017).
 - Not changed: the host probe (no pool router) blocks the pass and has no wait; it still uses `precheck_timeout_seconds`.
 
 Tests: "#7048" in `basered-pool.test.mjs`, `batch.test.mjs`, `verify.test.mjs`.
