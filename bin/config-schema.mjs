@@ -222,6 +222,7 @@ export function validateForgeYaml(text, { path } = {}) {
       if (want) add("error", "wrong-type", key, `"${key}" must be ${want} (got ${node.kind === "scalar" ? JSON.stringify(node.value) : node.kind})`);
     }
   }
+  if (keys.get("holds")?.kind === "scalar") add("error", "wrong-type", "holds", `"holds" must be a block with auto_expire on its own line`); // #7073: its value is not checked otherwise
   // #6995: screenshots are required but the engine has no command to take them: a remote lane would do all its work, then park.
   if (needsScreenshots(parsed.design) && !captureInEffect(parsed.pages)) {
     add("warn", "visual-check-without-capture", "pages.capture", `"design.routes" needs a screenshot of every changed page, but no "pages.capture" command is in effect, so a remote lane that changes one stops before merge; set pages.capture (for example \`forgedock capture-pages\`), or design.require_visual_check: false`);

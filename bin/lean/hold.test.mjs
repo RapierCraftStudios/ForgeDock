@@ -264,7 +264,7 @@ describe("#7073 holds.auto_expire and the stale-hold report", () => {
     reconcile.list = async () => { if (++polls >= ticks) ac.abort(); return parseSelected(JSON.stringify([...(held && select.includes("-label:forge:hold") ? [] : [issue(held ? [HOLD_LABEL] : [], 7)]), issue([], 8)])); };
     await orchestrate({ issues: [], parallel: 2, readBody: async () => "", now: () => t, pollMs: stepMs, sleep: async (ms) => { t += Math.max(1, Number(ms) || 0); },
       select, reconcile, signal: ac.signal, decide: (d) => said.push(d.what), onUpdate: () => {}, runOne: async (n) => { ran.push(n); return { terminalReason: "merged", pr: 1 }; } });
-    return { ran: ran.sort(), held, reports, said: said.filter((s) => / older than 72 h /.test(s)) };
+    return { ran: ran.sort(), held, reports, said: said.filter((s) => / older than 72 h /.test(s)), failed: said.filter((s) => /report failed: gh/.test(s)).length };
   };
   it("with expiry off, a hold is still held after 72 h and is not picked for a lane", async () => {
     const r = await drain({ yaml: OFF, ageH: 200 });
@@ -287,10 +287,14 @@ describe("#7073 holds.auto_expire and the stale-hold report", () => {
   it("a failed report read never stops the drain and is retried within the day", async () => {
     const r = await drain({ yaml: OFF, ageH: 100, failReport: true, ticks: 4, stepMs: H });
     assert.deepEqual([r.ran, r.said, r.reports], [[8], [], 4]);
+    assert.ok(r.failed >= 3, "each failure is logged");
   });
   it("holdsAutoExpire: default on; off for false in block or flow form, and for an unreadable forge.yaml", () => {
     for (const y of [null, "", "holds:\n  auto_expire: true\n"]) assert.equal(holdsAutoExpire(proj(y)), true, String(y));
     for (const y of [OFF, 'holds:\n  auto_expire: "false" # why\n', "holds: { auto_expire: false }\n"]) assert.equal(holdsAutoExpire(proj(y)), false, y);
+    const sub = join(proj(OFF), "a", "b");
+    mkdirSync(sub, { recursive: true });
+    assert.equal(holdsAutoExpire(sub), false, "from a subdirectory");
     assert.equal(holdsAutoExpire("/x", () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); }), false);
   });
   it("listHolds: the reason of an app's record is shown but its expiry is not trusted; a stranger's record is ignored; an unknown start is listed", async () => {
@@ -298,7 +302,7 @@ describe("#7073 holds.auto_expire and the stale-hold report", () => {
     const rows = [{ number: 1, title: "a", labeled: { at, by: "bot" }, comments: [rec("waits", "bot", "NONE"), rec("forged", "eve", "NONE")] }, { number: 2, title: "b", labeled: null, comments: [] }];
     const calls = [], now = T0 + 100 * H;
     const holds = await listHolds((a) => { calls.push(a); return rows.map((r) => JSON.stringify(r)).join("\n"); }, { repo: "o/r", now });
-    assert.ok(calls.length === 1 && calls[0].includes("owner=o") && calls[0].includes("--paginate"));
+    assert.ok(calls.length === 1 && calls[0][calls[0].indexOf("repo=r") - 1] === "-f" && calls[0].includes("--paginate"));
     assert.deepEqual(holds.map((h) => [h.number, h.reason, h.expired]), [[1, "waits", false], [2, "", false]]);
     const lines = staleHoldLines(staleHolds(holds, { now }), { now });
     assert.match(lines[1], /#2 set by unknown at an unknown time: no reason recorded/);

@@ -7,7 +7,7 @@
 // expiry recorded with the hold (off with #7073 `holds.auto_expire: false`) does.
 
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseForgeYaml } from "../forge-utils.mjs";
 
 /** The reserved label; created by `forgedock labels setup` (bin/labels.json). */
@@ -49,11 +49,13 @@ export const STALE_HOLD_H = 72;
 
 /**
  * #7073: forge.yaml `holds.auto_expire` (default true). False: no hold of this repo expires, whatever expiry its record carries; only removing
- * the label or `forgedock issue release` lifts it. A forge.yaml that exists but cannot be read counts as false: a wrong release is not undone.
+ * the label or `forgedock issue release` lifts it. The nearest forge.yaml at or above `cwd` counts. One that exists but cannot be read counts as false: a wrong release is not undone.
  */
 export function holdsAutoExpire(cwd = process.cwd(), read = (p) => readFileSync(p, "utf8")) {
   let raw;
-  try { raw = read(join(cwd, "forge.yaml")); } catch (e) { return e?.code === "ENOENT"; }
+  for (let dir = resolve(cwd); raw === undefined; dir = dirname(dir)) {
+    try { raw = read(join(dir, "forge.yaml")); } catch (e) { if (e?.code !== "ENOENT") return false; if (dir === dirname(dir)) return true; }
+  }
   const h = parseForgeYaml(raw)?.holds;
   const v = typeof h === "string" ? /\bauto_expire\s*:\s*["']?(\w+)/.exec(h)?.[1] : h?.auto_expire; // `holds: {auto_expire: false}` parses to a string
   return !/^(false|no|off)$/i.test(String(v ?? "").trim());
@@ -161,8 +163,8 @@ const oneLine = (s) => String(s ?? "").replace(/[\s\p{Cc}]+/gu, " ").trim();
  * trusted association): it is shown, and never decides an expiry. Without `repo` gh fills in the current repository. Throws when gh fails.
  */
 export async function listHolds(gh, { repo = null, now = Date.now() } = {}) {
-  const [owner, name] = repo ? repo.split("/") : ["{owner}", "{repo}"];
-  const out = String(await gh(["api", "graphql", "--paginate", "-F", `owner=${owner}`, "-F", `repo=${name}`, "-f", `query=${HELD_QUERY}`, "--jq", HELD_JQ]) ?? "");
+  const [owner, name] = repo ? repo.split("/") : ["{owner}", "{repo}"], as = repo ? "-f" : "-F"; // -F fills the placeholders, but would turn a repo named 2048 into a number
+  const out = String(await gh(["api", "graphql", "--paginate", as, `owner=${owner}`, as, `repo=${name}`, "-f", `query=${HELD_QUERY}`, "--jq", HELD_JQ]) ?? "");
   return out.split("\n").filter((l) => l.trim()).map((l) => {
     const i = JSON.parse(l);
     const t = Date.parse(i.labeled?.at ?? ""), since = Number.isFinite(t) ? t : null, setBy = i.labeled?.by ?? null;

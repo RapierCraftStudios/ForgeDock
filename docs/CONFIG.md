@@ -573,7 +573,7 @@ holds:
 |-------|------|---------|-------------|
 | `auto_expire` | boolean | `true` | `false`: no hold expires, including one that already has an expiry recorded, and `--ttl` has no effect. Only removing the label or `forgedock issue release <n>` lifts a hold. |
 
-A running batch reads the setting again on every pass. `forgedock issue` reads it from the `forge.yaml` in the current directory, also with `--repo`, so run it from the repo's own checkout.
+A running batch reads the setting again on every pass. `forgedock issue` reads it from the nearest `forge.yaml` at or above the current directory, also with `--repo`. Run it inside a checkout of that repo that has its `forge.yaml`: without one, `stale-holds --release` uses the default. Block form only.
 
 **Stale-hold report**: a `--select` batch lists every hold older than 72 hours in its log at start and then once a day, and `forgedock issue stale-holds` prints the same list: issue, who set it, when, and the reason. The report lifts nothing.
 

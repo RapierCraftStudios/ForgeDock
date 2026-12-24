@@ -1894,7 +1894,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
     nextReconcile = t + (reconcile.everyMs ?? RECONCILE_MS);
     if (reconcile.staleHolds && t >= nextHoldReport) { // #7073: once a day, whatever the selector excludes, not awaited (a page of 10 issues takes about a second); a failed read is retried in an hour
       nextHoldReport = t + 86400000;
-      reconcile.staleHolds(t).then((lines) => { if (lines.length) decided({ what: lines.join("\n  "), why: "daily stale-hold report; nothing was lifted" }); }, () => { nextHoldReport = t + 3600000; });
+      reconcile.staleHolds(t).then((lines) => { if (lines.length) decided({ what: lines.join("\n  "), why: "daily stale-hold report; nothing was lifted" }); }, (e) => { nextHoldReport = t + 3600000; decided({ what: `stale-hold report failed: ${String(e?.message ?? e).split("\n")[0].slice(0, 200)}`, why: "retried in an hour" }); });
     }
     let open = null;
     try { open = await reconcile.list(); } catch { open = null; } // a failed read never makes anything leave
