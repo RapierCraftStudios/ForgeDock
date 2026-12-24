@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // #6426: `forge:hold` is the one reserved "an operator is building this, do not claim it" label. Every intake path (issue-watch, the
 // --select selector, the orchestrate runner, the OpenCode preflight, maintenance listing) asks isHeld instead of keeping its own list,
-// and `needs-human` is no longer misused for it. One leaf module (node builtins only), the engine-filed.mjs pattern.
-
-import { spawnSync } from "node:child_process";
+// and `needs-human` is no longer misused for it. One leaf module (no imports), the engine-filed.mjs pattern.
+// #7070: a pull request that links, mentions or closes a held issue never lifts the hold: only removing the label, `forgedock issue release`, or the
+// expiry recorded with the hold does.
 
 /** The reserved label; created by `forgedock labels setup` (bin/labels.json). */
 export const HOLD_LABEL = "forge:hold";
@@ -47,40 +47,6 @@ export function staleHolds(issues, { now = 0, days = STALE_HOLD_DAYS, linkedPrIs
     const t = Date.parse(i.heldSince ?? i.updatedAt ?? "");
     return Number.isFinite(t) && now - t > days * 86400000;
   });
-}
-
-/** #6426: the issues a `gh pr create` command closes (its inline body, heredoc or title), or [] for any other command. */
-export const prCreateRefs = (command) => (/\bgh\s+pr\s+create\b/.test(String(command ?? "")) ? closingRefs(command) : []);
-
-/** Release the hold of every held issue among `refs` through the injected `gh(args)` (returns stdout); returns the numbers released. Best effort: a failing gh read or edit skips that issue. */
-export function releaseHeld(refs, gh, pr = null) {
-  const out = [];
-  for (const n of refs) {
-    try {
-      if (!isHeld(JSON.parse(gh(["issue", "view", String(n), "--json", "labels"])).labels ?? [])) continue;
-      gh(["issue", "edit", String(n), "--remove-label", HOLD_LABEL]);
-      gh(["issue", "comment", String(n), "--body", `${HOLD_LABEL} released: ${pr ? `PR #${pr}` : "a session's PR"} links this issue.`]);
-      out.push(n);
-    } catch { /* fail open: a hold that could not be released is released by `forgedock issue release` */ }
-  }
-  return out;
-}
-
-const ghSpawn = (args) => {
-  const r = spawnSync("gh", args, { encoding: "utf-8", timeout: 8000 });
-  if (r.status !== 0) throw new Error("gh");
-  return r.stdout;
-};
-
-/** #6486: release the hold for a `gh pr create` the hook is about to allow. Call only on an allow path; honours FORGE_HOLD_AUTORELEASE=0, never throws, returns the numbers released. */
-export function releaseOnPrCreate(command, { env = process.env, gh = ghSpawn, log = (s) => process.stderr.write(s) } = {}) {
-  try {
-    const refs = env.FORGE_HOLD_AUTORELEASE === "0" ? [] : prCreateRefs(command);
-    if (!refs.length) return [];
-    const done = releaseHeld(refs, gh);
-    if (done.length) log(`ForgeDock: released forge:hold on ${done.map((n) => `#${n}`).join(", ")} (this PR links it).\n`);
-    return done;
-  } catch { return []; /* advisory */ }
 }
 
 // #6682: a hold carries an owner, reason and expiry in a `FORGE:HOLD {json}` issue comment; an expired or ownerless hold is reported and released.
