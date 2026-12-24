@@ -3,13 +3,14 @@
 // #6426: forge:hold is skipped by every intake path, in every mode, and documented where operators look.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync, chmodSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, chmodSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { HOLD_LABEL, HOLD_DESCRIPTION, HOLD_COLOR, ensureHoldLabel, isHeld, heldReason, closingRefs, staleHolds, prCreateRefs, releaseHeld, releaseOnPrCreate, holdComment, parseHold, holdStatus, expiredHolds, releaseExpired, HOLD_MARKER, DEFAULT_HOLD_TTL_H, holdReport, holdReportLines, holdEventsArgs, latestLabeledAt } from "./hold.mjs";
+import { HOLD_LABEL, HOLD_DESCRIPTION, HOLD_COLOR, ensureHoldLabel, isHeld, heldReason, closingRefs, staleHolds, holdComment, parseHold, holdStatus, expiredHolds, releaseExpired, HOLD_MARKER, DEFAULT_HOLD_TTL_H, holdReport, holdReportLines, holdEventsArgs, latestLabeledAt } from "./hold.mjs";
 import { parityMiss } from "./issuewatch.mjs";
 import { parseSelected } from "./reconcile.mjs";
+import { orchestrate } from "./orchestrate.mjs";
 import { DEFAULT_SKIP_LABELS } from "./issuewatch-parity.mjs";
 
 const read = (p) => readFileSync(new URL(p, import.meta.url), "utf8");
@@ -61,11 +62,10 @@ describe("#6426 forge:hold", () => {
     assert.match(read("../hooks/session-start.mjs"), /\/issue --hold/);
     assert.match(read("../../commands/issue.md"), /`--hold`/);
   });
-  it("R7 R8: forgedock issue hold|release|pr-check exists", () => {
+  it("R7: forgedock issue hold|release exists", () => {
     const cli = read("../forgedock.mjs");
     assert.match(cli, /case "issue":/);
     assert.match(cli, /--add-label" : "--remove-label", HOLD_LABEL/);
-    assert.match(cli, /case "issue":[\s\S]*pr-check[\s\S]*closingRefs/); // R8: a PR linking a held issue releases it
   });
   it("R10: pipeline-status reports stale holds", () => {
     assert.match(read("../../commands/pipeline-status.md"), /stale forge:hold/);
@@ -88,60 +88,62 @@ describe("#6426 forge:hold", () => {
   it("R1: autopilot, recover-orphans and signal-planner specs skip forge:hold", () => {
     for (const f of ["autopilot", "recover-orphans", "signal-planner"]) assert.match(read(`../../commands/${f}.md`), /forge:hold/, f);
   });
-  it("R8: a session's `gh pr create` that closes a held issue releases the hold; other commands and unheld issues do nothing", () => {
-    assert.deepEqual(prCreateRefs('gh pr create --title t --body "Closes #7"'), [7]);
-    assert.deepEqual(prCreateRefs('echo "Closes #7"'), []);
-    const calls = [];
-    const gh = (a) => { calls.push(a.join(" ")); return a[1] === "view" ? JSON.stringify({ labels: a[2] === "7" ? [{ name: HOLD_LABEL }] : [] }) : ""; };
-    assert.deepEqual(releaseHeld([7, 8], gh), [7]);
-    assert.ok(calls.includes(`issue edit 7 --remove-label ${HOLD_LABEL}`));
-    assert.ok(!calls.some((c) => c.startsWith("issue edit 8")));
-    assert.deepEqual(releaseHeld([7], () => { throw new Error("gh down"); }), []); // fail open
-    assert.match(read("../hooks/pre-tool-use.mjs"), /releaseOnPrCreate\(command\)/);
-  });
+});
 
-  it("#6486 releaseOnPrCreate releases held issues, honours the opt-out and never throws", () => {
-    const calls = [];
-    const gh = (a) => { calls.push(a.join(" ")); return a[1] === "view" ? JSON.stringify({ labels: [{ name: HOLD_LABEL }] }) : ""; };
-    const logs = [];
-    assert.deepEqual(releaseOnPrCreate('gh pr create --body "Closes #7"', { env: {}, gh, log: (s) => logs.push(s) }), [7]);
-    assert.match(logs[0], /released forge:hold on #7/);
-    assert.deepEqual(releaseOnPrCreate('gh pr create --body "Closes #7"', { env: { FORGE_HOLD_AUTORELEASE: "0" }, gh }), []);
-    assert.deepEqual(releaseOnPrCreate('git status', { env: {}, gh }), []);
-    assert.deepEqual(releaseOnPrCreate('gh pr create --body "Closes #7"', { env: {}, gh: () => { throw new Error("down"); } }), []);
-  });
-  describe("#6486 hook release happens only on an allow path", () => {
-    const hook = new URL("../hooks/pre-tool-use.mjs", import.meta.url).pathname;
-    const run = (command, managed) => {
-      const dir = tmpDir("hold6486-");
-      {
-        const log = join(dir, "gh.log");
-        const stub = join(dir, "gh");
-        writeFileSync(stub, `#!/bin/sh\necho "$@" >> "${log}"\nif [ "$2" = view ]; then echo '{"labels":[{"name":"forge:hold"}]}'; fi\n`);
-        chmodSync(stub, 0o755);
-        const cwd = join(dir, "proj");
-        spawnSync("mkdir", ["-p", cwd]);
-        if (managed) writeFileSync(join(cwd, "forge.yaml"), "project:\n  owner: test\n  repo: test\n");
-        const r = spawnSync(process.execPath, [hook], {
-          input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command } }),
-          encoding: "utf-8", timeout: 10000, cwd,
-          env: { ...process.env, NODE_OPTIONS: "", PATH: `${dir}:${process.env.PATH}`, FORGE_HOLD_AUTORELEASE: "", FORGE_LANE_WORKTREE: "" },
-        });
-        return { code: r.status, calls: existsSync(log) ? readFileSync(log, "utf8") : "" };
-      }
+describe("#7070 only a deliberate act lifts forge:hold, never a pull request", () => {
+  const hook = new URL("../hooks/pre-tool-use.mjs", import.meta.url).pathname;
+  const cli = new URL("../forgedock.mjs", import.meta.url).pathname;
+  /** A stub `gh` over one held issue (#7) whose label lives in a file, so whatever removes it is seen by the next read. */
+  const world = ({ managed = true } = {}) => {
+    const dir = tmpDir("hold7070-"), label = join(dir, "held"), cwd = join(dir, "proj");
+    mkdirSync(cwd);
+    if (managed) writeFileSync(join(cwd, "forge.yaml"), "project:\n  owner: test\n  repo: test\n");
+    writeFileSync(label, "");
+    writeFileSync(join(dir, "gh"), `#!/bin/sh
+case "$*" in
+  "issue edit 7 --remove-label forge:hold"*) rm -f "${label}";;
+  "issue view 7 "*) if [ -e "${label}" ]; then echo '{"labels":[{"name":"forge:hold"}]}'; else echo '{"labels":[]}'; fi;;
+  "pr view "*) echo '{"title":"t","body":"Fixes #7"}';;
+esac
+`);
+    chmodSync(join(dir, "gh"), 0o755);
+    const node = (args, input) => spawnSync(process.execPath, args, { input, encoding: "utf-8", timeout: 20000, cwd, env: { ...process.env, NODE_OPTIONS: "", PATH: `${dir}:${process.env.PATH}`, FORGE_LANE_WORKTREE: "" } });
+    return {
+      held: () => existsSync(label), unlabel: () => rmSync(label), cli: (...args) => node([cli, "issue", ...args]),
+      bash: (command) => node([hook], JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command } })),
+      /** The issues a standing no:milestone drain launches a lane for, given the labels as they are now. */
+      lanes: async () => {
+        const ran = [], ac = new AbortController();
+        let t = 1_000_000, polls = 0;
+        const list = async () => { if (++polls >= 4) ac.abort(); return parseSelected(JSON.stringify([issue(existsSync(label) ? [HOLD_LABEL] : [], 7), issue([], 8)])); };
+        await orchestrate({ issues: [], parallel: 2, readBody: async () => "", now: () => t, pollMs: 1000, sleep: async (ms) => { t += Math.max(1, Number(ms) || 0); },
+          select: "no:milestone", reconcile: { everyMs: 5000, list }, signal: ac.signal, decide: () => {}, onUpdate: () => {},
+          runOne: async (n) => { ran.push(n); return { terminalReason: "merged", pr: 1 }; } });
+        return ran.sort();
+      },
     };
-    it("#6486 blocked gh pr create does not release the hold", () => {
-      const r = run('gh pr create --base main --title t --body "Closes #7"', true);
-      assert.equal(r.code, 2);
-      assert.ok(!/issue edit/.test(r.calls), r.calls);
-    });
-    it("#6486 an allowed gh pr create releases the hold (managed and unmanaged cwd)", () => {
-      for (const managed of [true, false]) {
-        const r = run('gh pr create --base staging --title t --body "Closes #7"', managed);
-        assert.equal(r.code, 0, `managed=${managed}`);
-        assert.match(r.calls, /issue edit 7 --remove-label forge:hold/, `managed=${managed}`);
-      }
-    });
+  };
+  it("a held issue that gets a linked PR stays held and is not picked for a lane", async () => {
+    for (const managed of [true, false]) for (const word of ["Fixes", "Closes", "Part of"]) {
+      const w = world({ managed });
+      assert.equal(w.bash(`gh pr create --base staging --title t --body "${word} #7"`).status, 0);
+      assert.equal(w.held(), true, `${word}, managed=${managed}`);
+      assert.deepEqual(await w.lanes(), [8], `${word}, managed=${managed}`);
+    }
+  });
+  it("`issue pr-check` is gone: no command lifts a hold because a PR links the issue", () => {
+    const w = world();
+    assert.equal(w.cli("pr-check", "9").status, 1);
+    assert.equal(w.held(), true);
+  });
+  it("removing the label, by hand or with `issue release`, lifts the hold and the issue is picked", async () => {
+    for (const lift of [(w) => w.unlabel(), (w) => assert.equal(w.cli("release", "7").status, 0)]) {
+      const w = world();
+      assert.deepEqual(await w.lanes(), [8]);
+      lift(w);
+      assert.equal(w.held(), false);
+      assert.deepEqual(await w.lanes(), [7, 8]);
+    }
   });
 });
 

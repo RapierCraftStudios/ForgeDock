@@ -4085,3 +4085,7 @@ Why: `pages.capture` rendered only changed `page.*` files, while `design.routes`
 - #7064: a capture is evidence only for the files it shows. `captureRoutes` returns `shows` (gated file without a route of its own -> routes that render it) and `deleted`; `pagegate.mjs unshownFiles` judges each file for both gates. A non-Next page whose route is unknown needs `page_gate.screenshots`: the fallback `/` or another page's capture never passes it. A deleted page needs no screenshot (posted in the capture note). One page per such file is picked past `capture_max`. `routeless` files (app-router wrappers, stylesheets, data, media, stories) still accept any engine capture.
 
 Tests: `capture-routes.test.mjs`; "#7055" in `page-capture`, `capture-pages`, `pagegate`, `design-gate` and `lean.test.mjs`. Cost: 0 LLM calls; about 0.6 s for the graph on a 16k-file repo.
+
+## Entry 2026-12-24 — a pull request never lifts forge:hold (#7070)
+
+`hold.mjs` no longer has `releaseOnPrCreate` / `releaseHeld` / `prCreateRefs`, and `forgedock issue pr-check` is gone: a PR that links or closes a held issue leaves the label alone, so the selector and the runner keep skipping the issue. **Never derive a hold's release from a PR.** Why and what still ends a hold: `devdocs/decisions/forge-hold-6426.md`. Tests: "#7070" in `hold.test.mjs`.
