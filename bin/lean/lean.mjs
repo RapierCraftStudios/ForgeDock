@@ -14,7 +14,7 @@ import { issuePrMarker, supersedeOlderPrs, openPrBlockingClose } from "./orphan-
 import { siblingDedupeMode, siblingDuplicates, mergedDuplicate, supersededComment } from "./sibling-dup.mjs"; // #6337
 import { resolveFindingLabel } from "./findinglabel.mjs";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, statSync, mkdirSync, rmSync } from "node:fs";
 import { evaluateTestPolicy, failsOnBase, issueNamedTests } from "./testpolicy.mjs"; // #6715
 import { runProbes, parseProbesMode, probesBuildBlock, probesEdited, PROBES_FILE } from "./probes.mjs"; // #6713
 import { prepareEnv, verifyStage, parseBudget, TESTER_RUN_SYSTEM } from "./verify-runner.mjs"; // #6714
@@ -105,7 +105,8 @@ import { routePathsFromFiles, routeReachabilityFailures } from "./routecheck.mjs
 import { outcomeEvidenceFailures, rawChecksAt } from "./outcomeevidence.mjs";
 import { recordGateVerdict } from "./gate-stats.mjs"; // #6208
 import { pageFailures, designSpecApproved, designLabelApproved, pageFiles, designOnlyFiles } from "./pagegate.mjs"; // #5428
-import { changedRoutes, captureVisualCheck, publishToRef, visualMarkdown } from "./page-capture.mjs"; // #5770
+import { captureVisualCheck, publishToRef, visualMarkdown } from "./page-capture.mjs"; // #5770
+import { captureRoutes, captureRoutesNote } from "./capture-routes.mjs"; // #7055
 import { uiBuildRule, uiIssue, uiChanged } from "./ui-quality.mjs"; // #5330
 import { designGate, designGateNote, designFailures, visualParkNote, specRouteRows, bindingNote, specApproved as designSpecOk, inheritedApproval, designFiles } from "./design-gate.mjs"; // #5330
 import { parseCoupled, coupledFailures } from "./coupled.mjs";
@@ -523,6 +524,7 @@ export async function runCore(o) {
     if ((o.cwd ?? wt) === wt && GIT_WRITES.has(args[0])) await assertConfined(`git ${args[0]}`);
     return io.git(args, { cwd: wt, ...o, env: { ...laneGitEnv, ...o.env } });
   };
+  let captureScope = null; // #7055: the routes the visual check renders for a head, and why {sha, source, routes, dropped, notes, note}
   let pageVisual = null; // #5770: the engine's visual capture {sha, screenshots, errors, rows}, kept for the page gate and the PR body
 
   const ctxStats = { restarts: 0, continues: 0, compactions: 0, turns: 0 }; // #5829: reported on the lane result
@@ -4767,10 +4769,23 @@ export async function runCore(o) {
       // #5428: forge.yaml pages: a public page needs design, SEO and GEO briefs and passes the deterministic page checks; unset = no check
       const addedNow = String(await git(["diff", "--name-only", "--diff-filter=A", `${base}...HEAD`]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean); // #5648: new vs modified pages
       // #5770: forge.yaml pages.capture: the engine renders the changed routes (no browser in the builder session) and uploads the shots; once per head
-      const pageRoutes = pagesConfig?.capture && io.runCommand ? changedRoutes(files, pagesConfig, { readFile: (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } } }) : [];
-      if (pageRoutes.length) {
-        const headSha = String(await git(["rev-parse", "HEAD"]).catch(() => "")).trim(), capDir = join(osTmpdir(), `forge-visual-${runId}`) /* outside the worktree: the lane commits .forge-lean */, runIn = ({ command, env }) => io.runCommand({ command, cwd: wt, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, env: { ...laneEnv(), ...env } });
-        if (pageVisual?.sha !== headSha || pageVisual.errors.length) pageVisual = { sha: headSha, ...(await captureVisualCheck({ cfg: pagesConfig, routes: pageRoutes, dir: capDir, run: runIn, read: (p) => { try { return readFileSync(p); } catch { return null; } }, publish: (fs_) => publishToRef({ run: runIn, dir: capDir, files: fs_, slug: repo, runId }) })) };
+      // #7055: the routes come from the changed pages, the pages shared changes reach, or the fallback set; always logged, once per head
+      if (pagesConfig?.capture && io.runCommand) {
+        const headSha = String(await git(["rev-parse", "HEAD"]).catch(() => "")).trim();
+        if (!headSha || captureScope?.sha !== headSha) {
+          const tracked = String(await git(["ls-files"]).catch(() => "")).split("\n").filter(Boolean);
+          captureScope = { sha: headSha, ...captureRoutes({ files, cfg: pagesConfig, design: designConfig, tracked, read: (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return null; } } }) };
+          captureScope.note = captureRoutesNote(captureScope, pagesConfig.capture_max);
+          ev({ event: "PAGE_CAPTURE_ROUTES", source: captureScope.source, routes: captureScope.routes, dropped: captureScope.dropped, notes: captureScope.notes });
+          if (!T.decisions.includes(captureScope.note)) T.decisions.push(captureScope.note);
+        }
+        if (captureScope.routes.length && (pageVisual?.sha !== headSha || pageVisual.errors.length)) {
+          const capDir = join(osTmpdir(), `forge-visual-${runId}`) /* outside the worktree: the lane commits .forge-lean */, runIn = ({ command, env }) => io.runCommand({ command, cwd: wt, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, env: { ...laneEnv(), ...env } });
+          rmSync(capDir, { recursive: true, force: true }); // an earlier head's files must never pass as this one's
+          pageVisual = { sha: headSha, ...(await captureVisualCheck({ cfg: pagesConfig, routes: captureScope.routes, dir: capDir, run: runIn, read: (p) => { try { return readFileSync(p); } catch { return null; } }, publish: (fs_) => publishToRef({ run: runIn, dir: capDir, files: fs_, slug: repo, runId }) })) };
+          ev({ event: "PAGE_CAPTURE", captured: pageVisual.rows.map((r) => r.route), skipped: pageVisual.skipped, errors: pageVisual.errors });
+          if (pageVisual.skipped.length) T.decisions.push(`Visual check: affected route(s) that did not render here, not blocking: ${[...new Set(pageVisual.skipped.map((s) => s.route))].join(", ")} (${pageVisual.skipped[0].error})`);
+        }
       }
       const bugFixIssue = (iss?.labels ?? []).some((l) => /^(?:type:)?bug$|^(?:priority:)?p[01]$/i.test(typeof l === "string" ? l : l?.name ?? "")); // #5729: a bug fix is not forced through design for attribute edits
       const pInh = designConfig ? await inheritedDesign() : { comments: [], labels: [] }; // #6596
@@ -5060,7 +5075,7 @@ export async function runCore(o) {
         if (outcome.state === "conforms") { await gatePassed("conformance"); firstRounds.length > 1 ? gateRec("conformance", "block", true) : gateRec("conformance", "pass"); break; } // #6208: a fix round that ended conforming means the block caught a real gap
         const explained = explainFailures(outcome.failures, effective); // #4265: name the unmet requirement, not only the code
         const list = explained.slice(0, 15).map((f) => `- ${f.code}: ${f.detail}`).join("\n");
-        const visualNote = visualParkNote({ failures: outcome.failures, capture: pagesConfig?.capture, captureErrors: pageVisual?.errors, remote: o.placement?.where === "remote", branch, viewports: designConfig?.viewports }); // #6995
+        const visualNote = visualParkNote({ failures: outcome.failures, capture: pagesConfig?.capture, captureErrors: pageVisual?.errors, captureScope: captureScope?.note, remote: o.placement?.where === "remote", branch, viewports: designConfig?.viewports }); // #6995
         if (outcome.state === "environment") return await envNeedsHuman(outcome.failures);
         // #5371: a remote sandbox is a different environment from the host: its failed frozen validate is rerun once in a local recovery lane before it counts
         // #5732: so is a repro head failure whose output carries no assertion text (an env error of the sandbox, not a red test)

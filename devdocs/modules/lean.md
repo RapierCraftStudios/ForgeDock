@@ -3652,7 +3652,7 @@ Cite: #5831.
 
 `release-review.mjs` `runLane` sets `FORGE_RELEASE_FIX_LANE=1` in the fix lane's env; `lean.mjs` passes `skipReleaseCi` to `releaseMergeHold` when it is set, which skips only the `release-ci` (pending release PR checks) hold. The manual merge hold and every other lane are unchanged. Reason: the hold cap (`ciMaxMinutes`, 360) exceeds `LANE_MS` (180), so a never-completing release CI run held the fix lane until the kill and blocked the release.
 
-#5793 page capture scope: `page-capture.mjs` `changedRoutes` also maps `designOnlyFiles` through `pageRouteOf`, so a `pages.design_only` app page is captured (it has no SEO/GEO brief but `pageFailures` still wants its visual check; `pageFiles` still excludes it). Only Next `app/**/page.*` files have a route: other `pages.routes`-glob files get no capture and still need `page_gate.screenshots`, which `pagePlanNote` now says when `pages.capture` is set. Without `pages.capture` the prompt is unchanged. Cost: 0 LLM calls.
+#5793 page capture scope: `page-capture.mjs` `changedRoutes` (since #7055 `capture-routes.mjs` `captureRoutes`) also maps `designOnlyFiles` through `pageRouteOf`, so a `pages.design_only` app page is captured (it has no SEO/GEO brief but `pageFailures` still wants its visual check; `pageFiles` still excludes it). Only Next `app/**/page.*` files have a route: other `pages.routes`-glob files get no capture and still need `page_gate.screenshots`, which `pagePlanNote` now says when `pages.capture` is set. Without `pages.capture` the prompt is unchanged. Cost: 0 LLM calls.
 
 ## Actions lane provider (#5748)
 
@@ -4069,3 +4069,15 @@ Why: launches waited 10 min for the base check while one command in it could run
 - Not changed: the host probe (no pool router) blocks the pass and has no wait; it still uses `precheck_timeout_seconds`.
 
 Tests: "#7048" in `basered-pool.test.mjs`, `batch.test.mjs`, `verify.test.mjs`.
+
+## Entry 2026-12-24 — the visual check follows shared layouts and components (#7055)
+
+Why: `pages.capture` rendered only changed `page.*` files, while `design.routes` can also name layouts. A lane that changed a shared layout (AlterLab#45324) had no screenshot anything could produce and parked `visual_screenshots_missing`.
+
+- `capture-routes.mjs captureRoutes` picks the routes, in order: changed pages plus the page beside a changed layout/template that `design.routes` names (`must`); pages reached over reverse imports (`testengine.mjs buildGraph`), where a layout reaches every page below it (a sample, capped by `pages.capture_max`, one page per changed file first); the fallback set `/` + `pages.capture_routes` when a UI file changed but no page was found. Redirect-only and `pages.exclude` pages are never sampled. **`must` routes are never cut by the cap.**
+- `captureVisualCheck` moves a sampled route that did not render to `skipped` when another route rendered; a failed `must` route, or no route at all, is still an error. `lean.mjs` empties the capture directory before each run, because files are now read after a non-zero exit too.
+- Only UI files (JSX/TSX, Vue, Svelte, Astro, stylesheets, or anything `design.routes` names) start the walk. A plain `.ts` module does not: no gate asks for its screenshots.
+- Never silent: one `PAGE_CAPTURE_ROUTES` event and one decision line per head (also for "no route"), a `PAGE_CAPTURE` event with the result, a Why column in the PR's Visual check, and the same line in the park note.
+- Known limit: routes come from Next app-router files only; every other framework gets the fallback set.
+
+Tests: `capture-routes.test.mjs`; "#7055" in `page-capture`, `capture-pages`, `pagegate`, `design-gate` and `lean.test.mjs`. Cost: 0 LLM calls; about 0.6 s for the graph on a 16k-file repo.

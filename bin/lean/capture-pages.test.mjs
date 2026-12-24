@@ -37,6 +37,13 @@ describe("#6995 capture-pages confinement", () => {
     assert.equal(r.rc, 2);
     assert.match(r.err, /only runs inside a lane sandbox/);
   });
+  it("#7055: names every dynamic route without a value; it stops only when no route can be opened", async () => {
+    const env = { ...ENV, IS_SANDBOX: "1", FORGE_PAGE_ROUTES: "/a/[x],/b/[y]" };
+    const none = await run([], { env, browser: null });
+    assert.equal(none.rc, 2);
+    assert.match(none.err, /--param x=<value>.*--param y=<value>/);
+    assert.match((await run(["--param", "x=1"], { env, browser: null })).err, /no Chromium/);
+  });
   it("passes no credentials to the app or the browser", () => {
     const e = captureEnv({ PATH: "/bin", HOME: "/root", GH_TOKEN: "x", GITHUB_TOKEN: "x", ANTHROPIC_API_KEY: "x", CLAUDE_CODE_OAUTH_TOKEN: "x", DATABASE_URL: "x", npm_config_cache: "/c" }, "/tmp/h");
     assert.deepEqual(Object.keys(e).sort(), ["BROWSER", "HOME", "NEXT_TELEMETRY_DISABLED", "PATH", "npm_config_cache"]);
@@ -106,9 +113,9 @@ describe("#6995 capture-pages evidence", () => {
       assert.equal(shell.rc, 0, shell.err);
       assert.equal(readFileSync(join(dir, "out", "shell-390.png")).readUInt32BE(20), 2000, "content in an inner scroller is shown in full");
       const out = join(dir, "states");
-      const states = await run(args, { env: { ...env, FORGE_PAGE_ROUTES: "/broken,/empty,/dash/[id]", FORGE_PAGE_VIEWPORTS: "390", FORGE_CAPTURE_DIR: out }, browser });
+      const states = await run(args, { env: { ...env, FORGE_PAGE_ROUTES: "/broken,/empty,/keys/[none],/dash/[id]", FORGE_PAGE_VIEWPORTS: "390", FORGE_CAPTURE_DIR: out }, browser });
       assert.equal(states.rc, 1);
-      assert.match(states.err.trim().split("\n").at(-1), /\/broken at 390px shows an error state: "Couldn't verify your balance\..*; \/empty at 390px shows an empty state: "No jobs yet"$/);
+      assert.match(states.err.trim().split("\n").at(-1), /\/keys\/\[none\]: no value for \[none\].*; \/broken at 390px shows an error state: "Couldn't verify your balance\..*; \/empty at 390px shows an empty state: "No jobs yet"$/);
       assert.deepEqual(["broken", "empty", routeSlug("/dash/[id]")].map((n) => existsSync(join(out, `${n}-390.png`))), [false, false, true]);
   });
 });

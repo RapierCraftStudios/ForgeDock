@@ -201,6 +201,7 @@ describe("park note for missing screenshots (#6995)", () => {
   });
   it("a capture that failed names its error; other failures say the screenshots are not the only blocker; no screenshot failure adds nothing", () => {
     assert.match(note({ capture: "bash cap.sh", captureErrors: [{ error: "capture command exited 127" }] }), /ran but failed: capture command exited 127/);
+    assert.match(note({ capture: "bash cap.sh", captureScope: "Visual check: no route captured. no changed file renders a page" }), /produced no screenshot for these routes\. Visual check: no route captured\. no changed file renders a page\./); // #7055
     assert.match(note({ failures: [...failures, { code: "x", kind: "validate_failed", detail: "y" }] }), /Also blocked on screenshots/);
     assert.equal(visualParkNote({ failures: [{ kind: "validate_failed", detail: "y" }] }), "");
   });
