@@ -2156,6 +2156,10 @@ export function withoutCoreDumps(bin, args, platform = process.platform) {
   return { bin: "sh", args: ["-c", 'ulimit -c 0 2>/dev/null; exec "$0" "$@"', bin, ...args] };
 }
 
+/** #7056: streamed characters (text, tool input, thinking with its signature) per output token. Measured 3.0 on real sessions; 2.5 rounds up. */
+const OUTPUT_CHARS_PER_TOKEN = 2.5;
+const streamedText = (c) => (c?.type === "tool_use" ? JSON.stringify(c.input ?? {}) : `${c?.text ?? ""}${c?.thinking ?? ""}${c?.signature ?? ""}`);
+
 /**
  * Async twin of runCliBackend (core work-on live comments): the CLI runs under child_process.spawn so the caller's event
  * loop keeps turning while the session runs. It returns the SAME envelope (and throws the same errors) because the
@@ -3433,9 +3437,6 @@ export async function runCommand(opts = {}) {
  * hard cap, so each row is at or above the list price of every 5.x model of the family, with the 1 h cache-write rate.
  */
 const TOKEN_PRICES = { opus: [5, 25, 0.5, 10], opusOld: [15, 75, 1.5, 30], fable: [10, 50, 1, 20], sonnet: [3, 15, 0.3, 4], haiku: [1, 5, 0.1, 2] };
-/** #7056: streamed characters (text, tool input, thinking with its signature) per output token. Measured 3.0 on real sessions; 2.5 rounds up. */
-const OUTPUT_CHARS_PER_TOKEN = 2.5;
-const streamedText = (c) => (c?.type === "tool_use" ? JSON.stringify(c.input ?? {}) : `${c?.text ?? ""}${c?.thinking ?? ""}${c?.signature ?? ""}`);
 export function estimateCostUsd(usage, model = null) {
   if (!usage || typeof usage !== "object") return null;
   let fam = /opus|haiku|sonnet|fable/i.exec(String(model ?? ""))?.[0]?.toLowerCase() ?? "sonnet"; // unnamed/"default" model: the middle tier
