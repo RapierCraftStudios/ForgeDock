@@ -252,7 +252,7 @@ describe("#7073 holds.auto_expire and the stale-hold report", () => {
     const ran = [], said = [], ac = new AbortController();
     const record = { body: holdComment({ owner: "alice", reason: "owner\n decides", now: T0 }), authorAssociation: assoc, createdAt: new Date(T0).toISOString() };
     const gh = (a) => {
-      if (a[1] === "graphql") { reports++; if (failReport) throw new Error("gh"); return held ? `${JSON.stringify({ number: 7, title: "old one", labeled: { at: new Date(T0).toISOString(), by: "alice" }, comments: [{ ...record, by: "alice" }] })}\n` : ""; }
+      if (a[1] === "graphql") { reports++; if (failReport) throw Object.assign(new Error("Command failed: x"), { stderr: "gh: denied\n" }); return held ? `${JSON.stringify({ number: 7, title: "old one", labeled: { at: new Date(T0).toISOString(), by: "alice" }, comments: [{ ...record, by: "alice" }] })}\n` : ""; }
       if (a[0] === "api") return new Date(T0).toISOString();
       if (a[1] === "view") return JSON.stringify({ comments: [record] });
       if (a[1] === "edit" && a.includes("--remove-label")) held = false;
@@ -264,7 +264,7 @@ describe("#7073 holds.auto_expire and the stale-hold report", () => {
     reconcile.list = async () => { if (++polls >= ticks) ac.abort(); return parseSelected(JSON.stringify([...(held && select.includes("-label:forge:hold") ? [] : [issue(held ? [HOLD_LABEL] : [], 7)]), issue([], 8)])); };
     await orchestrate({ issues: [], parallel: 2, readBody: async () => "", now: () => t, pollMs: stepMs, sleep: async (ms) => { t += Math.max(1, Number(ms) || 0); },
       select, reconcile, signal: ac.signal, decide: (d) => said.push(d.what), onUpdate: () => {}, runOne: async (n) => { ran.push(n); return { terminalReason: "merged", pr: 1 }; } });
-    return { ran: ran.sort(), held, reports, said: said.filter((s) => / older than 72 h /.test(s)), failed: said.filter((s) => /report failed: gh/.test(s)).length };
+    return { ran: ran.sort(), held, reports, said: said.filter((s) => / older than 72 h /.test(s)), failed: said.filter((s) => /report failed: gh: denied/.test(s)).length };
   };
   it("with expiry off, a hold is still held after 72 h and is not picked for a lane", async () => {
     const r = await drain({ yaml: OFF, ageH: 200 });

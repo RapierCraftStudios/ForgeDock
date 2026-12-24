@@ -152,7 +152,7 @@ export function scanKeys(text) {
     if (!m) continue;
     while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
     const path = [...stack.map((s) => s.key), m[2]].join(".");
-    const value = (m[3] ?? "").replace(/\s+#.*$/, "").trim();
+    const value = (m[3] ?? "").replace(/(^|\s+)#.*$/, "").trim();
     let kind = "scalar";
     if (value === "" || value === "|" || value === ">" || /^[|>][+-]?$/.test(value)) {
       if (/^[|>]/.test(value)) { skipAbove = indent; kind = "scalar"; }
