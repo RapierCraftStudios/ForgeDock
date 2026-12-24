@@ -3,8 +3,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { captureRoutes, captureRoutesNote } from "./capture-routes.mjs";
-import { parseDesignConfig } from "./design-gate.mjs";
-import { parsePagesConfig } from "./pagegate.mjs";
+import { designFailures, parseDesignConfig, visualParkNote } from "./design-gate.mjs";
+import { routeSlug } from "./page-capture.mjs";
+import { pageFailures, parsePagesConfig } from "./pagegate.mjs";
 
 const REPO = {
   "web/tsconfig.json": '{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}',
@@ -95,5 +96,60 @@ describe("capture routes: fallback and logging (#7055)", () => {
     const s = plan(["api/main.py", `${C}hero.test.tsx`], { pages });
     assert.deepEqual([s.source, s.routes], ["none", []]);
     assert.match(captureRoutesNote(s, 6), /no route captured\. no changed file renders a page/);
+  });
+});
+
+describe("a capture is evidence only for the page it shows (#7064)", () => {
+  const VUE = "src/pages/pricing.vue", N = "web/src/app/(site)/about/page.tsx";
+  const design = { gate: "advisory", routes: ["src/pages/**", `${A}**/page.tsx`, `${A}**/layout.tsx`, `${C}**`] };
+  const cfg = parsePagesConfig({ routes: ["src/pages/**/*.vue"], require: ["design"], capture: "x" }, { hasAppPages: true });
+  // plan the routes, render them all, then judge both gates the way the lane does
+  const judge = async (files, { tracked = [...Object.keys(REPO), VUE], shots = [], drop = [], max = 6, repo = REPO } = {}) => {
+    const dcfg = parseDesignConfig(design), scope = captureRoutes({ files, cfg: { ...cfg, exclude: [`${A}admin/**`], capture_max: max }, design: dcfg, tracked, read: (p) => repo[p] ?? null });
+    const rows = scope.routes.filter((r) => !drop.includes(r.route)).map(({ route, why }) => ({ route, why, urls: { 390: `https://x/${routeSlug(route)}-390.png`, 1440: `https://x/${routeSlug(route)}-1440.png` } }));
+    const captures = { rows, screenshots: rows.flatMap((r) => Object.values(r.urls)), errors: [], skipped: [], sampled: true, shows: scope.shows, deleted: scope.deleted };
+    const page = await pageFailures({ cfg, files, added: [], designApproved: true, result: { page_gate: { screenshots: shots } }, captures });
+    return { scope, rows: [...page, ...designFailures({ cfg: dcfg, files, added: [], shots, captures })].filter((r) => /visual/.test(r.kind)) };
+  };
+  it("the fallback / does not pass a changed non-Next page, and the refusal says why", async () => {
+    const { scope, rows } = await judge([VUE], { tracked: [VUE] });
+    assert.deepEqual([scope.source, routes(scope)], ["fallback", ["/"]]);
+    assert.deepEqual(rows.map((r) => r.kind), ["page_visual_missing", "visual_screenshots_missing"]);
+    for (const r of rows) assert.match(r.detail, /the engine captured \/, which does not show src\/pages\/pricing\.vue \(its route could not be determined\)/);
+    assert.match(captureRoutesNote(scope, 6), /route unknown, so no engine capture counts for it .*src\/pages\/pricing\.vue/);
+  });
+  it("another changed page's capture does not pass it either; the builder's own screenshots do", async () => {
+    const { rows } = await judge([N, VUE]);
+    assert.deepEqual(rows.map((r) => r.detail.includes("pricing") && !r.detail.startsWith(N)), [true, true]);
+    assert.deepEqual((await judge([VUE], { shots: ["https://x/pricing-390.png", "https://x/pricing-1440.png"] })).rows, []);
+  });
+  it("a gated component counts through a captured page that renders it, not through another page", async () => {
+    assert.deepEqual((await judge([`${C}hero.tsx`, `${C}card.tsx`])).rows, []);
+    assert.match((await judge([`${C}hero.tsx`, `${C}card.tsx`], { drop: ["/dashboard"] })).rows.map((r) => r.detail).join(), /which does not show web\/src\/components\/card\.tsx/);
+  });
+  it("the cap never cuts the only page that shows a gated component; data and style files take any capture", async () => {
+    const files = [`${C}hero.tsx`, `${C}card.tsx`, `${C}chart.tsx`], { scope, rows } = await judge(files, { max: 1 });
+    assert.deepEqual([routes(scope).sort(), rows], [["/", "/dashboard", "/dashboard/jobs/[id]"], []]);
+    assert.deepEqual((await judge([`${C}copy.json`, `${C}x.css`], { tracked: [...Object.keys(REPO), `${C}copy.json`, `${C}x.css`] })).rows, []);
+  });
+  it("a component only an excluded page uses is captured there; a README or font beside a page change is not refused", async () => {
+    const T = `${C}table.tsx`, repo = { ...REPO, [T]: "", [`${A}admin/page.tsx`]: 'import "@/components/table";' };
+    const { scope, rows } = await judge([T], { repo, tracked: Object.keys(repo) });
+    assert.deepEqual([routes(scope), rows], [["/admin"], []]);
+    const extra = [`${C}README.md`, `${C}font.ttf`];
+    assert.deepEqual((await judge([N, ...extra], { tracked: [...Object.keys(REPO), ...extra] })).rows, []);
+  });
+  it("the park note does not blame a capture that worked", async () => {
+    const note = visualParkNote({ failures: (await judge([VUE])).rows, capture: "x", branch: "b" });
+    assert.match(note, /cannot work out the route of a changed page/);
+    assert.doesNotMatch(note, /Fix `pages\.capture`/);
+  });
+  it("a changed Next page and layout pass on their own captures; a deleted page needs none and the note says so", async () => {
+    assert.deepEqual((await judge([N, `${A}dashboard/layout.tsx`])).rows, []);
+    for (const gone of [`${A}gone/page.tsx`, "src/pages/gone.vue"]) {
+      const { scope, rows } = await judge([gone]);
+      assert.deepEqual(rows, []);
+      assert.match(captureRoutesNote(scope, 6), /deleted: .*gone.* \(nothing left to render, so no screenshot applies\)/);
+    }
   });
 });
