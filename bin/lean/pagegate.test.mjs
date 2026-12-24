@@ -215,3 +215,20 @@ describe("attribute-only page edits and spec-only failures (#5729)", () => {
     assert.ok((await pageFailures({ ...a, remoteNoCapture: true, captures: { screenshots: [], errors: [{ route: "/contact", error: "blank" }] } })).some((x) => x.kind === "page_visual_failed"));
   });
 });
+
+describe("capture routes config and sampled captures (#7055)", () => {
+  it("reads capture_routes and capture_max; junk keeps the defaults", () => {
+    const p = (o) => { const c = parsePagesConfig(o, { hasAppPages: true }); return [c.capture_routes, c.capture_max]; };
+    assert.deepEqual(p({}), [[], 6]);
+    assert.deepEqual(p({ capture_routes: ["/", "/dashboard", "no-slash", "/a b", "/"], capture_max: "3" }), [["/", "/dashboard"], 3]);
+    assert.deepEqual(p({ capture_max: 0 })[1], 6);
+  });
+  it("a failed sample does not override screenshots the builder supplied; a failed changed page does", async () => {
+    const c = parsePagesConfig({ routes: ["src/routes/**"], require: ["design"] }), files = ["src/routes/a.svelte"];
+    const kinds = async (sampled, screenshots) => (await pageFailures({ cfg: c, files, added: [], designApproved: true, result: { page_gate: { screenshots } }, captures: { sampled, errors: [{ route: "/", error: "x" }], screenshots: [] } })).map((r) => r.kind);
+    const shots = ["https://x/a-390.png", "https://x/a-1440.png"];
+    assert.deepEqual(await kinds(true, shots), []);
+    assert.deepEqual(await kinds(false, shots), ["page_visual_failed"]);
+    assert.deepEqual(await kinds(true, []), ["page_visual_failed"]);
+  });
+});

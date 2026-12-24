@@ -10680,6 +10680,37 @@ describe("spec-only page gate failures end design.spec_required (#5729)", () => 
   const mk = (diff) => { const w = world({ contract: pc, changed: [PAGE, "test/foo.test.js"], reviews: [conf({}, pc, [PAGE, "test/foo.test.js"])] }); w.diffText = `+++ b/${PAGE}\n${diff}`; return w; };
 });
 
+describe("the lane captures the pages a shared layout affects (#7055)", () => {
+  const LAYOUT = "web/src/app/layout.tsx", PAGES = ["web/src/app/page.tsx", "web/src/app/dashboard/page.tsx"], files = ["src/foo.js", "test/foo.test.js", LAYOUT];
+  const go = async (writes) => {
+    const w = world({ changed: files, reviews: [conf({}, CONTRACT, files)] }), g = w.io.git, rc = w.io.runCommand, asked = [];
+    w.io.git = async (a, ...r) => (a[0] === "ls-files" && a.length === 1 ? `${await g(a, ...r)}\n${PAGES.join("\n")}` : g(a, ...r));
+    w.io.runCommand = async (a) => {
+      if (a.command === "shoot") {
+        asked.push(a.env.FORGE_PAGE_ROUTES);
+        if (writes) { mkdirSync(a.env.FORGE_CAPTURE_DIR, { recursive: true }); for (const r of a.env.FORGE_PAGE_ROUTES.split(",")) for (const vp of [390, 1440]) writeFileSync(join(a.env.FORGE_CAPTURE_DIR, `${r === "/" ? "home" : r.slice(1)}-${vp}.png`), Buffer.alloc(2000, 1)); }
+        return writes ? { rc: 0, output: "" } : { rc: 1, output: "capture-pages: boom" };
+      }
+      return /refs\/heads\/forge-visual/.test(a.command) ? { rc: 0, output: "a".repeat(40) } : rc ? rc(a) : { rc: 0, output: "" };
+    };
+    const r = await run(w, { ...ENF, pagesConfig: parsePagesConfig({ capture: "shoot" }, { hasAppPages: true }), designConfig: { gate: "advisory", system: [], routes: ["web/src/app/**/layout.tsx"], exclude: [], specLabel: "design:approved", neededLabel: "design:needed", directionsParam: null, viewports: [390, 1440], requireVisual: true } });
+    return { w, r, asked, text: JSON.stringify([w.comments, w.edits, w.calls ?? [], r]) };
+  };
+  it("renders / and /dashboard, passes the visual check and records why", async () => {
+    const { asked, text, r } = await go(true);
+    assert.equal(r.terminalReason, "merged", r.detail);
+    assert.deepEqual(asked, ["/,/dashboard"]);
+    assert.doesNotMatch(text, /require_visual_check needs a screenshot/);
+    assert.match(text, /Visual check routes: \/ \(under web\/src\/app\/layout\.tsx\); \/dashboard/);
+  });
+  it("a capture that fails still stops the lane, naming the cause", async () => {
+    const { asked, text } = await go(false);
+    assert.equal(asked[0], "/,/dashboard");
+    assert.match(text, /require_visual_check needs a screenshot/);
+    assert.match(text, /capture-pages: boom/);
+  });
+});
+
 describe("classification record in the plan prompt (#5557)", () => {
   it("asks only for the judgment fields and never for units or migrations", () => {
     const p = builderPlanPrompt(7);
