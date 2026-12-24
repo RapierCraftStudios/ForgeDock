@@ -14,7 +14,7 @@ import { issuePrMarker, supersedeOlderPrs, openPrBlockingClose } from "./orphan-
 import { siblingDedupeMode, siblingDuplicates, mergedDuplicate, supersededComment } from "./sibling-dup.mjs"; // #6337
 import { resolveFindingLabel } from "./findinglabel.mjs";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, statSync, mkdirSync, rmSync } from "node:fs";
 import { evaluateTestPolicy, failsOnBase, issueNamedTests } from "./testpolicy.mjs"; // #6715
 import { runProbes, parseProbesMode, probesBuildBlock, probesEdited, PROBES_FILE } from "./probes.mjs"; // #6713
 import { prepareEnv, verifyStage, parseBudget, TESTER_RUN_SYSTEM } from "./verify-runner.mjs"; // #6714
@@ -105,7 +105,8 @@ import { routePathsFromFiles, routeReachabilityFailures } from "./routecheck.mjs
 import { outcomeEvidenceFailures, rawChecksAt } from "./outcomeevidence.mjs";
 import { recordGateVerdict } from "./gate-stats.mjs"; // #6208
 import { pageFailures, designSpecApproved, designLabelApproved, pageFiles, designOnlyFiles } from "./pagegate.mjs"; // #5428
-import { changedRoutes, captureVisualCheck, publishToRef, visualMarkdown } from "./page-capture.mjs"; // #5770
+import { captureVisualCheck, publishToRef, visualMarkdown } from "./page-capture.mjs"; // #5770
+import { captureRoutes, captureRoutesNote } from "./capture-routes.mjs"; // #7055
 import { uiBuildRule, uiIssue, uiChanged } from "./ui-quality.mjs"; // #5330
 import { designGate, designGateNote, designFailures, visualParkNote, specRouteRows, bindingNote, specApproved as designSpecOk, inheritedApproval, designFiles } from "./design-gate.mjs"; // #5330
 import { parseCoupled, coupledFailures } from "./coupled.mjs";
@@ -479,6 +480,7 @@ export async function runCore(o) {
   const phaseLedger = createLedger(now, "sandbox_start", t0, (p) => stageRep?.enter(p)); // #4908: where the lane wall time goes
   const usage = { cost_usd: 0, input: 0, output: 0, cache: 0 };
   const sessionCosts = new Map(); // #4407: session id -> last reported cumulative cost
+  const stoppedCosts = new Map(); // #7056: session id -> estimated cost counted for stopped attempts the CLI has not reported yet
   let sessionId = null;
 
   let issueCap = null, lastBlocker = null; // #7033: the issue's cost and reviewer cap (makeIssueCap), set at intake when the caller passes issueCaps
@@ -523,6 +525,7 @@ export async function runCore(o) {
     if ((o.cwd ?? wt) === wt && GIT_WRITES.has(args[0])) await assertConfined(`git ${args[0]}`);
     return io.git(args, { cwd: wt, ...o, env: { ...laneGitEnv, ...o.env } });
   };
+  let captureScope = null; // #7055: the routes the visual check renders for a head, and why {sha, source, routes, dropped, notes, note}
   let pageVisual = null; // #5770: the engine's visual capture {sha, screenshots, errors, rows}, kept for the page gate and the PR body
 
   const ctxStats = { restarts: 0, continues: 0, compactions: 0, turns: 0 }; // #5829: reported on the lane result
@@ -536,7 +539,7 @@ export async function runCore(o) {
   async function attempt(phase, n, r, mode = null, trigger = null, restartOf = null, resume = null) {
     const killed = r?.killed === true; // #5334: a session cut off before its result line: cost estimated from the streamed tokens, unknown when none streamed
     const est = killed && num(r?.costUsd) == null ? estimateCostUsd(r?.usage, r?.model) : null;
-    const c = sessionCostDelta(sessionCosts, { resume, sessionId: r?.sessionId ?? null, cost: est ?? num(r?.costUsd) });
+    const c = sessionCostDelta(sessionCosts, { resume, sessionId: r?.sessionId ?? null, cost: est ?? num(r?.costUsd), estimated: est != null, pending: stoppedCosts });
     if (killed && !r?.usage) usageUnknown = true;
     if (issueCap && !r?.capCounted) { issueCap.spend(c.delta); issueCap.save(); } // #7033: other sessions are counted in callRunner
     if (trigger === "plan") planAttempts++; // plan_sessions: planning attempts this run (one for a typical lane)
@@ -1172,7 +1175,7 @@ export async function runCore(o) {
     if (args.role === "builder") return runSession(args); // its session cost is cumulative over resumes: attempt() adds the delta
     let cost = null;
     try { const res = await runSession(args); cost = num(res?.costUsd); return res && typeof res === "object" ? { ...res, capCounted: true } : res; }
-    catch (e) { cost = e?.usage ? estimateCostUsd(e.usage, args.model) : null; throw e; }
+    catch (e) { cost = e?.usage ? estimateCostUsd(e.usage, e.streamModel ?? args.model) : null; throw e; }
     finally { issueCap.spend(cost); issueCap.save(); }
   }
   async function runSession(args) {
@@ -1407,8 +1410,11 @@ export async function runCore(o) {
   let uiOn = false; // #5330: the lane changes user-visible frontend (issue text, then contract deliverables): the design-system and visual self-check rules join its prompts
   const probesBlock = () => (probesState && parseProbesMode(o.verify?.probes) === "enforce" ? probesBuildBlock(probesState.probes) : "");
   const implementRestart = () => builderImplementPrompt(vcfg.mode, tcOpts()) + probesBlock() + seqBuildNote + hotspotBuildRule(hotFacts) + enumeratingBuildRule(enumList) + invariantsBuildRule(vcfg.invariants) + exploreBuildRule(exploreCfg) + uiBuildRule(uiOn, designConfig) + CONTINUE_NOTE.replace("BASE", lane) + resumeNote;
-  /** #5334: records a builder session that ended without its result line (kill, signal) as one attempt; `at` = its start. */
-  const killedAttempt = (n, e, opts, at) => attempt("implement", n, { killed: true, usage: e.usage ?? null, turns: e.turns ?? null, tools: toolStats(e.toolUses), costUsd: null, durationMs: now() - at, model: opts.model ?? laneModel() ?? null }, opts.mode, opts.trigger, opts.restartOf);
+  /**
+   * #5334: records a builder session that ended without its result line (kill, signal; #7056: a turn or context stop) as one attempt with an
+   * estimated cost. `at` = its start; `resume` = the session it resumed, whose next reported total includes this attempt.
+   */
+  const killedAttempt = (n, e, opts, at, resume = null) => attempt("implement", n, { killed: true, sessionId: e.sessionId ?? e.cliSessionId ?? resume, usage: e.usage ?? null, turns: e.turns ?? null, tools: toolStats(e.toolUses), costUsd: null, durationMs: now() - at, model: e.streamModel ?? opts.model ?? laneModel() ?? null }, opts.mode, opts.trigger, opts.restartOf);
   async function flushInflight() {
     const cur = inflight;
     if (!cur || cur.flushed) return;
@@ -1444,7 +1450,7 @@ export async function runCore(o) {
       }
       try { const r = await builderOnce(n, p, resume, live, opts); if (continued && num(r?.endTokens) > continued.before) ev({ event: "CONTEXT_CONTINUED", tokens_before: continued.before, tokens_after: num(r.endTokens), limit: continued.limit }); return r; } catch (e) {
         if (e?.code === "CLI_TURNS") {
-          await attempt("implement", n, { usage: e.usage ?? null, turns: e.turns ?? null, tools: toolStats(e.toolUses), costUsd: null, model: opts.model ?? builderModel ?? null }, opts.mode, opts.trigger, opts.restartOf);
+          await killedAttempt(n, e, opts, e.sessionAt ?? now(), resume); // #7056
           return await budgetWrapup(n, opts);
         }
         if (e?.apiError === true) { // #6105: the API ended the session after real work: resume the same session (worktree and commits kept) with backoff, never relaunch the lane
@@ -1464,7 +1470,7 @@ export async function runCore(o) {
         if (e?.code === "CLI_CONTEXT") {
           contextRestarts++; ctxStats.restarts++;
           ev({ event: "CONTEXT_CEILING", context_tokens: e.context ?? null, ceiling: e.contextMax ?? laneCeiling, ceiling_source: ceilingMeta.source, window: ceilingMeta.window, window_share: ceilingMeta.share, real_limit: Boolean(continued), turns: e.turns ?? null, trigger: opts.trigger ?? null, restart: contextRestarts, last_tool: e.lastTool?.name ?? null });
-          await attempt("implement", n, { usage: e.usage ?? null, turns: e.turns ?? null, tools: toolStats(e.toolUses), costUsd: null, model: opts.model ?? laneModel() ?? null }, opts.mode, opts.trigger, opts.restartOf);
+          await killedAttempt(n, e, opts, e.sessionAt ?? now(), resume); // #7056
           await checkpoint("context ceiling");
           // #5829: compact the stopped session in place (the CLI's /compact on a resume) and continue it; any failure falls through to the digest restart
           if (e.sessionId && ctxStats.compactions < CONTEXT_COMPACT_MAX) {
@@ -1485,7 +1491,7 @@ export async function runCore(o) {
           continue;
         }
         if (["CLI_LANE_LIMIT", "CLI_IDLE", "CLI_TIMEOUT"].includes(e?.code) || isExternalKill(e)) { // #5334: a kill still spent tokens: record them before the checkpoint and retry
-          if (!e.usageRecorded) await killedAttempt(n, e, opts, e.sessionAt ?? now());
+          if (!e.usageRecorded) await killedAttempt(n, e, opts, e.sessionAt ?? now(), resume);
         }
         if (e?.code === "CLI_LANE_LIMIT") { // #4690: the lane hit its own scope limit: a rerun hits it again, so typed needs-human (env.lane_limit), never engine-error
           ev({ event: "CLI_LANE_LIMIT", limit: e.limit ?? null, unit: e.unit ?? null });
@@ -1620,7 +1626,7 @@ export async function runCore(o) {
     try { r = await builderOnce(n, implementRestart() + turnBudgetWrapupPrompt({ size, budget, used, grant, ...facts }), null, false, wopts); } catch (e) {
       if (e?.code !== "CLI_TURNS") throw e;
       overran = true;
-      await attempt("implement", n, { usage: e.usage ?? null, turns: e.turns ?? null, tools: toolStats(e.toolUses), costUsd: null, model: opts.model ?? builderModel ?? null }, opts.mode, wopts.trigger, wopts.restartOf);
+      await killedAttempt(n, e, wopts, e.sessionAt ?? now()); // #7056
       await checkpoint("turn budget wrap-up");
     }
     const res = await readResult();
@@ -4767,10 +4773,23 @@ export async function runCore(o) {
       // #5428: forge.yaml pages: a public page needs design, SEO and GEO briefs and passes the deterministic page checks; unset = no check
       const addedNow = String(await git(["diff", "--name-only", "--diff-filter=A", `${base}...HEAD`]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean); // #5648: new vs modified pages
       // #5770: forge.yaml pages.capture: the engine renders the changed routes (no browser in the builder session) and uploads the shots; once per head
-      const pageRoutes = pagesConfig?.capture && io.runCommand ? changedRoutes(files, pagesConfig, { readFile: (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return ""; } } }) : [];
-      if (pageRoutes.length) {
-        const headSha = String(await git(["rev-parse", "HEAD"]).catch(() => "")).trim(), capDir = join(osTmpdir(), `forge-visual-${runId}`) /* outside the worktree: the lane commits .forge-lean */, runIn = ({ command, env }) => io.runCommand({ command, cwd: wt, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, env: { ...laneEnv(), ...env } });
-        if (pageVisual?.sha !== headSha || pageVisual.errors.length) pageVisual = { sha: headSha, ...(await captureVisualCheck({ cfg: pagesConfig, routes: pageRoutes, dir: capDir, run: runIn, read: (p) => { try { return readFileSync(p); } catch { return null; } }, publish: (fs_) => publishToRef({ run: runIn, dir: capDir, files: fs_, slug: repo, runId }) })) };
+      // #7055: the routes come from the changed pages, the pages shared changes reach, or the fallback set; always logged, once per head
+      if (pagesConfig?.capture && io.runCommand) {
+        const headSha = String(await git(["rev-parse", "HEAD"]).catch(() => "")).trim();
+        if (!headSha || captureScope?.sha !== headSha) {
+          const tracked = String(await git(["ls-files"]).catch(() => "")).split("\n").filter(Boolean);
+          captureScope = { sha: headSha, ...captureRoutes({ files, cfg: pagesConfig, design: designConfig, tracked, read: (p) => { try { return readFileSync(join(wt, p), "utf8"); } catch { return null; } } }) };
+          captureScope.note = captureRoutesNote(captureScope, pagesConfig.capture_max);
+          ev({ event: "PAGE_CAPTURE_ROUTES", source: captureScope.source, routes: captureScope.routes, dropped: captureScope.dropped, notes: captureScope.notes });
+          if (!T.decisions.includes(captureScope.note)) T.decisions.push(captureScope.note);
+        }
+        if (captureScope.routes.length && (pageVisual?.sha !== headSha || pageVisual.errors.length)) {
+          const capDir = join(osTmpdir(), `forge-visual-${runId}`) /* outside the worktree: the lane commits .forge-lean */, runIn = ({ command, env }) => io.runCommand({ command, cwd: wt, timeoutMs: vcfg.precheckTimeoutSeconds * 1000, env: { ...laneEnv(), ...env } });
+          rmSync(capDir, { recursive: true, force: true }); // an earlier head's files must never pass as this one's
+          pageVisual = { sha: headSha, ...(await captureVisualCheck({ cfg: pagesConfig, routes: captureScope.routes, dir: capDir, run: runIn, read: (p) => { try { return readFileSync(p); } catch { return null; } }, publish: (fs_) => publishToRef({ run: runIn, dir: capDir, files: fs_, slug: repo, runId }) })) };
+          ev({ event: "PAGE_CAPTURE", captured: pageVisual.rows.map((r) => r.route), skipped: pageVisual.skipped, errors: pageVisual.errors });
+          if (pageVisual.skipped.length) T.decisions.push(`Visual check: affected route(s) that did not render here, not blocking: ${[...new Set(pageVisual.skipped.map((s) => s.route))].join(", ")} (${pageVisual.skipped[0].error})`);
+        }
       }
       const bugFixIssue = (iss?.labels ?? []).some((l) => /^(?:type:)?bug$|^(?:priority:)?p[01]$/i.test(typeof l === "string" ? l : l?.name ?? "")); // #5729: a bug fix is not forced through design for attribute edits
       const pInh = designConfig ? await inheritedDesign() : { comments: [], labels: [] }; // #6596
@@ -5060,7 +5079,7 @@ export async function runCore(o) {
         if (outcome.state === "conforms") { await gatePassed("conformance"); firstRounds.length > 1 ? gateRec("conformance", "block", true) : gateRec("conformance", "pass"); break; } // #6208: a fix round that ended conforming means the block caught a real gap
         const explained = explainFailures(outcome.failures, effective); // #4265: name the unmet requirement, not only the code
         const list = explained.slice(0, 15).map((f) => `- ${f.code}: ${f.detail}`).join("\n");
-        const visualNote = visualParkNote({ failures: outcome.failures, capture: pagesConfig?.capture, captureErrors: pageVisual?.errors, remote: o.placement?.where === "remote", branch, viewports: designConfig?.viewports }); // #6995
+        const visualNote = visualParkNote({ failures: outcome.failures, capture: pagesConfig?.capture, captureErrors: pageVisual?.errors, captureScope: captureScope?.note, remote: o.placement?.where === "remote", branch, viewports: designConfig?.viewports }); // #6995
         if (outcome.state === "environment") return await envNeedsHuman(outcome.failures);
         // #5371: a remote sandbox is a different environment from the host: its failed frozen validate is rerun once in a local recovery lane before it counts
         // #5732: so is a repro head failure whose output carries no assertion text (an env error of the sandbox, not a red test)

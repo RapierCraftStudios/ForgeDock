@@ -45,6 +45,8 @@ export const CLOSED = {
 
 /** Typed keys: list | number | bool | scalar | {enum:[...]}. */
 export const TYPES = {
+  "pages.capture_routes": "list",
+  "pages.capture_max": "posint",
   "verification.ci_local.mode": { enum: ["advisory", "blocking"] },
   "verification.ci_local.services": { enum: ["auto", "off"] },
   "verification.ci_local.exclude_jobs": "list",

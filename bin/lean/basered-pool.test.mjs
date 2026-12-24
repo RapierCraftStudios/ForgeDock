@@ -232,6 +232,32 @@ describe("#7048: the base check's limits fit inside the launch wait", () => {
     assert.equal(t.specs.length, 2, "timed out at the full limit too: not probed again");
   });
 
+  it("#7053: a check that ended without a verdict ends the wait: the next base sha is waited for in full, and its wait time is its own", async () => {
+    clearBaseVerdicts();
+    let clock = 0, sha = SHA, running = false;
+    const t = { ...resultTransport([HUNG]), async status() { return running ? "running" : "exited"; } };
+    const result = t.result; t.result = async () => (running ? null : result());
+    const parked = []; // the running job sleeps until the test ends it
+    const probe = makePoolProbe({ transport: t, verdicts: mkCache(), sleep: () => (running ? new Promise((r) => parked.push(r)) : Promise.resolve()), now: () => clock });
+    const ask = () => probe({ ...base, readSha: async () => sha, git: mkGit(sha) });
+    await ask(); await settle(); // the first check of SHA hangs twice
+    assert.equal((await ask()).noVerdict.state, "ended");
+    clock += 90_000; await ask(); await settle(); // so does its background retry: SHA is never probed again
+    clock += 3_600_000;
+    assert.equal((await ask()).noVerdict.state, "ended");
+    assert.equal(t.specs.length, 2);
+    sha = SHA2; running = true;
+    const first = await ask();
+    assert.deepEqual([first.pending, first.noVerdict], [true, undefined], "launches wait for the new sha's check");
+    assert.equal(t.specs.length, 3);
+    clock += MAX_HOLD_MS - 1; assert.equal((await ask()).pending, true, "for the whole wait");
+    clock += 1;
+    const late = await ask();
+    assert.equal(late.noVerdict.state, "running");
+    assert.match(late.noVerdict.detail, /still running, 600 s after the wait began/);
+    running = false; parked.forEach((r) => r()); await settle();
+  });
+
   it("a hang that passed on the retry is a verdict that still names the hang; a longer configured wait raises the limit", async () => {
     clearBaseVerdicts();
     const t = resultTransport([{ sha: SHA, runs: [{ command: "guard", rc: 0, output: "" }], timeouts: HUNG.timeouts.slice(0, 1) }]);

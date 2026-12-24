@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { captureVisualCheck, changedRoutes, routeSlug, visualMarkdown } from "./page-capture.mjs";
+import { captureVisualCheck, routeSlug, visualMarkdown } from "./page-capture.mjs";
 
 const cfg = { capture: "pw-shots", viewports: [390, 1440] };
 const big = Buffer.alloc(5000, 1);
@@ -10,14 +10,9 @@ const mk = (files, rc = 0) => {
 };
 
 describe("page-capture (#5770)", () => {
-  it("slugs routes and finds changed routes", () => {
+  it("slugs routes", () => {
     assert.equal(routeSlug("/"), "home");
     assert.equal(routeSlug("/site/removal"), "site-removal");
-    assert.deepEqual(changedRoutes(["web/app/bot/page.tsx", "src/a.ts"], { routes: [], exclude: [], design_only: [], generated: [], rewrite_threshold: 0.6 }), ["/bot"]);
-  });
-  it("#5793: design_only app pages are captured; excluded, test and non-app routes-glob files are not", () => {
-    const c = { routes: ["src/routes/**"], exclude: ["web/app/x/**"], design_only: ["web/app/dash/**", "web/app/x/**"], generated: [], rewrite_threshold: 0.6 };
-    assert.deepEqual(changedRoutes(["web/app/dash/page.tsx", "web/app/dash/page.test.tsx", "web/app/x/page.tsx", "src/routes/a.tsx"], c), ["/dash"]);
   });
   it("captures every route x viewport, publishes and renders markdown", async () => {
     const m = mk({ "bot-390.png": big, "bot-1440.png": big });
@@ -37,6 +32,22 @@ describe("page-capture (#5770)", () => {
     const up = await captureVisualCheck({ cfg, routes: ["/bot"], dir: "/d", ...mk({ "bot-390.png": big, "bot-1440.png": big }), publish: async () => { throw new Error("no push"); } });
     assert.match(up.errors[0].error, /upload.*no push/);
     assert.equal(visualMarkdown(up), "");
+  });
+  it("#7055: a sampled route that cannot render is reported while another renders; a must route or a total failure still fails", async () => {
+    const rows = (must) => [{ route: "/", why: "under app/layout.tsx", must }, { route: "/x", why: "under app/layout.tsx", must: false }];
+    const home = { "home-390.png": big, "home-1440.png": big }, part = { ...home, "x-390.png": big };
+    for (const rc of [0, 1]) for (const must of [true, false]) {
+      const c = await captureVisualCheck({ cfg, routes: rows(must), dir: "/d", ...mk(part, rc) });
+      assert.deepEqual([c.errors, c.rows.map((r) => r.route), [...new Set(c.skipped.map((x) => x.route))], c.sampled], [[], ["/"], ["/x"], !must]);
+      assert.deepEqual(c.screenshots, ["https://x/home-390.png", "https://x/home-1440.png"], "a route with one width missing is not evidence");
+      assert.match(visualMarkdown(c), /under app\/layout\.tsx \|[\s\S]*not rendered here: `\/x`/);
+    }
+    const all = { ...home, "x-390.png": big, "x-1440.png": big };
+    for (const [files, rc, must] of [[{ "x-390.png": big, "x-1440.png": big }, 0, true], [{ "x-390.png": big, "x-1440.png": big }, 1, true], [{}, 0, false], [{}, 1, false], [all, 1, false]]) {
+      const c = await captureVisualCheck({ cfg, routes: rows(must), dir: "/d", ...mk(files, rc) });
+      assert.ok(c.errors.length, JSON.stringify([Object.keys(files), rc, must]));
+      assert.deepEqual([c.screenshots, c.skipped], [[], []]);
+    }
   });
   it("is inert without pages.capture", async () => {
     assert.deepEqual((await captureVisualCheck({ cfg: { viewports: [390] }, routes: ["/a"], dir: "/d", ...mk({}) })).errors, []);

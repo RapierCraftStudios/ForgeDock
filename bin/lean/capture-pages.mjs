@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /**
  * #6995: `forgedock capture-pages`, a ready-made forge.yaml `pages.capture` command (contract: page-capture.mjs). It starts the repo's dev
- * server on a free local port, opens every changed route in the Chromium the lane image ships and writes `<slug>-<viewport>.png` files.
+ * server on a free local port, opens every route the engine asks for in the Chromium the lane image ships and writes `<slug>-<viewport>.png` files.
  *
  * It runs repo code, so it is confined: only inside a lane sandbox (IS_SANDBOX=1), the dev server and browser get an allowlisted environment
  * (no lane tokens, a throwaway HOME), and the browser resolves no host but the local one. The browser is driven over the DevTools protocol
@@ -214,8 +214,11 @@ const freePort = () => new Promise((ok, no) => { const s = createServer(); s.on(
 export async function capturePagesFromCli(argv, { env = process.env, log = console.log, error = console.error, browser = findChromium(env.PLAYWRIGHT_BROWSERS_PATH) } = {}) {
   if (argv.includes("--help") || argv.includes("-h")) { log(USAGE); return 0; }
   if (env.IS_SANDBOX !== "1") { error("capture-pages runs repo code and a browser, so it only runs inside a lane sandbox (IS_SANDBOX=1)"); return 2; }
-  let o, targets;
-  try { o = parseCaptureArgs(argv, env); targets = o.routes.map((route) => ({ route, path: routePath(route, o.params) })); } catch (e) { error(`capture-pages: ${e.message}`); return 2; }
+  let o;
+  const targets = [], refused = []; // every page is tried, so one run reports all that is wrong
+  try { o = parseCaptureArgs(argv, env); } catch (e) { error(`capture-pages: ${e.message}`); return 2; }
+  for (const route of o.routes) try { targets.push({ route, path: routePath(route, o.params) }); } catch (e) { refused.push(e.message); }
+  if (!targets.length) { error(`capture-pages: ${refused.join("; ")}`); return 2; }
   if (!browser) { error("capture-pages: no Chromium under PLAYWRIGHT_BROWSERS_PATH; the ForgeDock lane image ships one"); return 1; }
   const home = mkdtempSync(join(tmpdir(), "forge-capture-")), kids = [], childEnv = captureEnv(env, home), t0 = Date.now(), took = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
   let devTail = "", cdp = null, timer;
@@ -228,7 +231,6 @@ export async function capturePagesFromCli(argv, { env = process.env, log = conso
   const stop = () => { for (const c of kids) { try { process.kill(-c.pid, "SIGKILL"); } catch { /* gone */ } } try { rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* sandbox is disposable */ } };
   const onSignal = () => { stop(); process.exit(143); };
   process.once("SIGTERM", onSignal); process.once("SIGINT", onSignal);
-  const refused = []; // every page is tried, so one run reports all that is wrong
   const work = async () => {
     const port = await freePort(), origin = `http://localhost:${port}`;
     const dev = start("bash", ["-c", o.dev.replaceAll("{port}", String(port))], { cwd: resolve(o.cwd), env: { ...childEnv, PORT: String(port) } });
