@@ -234,12 +234,12 @@ export function designFailures({ cfg = null, files = [], specs = false, readFile
  * #6995: what a park on missing screenshots tells the operator: why this lane could not take them and how to unblock it. "" when no failure is
  * `visual_screenshots_missing`. The gate itself is unchanged.
  */
-export function visualParkNote({ failures = [], capture = null, captureErrors = [], remote = false, branch = "", viewports = [390, 1440] } = {}) {
+export function visualParkNote({ failures = [], capture = null, captureErrors = [], captureScope = "", remote = false, branch = "", viewports = [390, 1440] } = {}) {
   const own = failures.filter((f) => f?.kind === "visual_screenshots_missing");
   if (!own.length) return "";
   const routes = [...new Set(own.map((f) => String(f.detail ?? "").split(": ")[0]).filter(Boolean))].join(", "), widths = `${viewports.join("px and ")}px`;
   const why = !capture ? `forge.yaml sets \`design.require_visual_check: true\` but no \`pages.capture\` command, so the engine cannot take the screenshots${remote ? ", and this lane ran in a remote sandbox where the builder may not install a browser" : ""}. A plain rerun stops here again.`
-    : captureErrors.length ? `\`pages.capture\` ran but failed: ${captureErrors.slice(0, 3).map((e) => e?.error ?? e).join("; ")}.` : "`pages.capture` is set but produced no screenshot for these routes (it covers the page files of forge.yaml `pages`).";
+    : captureErrors.length ? `\`pages.capture\` ran but failed: ${captureErrors.slice(0, 3).map((e) => e?.error ?? e).join("; ")}.` : `\`pages.capture\` is set but produced no screenshot for these routes.${captureScope ? ` ${captureScope}.` : ""}`;
   return `\n\n**${failures.every((f) => ["visual_screenshots_missing", "page_visual_failed"].includes(f?.kind)) ? "Blocked only on screenshots" : "Also blocked on screenshots"}** of ${routes} at ${widths}. ${why}\n\nTo unblock, do one of:\n1. On a machine with a browser, render the page from \`${branch}\`, take the ${widths} screenshots, open a PR from that branch with them under \`## Visual check\`, and review and merge it by hand.\n2. ${capture ? "Fix `pages.capture`" : "Set `pages.capture` in forge.yaml to a command that renders the changed routes where the lane runs, such as \`forgedock capture-pages\` (noindex pages also need `pages.design_only`)"}, then requeue this issue.`;
 }
 

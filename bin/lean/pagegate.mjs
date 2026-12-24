@@ -4,7 +4,7 @@
  * #5428: the page gate. A diff that adds or changes a public page needs an approved design (FORGE:DESIGN_SPEC), an SEO intent/ICP brief
  * and a GEO brief in the contract (`page_gate`), and passes deterministic checks (sitemap, metadata, canonical, structured data, internal
  * links, forbidden raw-JSON/null-sample patterns). forge.yaml `pages: {enabled, routes, icp_doc, require, sitemap, metadata_patterns,
- * canonical_patterns, structured_data_patterns, forbid_patterns, lint, capture, viewports}`. On by default only for repos with Next `app/**\/page.*` files;
+ * canonical_patterns, structured_data_patterns, forbid_patterns, lint, capture, capture_routes, capture_max, viewports}`. On by default only for repos with Next `app/**\/page.*` files;
  * `enabled: false` or no pages = off. Deterministic, 0 LLM calls; core stays repo-agnostic (#1347), like docsgate.mjs.
  */
 import { OUTCOME_CODES } from "../engine/outcome-codes.mjs";
@@ -44,6 +44,8 @@ export function parsePagesConfig(raw, { hasAppPages = false } = {}) {
     forbid_patterns: pick(obj.forbid_patterns, DEFAULTS.forbid), lint: typeof obj.lint === "string" && obj.lint.trim() ? obj.lint.trim() : null,
     // #5770: the engine-run capture command (renders the changed routes on a browser host) and the viewports it must cover
     capture: typeof obj.capture === "string" && obj.capture.trim() ? obj.capture.trim() : null,
+    // #7055: representative routes (first pick for a shared change, and the fallback with "/") and the most routes captured for one
+    capture_routes: [...new Set(list(obj.capture_routes).filter((r) => /^\/[^\s,]*$/.test(r)))], capture_max: Number.isInteger(Number(obj.capture_max)) && Number(obj.capture_max) > 0 ? Number(obj.capture_max) : 6,
     viewports: (() => { const v = [...new Set(list(obj.viewports).map(Number).filter((n) => Number.isInteger(n) && n > 0))]; return v.length ? v : [390, 1440]; })(),
   };
 }
@@ -212,7 +214,7 @@ export async function pageFailures({ cfg, files = [], diff = "", result = null, 
     if (designApproved === false && specFiles.length) row("page_design_missing", `${specFiles.slice(0, 3).join(", ")} is a public page but the issue has no approved FORGE:DESIGN_SPEC: run /design before building`);
     // #5770: the engine's capture (screenshots it produced and uploaded) counts like builder evidence; entries must be links or existing paths
     const vps = cfg.viewports?.length ? cfg.viewports : [390, 1440], shots = [...list(j.screenshots), ...list(captures?.screenshots)];
-    if (captures?.errors?.length) row("page_visual_failed", `${uiFiles.slice(0, 3).join(", ")}: the engine's visual capture failed: ${captures.errors.slice(0, 5).map((e) => `${e.route ?? "?"}${e.viewport ? `@${e.viewport}` : ""}: ${e.error}`).join("; ")}`);
+    if (captures?.errors?.length && !(captures.sampled && !viewportsMissing(shots, vps, exists).length)) row("page_visual_failed", `${uiFiles.slice(0, 3).join(", ")}: the engine's visual capture failed: ${captures.errors.slice(0, 5).map((e) => `${e.route ?? "?"}${e.viewport ? `@${e.viewport}` : ""}: ${e.error}`).join("; ")}`);
     // #5729: a remote sandbox with no engine capture cannot render (builders may not install browsers): the shots are the CI/staging render's (`ci` evidence), not a builder claim
     else if (viewportsMissing(shots, vps, exists).length && !(remoteNoCapture && !captures)) row("page_visual_missing", `${uiFiles.slice(0, 3).join(", ")}: page_gate.screenshots must be links or existing paths to a ${vps.join("px and a ")}px visual check attached to the PR (free text does not count)`);
   }

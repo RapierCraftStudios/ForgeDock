@@ -4553,10 +4553,24 @@ describe("#5334 a killed stream session carries the usage it streamed", () => {
     });
   });
 
+  it("#7056: a stopped session names the model that answered and counts the output it streamed, not the count at the message start", async () => {
+    const line = (content, extra = {}) => `echo '${JSON.stringify({ type: "assistant", session_id: "s-1", ...extra, message: { id: extra.id ?? "a", model: extra.model ?? "claude-opus-5-5", content, usage: { input_tokens: 5, output_tokens: 3, cache_read_input_tokens: 10, cache_creation_input_tokens: 0 } } })}'`;
+    const edit = [{ type: "tool_use", id: "t1", name: "Write", input: { file_path: "a", content: "x".repeat(5000) } }];
+    const lines = [line([{ type: "thinking", thinking: "", signature: "s".repeat(2500) }]), line(edit), line(edit), line([{ type: "text", text: "ok" }], { id: "sub", model: "claude-haiku-5-5", parent_tool_use_id: "t9" })].join("\n");
+    for (const [o, code] of [[{ turnMax: 2 }, "CLI_TURNS"], [{ idleMs: 400 }, "CLI_IDLE"]]) {
+      await assert.rejects(go({ idleMs: 20000, maxMs: 20000, ...o }, `${lines}\nsleep 30`), (e) => {
+        assert.equal(e.code, code); assert.equal(e.streamModel, "claude-opus-5-5", "the session's model, not a subagent's");
+        assert.ok(e.usage.output_tokens >= 3000 && e.usage.output_tokens < 3100, `${code}: ${e.usage.output_tokens}`); // about 7,530 characters, each block once
+        return true;
+      });
+    }
+  });
+
   it("estimateCostUsd prices by model family and is null without usage", async () => {
     const { estimateCostUsd } = await import("../runner.mjs");
     const u = { input_tokens: 1e6, output_tokens: 1e6, cache_read_input_tokens: 1e6, cache_creation_input_tokens: 1e6 };
-    assert.equal(estimateCostUsd(u, "claude-opus-5-5"), 110.25); assert.equal(estimateCostUsd(u, "default"), 22.05); assert.equal(estimateCostUsd(u, "haiku"), 7.35);
+    assert.equal(estimateCostUsd(u, "claude-opus-5-5"), 40.5); assert.equal(estimateCostUsd(u, "default"), 22.3); assert.equal(estimateCostUsd(u, "haiku"), 8.1);
+    assert.equal(estimateCostUsd(u, "claude-opus-4-1-20250805"), 121.5); assert.equal(estimateCostUsd(u, "claude-opus-4-8[1m]"), 40.5); assert.equal(estimateCostUsd(u, "claude-fable-5-2"), 81);
     assert.equal(estimateCostUsd(null), null);
   });
 });
