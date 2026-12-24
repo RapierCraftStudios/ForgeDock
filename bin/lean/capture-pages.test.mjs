@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { inflateSync } from "node:zlib";
 import { captureEnv, capturePagesFromCli, chromiumArgs, findChromium, pageProblem, parseCaptureArgs, routePath, stateProblem } from "./capture-pages.mjs";
 import { tmpDir } from "../tests/_tmp.mjs";
 import { designFailures, visualParkNote } from "./design-gate.mjs";
@@ -11,6 +12,24 @@ import { captureVisualCheck, routeSlug } from "./page-capture.mjs";
 
 const ENV = { FORGE_PAGE_ROUTES: "/dash,/dash/keys/[keyId]", FORGE_PAGE_VIEWPORTS: "390,1440", FORGE_CAPTURE_DIR: "/d" };
 const run = async (argv, opts) => { const out = [], err = []; const rc = await capturePagesFromCli(argv, { log: (x) => out.push(x), error: (x) => err.push(x), ...opts }); return { rc, out: out.join("\n"), err: err.join("\n") }; };
+
+/** The [r, g, b] of one pixel of a non-interlaced 8-bit RGB(A) PNG, as Chrome writes them. */
+const pixel = (png, x, y) => {
+  const w = png.readUInt32BE(16), bpp = png[25] === 6 ? 4 : 3, row = w * bpp, idat = [];
+  assert.ok(png[24] === 8 && [2, 6].includes(png[25]) && png[28] === 0, "an 8-bit RGB(A) PNG");
+  for (let p = 8; p < png.length; p += 12 + png.readUInt32BE(p)) if (png.toString("latin1", p + 4, p + 8) === "IDAT") idat.push(png.subarray(p + 8, p + 8 + png.readUInt32BE(p)));
+  const raw = inflateSync(Buffer.concat(idat));
+  let prev = Buffer.alloc(row);
+  for (let r = 0; ; r++) {
+    const at = r * (row + 1), type = raw[at], line = raw.subarray(at + 1, at + 1 + row);
+    for (let i = 0; i < row; i++) {
+      const a = i < bpp ? 0 : line[i - bpp], b = prev[i], c = i < bpp ? 0 : prev[i - bpp], pa = Math.abs(b - c), pb = Math.abs(a - c), pc = Math.abs(a + b - 2 * c);
+      line[i] += [0, a, b, (a + b) >> 1, pa <= pb && pa <= pc ? a : pb <= pc ? b : c][type];
+    }
+    if (r === y) return [...line.subarray(x * bpp, x * bpp + 3)];
+    prev = line;
+  }
+};
 
 describe("#6995 capture-pages options", () => {
   it("reads the flags and the engine's variables", () => {
@@ -117,5 +136,23 @@ describe("#6995 capture-pages evidence", () => {
       assert.equal(states.rc, 1);
       assert.match(states.err.trim().split("\n").at(-1), /\/keys\/\[none\]: no value for \[none\].*; \/broken at 390px shows an error state: "Couldn't verify your balance\..*; \/empty at 390px shows an empty state: "No jobs yet"$/);
       assert.deepEqual(["broken", "empty", routeSlug("/dash/[id]")].map((n) => existsSync(join(out, `${n}-390.png`))), [false, false, true]);
+  });
+
+  it("draws an off-screen content-visibility: auto section, and keeps hidden content hidden (#7066)", { skip: browser ? false : "no Chrome on this host", timeout: 90000 }, async () => {
+    const dir = tmpDir("capture-pages-cv-"), out = join(dir, "out");
+    writeFileSync(join(dir, "server.mjs"), `import { createServer } from "node:http";
+      createServer((q, r) => {
+        r.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        r.end("<meta name=viewport content='width=device-width'><style>body{margin:0} section{height:400px} section div{height:400px;background:rgb(0,128,0)} .faq{content-visibility:auto !important;contain-intrinsic-size:auto 400px} .closed{content-visibility:hidden}</style>"
+          + "<main><h1 style='margin:0;height:3000px'>Home</h1><section class=faq><div>FAQ</div></section><section class=closed><div>Closed answer</div></section></main>");
+      }).listen(Number(process.argv[2]));`);
+    const r = await run(["--cwd", dir, "--dev", `${process.execPath} server.mjs {port}`, "--timeout", "60"], { env: { PATH: process.env.PATH, IS_SANDBOX: "1", FORGE_PAGE_ROUTES: "/", FORGE_PAGE_VIEWPORTS: "390,1440", FORGE_CAPTURE_DIR: out }, browser });
+    assert.equal(r.rc, 0, r.err);
+    for (const w of [390, 1440]) {
+      const png = readFileSync(join(out, `${routeSlug("/")}-${w}.png`));
+      assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [w, 3800]);
+      assert.deepEqual(pixel(png, w / 2, 3200), [0, 128, 0], `the FAQ section is drawn at ${w}px`);
+      assert.deepEqual(pixel(png, w / 2, 3600), [255, 255, 255], `closed content stays hidden at ${w}px`);
+    }
   });
 });
