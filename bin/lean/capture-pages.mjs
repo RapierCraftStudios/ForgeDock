@@ -155,6 +155,14 @@ const SETTLE = `(async () => {
   await document.fonts.ready; await nap(500);
   return busy();
 })()`;
+/**
+ * In the page (#7066): `content-visibility: auto` leaves off-screen sections undrawn, so a full-page shot shows them blank. Force every such element
+ * visible (inline, so it beats the page's own !important rules), then wait for the next frame, 1 s at most. `hidden` stays: the reader does not see it either.
+ */
+const DRAW_ALL = `(async () => {
+  for (const e of document.querySelectorAll("*")) if (getComputedStyle(e).contentVisibility === "auto") e.style.setProperty("content-visibility", "visible", "important");
+  await Promise.race([new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))), new Promise((r) => setTimeout(r, 1000))]);
+})()`;
 const OVERLAY = `(() => { for (const p of document.querySelectorAll("nextjs-portal")) { const d = p.shadowRoot?.querySelector("[data-nextjs-dialog]"); if (d) return d.textContent.trim().slice(0, 200) || "error overlay"; } return document.querySelector("vite-error-overlay") ? "vite error overlay" : ""; })()`;
 
 /** In the page: the visible text of each element (own text nodes only, code samples skipped), alerts apart, for stateProblem. */
@@ -193,6 +201,7 @@ export async function shoot(cdp, { url, width, allow = [] }) {
     const state = stateProblem({ ...(await evaluate(PROBE)), busy }, allow);
     if (state) throw new Error(`${want} at ${width}px ${state}`);
     await evaluate(`document.querySelectorAll("nextjs-portal").forEach((e) => { e.style.display = "none"; })`); // the dev badge covers page content
+    await evaluate(DRAW_ALL);
     // a full-page shot sees only the document's height: grow the viewport until inner scrollers show all their content
     for (let i = 0, h = height; i < 3 && h < MAX_HEIGHT; i++) {
       const extra = await evaluate(`Math.max(0, ...${SCROLLERS}.map((e) => e.scrollHeight - e.clientHeight))`);
