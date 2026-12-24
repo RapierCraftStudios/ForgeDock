@@ -117,7 +117,7 @@ const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
  */
 export function makePoolProbe({ transport = null, verdicts = null, fallback = {}, maxWaitMs = 30 * 60_000, pollMs = 5000, maxHoldMs = MAX_HOLD_MS, sleep = sleepMs, now = () => Date.now(), env = {} } = {}) {
   const jobs = new Map(), jobWaitMs = Math.max(maxWaitMs, maxHoldMs);
-  let heldSince = null; // first `pending` answer since the last verdict
+  let heldSince = null; // first `pending` answer of the current wait; a verdict or a check that ended without one closes it
   const settle = (key, sha, job) => { if (jobs.get(key)?.sha === sha) jobs.set(key, { sha, ...job }); }; // a late job never replaces a newer sha's
   const answered = (v) => { heldSince = null; return v; };
   const hold = (sha, commands) => {
@@ -126,7 +126,10 @@ export function makePoolProbe({ transport = null, verdicts = null, fallback = {}
     if (waited < maxHoldMs) return { pending: true, red: false, sha };
     return { red: false, sha, noVerdict: { state: "running", detail: `the check of ${sha.slice(0, 12)} is still running, ${secs(waited)} after the wait began: ${commands.map((c) => `\`${oneLine(c)}\``).join(", ")}` } };
   };
-  const none = (sha, job) => ({ red: false, sha, ...(job?.timeouts?.length ? { timeouts: job.timeouts } : {}), noVerdict: { state: "ended", detail: job?.detail ?? "the check job failed", ...(job?.error ? { error: job.error } : {}) } });
+  const none = (sha, job) => {
+    heldSince = null; // #7053: admissions reopen here, so the wait is over: the next base sha gets a full one
+    return { red: false, sha, ...(job?.timeouts?.length ? { timeouts: job.timeouts } : {}), noVerdict: { state: "ended", detail: job?.detail ?? "the check job failed", ...(job?.error ? { error: job.error } : {}) } };
+  };
   async function work({ repo, base, commands, sha, git, timeoutMs, retry }, key) {
     const spec = probeSpec({ repo, base, sha, commands, ...probeLimits({ waitMs: retry ? jobWaitMs : maxHoldMs, commandMs: timeoutMs }), env }), started = now();
     try {
