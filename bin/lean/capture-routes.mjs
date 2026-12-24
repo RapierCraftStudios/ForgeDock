@@ -11,7 +11,7 @@
  */
 import { globToRegex } from "../../scripts/ci-local/lib.mjs";
 import { designFiles } from "./design-gate.mjs";
-import { designOnlyFiles, pageFiles, pageRouteOf, PAGE_RE, SCOPE_RE } from "./pagegate.mjs";
+import { designOnlyFiles, pageFiles, pageRouteOf, PAGE_RE, routeless, SCOPE_RE } from "./pagegate.mjs";
 import { buildGraph } from "./testengine.mjs";
 
 const RENDERS_RE = /\.(?:[cm]?[jt]sx|vue|svelte|astro|css|scss|sass|less)$/i;
@@ -38,7 +38,7 @@ export function captureRoutes({ files = [], cfg, design = null, tracked = [], re
 
   const gated = new Set(designFiles(changed, visual)), pageLike = [...new Set([...pageFiles(changed, cfg, { readFile: read }), ...designOnlyFiles(changed, cfg), ...gated])];
   const own = pageLike.filter((f) => pageRouteOf(f)), deleted = pageLike.filter((f) => !exists(f)), shows = {};
-  const loose = pageLike.filter((f) => !pageRouteOf(f) && !SCOPE_RE.test(f) && exists(f)); // gated files whose route is not in their path
+  const loose = pageLike.filter((f) => !pageRouteOf(f) && !routeless(f) && exists(f)); // gated files whose route is not in their path
   const gone = own.filter((f) => !exists(f)), ungated = changed.filter((f) => PAGE_RE.test(f) && !TEST_RE.test(f) && !own.includes(f));
   for (const f of own) if (exists(f)) pick(pageRouteOf(f), `${f} changed`, true);
   if (deleted.length) notes.push(`deleted: ${names(deleted)} (nothing left to render, so no screenshot applies)`);
@@ -80,6 +80,8 @@ export function captureRoutes({ files = [], cfg, design = null, tracked = [], re
   const at = (r) => { const i = listed.indexOf(r); return i < 0 ? listed.length : i; };
   const rank = ([p, x]) => { const r = pageRouteOf(p); return [at(r), Number(r.includes("[")), x.dist, r.split("/").filter(Boolean).length]; };
   const sample = [...reached].map((e) => ({ route: pageRouteOf(e[0]), why: e[1].why, from: e[1].from, key: rank(e) })).sort((a, b) => a.key.map((k, i) => k - b.key[i]).find(Boolean) || (a.route < b.route ? -1 : 1)).filter((x) => !picked.has(x.route));
+  // #7064: the gates want each of these files on a captured page, so one page per file is never cut by the cap
+  for (const f of loose) if (shows[f]?.length && !shows[f].some((r) => picked.has(r))) pick([...shows[f]].sort((a, b) => at(a) - at(b) || Number(a.includes("[")) - Number(b.includes("[")) || (a < b ? -1 : 1))[0], `renders ${f}`, false);
   const dropped = new Set();
   const fill = (l) => { for (const x of l) if (picked.has(x.route)) continue; else if (picked.size < max) pick(x.route, x.why, false); else dropped.add(x.route); };
   const shown = new Set(sample.length ? [...reached].filter(([p]) => picked.has(pageRouteOf(p))).map(([, x]) => x.from) : []);

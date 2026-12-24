@@ -192,17 +192,21 @@ export const viewportsMissing = (shots, viewports, exists = null) => viewports.f
 
 /** App-router files that wrap or stand in for every page in their directory and below: [1] directory, [2] name. */
 export const SCOPE_RE = /^((?:.*\/)?app(?:\/.*)?)\/(layout|template|default|loading|error|not-found)\.[cm]?[jt]sx?$/;
+/** #7064: gated files that can never be a page themselves: data, media, stylesheets, stories. */
+const NOT_PAGE_RE = /\.(?:json|ya?ml|svg|png|jpe?g|webp|gif|avif|ico|woff2?|css|scss|sass|less)$|\.stories\.[^/]+$/i;
+/** #7064: a gated file with no route of its own to check: an app-router wrapper, or a file that is never a page. Any engine capture counts for it (#7055). */
+export const routeless = (f) => SCOPE_RE.test(f) || NOT_PAGE_RE.test(f);
 /**
  * #7064: the files with no screenshot at every viewport, `[{file, missing: [viewport], why}]`. `shots` (the builder's) count for every file. An engine
  * capture counts for a file only when it rendered a route that shows it: a page's own route, or one of `captures.shows[file]` (capture-routes.mjs).
- * So the fallback "/" never stands in for another page. A wrapper (layout, template...) has no route of its own: any engine capture counts.
+ * So the fallback "/" never stands in for another page. A `routeless` file (layout, stylesheet, data) takes any engine capture.
  * Files in `captures.deleted` have nothing to render and are left out; the capture note says so.
  */
 export function unshownFiles({ files, shots = [], captures = null, viewports, exists = null }) {
   const rows = captures?.rows ?? [];
   return files.filter((f) => !captures?.deleted?.includes(f)).flatMap((file) => {
     const own = pageRouteOf(file), routes = own ? [own] : captures?.shows?.[file] ?? [];
-    const engine = SCOPE_RE.test(file) ? captures?.screenshots ?? [] : rows.filter((r) => routes.includes(r.route)).flatMap((r) => Object.values(r.urls));
+    const engine = routeless(file) ? captures?.screenshots ?? [] : rows.filter((r) => routes.includes(r.route)).flatMap((r) => Object.values(r.urls));
     const missing = viewportsMissing([...shots, ...engine], viewports, exists);
     const why = rows.length && !engine.length ? `the engine captured ${rows.map((r) => r.route).join(", ")}, which does not show ${file}${routes.length ? "" : " (its route could not be determined)"}, so that does not count` : "";
     return missing.length ? [{ file, missing, why }] : [];
