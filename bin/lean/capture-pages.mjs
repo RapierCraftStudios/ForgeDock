@@ -160,9 +160,7 @@ const SETTLE = `(async () => {
  * visible (inline, so it beats the page's own !important rules), then wait for the next frame, 1 s at most. `hidden` stays: the reader does not see it either.
  */
 const DRAW_ALL = `(async () => {
-  for (const e of document.querySelectorAll("*")) if (getComputedStyle(e).contentVisibility === "auto") {
-    e.style.setProperty("content-visibility", "visible", "important"); e.style.setProperty("contain-intrinsic-size", "auto none", "important");
-  }
+  for (const e of document.querySelectorAll("*")) if (getComputedStyle(e).contentVisibility === "auto") e.style.setProperty("content-visibility", "visible", "important");
   await Promise.race([new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))), new Promise((r) => setTimeout(r, 1000))]);
 })()`;
 const OVERLAY = `(() => { for (const p of document.querySelectorAll("nextjs-portal")) { const d = p.shadowRoot?.querySelector("[data-nextjs-dialog]"); if (d) return d.textContent.trim().slice(0, 200) || "error overlay"; } return document.querySelector("vite-error-overlay") ? "vite error overlay" : ""; })()`;

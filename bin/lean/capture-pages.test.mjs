@@ -143,14 +143,14 @@ describe("#6995 capture-pages evidence", () => {
     writeFileSync(join(dir, "server.mjs"), `import { createServer } from "node:http";
       createServer((q, r) => {
         r.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        r.end("<meta name=viewport content='width=device-width'><style>body{margin:0} section{height:400px} section div{height:400px;background:rgb(0,128,0)} .faq{content-visibility:auto !important;contain-intrinsic-size:auto 400px} .closed{content-visibility:hidden}</style>"
+        r.end("<meta name=viewport content='width=device-width'><style>body{margin:0} .closed{height:400px} section div{height:400px;background:rgb(0,128,0)} .faq{content-visibility:auto !important;contain:size;contain-intrinsic-size:auto 400px} .closed{content-visibility:hidden}</style>"
           + "<main><h1 style='margin:0;height:3000px'>Home</h1><section class=faq><div>FAQ</div></section><section class=closed><div>Closed answer</div></section></main>");
       }).listen(Number(process.argv[2]));`);
     const r = await run(["--cwd", dir, "--dev", `${process.execPath} server.mjs {port}`, "--timeout", "60"], { env: { PATH: process.env.PATH, IS_SANDBOX: "1", FORGE_PAGE_ROUTES: "/", FORGE_PAGE_VIEWPORTS: "390,1440", FORGE_CAPTURE_DIR: out }, browser });
     assert.equal(r.rc, 0, r.err);
     for (const w of [390, 1440]) {
       const png = readFileSync(join(out, `${routeSlug("/")}-${w}.png`));
-      assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [w, 3800]);
+      assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [w, 3800], "a size-contained section keeps its own height");
       assert.deepEqual(pixel(png, w / 2, 3200), [0, 128, 0], `the FAQ section is drawn at ${w}px`);
       assert.deepEqual(pixel(png, w / 2, 3600), [255, 255, 255], `closed content stays hidden at ${w}px`);
     }
