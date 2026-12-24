@@ -192,8 +192,8 @@ export const viewportsMissing = (shots, viewports, exists = null) => viewports.f
 
 /** App-router files that wrap or stand in for every page in their directory and below: [1] directory, [2] name. */
 export const SCOPE_RE = /^((?:.*\/)?app(?:\/.*)?)\/(layout|template|default|loading|error|not-found)\.[cm]?[jt]sx?$/;
-/** #7064: gated files that can never be a page themselves: data, media, stylesheets, stories. */
-const NOT_PAGE_RE = /\.(?:json|ya?ml|svg|png|jpe?g|webp|gif|avif|ico|woff2?|css|scss|sass|less)$|\.stories\.[^/]+$/i;
+/** #7064: gated files that can never be a page themselves: data, media, stylesheets, stories, mocks, a README. Other Markdown/MDX can be a page. */
+const NOT_PAGE_RE = /\.(?:json|ya?ml|svg|png|jpe?g|webp|gif|avif|ico|woff2?|[ot]tf|eot|mp4|webm|txt|csv|css|scss|sass|less)$|\.stories\.[^/]+$|(?:^|\/)(?:__mocks__|e2e)\/|(?:^|\/)readme\.mdx?$/i;
 /** #7064: a gated file with no route of its own to check: an app-router wrapper, or a file that is never a page. Any engine capture counts for it (#7055). */
 export const routeless = (f) => SCOPE_RE.test(f) || NOT_PAGE_RE.test(f);
 /**

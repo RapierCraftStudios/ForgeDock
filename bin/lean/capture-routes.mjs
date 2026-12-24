@@ -47,30 +47,31 @@ export function captureRoutes({ files = [], cfg, design = null, tracked = [], re
   const shared = changed.filter((f) => !PAGE_RE.test(f) && !TEST_RE.test(f) && !GENERATED_RE.test(f) && !some(cfg.generated, f) && !some(cfg.exclude, f) && (RENDERS_RE.test(f) || gated.has(f)));
   let reached = new Map(); // page file -> {dist, why, from}
   if ((shared.length || loose.length) && known.size) {
-    const pages = tracked.filter((f) => PAGE_RE.test(f) && !TEST_RE.test(f) && !some(cfg.exclude, f) && !/[(,]/.test(pageRouteOf(f)));
+    const every = tracked.filter((f) => PAGE_RE.test(f) && !TEST_RE.test(f) && !/[(,]/.test(pageRouteOf(f))), pages = every.filter((f) => !some(cfg.exclude, f));
     const { deps } = buildGraph({ files: tracked.filter((f) => GRAPH_RE.test(f) && !TEST_RE.test(f)), read }), rdeps = new Map();
     for (const [from, tos] of deps) for (const to of tos) (rdeps.get(to) ?? rdeps.set(to, []).get(to)).push(from);
-    const walk = (starts) => {
+    const walk = (starts, among = pages) => {
       const found = new Map(), used = new Set(), seen = new Map(starts.map((f) => [f, { dist: 0, from: f }])), queue = [...starts]; // used: files a found page renders
       const reach = (page, dist, why, via, from) => { used.add(via); if (!(found.get(page)?.dist <= dist)) found.set(page, { dist, why, from }); };
       for (let i = 0; i < queue.length; i++) {
         const f = queue[i], { dist, from } = seen.get(f), scope = SCOPE_RE.exec(f);
-        if (PAGE_RE.test(f)) { if (pages.includes(f)) reach(f, dist, `imports ${from}`, f, from); continue; }
-        if (scope) for (const p of pages) if (p.startsWith(`${scope[1]}/`)) reach(p, dist + 2, f === from ? `under ${f}` : `under ${f}, which imports ${from}`, f, from); // + 2: a page that imports a changed file is closer
+        if (PAGE_RE.test(f)) { if (among.includes(f)) reach(f, dist, `imports ${from}`, f, from); continue; }
+        if (scope) for (const p of among) if (p.startsWith(`${scope[1]}/`)) reach(p, dist + 2, f === from ? `under ${f}` : `under ${f}, which imports ${from}`, f, from); // + 2: a page that imports a changed file is closer
         for (const up of rdeps.get(f) ?? []) if (!seen.has(up)) { seen.set(up, { dist: dist + 1, from }); queue.push(up); }
       }
       return { found, used };
     };
     const all = walk(shared), used = all.used;
     reached = all.found;
-    for (const f of loose) shows[f] = [...walk([f]).found.keys()].filter((p) => !redirectOnly(String(read(p) ?? ""))).map(pageRouteOf); // one walk per file: a page may show several
+    const showing = (f, among) => [...walk([f], among).found.keys()].filter((p) => !redirectOnly(String(read(p) ?? ""))).map(pageRouteOf);
+    for (const f of loose) { shows[f] = showing(f, pages); if (!shows[f].length) shows[f] = showing(f, every); } // one walk per file; a `pages.exclude` page only when nothing else shows it
     const redirects = [...reached.keys()].filter((p) => redirectOnly(String(read(p) ?? "")));
     for (const p of redirects) reached.delete(p);
     if (redirects.length) notes.push(`only redirects: ${names(redirects)}`);
     // the page beside a changed layout is the route the design gate names for it
     for (const f of gated) if (/^(?:layout|template)$/.test(SCOPE_RE.exec(f)?.[2] ?? "")) for (const p of reached.keys()) if (dirOf(p) === dirOf(f)) pick(pageRouteOf(p), `under ${f}`, true);
     for (const f of used) for (const to of deps.get(f) ?? []) used.add(to);
-    const lost = shared.filter((f) => !used.has(f));
+    const lost = shared.filter((f) => !used.has(f) && !shows[f]?.length);
     if (lost.length) notes.push(`no page found through imports: ${names(lost)}`);
   } else if (shared.length) notes.push("the repo's file list is unavailable, so imports were not followed");
 
@@ -87,7 +88,7 @@ export function captureRoutes({ files = [], cfg, design = null, tracked = [], re
   const shown = new Set(sample.length ? [...reached].filter(([p]) => picked.has(pageRouteOf(p))).map(([, x]) => x.from) : []);
   fill(sample.filter((x) => !shown.has(x.from) && shown.add(x.from))); // every changed file gets a page before any gets a second
   fill(sample);
-  let source = sample.length || [...picked.values()].some((x) => x.why.startsWith("under ")) ? "affected" : picked.size ? "changed" : "none";
+  let source = sample.length || [...picked.values()].some((x) => /^(?:under|renders) /.test(x.why)) ? "affected" : picked.size ? "changed" : "none";
   if (!picked.size && (shared.length || gone.length)) { source = "fallback"; fill(listed.map((route) => ({ route, why: "fallback: the affected routes could not be determined" }))); }
   if (!picked.size) notes.push("no changed file renders a page");
   return { source, routes: [...picked.values()], dropped: [...dropped], notes, shows, deleted };

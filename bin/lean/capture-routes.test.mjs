@@ -104,8 +104,8 @@ describe("a capture is evidence only for the page it shows (#7064)", () => {
   const design = { gate: "advisory", routes: ["src/pages/**", `${A}**/page.tsx`, `${A}**/layout.tsx`, `${C}**`] };
   const cfg = parsePagesConfig({ routes: ["src/pages/**/*.vue"], require: ["design"], capture: "x" }, { hasAppPages: true });
   // plan the routes, render them all, then judge both gates the way the lane does
-  const judge = async (files, { tracked = [...Object.keys(REPO), VUE], shots = [], drop = [], max = 6 } = {}) => {
-    const dcfg = parseDesignConfig(design), scope = captureRoutes({ files, cfg: { ...cfg, capture_max: max }, design: dcfg, tracked, read: (p) => REPO[p] ?? null });
+  const judge = async (files, { tracked = [...Object.keys(REPO), VUE], shots = [], drop = [], max = 6, repo = REPO } = {}) => {
+    const dcfg = parseDesignConfig(design), scope = captureRoutes({ files, cfg: { ...cfg, exclude: [`${A}admin/**`], capture_max: max }, design: dcfg, tracked, read: (p) => repo[p] ?? null });
     const rows = scope.routes.filter((r) => !drop.includes(r.route)).map(({ route, why }) => ({ route, why, urls: { 390: `https://x/${routeSlug(route)}-390.png`, 1440: `https://x/${routeSlug(route)}-1440.png` } }));
     const captures = { rows, screenshots: rows.flatMap((r) => Object.values(r.urls)), errors: [], skipped: [], sampled: true, shows: scope.shows, deleted: scope.deleted };
     const page = await pageFailures({ cfg, files, added: [], designApproved: true, result: { page_gate: { screenshots: shots } }, captures });
@@ -131,6 +131,13 @@ describe("a capture is evidence only for the page it shows (#7064)", () => {
     const files = [`${C}hero.tsx`, `${C}card.tsx`, `${C}chart.tsx`], { scope, rows } = await judge(files, { max: 1 });
     assert.deepEqual([routes(scope).sort(), rows], [["/", "/dashboard", "/dashboard/jobs/[id]"], []]);
     assert.deepEqual((await judge([`${C}copy.json`, `${C}x.css`], { tracked: [...Object.keys(REPO), `${C}copy.json`, `${C}x.css`] })).rows, []);
+  });
+  it("a component only an excluded page uses is captured there; a README or font beside a page change is not refused", async () => {
+    const T = `${C}table.tsx`, repo = { ...REPO, [T]: "", [`${A}admin/page.tsx`]: 'import "@/components/table";' };
+    const { scope, rows } = await judge([T], { repo, tracked: Object.keys(repo) });
+    assert.deepEqual([routes(scope), rows], [["/admin"], []]);
+    const extra = [`${C}README.md`, `${C}font.ttf`];
+    assert.deepEqual((await judge([N, ...extra], { tracked: [...Object.keys(REPO), ...extra] })).rows, []);
   });
   it("the park note does not blame a capture that worked", async () => {
     const note = visualParkNote({ failures: (await judge([VUE])).rows, capture: "x", branch: "b" });
