@@ -1586,7 +1586,7 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   if (!open) throw new Error(`cannot read the issues matching '${select}'`);
   const c = batchMod.coverage({ state: st, open });
   const n = (k) => c[k].length;
-  if (open.excluded?.heldNumbers?.length) { const { holdReport, holdReportLines } = await import("./lean/hold.mjs"); for (const l of holdReportLines(await holdReport(open.excluded.heldNumbers, (a) => io.gh(a[0] === "api" ? a : [...a, "-R", plan.repo]), { repo: plan.repo }))) print(l); } // #6682: expired / ownerless holds
+  if (open.excluded?.heldNumbers?.length) { const { holdReport, holdReportLines, holdsAutoExpire } = await import("./lean/hold.mjs"); for (const l of holdReportLines(await holdReport(open.excluded.heldNumbers, (a) => io.gh(a[0] === "api" ? a : [...a, "-R", plan.repo]), { repo: plan.repo }), { autoExpire: holdsAutoExpire(plan.cwd) })) print(l); } // #6682: expired / ownerless holds
   const ex = open.excluded; if (ex && (ex.held || ex.waitingDependency || ex.invalid || ex.merged)) print(`excluded by the selector: ${ex.held} held (forge:hold), ${ex.waitingDependency} workflow:waiting-dependency, ${ex.invalid} workflow:invalid${ex.merged ? `, ${ex.merged} merged awaiting release (workflow:merged)` : ""}`); // #6682, #6973
   print(`batch ${id} selector '${select}': ${open.length} matching open = ${n("running")} running + ${n("claimed")} claimed + ${n("queued")} queued + ${n("backingOff")} backing-off + ${n("waitingDeps")} waiting on deps + ${n("humanBlocked")} human-blocked + ${n("unscheduled")} unscheduled`);
   if (c.humanBlocked.length) print(`human-blocked: ${c.humanBlocked.map((x) => `#${x} (${c.reasons?.[x] ?? "needs a human"})`).join(", ")}; \`--requeue\` or \`--release\` lifts it`);
@@ -1612,7 +1612,8 @@ async function statusBatch({ id, root, io, print = (l) => console.log(l) }) {
   return { ok: true, batch: id, coverage: c, unscheduled: c.unscheduled, kept, drained, eligibility: elig };
 }
 /** #5978: the runner's reconcile seam for a `--select` batch: the gh search, the agent/lane-image version, the base sha, the lane-merge step (#6973: labels workflow:merged, never closes). */
-export async function makeReconcile({ select, repo, leanIo, orch, lane, argv, pollGh = leanIo.gh }) {
+export async function makeReconcile({ select, repo, leanIo, orch, lane, argv, cwd = process.cwd(), pollGh = leanIo.gh }) {
+  const { holdsAutoExpire, listHolds, staleHolds, staleHoldLines } = await import("./lean/hold.mjs");
   const { selectArgs, parseSelected, RECONCILE_MS } = await import("./lean/reconcile.mjs");
   const rollup = Number.parseInt(process.env.FORGE_POSTDEPLOY_ROLLUP ?? "", 10) > 0 ? Number.parseInt(process.env.FORGE_POSTDEPLOY_ROLLUP, 10) : null;
   return {
@@ -1620,6 +1621,8 @@ export async function makeReconcile({ select, repo, leanIo, orch, lane, argv, po
     repo, // #6843: hold records are checked against the forge:hold label time (gh api path)
     list: async () => parseSelected(await pollGh(selectArgs(repo, select))),
     gh: (args) => execFileSync("gh", args[0] === "api" ? args : [...args, "-R", repo], { encoding: "utf-8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }), // #6682: sync gh for releasing expired holds
+    autoExpire: () => holdsAutoExpire(cwd), // #7073: read on each pass, so a forge.yaml edit applies without a restart
+    staleHolds: async (now) => staleHoldLines(staleHolds(await listHolds(pollGh, { repo, now }), { now }), { now }), // #7073
     version: () => `${ENGINE_VERSION}|${process.env.FORGE_LANE_IMAGE ?? ""}`,
     base: async () => { try { return String(await pollGh(["api", `repos/${repo}/commits/${lane || flag(argv, "--lane") || "staging"}`, "--jq", ".sha"])).trim() || null; } catch { return null; } },
     closeIssue: async (n, { lane: l, row }) => {
@@ -2737,7 +2740,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
       trusted: (n) => trustedOf.get(n) === true,
       autoChildren,
       ...(autoMod.addsEpicChildren(autoChildren.mode) ? { getChildren: async () => ({ list: await autoMod.readChildList({ gh: (a) => leanIo.gh(a), repo, fields: childFields ??= await autoMod.hostListFields((a) => leanIo.gh(a)) }), elsewhere: autoMod.liveElsewhere({ batchMod, root, self: batch.id, repo }) }) } : {}),
-      ...(select ? { select, reconcile: await makeReconcile({ select, repo, leanIo, orch, lane, argv, pollGh }) } : {}),
+      ...(select ? { select, reconcile: await makeReconcile({ select, repo, leanIo, orch, lane, argv, cwd, pollGh }) } : {}),
       issues, parallel, prefilter, sandboxPrefilter: Boolean(prefilter), resolveLane: laneOf, store: batch.store, getParallel: batch.readParallel, getClearBreaker: batch.peekClearBreaker, consumeClearBreaker: batch.readClearBreaker, ackClearBreaker: batch.ackClearBreaker, getAdded: batch.readAdded, getRequeued: batch.readRequeued, getCancelled: batch.readCancel, getHeld: batch.readHeld, takeEdgeReleases: batch.takeEdgeReleases,
       // #6568: a runtime edge on a host-task tracker clears when its checkbox line is ticked or a "Dependency satisfied" FORGE:DEPENDENCY comment names it
       trackerLineTicked: deps.trackerLineTicked ?? (async (d, line, n) => trackerLineTicked(JSON.parse(await pollGh(["issue", "view", String(d), "-R", repo, "--json", "body"])).body ?? "", line, n)),

@@ -49,6 +49,7 @@ If you have both a local `claude` CLI and `ANTHROPIC_API_KEY` set and want to pi
 | [`repos`](#repos-optional) | No | Multi-repository routing |
 | [`project_board`](#project_board-optional) | No | GitHub Projects v2 integration |
 | [`orchestration`](#orchestration-optional) | No | `/orchestrate` concurrency and cascade admission policy |
+| [`holds`](#holds-optional) | No | Whether a `forge:hold` expires by itself: `auto_expire` |
 | [`hygiene`](#hygiene-optional) | No | Automatic reclaim of ForgeDock-owned leftovers: TTLs, branch deletion, near-ceiling GC, `auto_gc` |
 | [`pipeline`](#pipeline-optional) | No | `/orchestrate` batch-engine tuning (stall detection, token budget, narration) |
 | [`build`](#build-optional) | No | `/work-on` build-phase scope check (`build.scope.*`) and review depth (`review.depth.*`) |
@@ -558,6 +559,27 @@ Decision engine (#4766, see [DECISIONS.md](DECISIONS.md)). The issue-watch stage
 | `hint_<class>` | list | Match words for a class; replaces the built-in hints, and is required for a class that is not built in. |
 | `veto_hours` | number | Owner veto window after a live decision (default 24). |
 | `reversal_max` | number | Reversal rate (0-1) above which live falls back to shadow (default 0.2, minimum sample 5). |
+
+## `holds` (OPTIONAL)
+
+`forgedock issue hold <n> --reason "..."` labels an issue `forge:hold`, and no lane takes it. By default the hold expires after 72 hours (`--ttl <hours>` changes one hold).
+
+```yaml
+holds:
+  auto_expire: false
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `auto_expire` | boolean | `true` | `false`: no hold expires, including one that already has an expiry recorded, and `--ttl` has no effect. Only removing the label or `forgedock issue release <n>` lifts a hold. |
+
+A running batch reads the setting again on every pass. `forgedock issue` reads it from the `forge.yaml` in the current directory, also with `--repo`, so run it from the repo's own checkout.
+
+**Stale-hold report**: a `--select` batch lists every hold older than 72 hours in its log at start and then once a day, and `forgedock issue stale-holds` prints the same list: issue, who set it, when, and the reason. The report lifts nothing.
+
+**Commands that use this section**: `orchestrate`, `issue`
+
+---
 
 ## `hygiene` (OPTIONAL)
 

@@ -18,6 +18,7 @@ export const TOP_LEVEL = [
   "pages", // #7016: the page gate (parsePagesConfig, docs/CONFIG.md `pages.*`)
   "docs", "launch_surfaces", "recurrence", "host", // readEnvConfig (#5419, #6280, #5751) and readHostFallback (#5652)
   "nightly", "budget", "freeze", "plan", "classify", "risk", "forces", // managed release: bin/lean/release.mjs, release-status.mjs policyFromYaml
+  "holds", // #7073: forge:hold expiry (bin/lean/hold.mjs holdsAutoExpire)
   "milestone", // the active milestone line of bin/hooks/session-start.mjs
   "outcome_class", "outcome_escalation", "repeat_class", // #6920: post-merge repeat-class escalation (bin/lean/outcomeclass.mjs) and its aliases
 ];
@@ -26,6 +27,7 @@ export const TOP_LEVEL = [
 export const CLOSED = {
   "verification.ci_local": ["mode", "exclude_jobs", "include_jobs", "accepted_parity_gaps", "release_only_checks", "extra_commands", "services", "budget_minutes", "max_parallel"],
   "env.snapshots": ["enabled", "store", "keep", "max_age_days", "ready", "base_image", "image"],
+  "holds": ["auto_expire"],
   "env.proxies": ["npm", "pypi", "apt", "git"],
   // #5710 test engine. The one-level parser flattens these under `ci`, so every name is unique within `ci`.
   "ci.tests": ["selection", "suites", "run_all", "ignore", "test_globs", "full_branches", "graduate_after", "graduate_min_failing", "shards", "shard_target_s", "quarantine", "quarantine_after", "quarantine_window_days", "recall_ledger"],
@@ -63,6 +65,7 @@ export const TYPES = {
   "orchestration.max_identical_signature": "posint", // #5986: identical failure signatures at which an issue breaches (default 2: the 2nd breaches)
   "orchestration.max_usd_per_issue": "posnum", // #7033: lifetime model spend per issue, in dollars, before the lane stops needs-human (default 10)
   "orchestration.max_reviews_per_issue": "posint", // #7033: lifetime reviewer sessions per issue before the lane stops needs-human (default 20)
+  "holds.auto_expire": "bool", // #7073
   "env.snapshots.enabled": "bool",
   "env.snapshots.store": { enum: ["local", "oci"] },
   "env.snapshots.keep": "number",

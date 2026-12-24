@@ -4089,3 +4089,7 @@ Tests: `capture-routes.test.mjs`; "#7055" in `page-capture`, `capture-pages`, `p
 ## Entry 2026-12-24 — a pull request never lifts forge:hold (#7070)
 
 `hold.mjs` no longer has `releaseOnPrCreate` / `releaseHeld` / `prCreateRefs`, and `forgedock issue pr-check` is gone: a PR that links or closes a held issue leaves the label alone, so the selector and the runner keep skipping the issue. **Never derive a hold's release from a PR.** Why and what still ends a hold: `devdocs/decisions/forge-hold-6426.md`. Tests: "#7070" in `hold.test.mjs`.
+
+## Entry 2026-12-25 — holds.auto_expire and the stale-hold report (#7073)
+
+`hold.mjs` `holdsAutoExpire(cwd)` reads forge.yaml `holds.auto_expire`; `makeReconcile` passes it as `autoExpire`, and `releaseExpired` releases nothing when it is false. `reconcile.staleHolds(now)` returns the report lines and `reconcileTick` logs them once a day as a decision. **Every caller of `releaseExpired` must pass `autoExpire`.** Why: `devdocs/decisions/hold-owner-ttl-6682.md`. Tests: "#7073" in `hold.test.mjs`.
