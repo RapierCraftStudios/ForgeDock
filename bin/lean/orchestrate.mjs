@@ -156,7 +156,7 @@ import { GH_TRANSIENT_RE } from "./retry.mjs";
 import { withParked } from "./parked.mjs";
 import { isSkewSig, skewPin, staleAgents, staleText, skewRepeats } from "./engine-skew.mjs";
 import { exempt as redExempt } from "./staging-red-hold.mjs";
-import { admitInput, breach, capBreach, isCapCode, lifetimeOf, mergeTotals, renderCapStop, recordFailure, recordRecovered, wouldStop, lanesOf, outputHash, blockerSignature, markEscalated, NO_NEW_INPUT } from "./attempts.mjs";
+import { admitInput, breach, capBreach, isCapCode, lifetimeOf, mergeTotals, renderCapStop, recordFailure, recordRecovered, isPersonRequeue, wouldStop, lanesOf, outputHash, blockerSignature, markEscalated, NO_NEW_INPUT } from "./attempts.mjs";
 const STAGING_RED_POLL_MS = 60_000; // #6482: the staging-red read runs at most once a minute
 
 // A dependency that finished like this no longer blocks its dependents.
@@ -1134,7 +1134,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       if (laneLog.has(n)) l = { ...l, lanes: laneLog.get(n) };
       if (r?.issueBudget) l = mergeTotals(l, r.issueBudget); // #7033
       if (isCapCode(row.code)) { l = { ...mergeTotals(l, null), capped: row.code }; ledgers.set(n, l); await attempts.mirror?.(n, l); return; } // already told: no second escalation
-      l = recordFailure(l, { signature: failureSignature(row.code ?? r?.code, row.detail), hash, spend: Number(row.cost_usd) || 0, run: r?.runUrl ?? null, output: outputHash(row.detail),
+      l = recordFailure(l, { signature: failureSignature(row.code ?? r?.code, row.detail), hash, spend: Number(row.cost_usd) || 0, run: r?.runUrl ?? null, output: outputHash(row.detail), at: now(),
         blocker: blockerSignature({ code: row.code ?? r?.code, detail: row.detail, contractHash: r?.contractHash ?? null, engineVersion: r?.engineVersion ?? (row.placement?.where === "remote" ? null : curVersion()), placement: row.placement?.where ?? null, env: curEnvValues() }) });
       laneLog.set(n, l.lanes);
       const b = breach(l, attempts.cfg);
@@ -1151,13 +1151,19 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   };
   // Report-only: a failed lane that a recovery follows is counted, and the rules that would have stopped that recovery are logged. The recovery
   // always runs. The count lives in `laneLog`, never in `ledgers`: a ledger seeded here after a failed read would hide the real counters.
-  const noteRecovered = async (n, row, r) => {
+  const personSince = async (n, prev, startedAt) => { // a person requeued the issue, or its needs-human was cleared, between the lane `prev` and the one that just failed
+    if (Number(requeuedInfo.get(n)?.personAt) > (prev.at ?? 0)) return true;
+    if (prev.recovered || !prev.at || typeof heldFacts !== "function") return false; // between a lane and its own recovery the engine clears needs-human itself
+    try { return ((await heldFacts(n)).removals ?? []).some((t) => t > prev.at && t < startedAt); } catch { return true; } // unreadable: never count a stop on a failed read
+  };
+  const noteRecovered = async (n, row, r, rec) => {
     if (!attempts) return;
     try {
       const known = ledgers.get(n) ?? (await attempts.load?.(n)) ?? null;
-      const l = recordRecovered({ ...known, lanes: laneLog.get(n) ?? lanesOf(known) }, failureSignature(row.code ?? r?.code, row.detail));
+      const before = { ...known, lanes: laneLog.get(n) ?? lanesOf(known) }, sig = failureSignature(row.code ?? r?.code, row.detail), at = now();
+      let l = recordRecovered(before, sig, { at }), rules = wouldStop(l, attempts.cfg);
+      if (rules.includes("repeat") && await personSince(n, before.lanes.at(-1), rec?.startedAt ?? at)) { l = recordRecovered(before, sig, { at, fresh: true }); rules = wouldStop(l, attempts.cfg); }
       laneLog.set(n, l.lanes); save();
-      const rules = wouldStop(l, attempts.cfg);
       if (rules.length) update({ issue: n, event: "attempts.would_stop", rules, code: row.code ?? null, lanes: l.lanes.length, prior_cost_usd: Number(row.cost_usd) || 0, prior_minutes: Number(row.minutes) || 0, detail: `report-only: ${rules.join(", ")} would stop the recovery for ${row.code}; it still runs`, batch: batchId ?? null });
     } catch { /* report-only: never changes the lane's outcome */ }
   };
@@ -1643,7 +1649,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         requeue(n, 0); done(); save();
         // #5647: the first lane labelled needs-human before the batch chose to recover; swap it for workflow:recovering while the recovery runs
         if (typeof markRecovering === "function") { try { await markRecovering({ issue: n, code, attempt, max }); } catch { /* best effort: needs-human stays */ } }
-        await noteRecovered(n, row, r);
+        await noteRecovered(n, row, r, rec);
         decided({ issue: n, what: `recovery lane for ${code} (attempt ${attempt}/${max}); dependents stay queued`, why: firstLine(row.detail) || code,
           alternative: "leave needs-human for the operator and skip the dependents" });
         update({ ...row, outcome: "recovering", detail: `recovering (${code}), attempt ${attempt}/${max}: ${firstLine(row.detail)}` });
@@ -2016,6 +2022,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   };
   // #4550: `--requeue` entries (batch `requeue` file) not applied yet: a terminal issue and the dependents skipped behind it
   // return to pending, the prior rows kept in history; their `Depends on` edges are re-read from the body and replaced (#5112).
+  const personAtOf = (e, was) => { const at = isPersonRequeue(e) ? Date.parse(e.at) : was?.personAt; return Number.isFinite(at) ? { personAt: at } : {}; }; // a later requeue by the runner keeps it
   const drainRequeues = async () => {
     if (!getRequeued && !autoRequeues.length) return 0;
     let got = [];
@@ -2051,7 +2058,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
       for (const m of moved) {
         for (const x of [requeues, deferrals, capDefers, engineErrors, engineSigs, transients, recoveries, recovering]) x.delete(m);
         relabelled.delete(m);
-        if (m === e.issue) requeuedInfo.set(m, { reason: e.reason, by: e.by, at: e.at, prior: [...(requeuedInfo.get(m)?.prior ?? []), priors.get(m)] });
+        if (m === e.issue) requeuedInfo.set(m, { reason: e.reason, by: e.by, at: e.at, ...personAtOf(e, requeuedInfo.get(m)), prior: [...(requeuedInfo.get(m)?.prior ?? []), priors.get(m)] });
         if (!pending.includes(m)) requeue(m, 0);
       }
       // #5112: the requeued issues' `Depends on` edges are re-read and replaced, so a body edit drops or repoints an edge

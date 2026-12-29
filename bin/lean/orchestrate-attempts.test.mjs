@@ -129,6 +129,39 @@ describe("report-only: would the recovery have been stopped", () => {
     assert.equal(store.peek().attempts, undefined);
     assert.equal(a.mirrored.length + a.notes.length, 0);
   });
+  // #7078: AlterLab#43327 and #45324. Two lanes end in needs-human, then the issue comes back and fails again; the last recovery merges.
+  const STUCK = (code, kinds) => ({ terminalReason: "needs-human", code, detail: `The conformance fix round made no progress: the same failing finding(s) (${kinds}) after a builder round that changed no file.`, cost_usd: 1 });
+  const back = async (script, by) => { // the second lane parks the issue; the runner restarts (its per-class recovery count is gone), then `by` requeues it
+    const store = memStore(), a = seam({ v: "H1" }, { cfg: { maxAttempts: 9, maxIdentical: 9 } });
+    const one = await go(store, a, script.slice(0, 2)), { recoveryClasses: _c, recoveries: _r, ...st } = store.peek();
+    store.save(st);
+    const at = new Date(Date.now() + 1).toISOString();
+    const two = await go(store, a, script.slice(2), { getRequeued: () => [{ issue: 1, reason: "scope clarified in the issue", by, at }] });
+    return { rows: two.rows, ran: one.ran + two.ran, would: [...one.would, ...two.would] };
+  };
+  const same = [STUCK("conformance.unimplemented", "repro_red_green"), STUCK("conformance.unimplemented", "repro_red_green"), STUCK("conformance.unimplemented", "repro_red_green"), MERGED];
+  const shots = [STUCK("conformance.unimplemented", "visual_screenshots_missing"), STUCK("failure.repeated", "visual_screenshots_missing"), STUCK("conformance.unimplemented", "visual_screenshots_missing"), MERGED];
+  it("#7078 AlterLab#43327: failures, a person requeues, one failure: repeat does not fire; requeued by the runner it does", async () => {
+    const person = await back(same, "operator"), runner = await back(same, "reconcile");
+    assert.equal(person.ran, 4); assert.equal(runner.ran, 4, "report-only: every recovery ran");
+    assert.deepEqual(person.would.map((w) => w.rules), []);
+    assert.deepEqual(runner.would.map((w) => w.rules), [["repeat"]]);
+  });
+  it("#7078 AlterLab#45324: the same screenshot failure under alternating codes fires", async () => {
+    const r = await back(shots, "reconcile");
+    assert.equal(r.ran, 4); assert.equal(r.rows[0].outcome, "merged");
+    assert.deepEqual(r.would.map((w) => [w.rules, w.code, w.lanes]), [[["repeat"], "conformance.unimplemented", 3]]);
+  });
+  it("#7078 a later batch: needs-human cleared after the park restarts the streak; the engine's own label swaps do not", async () => {
+    const store = memStore(), a = seam({ v: "H1" }, { cfg: { maxAttempts: 9, maxIdentical: 9 } });
+    await go(store, a, same.slice(0, 2));
+    const reg = store.peek().attempts[1], end = reg.lanes.at(-1).at;
+    assert.ok(end > 0);
+    const later = async (heldFacts) => (await go(memStore(), { ...a, load: async () => reg }, same.slice(2), { now: () => Date.now() + 60000, heldFacts })).would.map((w) => w.rules);
+    assert.deepEqual(await later(async () => ({ removals: [end + 1000] })), []);
+    assert.deepEqual(await later(async () => ({ removals: [end - 1000, end + 3600000] })), [["repeat"]], "removed before the park, and by the recovery itself");
+    assert.deepEqual(await later(async () => { throw new Error("gh down"); }), [], "an unreadable issue is never counted as a stop");
+  });
   it("a throwing load never blocks the recovery", async () => {
     const r = await go(memStore(), seam({ v: "H1" }, { load: async () => { throw new Error("gh down"); } }), [REG("a"), MERGED]);
     assert.equal(r.rows[0].outcome, "merged");
