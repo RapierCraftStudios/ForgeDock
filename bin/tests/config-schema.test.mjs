@@ -243,3 +243,13 @@ describe("design.require_visual_check without a capture command (#6995)", () => 
     assert.ok(warned > 20 && silent > 20);
   });
 });
+
+describe("holds block (#7073)", () => {
+  it("accepts auto_expire as a boolean and flags another value or key", () => {
+    assert.deepEqual(validateForgeYaml("holds:\n  auto_expire: false\n"), []);
+    assert.equal(validateForgeYaml("holds:\n  auto_expire: never\n")[0]?.code, "wrong-type");
+    assert.deepEqual(validateForgeYaml("holds: # why\n  auto_expire: false\n"), []);
+    for (const y of ["holds: { auto_expire: never }\n", "holds: false\n"]) assert.equal(validateForgeYaml(y)[0]?.key, "holds", y);
+    assert.equal(validateForgeYaml("holds:\n  expire_hours: 0\n")[0]?.code, "unknown-key");
+  });
+});

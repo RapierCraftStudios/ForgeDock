@@ -7,10 +7,11 @@ import { readFileSync, writeFileSync, chmodSync, existsSync, mkdirSync, rmSync }
 import { tmpDir } from "../tests/_tmp.mjs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { HOLD_LABEL, HOLD_DESCRIPTION, HOLD_COLOR, ensureHoldLabel, isHeld, heldReason, closingRefs, staleHolds, holdComment, parseHold, holdStatus, expiredHolds, releaseExpired, HOLD_MARKER, DEFAULT_HOLD_TTL_H, holdReport, holdReportLines, holdEventsArgs, latestLabeledAt } from "./hold.mjs";
+import { HOLD_LABEL, HOLD_DESCRIPTION, HOLD_COLOR, ensureHoldLabel, isHeld, heldReason, closingRefs, holdComment, parseHold, holdStatus, expiredHolds, releaseExpired, HOLD_MARKER, DEFAULT_HOLD_TTL_H, holdReport, holdReportLines, holdEventsArgs, latestLabeledAt, holdsAutoExpire, listHolds, staleHolds, staleHoldLines } from "./hold.mjs";
 import { parityMiss } from "./issuewatch.mjs";
 import { parseSelected } from "./reconcile.mjs";
 import { orchestrate } from "./orchestrate.mjs";
+import { makeReconcile } from "../engine-cli.mjs";
 import { DEFAULT_SKIP_LABELS } from "./issuewatch-parity.mjs";
 
 const read = (p) => readFileSync(new URL(p, import.meta.url), "utf8");
@@ -74,12 +75,6 @@ describe("#6426 forge:hold", () => {
   it("closingRefs finds closing keywords only", () => {
     assert.deepEqual(closingRefs("Closes #12, fixes #3.\nSee #99"), [12, 3]);
     assert.deepEqual(closingRefs("related to #5"), []);
-  });
-  it("R10: staleHolds reports old holds without an open PR", () => {
-    const now = Date.parse("2026-12-10T00:00:00Z");
-    const mk = (n, labels, updatedAt) => ({ number: n, labels: labels.map((name) => ({ name })), updatedAt });
-    const got = staleHolds([mk(1, [HOLD_LABEL], "2026-11-01T00:00:00Z"), mk(2, [HOLD_LABEL], "2026-11-01T00:00:00Z"), mk(3, [HOLD_LABEL], "2026-12-09T00:00:00Z"), mk(4, [], "2026-11-01T00:00:00Z")], { now, linkedPrIssues: [2] });
-    assert.deepEqual(got.map((i) => i.number), [1]);
   });
   it("R1: the orchestrate runner skips a held issue before launch and logs it as held", () => {
     const src = read("./orchestrate.mjs");
@@ -245,5 +240,93 @@ case "$1" in api) case "$*" in *" -R "*) echo "unknown shorthand flag: 'R'" >&2;
     const calls = readFileSync(log, "utf8");
     assert.match(calls, /^api user --jq \.login$/m);
     assert.match(calls, /issue comment 9 --body FORGE:HOLD \{"owner":"operator"/);
+  });
+});
+
+describe("#7073 holds.auto_expire and the stale-hold report", () => {
+  const H = 3600000, T0 = Date.UTC(2026, 11, 20), OFF = "holds:\n  auto_expire: false\n";
+  const proj = (yaml) => { const cwd = tmpDir("hold7073-"); if (yaml !== null) writeFileSync(join(cwd, "forge.yaml"), `project:\n  repo: r\n${yaml}`); return cwd; };
+  /** The real runner and its real reconcile over #7 (held at T0 with the default expiry) and #8, from `ageH` hours later. */
+  const drain = async ({ yaml, ageH, select = "no:milestone", assoc = "MEMBER", ticks = 4, stepMs = 5000, failReport = false }) => {
+    let held = true, t = T0 + ageH * H, polls = 0, reports = 0;
+    const ran = [], said = [], ac = new AbortController();
+    const record = { body: holdComment({ owner: "alice", reason: "owner\n decides", now: T0 }), authorAssociation: assoc, createdAt: new Date(T0).toISOString() };
+    const gh = (a) => {
+      if (a[1] === "graphql") { reports++; if (failReport) throw Object.assign(new Error("Command failed: x"), { stderr: "gh: denied\n" }); return held ? `${JSON.stringify({ number: 7, title: "old one", labeled: { at: new Date(T0).toISOString(), by: "alice" }, comments: [{ ...record, by: "alice" }] })}\n` : ""; }
+      if (a[0] === "api") return new Date(T0).toISOString();
+      if (a[1] === "view") return JSON.stringify({ comments: [record] });
+      if (a[1] === "edit" && a.includes("--remove-label")) held = false;
+      return "";
+    };
+    const reconcile = await makeReconcile({ select, repo: "o/r", leanIo: { gh: async (a) => gh(a) }, argv: [], cwd: proj(yaml) });
+    reconcile.gh = gh;
+    reconcile.everyMs = stepMs;
+    reconcile.list = async () => { if (++polls >= ticks) ac.abort(); return parseSelected(JSON.stringify([...(held && select.includes("-label:forge:hold") ? [] : [issue(held ? [HOLD_LABEL] : [], 7)]), issue([], 8)])); };
+    await orchestrate({ issues: [], parallel: 2, readBody: async () => "", now: () => t, pollMs: stepMs, sleep: async (ms) => { t += Math.max(1, Number(ms) || 0); },
+      select, reconcile, signal: ac.signal, decide: (d) => said.push(d.what), onUpdate: () => {}, runOne: async (n) => { ran.push(n); return { terminalReason: "merged", pr: 1 }; } });
+    return { ran: ran.sort(), held, reports, said: said.filter((s) => / older than 72 h /.test(s)), failed: said.filter((s) => /report failed: gh: denied/.test(s)).length };
+  };
+  it("with expiry off, a hold is still held after 72 h and is not picked for a lane", async () => {
+    const r = await drain({ yaml: OFF, ageH: 200 });
+    assert.deepEqual([r.held, r.ran], [true, [8]]);
+  });
+  it("with the default it expires after 72 h, not before, and the issue is picked", async () => {
+    const before = await drain({ yaml: "", ageH: 71 }), after = await drain({ yaml: "", ageH: 73 });
+    assert.deepEqual([before.held, before.ran], [true, [8]]);
+    assert.deepEqual([after.held, after.ran], [false, [7, 8]]);
+  });
+  it("the runner lists an old hold once a day, also when the selector excludes forge:hold", async () => {
+    const select = "no:milestone -label:forge:hold";
+    const r = await drain({ yaml: OFF, ageH: 100, select });
+    assert.equal(r.said.length, 1);
+    assert.match(r.said[0], /#7 set by alice 2026-12-20T00:00Z \(4d\): owner decides \[old one\]/);
+    assert.equal(r.held, true);
+    assert.deepEqual((await drain({ yaml: OFF, ageH: 71, select })).said, []);
+    assert.equal((await drain({ yaml: OFF, ageH: 100, select, ticks: 5, stepMs: 12 * H })).said.length, 3); // 0, 24 and 48 h
+  });
+  it("a failed report read never stops the drain and is retried within the day", async () => {
+    const r = await drain({ yaml: OFF, ageH: 100, failReport: true, ticks: 4, stepMs: H });
+    assert.deepEqual([r.ran, r.said, r.reports], [[8], [], 4]);
+    assert.ok(r.failed >= 3, "each failure is logged");
+  });
+  it("holdsAutoExpire: default on; off for false in block or flow form, and for an unreadable forge.yaml", () => {
+    for (const y of [null, "", "holds:\n  auto_expire: true\n"]) assert.equal(holdsAutoExpire(proj(y)), true, String(y));
+    for (const y of [OFF, 'holds:\n  auto_expire: "false" # why\n', "holds: { auto_expire: false }\n"]) assert.equal(holdsAutoExpire(proj(y)), false, y);
+    const sub = join(proj(OFF), "a", "b");
+    mkdirSync(sub, { recursive: true });
+    assert.equal(holdsAutoExpire(sub), false, "from a subdirectory");
+    assert.equal(holdsAutoExpire("/x", () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); }), false);
+  });
+  it("listHolds: the reason of an app's record is shown but its expiry is not trusted; a stranger's record is ignored; an unknown start is listed", async () => {
+    const at = new Date(T0).toISOString(), rec = (reason, by, authorAssociation) => ({ body: holdComment({ owner: "", reason, now: T0 }), authorAssociation, createdAt: at, by });
+    const rows = [{ number: 1, title: "a", labeled: { at, by: "bot" }, comments: [rec("waits", "bot", "NONE"), rec("forged", "eve", "NONE")] }, { number: 2, title: "b", labeled: null, comments: [] }];
+    const calls = [], now = T0 + 100 * H;
+    const holds = await listHolds((a) => { calls.push(a); return rows.map((r) => JSON.stringify(r)).join("\n"); }, { repo: "o/r", now });
+    assert.ok(calls.length === 1 && calls[0][calls[0].indexOf("repo=r") - 1] === "-f" && calls[0].includes("--paginate"));
+    assert.deepEqual(holds.map((h) => [h.number, h.reason, h.expired]), [[1, "waits", false], [2, "", false]]);
+    const lines = staleHoldLines(staleHolds(holds, { now }), { now });
+    assert.match(lines[1], /#2 set by unknown at an unknown time: no reason recorded/);
+    assert.match(lines[2], /#1 set by bot 2026-12-20T00:00Z \(4d\): waits/);
+    assert.deepEqual(staleHoldLines([]), []);
+  });
+  it("the CLI: `issue hold` records no expiry when off, and `stale-holds --release` lists the old hold without lifting it", () => {
+    const at = new Date(Date.now() - 100 * H).toISOString();
+    const row = { number: 7, title: "t", labeled: { at, by: "alice" }, comments: [{ body: holdComment({ owner: "alice", reason: "owner decides", now: Date.parse(at) }), authorAssociation: "OWNER", createdAt: at, by: "alice" }] };
+    const run = (yaml, ...args) => {
+      const cwd = proj(yaml), log = join(cwd, "gh.log");
+      writeFileSync(join(cwd, "row.json"), JSON.stringify(row));
+      writeFileSync(join(cwd, "view.json"), JSON.stringify({ comments: row.comments }));
+      writeFileSync(join(cwd, "gh"), `#!/bin/sh\necho "$*" >> "${log}"\ncase "$*" in "api graphql"*) cat "${cwd}/row.json";; "api repos"*) echo ${at};; "issue view"*) cat "${cwd}/view.json";; esac\n`);
+      chmodSync(join(cwd, "gh"), 0o755);
+      const r = spawnSync(process.execPath, [new URL("../forgedock.mjs", import.meta.url).pathname, "issue", ...args], { encoding: "utf-8", timeout: 20000, cwd, env: { ...process.env, NODE_OPTIONS: "", PATH: `${cwd}:${process.env.PATH}` } });
+      assert.equal(r.status, 0, r.stderr);
+      return { out: r.stdout, calls: readFileSync(log, "utf8") };
+    };
+    assert.match(run(OFF, "hold", "9", "--reason", "why").calls, /"expires":null\}/);
+    assert.doesNotMatch(run("", "hold", "9", "--reason", "why").calls, /"expires":null/);
+    const off = run(OFF, "stale-holds", "--release", "--repo", "o/r"), on = run("", "stale-holds", "--release", "--repo", "o/r");
+    for (const r of [off, on]) assert.match(r.out, /#7 set by alice .*\(4d\): owner decides \[t\]/);
+    assert.doesNotMatch(off.calls, /--remove-label/);
+    assert.match(on.calls, /issue edit 7 --remove-label forge:hold/);
   });
 });

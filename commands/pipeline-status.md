@@ -370,7 +370,7 @@ if [ "$BLOCKED" -gt 0 ]; then
         2>/dev/null || true
 fi
 
-npx forgedock issue stale-holds --repo "$GH_REPO" 2>/dev/null || true # #6426: stale forge:hold report
+npx forgedock issue stale-holds --repo "$GH_REPO" 2>/dev/null || true # #6426, #7073: stale forge:hold report, older than 72 h (issue, who, when, reason)
 
 if [ "$IN_REVIEW" -gt 3 ]; then
     echo ""

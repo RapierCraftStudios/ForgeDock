@@ -592,6 +592,9 @@ branches:
 # Commands: orchestrate (preflight + near-ceiling GC), doctor (--fix), gc, cleanup
 # =============================================================================
 
+# holds:
+#   auto_expire: false                # forge:hold never expires by itself (default true: after 72 h)
+
 # hygiene:
 #   container_ttl_hours: 6            # owned docker containers and volumes older than this are reclaimed
 #   worktree_ttl_hours: 24            # owned worktrees and abandoned lane branches

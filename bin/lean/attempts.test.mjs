@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { computeInputHash, emptyLedger, normalizeLedger, recordFailure, breach, admitInput, markEscalated, blockerSignature, frozenContractHash, renderEscalation, renderAttempts, parseAttempts, budgets, makeAttemptsSeam, failureClass, outputHash, wouldStop, recordRecovered } from "./attempts.mjs";
+import { computeInputHash, emptyLedger, normalizeLedger, recordFailure, breach, admitInput, markEscalated, blockerSignature, frozenContractHash, renderEscalation, renderAttempts, parseAttempts, budgets, makeAttemptsSeam, failureClass, outputHash, wouldStop, recordRecovered, isPersonRequeue, failureFamily } from "./attempts.mjs";
 import { renderContract } from "./render.mjs";
 import { postKeyed } from "./statuscomment.mjs";
 
@@ -178,6 +178,31 @@ describe("report-only wouldStop", () => {
     assert.deepEqual(wouldStop(led("conformance.unimplemented", "ci.red"), {}), []);
     assert.deepEqual(wouldStop(led("ci.red"), {}), []);
     assert.deepEqual(wouldStop(null, {}), []);
+  });
+  const futile = (code, kinds) => `${code}|The conformance fix round made no progress: the same failing ${kinds} after a builder round that changed no file.`;
+  const shots = (code) => futile(code, "finding(s) (visual_screenshots_missing)"), high = { maxIdentical: 9, maxAttempts: 9 };
+  const sigs = (...xs) => ({ lanes: xs.map((sig) => ({ sig })) });
+  it("#7078 AlterLab#45324: one screenshot failure under alternating codes is a repeat", () => {
+    assert.deepEqual(wouldStop(sigs(shots("conformance.unimplemented"), shots("failure.repeated")), high), ["repeat"]);
+    assert.deepEqual(wouldStop(sigs(shots("failure.repeated"), futile("conformance.unimplemented", "requirement(s) R<n> (page_visual_failed, visual_screenshots_missing)")), high), ["repeat"]);
+  });
+  it("#7078 different failures, mixed failures and environment codes are not grouped", () => {
+    const other = (code) => futile(code, "finding(s) (repro_red_green)"), mixed = futile("failure.repeated", "finding(s) (repro_red_green, visual_screenshots_missing)");
+    assert.equal(failureFamily(mixed), null); assert.equal(failureFamily("ci.red|x"), null); assert.equal(failureFamily(null), null);
+    for (const b of [other("failure.repeated"), mixed, futile("failure.repeated", "finding(s) (visual_critique_failed)"), shots("env.tool_missing")]) assert.deepEqual(wouldStop(sigs(shots("conformance.unimplemented"), b), high), [], b);
+  });
+  it("#7078 a person stepping in restarts the streak, and only for repeat", () => {
+    const l = recordRecovered(sigs("conformance.regression|x"), "conformance.regression|x", { at: 5, fresh: true });
+    assert.deepEqual(wouldStop(l, {}), ["regression", "budget"]);
+    const back = parseAttempts(renderAttempts(l));
+    assert.deepEqual(back.lanes[1], { sig: "conformance.regression|x", recovered: true, at: 5, fresh: true });
+    assert.deepEqual(wouldStop(recordRecovered(back, "conformance.regression|x"), high), ["repeat", "regression"], "the next failure after it counts again");
+  });
+  it("#7078 only a person's requeue counts as one", () => {
+    assert.equal(isPersonRequeue({ by: "operator", reason: "scope clarified" }), true);
+    assert.equal(isPersonRequeue({ by: "operator", reason: "issue-watch decision: needs-human settled" }), true);
+    assert.equal(isPersonRequeue({ by: "operator", reason: "issue-watch: re-drive stranded claim" }), false);
+    assert.equal(isPersonRequeue({ by: "reconcile", reason: "conformance: one more attempt, the base moved" }), false);
   });
   it("lanes survive the register round trip and start from the signatures of an older ledger", () => {
     const old = recordFailure(null, { signature: "ci.red|x" }); delete old.lanes;
