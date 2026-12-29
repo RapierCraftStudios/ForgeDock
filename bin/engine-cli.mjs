@@ -2795,7 +2795,7 @@ export async function runBatch({ argv, cwd: callerCwd = process.cwd(), env: call
         const last = blk[blk.length - 1];
         const ask = cs.filter((c) => /FORGE:ASK key=/.test(String(c.body ?? ""))).pop();
         const t = (x) => Date.parse(x);
-        return { removedAt: Math.max(...ev.map(t), -Infinity), blockedAt: last ? t(last.createdAt) : NaN, askKey: ask ? (/FORGE:ASK key=([^\s>]+)/.exec(String(ask.body))?.[1] ?? "") : "" };
+        return { removals: ev.map(t), removedAt: Math.max(...ev.map(t), -Infinity), blockedAt: last ? t(last.createdAt) : NaN, askKey: ask ? (/FORGE:ASK key=([^\s>]+)/.exec(String(ask.body))?.[1] ?? "") : "" };
       }),
       // #5986: per-issue attempts ledger and input-hash admission (off under the test seams)
       ...((deps.attempts !== undefined ? deps.attempts : testDeps ? null : true) ? { attempts: deps.attempts !== undefined ? deps.attempts : makeAttemptsSeam({ gh: (a) => leanIo.gh(a), repo, engineVersion: ENGINE_VERSION, hostVersion: scheddMod.readInstalledVersion?.() ?? null, sandboxVersion: deps.sandboxVersion ?? null, cfg: { maxAttempts: orch.maxAttemptsPerIssue, maxIdentical: orch.maxIdenticalSignature, ...issueCapsOf(orch) } }) } : {}),

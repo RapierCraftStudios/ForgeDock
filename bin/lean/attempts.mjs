@@ -46,11 +46,13 @@ const sigClass = (s) => s.cls ?? (s.sig.includes("|") ? failureClass(s.sig.split
 export const outputHash = (d) => (String(d ?? "").trim() ? sha(String(d).replace(/\b[0-9a-f]{7,40}\b/g, "").replace(/\d+/g, "#").replace(/\s+/g, " ").trim()) : null);
 
 export const isCapCode = (code) => code === OUTCOME_CODES.BUDGET_ISSUE_USD || code === OUTCOME_CODES.BUDGET_ISSUE_REVIEWS;
+/** What a `lanes` entry keeps besides its signature: when the lane ended, whether a recovery followed, whether a person stepped in just before it. */
+const laneMarks = (s) => ({ ...(s?.recovered ? { recovered: true } : {}), ...(Number.isFinite(s?.at) ? { at: s.at } : {}), ...(s?.fresh ? { fresh: true } : {}) });
 export const emptyLedger = () => ({ attempts: 0, signatures: [], lastInputHash: null, spend: 0 });
 export function normalizeLedger(x) {
   if (!x || typeof x !== "object") return emptyLedger();
   return { attempts: Number.isInteger(x.attempts) && x.attempts > 0 ? x.attempts : 0, signatures: Array.isArray(x.signatures) ? x.signatures.map((s) => ({ ...s, sig: String(s?.sig ?? "") })) : [],
-    lastInputHash: typeof x.lastInputHash === "string" ? x.lastInputHash : null, spend: Number(x.spend) > 0 ? Number(x.spend) : 0, ...(Number.isInteger(x.comments) && x.comments >= 0 ? { comments: x.comments } : {}), ...(x.escalated ? { escalated: x.escalated } : {}), ...(x.hostPin ? { hostPin: true } : {}), ...(Number(x.usd) > 0 ? { usd: Number(x.usd) } : {}), ...(Number.isInteger(x.reviews) && x.reviews > 0 ? { reviews: x.reviews } : {}), ...(isCapCode(x.capped) ? { capped: x.capped } : {}), ...(Array.isArray(x.lanes) ? { lanes: x.lanes.map((s) => ({ sig: String(s?.sig ?? ""), ...(s?.recovered ? { recovered: true } : {}) })) } : {}) };
+    lastInputHash: typeof x.lastInputHash === "string" ? x.lastInputHash : null, spend: Number(x.spend) > 0 ? Number(x.spend) : 0, ...(Number.isInteger(x.comments) && x.comments >= 0 ? { comments: x.comments } : {}), ...(x.escalated ? { escalated: x.escalated } : {}), ...(x.hostPin ? { hostPin: true } : {}), ...(Number(x.usd) > 0 ? { usd: Number(x.usd) } : {}), ...(Number.isInteger(x.reviews) && x.reviews > 0 ? { reviews: x.reviews } : {}), ...(isCapCode(x.capped) ? { capped: x.capped } : {}), ...(Array.isArray(x.lanes) ? { lanes: x.lanes.map((s) => ({ sig: String(s?.sig ?? ""), ...laneMarks(s) })) } : {}) };
 }
 
 /** `{maxAttempts, maxIdentical}` from the orchestration config (posint, else the defaults 4 and 2). */
@@ -142,30 +144,51 @@ export const isCredentialsBlock = (detail) => /ops_credentials/i.test(String(det
  * final failure of a recovery chain, so AlterLab#44609 ran 4 full lanes and read as 2. A ledger written before `lanes` starts from its signatures.
  */
 export const lanesOf = (ledger) => ledger?.lanes ?? (ledger?.signatures ?? []).map((s) => ({ sig: String(s?.sig ?? "") }));
-export function recordFailure(ledger, { signature, hash = null, spend = 0, run = null, blocker = null, output = null }) {
+export function recordFailure(ledger, { signature, hash = null, spend = 0, run = null, blocker = null, output = null, at = null }) {
   const l = normalizeLedger(ledger);
   const changed = hash && l.lastInputHash && hash !== l.lastInputHash; // a new input starts a new escalation window, the lifetime counters stay
   const { escalated, capped, ...rest } = l; // #7033: a lane that ran and failed otherwise is no longer stopped by the cap
   const cls = failureClass(String(signature ?? "").split("|")[0], String(signature ?? "").split("|").slice(1).join("|"));
   const pin = l.hostPin || (blocker && isCredentialsBlock(blocker.detail)); // `comments` (the engine comment count seen at the last mirror) rides along
-  return { ...rest, lanes: [...lanesOf(l), { sig: String(signature ?? "") }], ...(pin ? { hostPin: true } : {}), ...(escalated && !changed ? { escalated } : {}), attempts: l.attempts + 1, signatures: [...l.signatures, { sig: String(signature ?? ""), ...(cls ? { cls } : {}), ...(output ? { out: output } : {}), ...(hash ? { hash } : {}), ...(run ? { run } : {}), ...(blocker ? { blocker } : {}) }], lastInputHash: hash ?? l.lastInputHash, spend: Math.round((l.spend + (Number(spend) || 0)) * 1e6) / 1e6 };
+  return { ...rest, lanes: [...lanesOf(l), { sig: String(signature ?? ""), ...laneMarks({ at }) }], ...(pin ? { hostPin: true } : {}), ...(escalated && !changed ? { escalated } : {}), attempts: l.attempts + 1, signatures: [...l.signatures, { sig: String(signature ?? ""), ...(cls ? { cls } : {}), ...(output ? { out: output } : {}), ...(hash ? { hash } : {}), ...(run ? { run } : {}), ...(blocker ? { blocker } : {}) }], lastInputHash: hash ?? l.lastInputHash, spend: Math.round((l.spend + (Number(spend) || 0)) * 1e6) / 1e6 };
 }
 
-/** The ledger with one failed lane that is about to be recovered (a new object); nothing that enforces changes. */
-export function recordRecovered(ledger, signature) {
+/** The ledger with one failed lane that is about to be recovered (a new object); nothing that enforces changes. `fresh`: a person stepped in since the lane before it. */
+export function recordRecovered(ledger, signature, { at = null, fresh = false } = {}) {
   const l = normalizeLedger(ledger);
-  return { ...l, lanes: [...lanesOf(l), { sig: String(signature ?? ""), recovered: true }] };
+  return { ...l, lanes: [...lanesOf(l), { sig: String(signature ?? ""), ...laneMarks({ recovered: true, at, fresh }) }] };
 }
+
+/**
+ * Finding kinds that mean one underlying failure whatever code the lane ended on: `failure.repeated` is the engine's own park of a
+ * `conformance.unimplemented` it saw before. Add a family only for kinds the same fix resolves.
+ */
+const FAILURE_FAMILIES = Object.freeze({
+  "visual.screenshots": ["visual_screenshots_missing", "page_visual_missing", "page_visual_failed"], // no usable screenshot of the page
+  "visual.critique": ["visual_critique_missing", "visual_critique_failed"], // the page was judged, or should have been
+});
+/** The family of a lane signature, or null. Every finding kind it names must belong: a mixed failure is not the same failure. */
+export function failureFamily(sig) {
+  const kinds = (/the same failing (?:finding|requirement)\(s\)[^()]*\(([^()]*)\)/.exec(String(sig ?? ""))?.[1] ?? "").split(",").map((k) => k.trim()).filter(Boolean);
+  return Object.keys(FAILURE_FAMILIES).find((f) => kinds.length && kinds.every((k) => FAILURE_FAMILIES[f].includes(k))) ?? null;
+}
+const codeOf = (s) => (s ? s.sig.split("|")[0] : "");
+/** The same non-environment failure: the same code, or one family under two codes. An environment (mechanical) code never counts. */
+function sameFailure(a, b) {
+  if (!codeOf(a) || !codeOf(b) || [a, b].some((s) => recoveryClassOf({ code: codeOf(s) }) === "mechanical")) return false;
+  return codeOf(a) === codeOf(b) || (failureFamily(a.sig) !== null && failureFamily(a.sig) === failureFamily(b.sig));
+}
+/** Whether a `--requeue` entry is a person's: not the runner's own (`by: "reconcile"`), nor the issue watch re-driving a claim through the CLI. */
+export const isPersonRequeue = (e) => (e?.by ?? "operator") !== "reconcile" && !/^issue-watch: /.test(String(e?.reason ?? ""));
 /**
  * Report-only: the rules that would have stopped the automatic recovery about to start. Never consulted to stop a lane.
- * `repeat`: the last two failed lanes ended on the same code, environment (mechanical) codes excepted. `regression`: the lane ended
- * conformance.regression. `budget`: today's limits (`breach`), had they counted recovered lanes.
+ * `repeat`: the last two failed lanes ended on the same failure (`sameFailure`) and no person stepped in between (`fresh`). `regression`:
+ * the lane ended conformance.regression. `budget`: today's limits (`breach`), had they counted recovered lanes.
  */
 export function wouldStop(ledger, cfg) {
-  const l = normalizeLedger(ledger), lanes = lanesOf(l), codeOf = (s) => (s ? s.sig.split("|")[0] : "");
-  const code = codeOf(lanes.at(-1)), rules = [];
-  if (code && code === codeOf(lanes.at(-2)) && recoveryClassOf({ code }) !== "mechanical") rules.push("repeat");
-  if (code === "conformance.regression") rules.push("regression");
+  const l = normalizeLedger(ledger), lanes = lanesOf(l), last = lanes.at(-1), rules = [];
+  if (!last?.fresh && sameFailure(last, lanes.at(-2))) rules.push("repeat");
+  if (codeOf(last) === "conformance.regression") rules.push("regression");
   if (breach({ attempts: lanes.length, signatures: lanes }, cfg)) rules.push("budget");
   return rules;
 }
