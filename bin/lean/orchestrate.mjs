@@ -1151,18 +1151,20 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
   };
   // Report-only: a failed lane that a recovery follows is counted, and the rules that would have stopped that recovery are logged. The recovery
   // always runs. The count lives in `laneLog`, never in `ledgers`: a ledger seeded here after a failed read would hide the real counters.
-  const personSince = async (n, prev, startedAt) => { // a person requeued the issue, or its needs-human was cleared, between the lane `prev` and the one that just failed
-    if (Number(requeuedInfo.get(n)?.personAt) > (prev.at ?? 0)) return true;
-    if (prev.recovered || !prev.at || typeof heldFacts !== "function") return false; // between a lane and its own recovery the engine clears needs-human itself
-    try { return ((await heldFacts(n)).removals ?? []).some((t) => t > prev.at && t < startedAt); } catch { return true; } // unreadable: never count a stop on a failed read
+  const LABEL_SETTLE_MS = 120_000; // the engine's own needs-human swap follows a lane's end by seconds, stamped by GitHub's clock
+  const personSince = async (n, prev, startedAt, isRecovery) => { // a person requeued the issue, or its needs-human was cleared, between the lane `prev` and the one that just failed
+    if (!prev.at) return true; // recorded before #7078: nobody can tell, so it is not counted
+    if (Number(requeuedInfo.get(n)?.personAt) > prev.at) return true;
+    if (isRecovery || typeof heldFacts !== "function") return false; // nobody comes between a lane and its own recovery
+    try { return ((await heldFacts(n)).removals ?? []).some((t) => t > prev.at + LABEL_SETTLE_MS && t < startedAt); } catch { return true; } // unreadable: never count a stop on a failed read
   };
-  const noteRecovered = async (n, row, r, rec) => {
+  const noteRecovered = async (n, row, r, rec, isRecovery) => {
     if (!attempts) return;
     try {
       const known = ledgers.get(n) ?? (await attempts.load?.(n)) ?? null;
       const before = { ...known, lanes: laneLog.get(n) ?? lanesOf(known) }, sig = failureSignature(row.code ?? r?.code, row.detail), at = now();
       let l = recordRecovered(before, sig, { at }), rules = wouldStop(l, attempts.cfg);
-      if (rules.includes("repeat") && await personSince(n, before.lanes.at(-1), rec?.startedAt ?? at)) { l = recordRecovered(before, sig, { at, fresh: true }); rules = wouldStop(l, attempts.cfg); }
+      if (rules.includes("repeat") && await personSince(n, before.lanes.at(-1), rec?.startedAt ?? at, isRecovery)) { l = recordRecovered(before, sig, { at, fresh: true }); rules = wouldStop(l, attempts.cfg); }
       laneLog.set(n, l.lanes); save();
       if (rules.length) update({ issue: n, event: "attempts.would_stop", rules, code: row.code ?? null, lanes: l.lanes.length, prior_cost_usd: Number(row.cost_usd) || 0, prior_minutes: Number(row.minutes) || 0, detail: `report-only: ${rules.join(", ")} would stop the recovery for ${row.code}; it still runs`, batch: batchId ?? null });
     } catch { /* report-only: never changes the lane's outcome */ }
@@ -1649,7 +1651,7 @@ export async function orchestrate({ issues, parallel = 3, runOne, readBody, pref
         requeue(n, 0); done(); save();
         // #5647: the first lane labelled needs-human before the batch chose to recover; swap it for workflow:recovering while the recovery runs
         if (typeof markRecovering === "function") { try { await markRecovering({ issue: n, code, attempt, max }); } catch { /* best effort: needs-human stays */ } }
-        await noteRecovered(n, row, r, rec);
+        await noteRecovered(n, row, r, rec, Boolean(prior));
         decided({ issue: n, what: `recovery lane for ${code} (attempt ${attempt}/${max}); dependents stay queued`, why: firstLine(row.detail) || code,
           alternative: "leave needs-human for the operator and skip the dependents" });
         update({ ...row, outcome: "recovering", detail: `recovering (${code}), attempt ${attempt}/${max}: ${firstLine(row.detail)}` });

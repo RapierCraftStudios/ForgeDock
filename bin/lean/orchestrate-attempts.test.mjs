@@ -152,14 +152,31 @@ describe("report-only: would the recovery have been stopped", () => {
     assert.equal(r.ran, 4); assert.equal(r.rows[0].outcome, "merged");
     assert.deepEqual(r.would.map((w) => [w.rules, w.code, w.lanes]), [[["repeat"], "conformance.unimplemented", 3]]);
   });
+  it("#7078 a person's requeue survives a restart and a later requeue by the runner", async () => {
+    const store = memStore(), a = seam({ v: "H1" }, { cfg: { maxAttempts: 9, maxIdentical: 9 } });
+    await go(store, a, same.slice(0, 2));
+    const { recoveryClasses: _c, recoveries: _r, ...st } = store.peek(), end = st.attempts[1].lanes.at(-1).at;
+    const run2 = async (personAt) => {
+      const s2 = memStore(); s2.save({ ...st, requeueApplied: ["old"], requeued: { 1: { reason: "x", by: "operator", at: "t", prior: [], ...(personAt ? { personAt } : {}) } } });
+      return (await go(s2, a, same.slice(2), { getRequeued: () => [{ issue: 1, reason: "the base moved", by: "reconcile", at: "reconcile-1" }] })).would.map((w) => w.rules);
+    };
+    assert.deepEqual(await run2(end + 1), []);
+    assert.deepEqual(await run2(null), [["repeat"]]);
+  });
   it("#7078 a later batch: needs-human cleared after the park restarts the streak; the engine's own label swaps do not", async () => {
     const store = memStore(), a = seam({ v: "H1" }, { cfg: { maxAttempts: 9, maxIdentical: 9 } });
     await go(store, a, same.slice(0, 2));
     const reg = store.peek().attempts[1], end = reg.lanes.at(-1).at;
     assert.ok(end > 0);
-    const later = async (heldFacts) => (await go(memStore(), { ...a, load: async () => reg }, same.slice(2), { now: () => Date.now() + 60000, heldFacts })).would.map((w) => w.rules);
-    assert.deepEqual(await later(async () => ({ removals: [end + 1000] })), []);
-    assert.deepEqual(await later(async () => ({ removals: [end - 1000, end + 3600000] })), [["repeat"]], "removed before the park, and by the recovery itself");
+    const later = async (heldFacts, known = reg) => (await go(memStore(), { ...a, load: async () => known }, same.slice(2), { now: () => Date.now() + 1800000, heldFacts })).would.map((w) => w.rules);
+    assert.deepEqual(await later(async () => ({ removals: [end + 600000] })), []);
+    assert.deepEqual(await later(async () => ({ removals: [end - 1000, end + 3000, end + 3600000] })), [["repeat"]], "the engine's own swaps: at the park (GitHub's clock ahead) and by this lane's recovery");
+    const planned = { ...reg, lanes: reg.lanes.slice(0, 1) }; // the recovery was planned, but it never ended on a recorded failure
+    assert.deepEqual(planned.lanes.map((l) => l.recovered), [true]);
+    assert.deepEqual(await later(async () => ({ removals: [end + 3000, end + 600000] }), planned), []);
+    assert.deepEqual(await later(async () => ({ removals: [end + 3000] }), planned), [["repeat"]]);
+    const undated = { ...reg, lanes: reg.lanes.map(({ at: _at, ...l }) => l) }, { lanes: _l, ...oldest } = reg;
+    for (const old of [undated, oldest]) assert.deepEqual(await later(async () => ({ removals: [] }), old), [], "a ledger from before #7078 has no times: not counted");
     assert.deepEqual(await later(async () => { throw new Error("gh down"); }), [], "an unreadable issue is never counted as a stop");
   });
   it("a throwing load never blocks the recovery", async () => {
