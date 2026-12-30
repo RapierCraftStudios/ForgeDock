@@ -1458,7 +1458,9 @@ export function extractSessionLimitResetTime(output) {
     for (const w of windows) { if ((match = USAGE_LIMIT_RESET_LINE_RE.exec(w))) break; }
   }
   if (!match) return undefined;
-  const resetAt = match[1].trim();
+  // The pool's credential relay says `resets at <ISO>`: return the instant itself, so messages built from it read
+  // `resets at <ISO>`, not `resets at at <ISO>` (parseSessionLimitResetEpochMs takes either form).
+  const resetAt = match[1].trim().replace(/^at\s+(?=\d{4}-\d{2}-\d{2}T)/i, "");
   if (resetAt.length === 0) return undefined;
   // Security review finding (forge#2241, PR #2323): `resetAt` is extracted
   // from raw, untrusted CLI stdout/stderr — the same `output` that #2277/
